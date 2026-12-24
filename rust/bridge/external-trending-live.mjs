@@ -108,6 +108,15 @@ const isId = (value) =>
 // evidence: it counts as zero, never truncated into a page.
 // The same identity listed twice is one item.
 const MAX_ITEMS = 10_000;
+const stripInvisible = (value) => value.normalize('NFKC')
+  .replace(/[\p{Cf}\u034f\u180e\u115f\u1160\u2800\u3164\ufe00-\ufe0f\u{e0100}-\u{e01ef}]/gu, '');
+// Claim names compare normalized, as in the recorder: casing,
+// separators, dots, spaces, invisible characters, and
+// fullwidth spellings name the same claim.
+const normalizeName = (name) =>
+  stripInvisible(name).toLowerCase().replace(/[-_.\s]/g, '');
+const normClaim = (value) => typeof value === 'string'
+  ? stripInvisible(value).trim().toLowerCase() : value;
 const FAILURE_STATUSES = new Set([
   'error', 'errored', 'failed', 'failure', 'unsuccessful',
   'denied', 'rejected', 'cancelled', 'canceled', 'expired',
@@ -129,7 +138,7 @@ const FAILURE_STATUSES = new Set([
 // hyphen-bounded part of the normalized phrase.
 const failureStatus = (value) => {
   if (typeof value !== 'string') return false;
-  const normalized = value.toLowerCase()
+  const normalized = stripInvisible(value).toLowerCase()
     .replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
   return [...FAILURE_STATUSES].some((status) =>
     normalized === status ||
@@ -141,22 +150,16 @@ function errorFields(json, top, budget = { left: 100_000 }) {
   if (!json || typeof json !== 'object' || Array.isArray(json)) {
     return false;
   }
-  if (top && json.detail) return true;
-  if (top && json.code != null &&
-      !['0', '200', 'ok', 'success'].includes(
-        String(json.code).toLowerCase())) {
-    return true;
-  }
   for (const [key, value] of Object.entries(json)) {
     if (budget.left-- <= 0) return true;
-    const name = key.toLowerCase().replace(/[-_]/g, '');
+    const name = normalizeName(key);
     const present = Array.isArray(value) ? value.length > 0 : Boolean(value);
     const falseClaim = value === false || value === 0 ||
       (typeof value === 'string' &&
-        ['false', 'no', 'off', '0'].includes(value.trim().toLowerCase()));
+        ['false', 'no', 'off', '0'].includes(normClaim(value)));
     const trueFlag = value === true || value === 1 ||
       (typeof value === 'string' &&
-        ['true', 'yes', 'on', '1'].includes(value.trim().toLowerCase()));
+        ['true', 'yes', 'on', '1'].includes(normClaim(value)));
     if ((name.startsWith('err') || name === 'haserror' ||
           name === 'iserror' || name.startsWith('failure') ||
           name.startsWith('exception') || name.startsWith('fault')) &&
@@ -166,7 +169,7 @@ function errorFields(json, top, budget = { left: 100_000 }) {
           Number(value) === 0) &&
         !(name === 'errorcode' &&
           ['0', 'ok', 'success', 'none'].includes(
-            String(value).toLowerCase()))) {
+            normClaim(String(value))))) {
       return true;
     }
     if (['ok', 'success', 'successful', 'issuccess', 'succeeded',
@@ -188,7 +191,12 @@ function errorFields(json, top, budget = { left: 100_000 }) {
       return true;
     }
     if ((name === 'evidencetier' || name === 'tier') &&
-        value !== 'live' && value !== 'fetch') return true;
+        normClaim(value) !== 'live' &&
+        normClaim(value) !== 'fetch') return true;
+    if (top && name === 'detail' && present) return true;
+    if (top && name === 'code' && value != null &&
+        !['0', '200', 'ok', 'success'].includes(
+          normClaim(String(value)))) return true;
   }
   return false;
 }
@@ -217,12 +225,12 @@ function hasErrorPayload(json, deep = false) {
     // an item root is not the document top.
     if (!deep && top && !Array.isArray(current)) {
       for (const [key, value] of Object.entries(current)) {
-        const name = key.toLowerCase().replace(/[-_]/g, '');
+        const name = normalizeName(key);
         if ((name === 'live' || name === 'islive') &&
             (value === false || value === 0 ||
               (typeof value === 'string' &&
                 ['false', 'no', 'off', '0'].includes(
-                  value.trim().toLowerCase())))) return true;
+                  normClaim(value))))) return true;
       }
     }
     for (const value of Object.values(current)) {

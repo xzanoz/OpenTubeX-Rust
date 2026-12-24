@@ -2657,7 +2657,7 @@ test('po-token: globalObject is window, or globalThis when the VM landed there',
               globalName: 'MockBgVm',
               interpreterUrl: {
                 privateDoNotAccessOrElseTrustedResourceUrlWrappedValue:
-                  'https://example.invalid/interpreter.js'
+                  'https://www.youtube.com/interpreter.js'
               }
             }
           }
@@ -2714,7 +2714,7 @@ test('po-token: host bgutilsUrls, coded challenge errors, empty token', async ()
         globalName: 'MockBgVm',
         interpreterUrl: {
           privateDoNotAccessOrElseTrustedResourceUrlWrappedValue:
-            'https://example.invalid/interpreter.js'
+            'https://www.youtube.com/interpreter.js'
         }
       }
     }
@@ -2851,7 +2851,7 @@ test('po-token: att/get challenge fetch, attestation reuse, remaining failures',
         return { ok: true, status: 200, json: async () => ({ bgChallenge: {
           program: 'p', globalName: 'MockBgVm',
           interpreterUrl: { privateDoNotAccessOrElseTrustedResourceUrlWrappedValue:
-            '//example.invalid/interpreter.js' }
+            '//www.youtube.com/interpreter.js' }
         } }) }
       }
       if (url.includes('interpreter')) {
@@ -2877,7 +2877,7 @@ test('po-token: att/get challenge fetch, attestation reuse, remaining failures',
     assert.deepEqual(JSON.parse(fetches[0][1].body), {
       engagementType: 'ENGAGEMENT_TYPE_UNBOUND', eacrToken: 'eacr-token', context
     })
-    assert.equal(fetches[1][0], 'https://example.invalid/interpreter.js')
+    assert.equal(fetches[1][0], 'https://www.youtube.com/interpreter.js')
     // Every mint request is anonymous and redirect-free: a
     // followed 307/308 would re-send the eacrToken body to an
     // unchecked Location, and the interpreter answer is evaluated.
@@ -2894,7 +2894,7 @@ test('po-token: att/get challenge fetch, attestation reuse, remaining failures',
     assert.equal(await mintPoToken({
       ...base,
       initialAttestationData:
-        withInterpreter('https://example.invalid/interpreter.js')
+        withInterpreter('https://www.youtube.com/interpreter.js')
     }), 'token-for-vid1')
     assert.equal(poTokenValidForSecs(), 3600)
     const fetchCount = fetches.length
@@ -2936,7 +2936,7 @@ test('po-token: att/get challenge fetch, attestation reuse, remaining failures',
     discardAttestation()
 
     // Remaining coded failures, still no network.
-    const challenge = withInterpreter('https://example.invalid/interpreter.js')
+    const challenge = withInterpreter('https://www.youtube.com/interpreter.js')
     await rejectsWithCode(mintPoToken({
       ...base, initialAttestationData: { R: {} }
     }), 'po-token/challenge-failed')
@@ -2944,20 +2944,30 @@ test('po-token: att/get challenge fetch, attestation reuse, remaining failures',
       ...base, initialAttestationData: withInterpreter(123)
     }), 'po-token/challenge-failed')
     // The interpreter answer is evaluated, so only an https URL
-    // without credentials may name it, and a challenge without
+    // on a YouTube/Google host (the shell's pin, which the
+    // /att/get answer never passes) without credentials or a
+    // non-default port may name it, and a challenge without
     // program/globalName fails before any fetch or eval.
-    for (const bad of ['http://example.invalid/interpreter.js',
+    const beforeBadInterpreter = fetches.length
+    for (const bad of ['http://www.youtube.com/interpreter.js',
       'data:text/javascript,evil()',
-      'https://user:secret@example.invalid/interpreter.js']) {
+      'https://user:secret@www.youtube.com/interpreter.js',
+      'https://example.invalid/interpreter.js',
+      'https://evilyoutube.com/interpreter.js',
+      'https://youtube.com.example.invalid/interpreter.js',
+      'https://storage.googleapis.com.evil.invalid/interpreter.js',
+      'https://www.googleusercontent.com/interpreter.js',
+      'https://www.youtube.com:8443/interpreter.js']) {
       await rejectsWithCode(mintPoToken({
         ...base, initialAttestationData: withInterpreter(bad)
       }), 'po-token/challenge-failed')
     }
+    assert.equal(fetches.length, beforeBadInterpreter)
     await rejectsWithCode(mintPoToken({
       ...base,
       initialAttestationData: { R: { bgChallenge: {
         interpreterUrl: { privateDoNotAccessOrElseTrustedResourceUrlWrappedValue:
-          'https://example.invalid/interpreter.js' }
+          'https://www.youtube.com/interpreter.js' }
       } } }
     }), 'po-token/challenge-failed')
     // An interpreter error page is not evaluated as code.
@@ -3044,7 +3054,7 @@ test('po-token: attestation expiry stops mint-from-attestation', async () => {
     initialAttestationData: { R: { bgChallenge: {
       program: 'p', globalName: 'MockBgVm',
       interpreterUrl: { privateDoNotAccessOrElseTrustedResourceUrlWrappedValue:
-        'https://example.invalid/interpreter.js' }
+        'https://www.youtube.com/interpreter.js' }
     } } }
   }
   const realFetch = globalThis.fetch
@@ -3120,7 +3130,7 @@ test('po-token: stale mint-from-attestation cannot discard the new minter', asyn
     initialAttestationData: { R: { bgChallenge: {
       program: 'p', globalName: 'MockBgVm',
       interpreterUrl: { privateDoNotAccessOrElseTrustedResourceUrlWrappedValue:
-        'https://example.invalid/interpreter.js' }
+        'https://www.youtube.com/interpreter.js' }
     } } }
   }
   const realFetch = globalThis.fetch
@@ -3184,7 +3194,7 @@ test('po-token: lifetime cap, oversized interpreter, discard during mint', async
     initialAttestationData: { R: { bgChallenge: {
       program: 'p', globalName: 'MockBgVm',
       interpreterUrl: { privateDoNotAccessOrElseTrustedResourceUrlWrappedValue:
-        'https://example.invalid/interpreter.js' }
+        'https://www.youtube.com/interpreter.js' }
     } } }
   }
   const realFetch = globalThis.fetch
@@ -3268,7 +3278,7 @@ test('po-token: long untrusted token retries BotGuard, minter not kept', async (
     initialAttestationData: { R: { bgChallenge: {
       program: 'p', globalName: 'MockBgVm',
       interpreterUrl: { privateDoNotAccessOrElseTrustedResourceUrlWrappedValue:
-        'https://example.invalid/interpreter.js' }
+        'https://www.youtube.com/interpreter.js' }
     } } }
   }
   const realFetch = globalThis.fetch
@@ -3364,7 +3374,7 @@ test('po-token: capped answers, one retry budget, discard wins', async () => {
     initialAttestationData: { R: { bgChallenge: {
       program: 'p', globalName: 'MockBgVm',
       interpreterUrl: { privateDoNotAccessOrElseTrustedResourceUrlWrappedValue:
-        'https://example.invalid/interpreter.js' }
+        'https://www.youtube.com/interpreter.js' }
     } } }
   }
   const realFetch = globalThis.fetch
@@ -3479,7 +3489,7 @@ test('po-token: hung BotGuard/minter settles as timed out, stores nothing', asyn
     initialAttestationData: { R: { bgChallenge: {
       program: 'p', globalName: 'MockBgVm',
       interpreterUrl: { privateDoNotAccessOrElseTrustedResourceUrlWrappedValue:
-        'https://example.invalid/interpreter.js' }
+        'https://www.youtube.com/interpreter.js' }
     } } }
   }
   const realFetch = globalThis.fetch
@@ -3870,7 +3880,7 @@ test('po-token remint: default mint, derived delay, throwing callbacks', async (
         initialAttestationData: { R: { bgChallenge: {
           program: 'p', globalName: 'MockBgVm',
           interpreterUrl: { privateDoNotAccessOrElseTrustedResourceUrlWrappedValue:
-            'https://example.invalid/interpreter.js' }
+            'https://www.youtube.com/interpreter.js' }
         } } },
         ytConfig: {}
       }), 'token-for-vid1')
@@ -4003,6 +4013,16 @@ test('browserGate: no browser/player is blocked, SABR mock is not a pass', async
   }
   // getState carries the media error for the gate, null when healthy.
   await withMockPlayer({}, async ({ player, video }) => {
+    // A player createPlayer returned, attached the way the dist
+    // app attaches it, is not a caller override.
+    attachPlayer(player)
+    try {
+      const attached = await browserGate()
+      assert.deepEqual(attached.overridesUsed, [])
+      assert.equal(attached.passed, false)
+    } finally {
+      attachPlayer(null)
+    }
     assert.equal(player.getState().error, null)
     video.error = { code: 4, message: 'src not supported' }
     assert.deepEqual(player.getState().error,
@@ -4077,7 +4097,7 @@ test('browserGate: stub phone, advancing sample, frozen/error/paused states', as
 
   // Advancing position over the sample window: strongest verdict the
   // gate may give, still not a pass, probeSupport untouched by default.
-  setTimeout(() => { state.currentTime = 5.04 }, 10)
+  setTimeout(() => { state.currentTime = 5.04; video.currentTime = 5.04 }, 10)
   const live = await gate({ sampleMs: 40 })
   assert.equal(live.passed, false)
   // Stub stand-ins manufacture every signal, so the report names
@@ -4173,7 +4193,8 @@ test('browserGate: stub phone, advancing sample, frozen/error/paused states', as
   // verdict; landscape phone size can, sideways overflow cannot.
   win.innerWidth = 1920
   win.innerHeight = 1080
-  setTimeout(() => { state.currentTime += 0.04 }, 10)
+  video.currentTime = state.currentTime
+  setTimeout(() => { state.currentTime += 0.04; video.currentTime += 0.04 }, 10)
   const desktop = await gate({ sampleMs: 40 })
   assert.equal(byId(desktop)['viewport'].status, 'warn')
   assert.equal(byId(desktop)['viewport'].detail.phoneViewport, false)
@@ -4207,7 +4228,8 @@ test('browserGate: stub phone, advancing sample, frozen/error/paused states', as
   // where the primary pointer really is coarse) fits every window
   // test, so advancing playback there earns no live verdict.
   win.screen = { width: 1280, height: 800 }
-  setTimeout(() => { state.currentTime += 0.04 }, 10)
+  video.currentTime = state.currentTime
+  setTimeout(() => { state.currentTime += 0.04; video.currentTime += 0.04 }, 10)
   const bigScreen = await gate({ sampleMs: 40 })
   assert.equal(byId(bigScreen)['viewport'].status, 'warn')
   assert.equal(byId(bigScreen)['viewport'].detail.phoneViewport, true)
@@ -4220,7 +4242,8 @@ test('browserGate: stub phone, advancing sample, frozen/error/paused states', as
   // Advancing without a video frame (audio-only or frameless) and
   // advancing in a hidden page earn no live verdict.
   state.videoWidth = 0
-  setTimeout(() => { state.currentTime += 0.04 }, 10)
+  video.currentTime = state.currentTime
+  setTimeout(() => { state.currentTime += 0.04; video.currentTime += 0.04 }, 10)
   const frameless = await gate({ sampleMs: 40 })
   assert.equal(byId(frameless)['player-live'].status, 'warn')
   assert.equal(byId(frameless)['player-live'].detail.classification,
@@ -4229,12 +4252,48 @@ test('browserGate: stub phone, advancing sample, frozen/error/paused states', as
   assert.equal(frameless.passed, false)
   state.videoWidth = 1280
   doc.visibilityState = 'hidden'
-  setTimeout(() => { state.currentTime += 0.04 }, 10)
+  video.currentTime = state.currentTime
+  setTimeout(() => { state.currentTime += 0.04; video.currentTime += 0.04 }, 10)
   const hidden = await gate({ sampleMs: 40 })
   assert.equal(byId(hidden)['player-live'].status, 'pass')
   assert.equal(hidden.verdict, 'ready-for-manual-check')
   assert.equal(hidden.passed, false)
   doc.visibilityState = 'visible'
+
+  // A stub attached through attachPlayer is still a stand-in: the
+  // runbook call passes no player option, so without provenance
+  // this manufactured the plain live verdict with overridesUsed
+  // empty. It must be named, and the verdict capped.
+  attachPlayer(player)
+  try {
+    video.currentTime = state.currentTime
+    setTimeout(() => { state.currentTime += 0.04; video.currentTime += 0.04 }, 10)
+    const attachedStub = await browserGate({
+      shaka, video, window: win, navigator: nav, document: doc,
+      sampleMs: 40
+    })
+    assert.deepEqual(attachedStub.overridesUsed,
+      ['player', 'shaka', 'video', 'window', 'navigator', 'document'])
+    assert.equal(attachedStub.verdict,
+      'live-playback-observed-with-overrides-manual-pending')
+    assert.equal(attachedStub.passed, false)
+  } finally {
+    attachPlayer(null)
+  }
+
+  // Player state advancing beside a page <video> that does not
+  // advance with it (detached fake element, paused page video)
+  // observes no playback on this page.
+  video.currentTime = state.currentTime
+  setTimeout(() => { state.currentTime += 0.04 }, 10)
+  const detached = await gate({ sampleMs: 40 })
+  assert.equal(byId(detached)['player-live'].status, 'warn')
+  assert.equal(byId(detached)['player-live'].detail.classification,
+    'player-state-not-on-video-element')
+  assert.equal(byId(detached)['player-live'].detail.sample.element.agrees,
+    false)
+  assert.equal(detached.verdict, 'ready-for-manual-check')
+  assert.equal(detached.passed, false)
 
   // Paused after load, then a media error: warn, then blocked.
   state.paused = true
@@ -4397,11 +4456,13 @@ test('externalGateVerdict: fetch/render/mount/playback tiers never pass', async 
     external: { kind: 'direct', mimeType: 'application/x-mpegurl' }
   }
   const player = { getState: () => ({ ...state }) }
+  const video = fakeVideo()
+  video.paused = false
   const byId = report =>
     Object.fromEntries(report.checks.map(check => [check.id, check]))
-  setTimeout(() => { state.currentTime = 5.04 }, 10)
+  setTimeout(() => { state.currentTime = 5.04; video.currentTime = 5.04 }, 10)
   const proven = await browserGate({
-    player, sampleMs: 40, externalPlatform: 'twitch',
+    player, video, sampleMs: 40, externalPlatform: 'twitch',
     externalFetch: { anonymous: true, live: true, status: 200 }
   })
   assert.equal(proven.passed, false)
@@ -4419,9 +4480,10 @@ test('externalGateVerdict: fetch/render/mount/playback tiers never pass', async 
       .map(([tier, detail]) => [tier, detail.status])),
     { fetch: 'proven', render: 'manual-pending',
       mount: 'mounted-or-loaded-only', playback: 'advancing-observed' })
-  setTimeout(() => { state.currentTime += 0.04 }, 10)
+  video.currentTime = state.currentTime
+  setTimeout(() => { state.currentTime += 0.04; video.currentTime += 0.04 }, 10)
   const noFetch = await browserGate({
-    player, sampleMs: 40, externalPlatform: 'twitch'
+    player, video, sampleMs: 40, externalPlatform: 'twitch'
   })
   assert.equal(noFetch.passed, false)
   assert.equal(byId(noFetch)['external-route'].detail.anonymousLiveFetch,

@@ -2950,6 +2950,11 @@ function resolveExternalSource(url, { kind, embed, mimeType }) {
  *   destroy, and when the SABR load fails.
  */
 const playersByVideo = new WeakMap()
+// Players this bridge itself created. browserGate names any other
+// attached player as a caller override: attachPlayer(stub) followed
+// by the runbook browserGate() call must not read as a phone run
+// just because no override option was passed.
+const bridgePlayers = new WeakSet()
 
 export function createPlayer(options = {}) {
   const video = options?.video
@@ -3705,6 +3710,7 @@ async function createPlayerOnce(options, forget) {
     getConfiguration: () => player.getConfiguration(),
     getStats: () => player.getStats()
   }
+  bridgePlayers.add(api)
   return api
 }
 
@@ -4145,7 +4151,7 @@ function poParseJson(text) {
 
 // One mint request, answered as { ok, status, text } with the
 // body capped at maxBytes while it is read: a hostile or broken
-// endpoint (the interpreter URL names any https host) must not
+// endpoint must not
 // stream an unbounded answer into the mint window inside the
 // request timeout, only for a length check to refuse it after
 // the fact. An error answer's body is never read at all; the
@@ -4386,22 +4392,31 @@ async function mintPoTokenInner(options = {}, deadline) {
   }
   if (interpreterUrl.startsWith('//')) interpreterUrl = `https:${interpreterUrl}`
   // The interpreter answer is evaluated below, so its URL gets
-  // the net producer's rule even when the challenge came
-  // straight from a watch document: https only, a real host, no
-  // credentials, whitespace, or backslash a URL parser might
-  // read differently. The URL itself never rides the error.
+  // the shell host's pin even when the challenge came straight
+  // from a watch document or from the /att/get answer above
+  // (which never passes the shell's validate_challenge): https
+  // only, a YouTube/Google host on a dot boundary, no
+  // credentials, non-default port, whitespace, or backslash a
+  // URL parser might read differently. User-content domains
+  // (googleusercontent.com) are deliberately absent, as in the
+  // shell. The URL itself never rides the error.
   let parsedInterpreter
   try {
     parsedInterpreter = new URL(interpreterUrl)
   } catch {
     parsedInterpreter = null
   }
+  const interpreterHost = parsedInterpreter?.hostname ?? ''
   if (!parsedInterpreter || parsedInterpreter.protocol !== 'https:' ||
-      !parsedInterpreter.hostname || parsedInterpreter.username ||
+      !['youtube.com', 'youtube-nocookie.com', 'google.com',
+        'googleapis.com', 'gstatic.com']
+        .some(domain => interpreterHost === domain ||
+          interpreterHost.endsWith(`.${domain}`)) ||
+      parsedInterpreter.port || parsedInterpreter.username ||
       parsedInterpreter.password || interpreterUrl.length > 8192 ||
       /[\s\\]/.test(interpreterUrl)) {
     throw bridgeFail('po-token/challenge-failed',
-      'BotGuard interpreter URL is not an https URL')
+      'BotGuard interpreter URL is not a YouTube https URL')
   }
   if (typeof challengeData.bgChallenge.program !== 'string' ||
       !challengeData.bgChallenge.program ||
@@ -5365,6 +5380,15 @@ export async function browserGate(options = {}) {
   // JSON path) passes none.
   const overridesUsed = ['player', 'shaka', 'video', 'window',
     'navigator', 'document'].filter(name => options?.[name] != null)
+  // The attached-player path is an override too when the player did
+  // not come from createPlayer: attachPlayer accepts any object, so
+  // a stub attached from the console would otherwise manufacture
+  // the live verdict with overridesUsed empty. The dist app and
+  // mountExternal attach the exact object createPlayer returned.
+  if (player != null && options?.player == null &&
+      !bridgePlayers.has(player)) {
+    overridesUsed.unshift('player')
+  }
   const checks = []
 
   const inBrowser = !!(win && doc && nav)
@@ -5566,6 +5590,7 @@ export async function browserGate(options = {}) {
   } else {
     try {
       const first = player.getState()
+      const videoFirstTime = video?.currentTime
       let state = first
       let sample = { sampleMs, sampled: false }
       if (sampleMs > 0) {
@@ -5582,13 +5607,32 @@ export async function browserGate(options = {}) {
         const rate = Number.isFinite(state.playbackRate) &&
             state.playbackRate > 0 ? state.playbackRate : 1
         const expectedDeltaSec = (sampleMs / 1000) * rate
+        // The player's own state is caller-shaped (a stub getState
+        // advances on cue), so the page's actual <video> element
+        // must advance with it and sit at the same position: a
+        // player created on a detached fake element, or attached
+        // beside a paused page video, observes no playback here.
+        const videoDelta = Number.isFinite(video?.currentTime) &&
+            Number.isFinite(videoFirstTime)
+          ? video.currentTime - videoFirstTime : null
         sample = {
           sampleMs, sampled: true,
           currentTimeDeltaSec: delta,
           expectedDeltaSec,
           advancing: delta != null &&
             delta >= expectedDeltaSec * 0.25 &&
-            delta <= expectedDeltaSec * 2 + 0.25
+            delta <= expectedDeltaSec * 2 + 0.25,
+          element: {
+            currentTimeDeltaSec: videoDelta,
+            agrees: videoDelta != null &&
+              videoDelta >= expectedDeltaSec * 0.25 &&
+              videoDelta <= expectedDeltaSec * 2 + 0.25 &&
+              video.paused === false && video.ended === false &&
+              video.readyState >= 3 &&
+              video.videoWidth > 0 && video.videoHeight > 0 &&
+              Number.isFinite(state.currentTime) &&
+              Math.abs(state.currentTime - video.currentTime) <= 1.5
+          }
         }
       }
       const bufferedAheadSec = Array.isArray(state.buffered) &&
@@ -5629,7 +5673,8 @@ export async function browserGate(options = {}) {
       // A single snapshot (sampleMs 0) never earns the live verdict:
       // paused === false on a frozen frame would otherwise read as
       // observed playback. Only a measured advance counts.
-      liveObserved = playing && sample.sampled && sample.advancing
+      liveObserved = playing && sample.sampled && sample.advancing &&
+        sample.element?.agrees === true
       // External evidence for the tiered verdict below: the loaded
       // external source (kind/mimeType only, never the URL) and an
       // advancing position measured over the sample window. A
@@ -5637,7 +5682,8 @@ export async function browserGate(options = {}) {
       externalMountEvidence = state.external ?? null
       externalPlaybackEvidence = state.external
         ? {
-            advancing: sample.sampled && sample.advancing,
+            advancing: sample.sampled && sample.advancing &&
+              sample.element?.agrees === true,
             isLive: state.isLive === true,
             readyState: state.readyState ?? null,
             error: !!state.error
@@ -5651,6 +5697,8 @@ export async function browserGate(options = {}) {
             : playing && sample.sampled &&
                 sample.currentTimeDeltaSec > sample.expectedDeltaSec * 2 + 0.25
               ? 'position-jumped'
+              : playing && sample.sampled && sample.advancing
+                ? 'player-state-not-on-video-element'
               : playing && !sample.sampled ? 'playing-snapshot-not-sampled'
               : playing ? 'not-advancing'
               : sample.sampled && sample.advancing && !hasVideoFrame

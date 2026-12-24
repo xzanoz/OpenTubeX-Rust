@@ -240,3 +240,20 @@ test('deep container errors, status phrases, fixture labels veto', async () => {
       JSON.stringify(extra));
   }
 });
+
+test('normalized claim spellings veto like their plain forms', async () => {
+  for (const extra of [
+    { 'ｃｏｄｅ': 403 },
+    { 'de\u200btail': 'gone' },
+    { 'ｅｒｒｏｒ': 'gone' },
+    { status: 'ｄｅｎｉｅｄ by server' },
+    { ok: 'ｆａｌｓｅ' },
+    { meta: { 'error.message': 'gone' } },
+  ]) {
+    mockFetch([['api.media.ccc.de', {
+      acronym: '38c3', events: [{ guid: 'g1' }], ...extra,
+    }]]);
+    assert.equal((await run.mediaccc('38c3')).ok, false,
+      JSON.stringify(extra));
+  }
+});

@@ -1651,6 +1651,42 @@ fn pairing_action_args(action: &PairingAction) -> Value {
             "privacySalt": Value::Null,
             "username": Value::Null,
         }),
+        PairingAction::Receive {
+            device_name,
+            origin,
+            device_id,
+        } => json!({
+            "action": "createReceiverPairingCode",
+            "deviceName": device_name,
+            "code": Value::Null,
+            "origin": origin,
+            "invite": false,
+            "accountId": Value::Null,
+            "deviceId": device_id,
+            "accountToken": Value::Null,
+            "privacyKey": Value::Null,
+            "privacySalt": Value::Null,
+            "username": Value::Null,
+        }),
+        PairingAction::ConfirmReceiver { origin } | PairingAction::CancelReceiver { origin } => {
+            json!({
+                "action": if matches!(action, PairingAction::ConfirmReceiver { .. }) {
+                    "confirmReceiverPairing"
+                } else {
+                    "cancelReceiverPairing"
+                },
+                "deviceName": "",
+                "code": Value::Null,
+                "origin": origin,
+                "invite": false,
+                "accountId": Value::Null,
+                "deviceId": Value::Null,
+                "accountToken": Value::Null,
+                "privacyKey": Value::Null,
+                "privacySalt": Value::Null,
+                "username": Value::Null,
+            })
+        }
         PairingAction::Use {
             code,
             origin,
@@ -1705,6 +1741,8 @@ fn pairing_action_state(reply: &Value, approving: bool) -> Result<PairingState, 
     match pairing_state_from_reply(reply) {
         Ok(state @ PairingState::Created { .. }) if !approving => Ok(state),
         Ok(state @ PairingState::Approved { .. }) if approving => Ok(state),
+        // A cancelled receiver flow lands back at idle.
+        Ok(state @ PairingState::Idle) if !approving => Ok(state),
         Ok(_) => Err("The shell returned an unexpected pairing reply.".to_owned()),
         Err(message) => Err(message),
     }
@@ -1719,6 +1757,13 @@ fn pairing_action_state(reply: &Value, approving: bool) -> Result<PairingState, 
 #[derive(PartialEq, Eq)]
 enum PairingStatus {
     Waiting,
+    /// A receiver-QR transfer verified in the shell;
+    /// the user must confirm the comparison code
+    /// before anything is saved.
+    Verify {
+        comparison_code: String,
+        origin: String,
+    },
     Confirm {
         code: String,
         comparison_code: String,
@@ -1735,6 +1780,14 @@ impl std::fmt::Debug for PairingStatus {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Waiting => formatter.write_str("Waiting"),
+            Self::Verify {
+                comparison_code,
+                origin,
+            } => formatter
+                .debug_struct("Verify")
+                .field("comparison_code", comparison_code)
+                .field("origin", origin)
+                .finish(),
             Self::Confirm {
                 comparison_code,
                 recipient_device_name,
@@ -1791,6 +1844,18 @@ fn pairing_status_outcome(reply: &Value, expected_origin: &str) -> Result<Pairin
     }
     match reply.get("state").and_then(Value::as_str) {
         Some("waiting") => Ok(PairingStatus::Waiting),
+        Some("verify") => {
+            let comparison_code = pairing_reply_str(reply, "comparisonCode")?;
+            if comparison_code.len() != 6
+                || !comparison_code.bytes().all(|byte| byte.is_ascii_digit())
+            {
+                return Err(unexpected());
+            }
+            Ok(PairingStatus::Verify {
+                comparison_code: comparison_code.to_owned(),
+                origin: expected_origin.to_owned(),
+            })
+        }
         Some("confirm") => {
             // The invited device registered: its request
             // code (secret-bearing, held only to send back
@@ -1915,13 +1980,22 @@ fn start_pairing(
     pairing_state.set(PairingState::pending(&action));
     let poll_after = matches!(
         &action,
-        PairingAction::Create { .. } | PairingAction::Use { invite: true, .. }
+        PairingAction::Create { .. }
+            | PairingAction::Receive { .. }
+            | PairingAction::Use { invite: true, .. }
     );
     // The origin the invite named; poll replies for any
     // other origin are not this flow's outcome.
     let poll_origin = match &action {
-        PairingAction::Use { origin, .. } | PairingAction::Create { origin, .. } => origin.clone(),
+        PairingAction::Use { origin, .. }
+        | PairingAction::Create { origin, .. }
+        | PairingAction::Receive { origin, .. }
+        | PairingAction::ConfirmReceiver { origin }
+        | PairingAction::CancelReceiver { origin } => origin.clone(),
     };
+    // A receiver confirm answers with the paired reply
+    // and its transfer, saved like a polled pairing.
+    let confirming = matches!(&action, PairingAction::ConfirmReceiver { .. });
     // An approving `Use` sends this device's sync account
     // for the shell to seal; every other request sends
     // nulls. Filled at send time, in the shell only, and
@@ -1936,6 +2010,20 @@ fn start_pairing(
                 return;
             }
             match reply {
+                Ok(reply) if confirming => match pairing_status_outcome(&reply, &poll_origin) {
+                    Ok(PairingStatus::Paired { origin, settings }) => {
+                        data.update(|data| {
+                            for (key, value) in settings {
+                                data.settings.insert(key.to_owned(), json!(value));
+                            }
+                        });
+                        pairing_state.set(PairingState::Paired { origin });
+                    }
+                    Ok(_) => pairing_state.set(PairingState::Error(
+                        "The shell returned an unexpected pairing reply.".to_owned(),
+                    )),
+                    Err(message) => pairing_state.set(PairingState::Error(message)),
+                },
                 Ok(reply) => match pairing_action_state(&reply, approving) {
                     Ok(state) => {
                         pairing_state.set(state);
@@ -2003,6 +2091,15 @@ fn poll_pairing_status(
                                 attempts_left - 1,
                                 PAIRING_POLL_ERROR_RETRIES,
                             ),
+                            Ok(PairingStatus::Verify {
+                                comparison_code,
+                                origin,
+                            }) => {
+                                pairing_state.set(PairingState::Verify {
+                                    comparison_code,
+                                    origin,
+                                });
+                            }
                             Ok(PairingStatus::Confirm {
                                 code,
                                 comparison_code,
@@ -13951,6 +14048,68 @@ mod tests {
             })
         );
         assert!(pairing_action_state(&json!({ "state": "waiting" }), false).is_err());
+        // Receiver actions carry no approver secret, a
+        // cancelled receiver lands at idle, and a verify
+        // poll reply keeps its comparison code without
+        // saving anything.
+        for (action, name) in [
+            (
+                PairingAction::Receive {
+                    device_name: "phone".into(),
+                    origin: "https://sync.example".into(),
+                    device_id: "dev-2".into(),
+                },
+                "createReceiverPairingCode",
+            ),
+            (
+                PairingAction::ConfirmReceiver {
+                    origin: "https://sync.example".into(),
+                },
+                "confirmReceiverPairing",
+            ),
+            (
+                PairingAction::CancelReceiver {
+                    origin: "https://sync.example".into(),
+                },
+                "cancelReceiverPairing",
+            ),
+        ] {
+            let args = pairing_action_args(&action);
+            assert_eq!(args["action"], name);
+            assert_eq!(args["accountToken"], Value::Null);
+            assert_eq!(args["privacyKey"], Value::Null);
+            assert_eq!(args["accountId"], Value::Null);
+        }
+        assert_eq!(
+            pairing_action_state(
+                &json!({ "state": "cancelled", "origin": "https://sync.example" }),
+                false,
+            ),
+            Ok(PairingState::Idle)
+        );
+        assert_eq!(
+            pairing_status_outcome(
+                &json!({
+                    "state": "verify",
+                    "origin": "https://sync.example",
+                    "comparisonCode": "042731",
+                }),
+                "https://sync.example",
+            ),
+            Ok(PairingStatus::Verify {
+                comparison_code: "042731".into(),
+                origin: "https://sync.example".into(),
+            })
+        );
+        assert!(pairing_status_outcome(
+            &json!({
+                "state": "verify",
+                "origin": "https://sync.example",
+                "comparisonCode": "42731",
+            }),
+            "https://sync.example",
+        )
+        .is_err());
         // Paired from `pairing_action` carries no transfer to
         // save, so it is never shown as a finished pairing.
         assert!(pairing_action_state(

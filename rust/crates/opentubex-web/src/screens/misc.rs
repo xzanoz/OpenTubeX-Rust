@@ -2259,6 +2259,22 @@ pub enum PairingAction {
         account_id: String,
         device_id: String,
     },
+    /// This device is being added: register it as a
+    /// receiver at `origin` and show its code for a
+    /// connected device to scan (the source's receiver
+    /// QR flow). No account is known yet.
+    Receive {
+        device_name: String,
+        origin: String,
+        device_id: String,
+    },
+    /// The user confirmed the receiver comparison code
+    /// matches the approving device; the shell hands
+    /// the verified transfer over.
+    ConfirmReceiver { origin: String },
+    /// The user cancelled the receiver flow (waiting or
+    /// at the comparison confirm); the shell drops it.
+    CancelReceiver { origin: String },
     Use {
         code: String,
         origin: String,
@@ -2297,6 +2313,24 @@ impl std::fmt::Debug for PairingAction {
                 .field("origin", origin)
                 .field("account_id", account_id)
                 .field("device_id", device_id)
+                .finish(),
+            Self::Receive {
+                device_name,
+                origin,
+                device_id,
+            } => f
+                .debug_struct("Receive")
+                .field("device_name", device_name)
+                .field("origin", origin)
+                .field("device_id", device_id)
+                .finish(),
+            Self::ConfirmReceiver { origin } => f
+                .debug_struct("ConfirmReceiver")
+                .field("origin", origin)
+                .finish(),
+            Self::CancelReceiver { origin } => f
+                .debug_struct("CancelReceiver")
+                .field("origin", origin)
                 .finish(),
             Self::Use {
                 origin,
@@ -2386,6 +2420,26 @@ impl PairingAction {
                     "deviceId": device_id,
                 }),
             ),
+            Self::Receive {
+                device_name,
+                origin,
+                device_id,
+            } => (
+                "createReceiverPairingCode".to_owned(),
+                serde_json::json!({
+                    "deviceName": device_name,
+                    "origin": origin,
+                    "deviceId": device_id,
+                }),
+            ),
+            Self::ConfirmReceiver { origin } => (
+                "confirmReceiverPairing".to_owned(),
+                serde_json::json!({ "origin": origin }),
+            ),
+            Self::CancelReceiver { origin } => (
+                "cancelReceiverPairing".to_owned(),
+                serde_json::json!({ "origin": origin }),
+            ),
             // The approver fields stay out of the legacy
             // payload: it is a generic action channel, and
             // the token and privacy key only travel on the
@@ -2456,6 +2510,14 @@ pub enum PairingState {
     Approved {
         comparison_code: Option<String>,
     },
+    /// A receiver-QR transfer opened and its privacy
+    /// key verified in the shell; nothing is saved
+    /// until the user confirms this code matches the
+    /// approving device.
+    Verify {
+        comparison_code: String,
+        origin: String,
+    },
     Paired {
         origin: String,
     },
@@ -2499,6 +2561,14 @@ impl std::fmt::Debug for PairingState {
                 .debug_struct("Approved")
                 .field("comparison_code", comparison_code)
                 .finish(),
+            Self::Verify {
+                comparison_code,
+                origin,
+            } => formatter
+                .debug_struct("Verify")
+                .field("comparison_code", comparison_code)
+                .field("origin", origin)
+                .finish(),
             Self::Paired { origin } => formatter
                 .debug_struct("Paired")
                 .field("origin", origin)
@@ -2512,10 +2582,13 @@ impl PairingState {
     /// Pending state for a request Settings is about to fire.
     pub fn pending(action: &PairingAction) -> Self {
         match action {
-            PairingAction::Create { device_name, .. } => Self::Creating {
+            PairingAction::Create { device_name, .. }
+            | PairingAction::Receive { device_name, .. } => Self::Creating {
                 device_name: device_name.clone(),
             },
-            PairingAction::Use { origin, .. } => Self::Using {
+            PairingAction::Use { origin, .. }
+            | PairingAction::ConfirmReceiver { origin }
+            | PairingAction::CancelReceiver { origin } => Self::Using {
                 origin: origin.clone(),
             },
         }
@@ -2546,6 +2619,11 @@ impl PairingState {
             Self::Approved { .. } => {
                 Some("Approved. The other device can finish pairing.".to_owned())
             }
+            Self::Verify {
+                comparison_code, ..
+            } => Some(format!(
+                "Compare pairing codes: {comparison_code}. Confirm only if it matches the code on your existing device."
+            )),
             Self::Paired { origin } => Some(format!("Paired with {origin}.")),
             Self::Error(message) => Some(message.clone()),
         }
@@ -2611,6 +2689,12 @@ fn pairing_reply_comparison_code(reply: &Value) -> Result<Option<String>, String
 ///   the invited device) becomes [`PairingState::Confirm`];
 ///   the comparison code must be exactly six digits and
 ///   the device name bounded and control-free.
+/// - `{state: "verify", comparisonCode, origin}` (a
+///   receiver-QR transfer verified in the shell) becomes
+///   [`PairingState::Verify`]; the comparison code must
+///   be exactly six digits.
+/// - `{state: "cancelled", ..}` becomes
+///   [`PairingState::Idle`].
 /// - `{state: "waiting", ..}` is `Err`: approval is still
 ///   outstanding and the reply carries nothing the panel can
 ///   render as a new state, so the caller keeps its pending
@@ -2647,6 +2731,12 @@ pub fn pairing_state_from_reply(reply: &Value) -> Result<PairingState, String> {
                 .ok_or_else(|| "Invalid pairing reply.".to_owned())?,
             origin: pairing_reply_token(reply, "origin", PAIRING_REPLY_ORIGIN_MAX)?,
         }),
+        Some("verify") => Ok(PairingState::Verify {
+            comparison_code: pairing_reply_comparison_code(reply)?
+                .ok_or_else(|| "Invalid pairing reply.".to_owned())?,
+            origin: pairing_reply_token(reply, "origin", PAIRING_REPLY_ORIGIN_MAX)?,
+        }),
+        Some("cancelled") => Ok(PairingState::Idle),
         Some("waiting") => Err("Pairing is still waiting for approval.".to_owned()),
         _ => Err("Invalid pairing reply.".to_owned()),
     }
@@ -4377,6 +4467,64 @@ pub fn Settings(
                                         "Create Pairing Code",
                                     )}
                                 </button>
+                                <button
+                                    type="button"
+                                    prop:disabled=move || pairing_state.get().is_pending()
+                                    on:click=move |_| {
+                                        if on_pairing.is_none() && on_action.is_none() {
+                                            set_pairing_status.set(
+                                                "Pairing is not wired in this build.".to_owned(),
+                                            );
+                                            return;
+                                        }
+                                        let current = defs.get_untracked();
+                                        let name = setting_text(
+                                            &current,
+                                            "syncServerDeviceName",
+                                            "",
+                                        )
+                                        .to_owned();
+                                        if name.trim().is_empty() {
+                                            set_pairing_status.set(tr(
+                                                "Settings.Sync Settings.Device Name Required",
+                                                "Enter a device name first.",
+                                            ));
+                                            return;
+                                        }
+                                        // Receiver flow: this
+                                        // device shows its code
+                                        // for a connected device
+                                        // to scan; no account
+                                        // secret rides along.
+                                        let request = PairingAction::Receive {
+                                            device_name: name,
+                                            origin: setting_text(
+                                                &current,
+                                                "syncServerUrl",
+                                                "",
+                                            )
+                                            .trim().to_owned(),
+                                            device_id: setting_text(
+                                                &current,
+                                                "syncServerDeviceId",
+                                                "",
+                                            )
+                                            .to_owned(),
+                                        };
+                                        pairing_state.set(PairingState::pending(&request));
+                                        set_pairing_status.set(String::new());
+                                        if let Some(on_pairing) = on_pairing {
+                                            on_pairing.run(request);
+                                        } else if let Some(action) = on_action {
+                                            action.run(request.action_payload());
+                                        }
+                                    }
+                                >
+                                    {tr(
+                                        "Settings.Sync Settings.Pair With Existing Device",
+                                        "Pair With Existing Device",
+                                    )}
+                                </button>
                                 <label class="setting-row">
                                     <span class="setting-label">
                                         {tr(
@@ -4661,6 +4809,79 @@ pub fn Settings(
                                                 }
                                             })}
                                         }
+                                    })
+                                }}
+                                {move || {
+                                    // Receiver confirm stage:
+                                    // the verified transfer is
+                                    // saved only when the user
+                                    // confirms the code matches
+                                    // the approving device.
+                                    let PairingState::Verify { origin, .. } =
+                                        pairing_state.get()
+                                    else {
+                                        return None;
+                                    };
+                                    let confirm_origin = origin.clone();
+                                    Some(view! {
+                                        <div class="settings-custom pairing-approval">
+                                            <button
+                                                type="button"
+                                                on:click=move |_| {
+                                                    if on_pairing.is_none()
+                                                        && on_action.is_none()
+                                                    {
+                                                        set_pairing_status.set(
+                                                            "Pairing is not wired in this build."
+                                                                .to_owned(),
+                                                        );
+                                                        return;
+                                                    }
+                                                    let request =
+                                                        PairingAction::ConfirmReceiver {
+                                                            origin: confirm_origin.clone(),
+                                                        };
+                                                    pairing_state
+                                                        .set(PairingState::pending(&request));
+                                                    set_pairing_status.set(String::new());
+                                                    if let Some(on_pairing) = on_pairing {
+                                                        on_pairing.run(request);
+                                                    } else if let Some(action) = on_action {
+                                                        action.run(request.action_payload());
+                                                    }
+                                                }
+                                            >
+                                                {tr(
+                                                    "Settings.Sync Settings.Pairing Codes Match",
+                                                    "Codes Match",
+                                                )}
+                                            </button>
+                                            <button
+                                                type="button"
+                                                on:click=move |_| {
+                                                    if on_pairing.is_none()
+                                                        && on_action.is_none()
+                                                    {
+                                                        pairing_state.set(PairingState::Idle);
+                                                        return;
+                                                    }
+                                                    let request =
+                                                        PairingAction::CancelReceiver {
+                                                            origin: origin.clone(),
+                                                        };
+                                                    pairing_state
+                                                        .set(PairingState::pending(&request));
+                                                    set_pairing_status.set(String::new());
+                                                    if let Some(on_pairing) = on_pairing {
+                                                        on_pairing.run(request);
+                                                    } else if let Some(action) = on_action {
+                                                        action.run(request.action_payload());
+                                                    }
+                                                }
+                                            >
+                                                {tr("Global.Cancel", "Cancel")}
+                                            </button>
+                                        </div>
                                     })
                                 }}
                                 {move || {
@@ -7330,6 +7551,71 @@ mod tests {
                 origin: "https://sync.example.com".to_owned(),
             })
         );
+        // Receiver confirm stage and its cancellation.
+        assert_eq!(
+            pairing_state_from_reply(&json!({
+                "state": "verify",
+                "comparisonCode": "042731",
+                "origin": "https://sync.example.com",
+            })),
+            Ok(PairingState::Verify {
+                comparison_code: "042731".to_owned(),
+                origin: "https://sync.example.com".to_owned(),
+            })
+        );
+        for reply in [
+            json!({ "state": "verify", "origin": "https://sync.example.com" }),
+            json!({
+                "state": "verify",
+                "comparisonCode": "42731",
+                "origin": "https://sync.example.com",
+            }),
+            json!({ "state": "verify", "comparisonCode": "042731" }),
+        ] {
+            assert!(pairing_state_from_reply(&reply).is_err(), "{reply}");
+        }
+        assert_eq!(
+            pairing_state_from_reply(&json!({
+                "state": "cancelled",
+                "origin": "https://sync.example.com",
+            })),
+            Ok(PairingState::Idle)
+        );
+        // Receiver actions map to their legacy ids and
+        // carry no account secret.
+        for (action, name) in [
+            (
+                PairingAction::Receive {
+                    device_name: "phone".to_owned(),
+                    origin: "https://sync.example.com".to_owned(),
+                    device_id: "device-1".to_owned(),
+                },
+                "createReceiverPairingCode",
+            ),
+            (
+                PairingAction::ConfirmReceiver {
+                    origin: "https://sync.example.com".to_owned(),
+                },
+                "confirmReceiverPairing",
+            ),
+            (
+                PairingAction::CancelReceiver {
+                    origin: "https://sync.example.com".to_owned(),
+                },
+                "cancelReceiverPairing",
+            ),
+        ] {
+            let (legacy, payload) = action.action_payload();
+            assert_eq!(legacy, name);
+            assert!(payload.get("accountToken").is_none(), "{payload}");
+            assert!(payload.get("privacyKey").is_none(), "{payload}");
+        }
+        assert!(PairingState::pending(&PairingAction::Receive {
+            device_name: "phone".to_owned(),
+            origin: "https://sync.example.com".to_owned(),
+            device_id: "device-1".to_owned(),
+        })
+        .is_pending());
         // The invite poll's confirm step: the invited
         // device, its comparison code, and the request code
         // held for approval (redacted in Debug).

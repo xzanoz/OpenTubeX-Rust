@@ -621,7 +621,20 @@ fn validate_interpreter_url(url: &str) -> Result<(), Error> {
         .strip_prefix("https://")
         .map(|rest| rest.split(['/', '?', '#']).next().unwrap_or_default());
     let valid = url.len() <= MAX_INTERPRETER_URL_BYTES
-        && authority.is_some_and(|host| !host.is_empty() && !host.contains('@'))
+        && authority.is_some_and(|host| {
+            let host = host.to_ascii_lowercase();
+            !host.contains('@')
+                && !host.contains(':')
+                && [
+                    "youtube.com",
+                    "youtube-nocookie.com",
+                    "google.com",
+                    "googleapis.com",
+                    "gstatic.com",
+                ]
+                .iter()
+                .any(|d| host == *d || host.ends_with(&format!(".{d}")))
+        })
         && url
             .bytes()
             .all(|byte| (0x21..=0x7e).contains(&byte) && byte != b'\\');

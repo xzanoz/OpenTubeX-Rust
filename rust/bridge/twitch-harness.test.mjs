@@ -305,3 +305,36 @@ test('singular errors, errored nodes, and id-less channels do not pass', async (
     } } }))
   assert.equal(channel.found, false)
 })
+
+test('normalized error claims and console-shaped secrets veto', async () => {
+  // A node carrying a normalized error claim, a failure status
+  // phrase, or a string-false ok is not an item.
+  for (const node of [
+    { id: '1', 'ｅｒｒｏｒ': 'gone' },
+    { id: '1', status: 'denied by server' },
+    { id: '1', ok: 'false' },
+    { id: '1', failed: true }
+  ]) {
+    const { fetchImpl } = mockFetch({
+      pageInfo: { hasNextPage: true },
+      edges: [{ cursor: 'x', node }]
+    })
+    const result = await checkChannelLoadMore(
+      'somechannel', 'prev', fetchImpl)
+    assert.deepEqual([result.ok, result.items], [false, 0],
+      JSON.stringify(node))
+  }
+  // GraphQL errors under a fullwidth key veto, and their text
+  // gets the desktop console redaction (arrow separator,
+  // dotted label, stream key).
+  const { fetchImpl } = mockFetch(page(true, ['x']), undefined, {
+    'Ｅｒｒｏｒｓ': [{ message: 'token -> planted-arrow ' +
+      'client.id=planted-dot live_123456_planted-live' }]
+  })
+  const vetoed = await checkChannelLoadMore(
+    'somechannel', 'prev', fetchImpl)
+  assert.equal(vetoed.ok, false)
+  assert.equal(vetoed.graphqlErrors.length, 1)
+  assert.ok(!vetoed.graphqlErrors[0].includes('planted'),
+    vetoed.graphqlErrors[0])
+})

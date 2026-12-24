@@ -528,6 +528,8 @@ test('fullwidth, entity, and hash secrets never reach the report', () => {
     chat: true,
     chatError: 'ｔｏｋｅｎ：planted-fw Ｂｅａｒｅｒ planted-bearer ' +
       'token&#61;planted-entity hash: planted-hash ' +
+      'token -> planted-arrow client.id=planted-dot ' +
+      'token&#61planted-nosemi tok\u{e0100}en=planted-vs ' +
       'code：planted-code hashtag: keepme'
   })
   run.tick()

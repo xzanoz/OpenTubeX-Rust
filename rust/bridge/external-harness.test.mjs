@@ -377,3 +377,69 @@ test('nested container errors, status phrases, bare tokens do not pass', async (
   assert.ok(!JSON.stringify(report).includes('planted'))
   assert.ok(!JSON.stringify(report).includes('ghp_'))
 })
+
+test('console-shaped secrets and normalized claims fail closed', async () => {
+  // The harness redactor is the desktop console's: fullwidth,
+  // entity, invisible, path, and stream-key shapes, plus an
+  // arrow/dash separator and a dotted label, never keep the
+  // value behind them.
+  for (const title of [
+    'ｔｏｋｅｎ：planted-fw',
+    'token&#61planted-entity',
+    'tok\u{e0100}en=planted-vs',
+    'token -> planted-arrow',
+    'token - planted-dash',
+    'client.id=planted-dot',
+    'live_123456_planted-live',
+    'https://example.invalid/reset/planted-path',
+    '//user:planted-rel@example.invalid/'
+  ]) {
+    const html = '<article class="video-item ">' +
+      '<a href="/v1abc-x.html"></a>' +
+      `<h3 class="video-item--title">${title}</h3>` +
+      '<a href="/c/Example">E</a></article>'
+    assert.ok(!countRumbleSearchResults(html).firstTitle
+      .includes('planted'), title)
+  }
+  // A normalized code/detail/error claim vetoes the resolve
+  // beside a clean claim, like its plain spelling.
+  const claim = 'a'.repeat(40)
+  for (const extra of [
+    { 'ｃｏｄｅ': 403 },
+    { 'de\u200btail': 'gone' },
+    { result: { meta: { 'ｅｒｒｏｒ': 'gone' } } }
+  ]) {
+    const fetchImpl = async (url) => {
+      url = String(url)
+      if (url.includes('rumble.com/search')) {
+        return new Response(
+          '<article class="video-item"><a href="/v1abc-x.html"></a>' +
+          '<h3 class="video-item--title">X</h3>' +
+          '<a href="/c/chan"></a></article>',
+          { headers: { 'content-type': 'text/html' } })
+      }
+      if (url.includes('rumble.com/c/')) {
+        return new Response(
+          '<rum-videos-grid><script>{"items":' +
+          '[{"object_type":"video","url":"/v1abc-x.html"}]}' +
+          '</script></rum-videos-grid>',
+          { headers: { 'content-type': 'text/html' } })
+      }
+      if (url.includes('lighthouse')) {
+        return Response.json([{ claimId: claim }])
+      }
+      if (url.includes('m=resolve')) {
+        const doc = { result: {
+          'lbry://@Odysee': {
+            claim_id: claim, value_type: 'channel', name: '@Odysee' } } }
+        if (extra.result) doc.result.meta = extra.result.meta
+        else Object.assign(doc, extra)
+        return Response.json(doc)
+      }
+      throw new Error('channel page must not run after a claim error')
+    }
+    const report = await run(parseArgs([]), fetchImpl)
+    assert.equal(report.verdict.odysee.resolveOk, false,
+      JSON.stringify(extra))
+  }
+})

@@ -453,8 +453,13 @@ check passes as a phone-sized touch viewport on a phone-sized
 screen (screen short side <= 480 CSS px; a narrow window on a
 tablet/laptop screen is not a phone) with no horizontal
 overflow and zoom reset, the page is visible, the sampled
-position advances at roughly playback speed, and the state
-carries a real video frame; a desktop window, a one-frame creep,
+position advances at roughly playback speed on both the player
+state and the page's actual `<video>` element at the same
+position, the attached player is the one `createPlayer`
+returned (any other attached or passed-in player is named in
+`overridesUsed` and caps the verdict at
+`live-playback-observed-with-overrides-manual-pending`), and the
+state carries a real video frame; a desktop window, a one-frame creep,
 a seek jump, an unsampled single snapshot (`sampleMs: 0`,
 classified `playing-snapshot-not-sampled`), advancing audio
 with no video frame, or a hidden page caps it at

@@ -166,9 +166,12 @@ jobs:
         # A starved emulator can take longer than Android's 5-second input
         # timeout to draw one frame, so the first line raises its timeouts.
         script: |
-          # Prove this is an emulator, not a device: a green run
-          # must never be read as physical-device verification.
-          test "$(adb shell getprop ro.kernel.qemu | tr -d '\r')" = 1
+          # Prove this is the claimed emulator, not a device or a
+          # different image: a green run must never be read as
+          # physical-device or other-API/ABI verification.
+          test "$(adb shell getprop ro.boot.qemu | tr -d '\r')" = 1 || test "$(adb shell getprop ro.kernel.qemu | tr -d '\r')" = 1
+          test "$(adb shell getprop ro.build.version.sdk | tr -d '\r')" = 35
+          test "$(adb shell getprop ro.product.cpu.abi | tr -d '\r')" = x86_64
           _scripts/android/raiseEmulatorTimeouts.sh
           timeout 60 sh -c "until adb root; do sleep 2; done" && adb wait-for-device && timeout 30 sh -c "until adb shell id | grep -q uid=0; do sleep 1; done"
           adb shell 'echo 100 > /sys/module/mac80211/parameters/beacon_loss_count'
@@ -223,9 +226,12 @@ jobs:
         # The same display and dialog settings as the instrumentation tests.
         # The tests play a local fixture, so they skip the Wi-Fi workarounds.
         script: |
-          # Prove this is an emulator, not a device: a green run
-          # must never be read as physical-device verification.
-          test "$(adb shell getprop ro.kernel.qemu | tr -d '\r')" = 1
+          # Prove this is the claimed emulator, not a device or a
+          # different image: a green run must never be read as
+          # physical-device or other-API/ABI verification.
+          test "$(adb shell getprop ro.boot.qemu | tr -d '\r')" = 1 || test "$(adb shell getprop ro.kernel.qemu | tr -d '\r')" = 1
+          test "$(adb shell getprop ro.build.version.sdk | tr -d '\r')" = 35
+          test "$(adb shell getprop ro.product.cpu.abi | tr -d '\r')" = x86_64
           _scripts/android/raiseEmulatorTimeouts.sh
           adb shell settings put global hide_error_dialogs 1
           adb shell settings put secure anr_show_background 0
@@ -281,9 +287,12 @@ jobs:
         disable-animations: false
         emulator-options: -no-window -no-snapshot -noaudio -no-boot-anim -gpu swangle -skin 720x1600
         script: |
-          # Prove this is an emulator, not a device: a green run
-          # must never be read as physical-device verification.
-          test "$(adb shell getprop ro.kernel.qemu | tr -d '\r')" = 1
+          # Prove this is the claimed emulator, not a device or a
+          # different image: a green run must never be read as
+          # physical-device or other-API/ABI verification.
+          test "$(adb shell getprop ro.boot.qemu | tr -d '\r')" = 1 || test "$(adb shell getprop ro.kernel.qemu | tr -d '\r')" = 1
+          test "$(adb shell getprop ro.build.version.sdk | tr -d '\r')" = 37
+          test "$(adb shell getprop ro.product.cpu.abi | tr -d '\r')" = x86_64
           _scripts/android/raiseEmulatorTimeouts.sh
           adb shell settings put global hide_error_dialogs 1
           adb shell settings put secure anr_show_background 0
@@ -340,9 +349,12 @@ jobs:
         disable-animations: false
         emulator-options: -no-window -no-snapshot -noaudio -no-boot-anim -gpu swangle -skin 720x1600
         script: |
-          # Prove this is an emulator, not a device: a green run
-          # must never be read as physical-device verification.
-          test "$(adb shell getprop ro.kernel.qemu | tr -d '\r')" = 1
+          # Prove this is the claimed emulator, not a device or a
+          # different image: a green run must never be read as
+          # physical-device or other-API/ABI verification.
+          test "$(adb shell getprop ro.boot.qemu | tr -d '\r')" = 1 || test "$(adb shell getprop ro.kernel.qemu | tr -d '\r')" = 1
+          test "$(adb shell getprop ro.build.version.sdk | tr -d '\r')" = 35
+          test "$(adb shell getprop ro.product.cpu.abi | tr -d '\r')" = x86_64
           _scripts/android/raiseEmulatorTimeouts.sh
           adb shell settings put global hide_error_dialogs 1
           adb shell settings put secure anr_show_background 0

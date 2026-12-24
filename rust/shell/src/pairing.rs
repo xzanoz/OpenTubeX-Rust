@@ -37,18 +37,29 @@
 //! HTTP LAN server; the recipient token and the account
 //! token must not cross a plaintext hop from this shell.
 //!
-//! The wiring is real for all three flows:
+//! The wiring is real for all four flows:
 //! [`pairing_action`] mints an invite for a connected
 //! device (`createPairingCode`), registers a recipient
 //! from a pasted invite (`usePairingCode` with
-//! `invite: true`), and approves a scanned QR request
-//! (`usePairingCode` with `invite: false`), and
-//! [`pairing_status`] polls that recipient session, then
-//! consumes and opens the sealed transfer once it is
-//! approved and verifies the transferred privacy key
-//! against the account's encrypted sync data (the
-//! source's `verifyPrivacyKey`) before handing the
-//! transfer over; it also polls a minted invite (the source
+//! `invite: true`), registers this device as a receiver
+//! showing its own QR code for a connected device to
+//! scan (`createReceiverPairingCode`, the source's
+//! `startReceiving` without an invite), and approves a
+//! scanned QR request (`usePairingCode` with
+//! `invite: false`), and [`pairing_status`] polls that
+//! recipient session, then consumes and opens the sealed
+//! transfer once it is approved and verifies the
+//! transferred privacy key against the account's
+//! encrypted sync data (the source's `verifyPrivacyKey`)
+//! before handing the transfer over. A receiver-QR
+//! transfer is not handed over yet: the verified
+//! transfer waits shell-side (`confirmReceiverPairing` /
+//! `cancelReceiverPairing`) until the user confirms the
+//! comparison code matches the approving device, as the
+//! source's receiver confirm stage does, so whoever
+//! scanned the code cannot silently join this device to
+//! their account. [`pairing_status`] also polls a minted
+//! invite (the source
 //! `pollInvite`: 404 until the other device registers,
 //! then the request rebuilt from that session for the
 //! user to confirm by comparison code before approving). [`PairingFlowState`] holds the one active
@@ -1202,9 +1213,16 @@ enum PairingFlow {
         invite: PairingInvite,
         expires_at_ms: i64,
     },
-    /// This device redeemed an invite and waits for the
-    /// inviting account to approve its session.
+    /// This device redeemed an invite, or registered as
+    /// a receiver showing its own code, and waits for a
+    /// connected account to approve its session.
     Recipient(Box<RecipientFlow>),
+    /// A receiver-QR transfer that already opened and
+    /// passed `verifyPrivacyKey`, held until the user
+    /// confirms the comparison code matches the
+    /// approving device (or cancels, which drops and
+    /// wipes it). Nothing is saved before that confirm.
+    ReceiverConfirm(Box<ReceiverConfirmFlow>),
     /// This device claimed a scanned request but sealing
     /// or approving it failed, so the claim is kept for a
     /// retry of the same code (the source's
@@ -1236,10 +1254,62 @@ impl Drop for ApproverFlow {
 
 struct RecipientFlow {
     origin: String,
-    account_id: String,
+    /// The inviting account for an invite recipient;
+    /// `None` for a receiver showing its own code, whose
+    /// account is only known once a connected device
+    /// claims the session.
+    account_id: Option<String>,
+    /// Receiver-QR flow: the verified transfer waits for
+    /// the user's comparison-code confirm instead of
+    /// completing at once, as an invite recipient (which
+    /// showed the code before approval) does.
+    receiver_qr: bool,
     recipient: PairingRecipient<PairingPrivateKey>,
     request: PairingQrRequest,
     comparison_code: String,
+}
+
+/// A verified receiver-QR transfer awaiting the user's
+/// confirm. The transfer's secrets are wiped on drop
+/// and never `Debug`-printed (the flow enum has no
+/// `Debug`); they cross to the renderer only in the
+/// paired reply the confirm returns.
+struct ReceiverConfirmFlow {
+    origin: String,
+    recipient_device_id: String,
+    recipient_device_name: String,
+    transfer: PairingPrivacyTransfer,
+}
+
+impl Drop for ReceiverConfirmFlow {
+    fn drop(&mut self) {
+        wipe_string(&mut self.transfer.token);
+        wipe_string(&mut self.transfer.key);
+        wipe_string(&mut self.transfer.salt);
+    }
+}
+
+/// The paired reply both recipient completions return:
+/// the transfer the renderer stores in settings.
+fn paired_reply(
+    origin: &str,
+    recipient_device_id: &str,
+    recipient_device_name: &str,
+    transfer: &PairingPrivacyTransfer,
+) -> serde_json::Value {
+    serde_json::json!({
+        "state": "paired",
+        "origin": origin,
+        "recipientDeviceId": recipient_device_id,
+        "recipientDeviceName": recipient_device_name,
+        "transfer": {
+            "username": transfer.username,
+            "token": transfer.token,
+            "key": transfer.key,
+            "salt": transfer.salt,
+            "verificationCode": transfer.verification_code,
+        },
+    })
 }
 
 /// The managed pairing state: at most one flow at a time.
@@ -1247,7 +1317,9 @@ struct RecipientFlow {
 /// (cancelling a replaced recipient session with the
 /// server, best-effort) rather than being refused, because
 /// the renderer has no cancel action to clear an abandoned
-/// flow with; an action that fails validation leaves the
+/// flow with (the receiver confirm/cancel actions are
+/// the exception); an action that fails validation
+/// leaves the
 /// active flow untouched, and a step already running
 /// refuses concurrent commands. Cloning shares the same
 /// flow, which is how the async commands hand it to
@@ -1812,6 +1884,61 @@ fn verify_sync_payload(
         })
 }
 
+/// Registers a recipient session with the sync server
+/// and parks it as the active flow: the shared half of
+/// redeeming an invite and of a receiver showing its
+/// own code. The capability gate runs first, and the
+/// create echo must be this request, unclaimed and
+/// unexpired, as in the source; anything else is not
+/// the session we registered and is cancelled. The
+/// reply is the code to show (the QR payload) with the
+/// comparison code both devices display.
+fn register_recipient<T: PairingTransport>(
+    state: &PairingFlowState,
+    recipient: PairingRecipient<PairingPrivateKey>,
+    origin: String,
+    account_id: Option<String>,
+    receiver_qr: bool,
+    make_transport: &mut impl FnMut(&str) -> T,
+) -> Result<serde_json::Value, String> {
+    let request = create_pairing_request(&recipient, &origin)
+        .ok_or_else(|| INVALID_PAIRING_CODE_MESSAGE.to_owned())?;
+    let qr_code = create_pairing_qr_payload(&request)
+        .ok_or_else(|| INVALID_PAIRING_CODE_MESSAGE.to_owned())?;
+    let comparison_code =
+        pairing_comparison_code(&request).ok_or_else(|| INVALID_PAIRING_CODE_MESSAGE.to_owned())?;
+    let replaced = state.begin()?;
+    cancel_replaced(replaced, None, make_transport);
+    let registered = (|| {
+        let mut client = PairingClient::with_transport(&origin, None, make_transport(&origin))
+            .ok_or_else(|| INVALID_PAIRING_CODE_MESSAGE.to_owned())?;
+        client.supports_pairing().map_err(exchange_error)?;
+        let session = client.create_session(&recipient).map_err(exchange_error)?;
+        if !session.matches_unclaimed_request(&request, false, now_ms()) {
+            let _ = client.cancel_session(&recipient.session_id, &recipient.recipient_token);
+            return Err("The sync server sent an invalid pairing response.".to_owned());
+        }
+        Ok(())
+    })();
+    if let Err(error) = registered {
+        state.finish(None);
+        return Err(error);
+    }
+    state.finish(Some(PairingFlow::Recipient(Box::new(RecipientFlow {
+        origin,
+        account_id,
+        receiver_qr,
+        recipient,
+        request,
+        comparison_code: comparison_code.clone(),
+    }))));
+    Ok(serde_json::json!({
+        "state": "created",
+        "code": qr_code,
+        "comparisonCode": comparison_code,
+    }))
+}
+
 /// The `pairing_action` command body, generic over the
 /// transport so tests drive it against a fake. Validation
 /// runs before the active flow is touched, so a rejected
@@ -1860,6 +1987,92 @@ fn pairing_action_with<T: PairingTransport>(
                 "comparisonCode": null,
             }))
         }
+        "createReceiverPairingCode" => {
+            // This device is being added: it registers its
+            // own recipient session at the sync server the
+            // user named and shows the QR code a connected
+            // device scans (the source's `startReceiving`
+            // without an invite). No account is known yet,
+            // and no approver secret may ride along; the
+            // origin must already be a normalized HTTPS
+            // pairing origin, as everywhere in this shell.
+            let origin = origin
+                .map(str::trim)
+                .filter(|origin| is_normalized_pairing_origin(origin))
+                .ok_or_else(|| {
+                    "Pairing needs a sync server URL: set an https sync server URL first."
+                        .to_owned()
+                })?;
+            let mut hpke = ShellHpke;
+            let recipient = create_pairing_recipient(
+                &mut hpke,
+                &mut OsEntropy,
+                device_name.trim(),
+                device_id,
+                None,
+            )
+            .ok_or_else(|| "A device name is required to pair this device.".to_owned())?;
+            register_recipient(
+                state,
+                recipient,
+                origin.to_owned(),
+                None,
+                true,
+                &mut make_transport,
+            )
+        }
+        "confirmReceiverPairing" | "cancelReceiverPairing" => {
+            // The receiver-QR confirm stage: confirm hands
+            // the verified transfer over, cancel drops it
+            // (wiped) or cancels a still-waiting receiver
+            // session with the server, best-effort. A flow
+            // that is neither is restored untouched, so a
+            // stray confirm cannot destroy a waiting
+            // invite or approval.
+            let replaced = state.begin()?;
+            match replaced {
+                Some(PairingFlow::ReceiverConfirm(flow))
+                    if origin
+                        .map(str::trim)
+                        .filter(|origin| !origin.is_empty())
+                        .is_none_or(|origin| origin == flow.origin) =>
+                {
+                    if action == "confirmReceiverPairing" {
+                        let value = paired_reply(
+                            &flow.origin,
+                            &flow.recipient_device_id,
+                            &flow.recipient_device_name,
+                            &flow.transfer,
+                        );
+                        state.finish(None);
+                        Ok(value)
+                    } else {
+                        state.finish(None);
+                        Ok(serde_json::json!({
+                            "state": "cancelled",
+                            "origin": flow.origin,
+                        }))
+                    }
+                }
+                Some(PairingFlow::Recipient(flow)) if action == "cancelReceiverPairing" => {
+                    let origin = flow.origin.clone();
+                    cancel_replaced(
+                        Some(PairingFlow::Recipient(flow)),
+                        None,
+                        &mut make_transport,
+                    );
+                    state.finish(None);
+                    Ok(serde_json::json!({
+                        "state": "cancelled",
+                        "origin": origin,
+                    }))
+                }
+                other => {
+                    state.finish(other);
+                    Err("No pairing code is waiting for confirmation.".to_owned())
+                }
+            }
+        }
         "usePairingCode" if invite == Some(true) => {
             let invite = code
                 .and_then(|code| parse_pairing_invite_payload(code.trim()))
@@ -1876,50 +2089,14 @@ fn pairing_action_with<T: PairingTransport>(
                 Some(&invite),
             )
             .ok_or_else(|| "A device name is required to pair this device.".to_owned())?;
-            let request = create_pairing_request(&recipient, &invite.origin)
-                .ok_or_else(|| INVALID_PAIRING_CODE_MESSAGE.to_owned())?;
-            let qr_code = create_pairing_qr_payload(&request)
-                .ok_or_else(|| INVALID_PAIRING_CODE_MESSAGE.to_owned())?;
-            let comparison_code = pairing_comparison_code(&request)
-                .ok_or_else(|| INVALID_PAIRING_CODE_MESSAGE.to_owned())?;
-
-            let replaced = state.begin()?;
-            cancel_replaced(replaced, None, &mut make_transport);
-            let registered = (|| {
-                let mut client = PairingClient::with_transport(
-                    &invite.origin,
-                    None,
-                    make_transport(&invite.origin),
-                )
-                .ok_or_else(|| INVALID_PAIRING_CODE_MESSAGE.to_owned())?;
-                client.supports_pairing().map_err(exchange_error)?;
-                let session = client.create_session(&recipient).map_err(exchange_error)?;
-                // The echo must be this request, unclaimed
-                // and unexpired, as in the source; anything
-                // else is not the session we registered.
-                if !session.matches_unclaimed_request(&request, false, now_ms()) {
-                    let _ =
-                        client.cancel_session(&recipient.session_id, &recipient.recipient_token);
-                    return Err("The sync server sent an invalid pairing response.".to_owned());
-                }
-                Ok(())
-            })();
-            if let Err(error) = registered {
-                state.finish(None);
-                return Err(error);
-            }
-            state.finish(Some(PairingFlow::Recipient(Box::new(RecipientFlow {
-                origin: invite.origin,
-                account_id: invite.account_id,
+            register_recipient(
+                state,
                 recipient,
-                request,
-                comparison_code: comparison_code.clone(),
-            }))));
-            Ok(serde_json::json!({
-                "state": "created",
-                "code": qr_code,
-                "comparisonCode": comparison_code,
-            }))
+                invite.origin,
+                Some(invite.account_id),
+                false,
+                &mut make_transport,
+            )
         }
         "usePairingCode" => {
             // Approving a scanned QR request, as the source
@@ -2132,22 +2309,33 @@ fn pairing_status_at<T: PairingTransport>(
         let session = client
             .get_session(&flow.recipient.session_id, &flow.recipient.recipient_token)
             .map_err(exchange_error)?;
-        // Only the inviting account may claim this session,
-        // as in the source poll; unclaimed is the waiting
-        // shape, claimed binds the request to that account.
-        if session
-            .account_id
-            .as_deref()
-            .is_some_and(|account_id| account_id != flow.account_id)
+        // Only the inviting account may claim an invite
+        // session, as in the source poll; a receiver-QR
+        // session names no account until a connected
+        // device claims it, and that claim binds the
+        // request. Unclaimed is the waiting shape.
+        if let (Some(claimed), Some(expected)) =
+            (session.account_id.as_deref(), flow.account_id.as_deref())
         {
-            return Err("The pairing request changed on the sync server.".to_owned());
+            if claimed != expected {
+                return Err("The pairing request changed on the sync server.".to_owned());
+            }
         }
-        let bound = bind_pairing_request_to_account(flow.request.clone(), flow.account_id.clone())
-            .ok_or_else(|| INVALID_PAIRING_CODE_MESSAGE.to_owned())?;
-        let matches = if session.account_id.is_none() {
-            session.matches_unclaimed_request(&flow.request, session.approved, now)
-        } else {
-            session.matches_bound_request(&bound, session.approved, now)
+        let bound_account = session
+            .account_id
+            .clone()
+            .or_else(|| flow.account_id.clone());
+        let matches = match &bound_account {
+            _ if session.account_id.is_none() => {
+                session.matches_unclaimed_request(&flow.request, session.approved, now)
+            }
+            Some(account_id) => {
+                let bound =
+                    bind_pairing_request_to_account(flow.request.clone(), account_id.clone())
+                        .ok_or_else(|| INVALID_PAIRING_CODE_MESSAGE.to_owned())?;
+                session.matches_bound_request(&bound, session.approved, now)
+            }
+            None => false,
         };
         if !matches {
             return Err("The pairing request changed on the sync server.".to_owned());
@@ -2155,6 +2343,13 @@ fn pairing_status_at<T: PairingTransport>(
         if !session.approved {
             return Ok(None);
         }
+        // Approved without a claiming account is not a
+        // shape the source produces; never consume it.
+        let bound = bound_account
+            .and_then(|account_id| {
+                bind_pairing_request_to_account(flow.request.clone(), account_id)
+            })
+            .ok_or_else(|| "The pairing request changed on the sync server.".to_owned())?;
         let consumed = client
             .consume_session(&flow.recipient.session_id, &flow.recipient.recipient_token)
             .map_err(exchange_error)?;
@@ -2195,20 +2390,33 @@ fn pairing_status_at<T: PairingTransport>(
             state.finish(Some(PairingFlow::Recipient(flow)));
             Ok(serde_json::json!({ "state": "waiting", "origin": origin }))
         }
-        Ok(Some(transfer)) => {
-            let value = serde_json::json!({
-                "state": "paired",
-                "origin": origin,
-                "recipientDeviceId": flow.recipient.recipient_device_id,
-                "recipientDeviceName": flow.recipient.recipient_device_name,
-                "transfer": {
-                    "username": transfer.username,
-                    "token": transfer.token,
-                    "key": transfer.key,
-                    "salt": transfer.salt,
-                    "verificationCode": transfer.verification_code,
+        Ok(Some(transfer)) if flow.receiver_qr => {
+            // Verified, but not saved: the transfer waits
+            // shell-side until the user confirms the code
+            // matches the approving device. Only the code
+            // crosses to the renderer here.
+            let comparison_code = transfer.verification_code.clone();
+            state.finish(Some(PairingFlow::ReceiverConfirm(Box::new(
+                ReceiverConfirmFlow {
+                    origin: origin.clone(),
+                    recipient_device_id: flow.recipient.recipient_device_id.clone(),
+                    recipient_device_name: flow.recipient.recipient_device_name.clone(),
+                    transfer,
                 },
-            });
+            ))));
+            Ok(serde_json::json!({
+                "state": "verify",
+                "origin": origin,
+                "comparisonCode": comparison_code,
+            }))
+        }
+        Ok(Some(transfer)) => {
+            let value = paired_reply(
+                &origin,
+                &flow.recipient.recipient_device_id,
+                &flow.recipient.recipient_device_name,
+                &transfer,
+            );
             state.finish(None);
             Ok(value)
         }
@@ -2307,7 +2515,9 @@ fn inviter_poll<T: PairingTransport>(
 }
 
 /// Runs one pairing action for the renderer, by the legacy
-/// action ids (`createPairingCode` / `usePairingCode`).
+/// action ids (`createPairingCode` / `usePairingCode`, plus
+/// `createReceiverPairingCode` and the receiver confirm /
+/// cancel pair).
 /// `origin` and `account_id` come from the settings sync
 /// server URL and signed-in account; `code`, `invite`, and
 /// `device_id` describe a pasted code and this device.
@@ -2375,8 +2585,10 @@ pub async fn pairing_action(
 }
 
 /// Polls the active flow once: a recipient session is
-/// `waiting` until the inviting account approves, then
-/// `paired` with the transfer for the renderer to store;
+/// `waiting` until a connected account approves, then
+/// `paired` with the transfer for the renderer to store
+/// (a receiver-QR session first lands at `verify`, and
+/// only its confirm returns `paired`);
 /// a minted invite is `waiting` until the other device
 /// registers, then `confirm` with its request and
 /// comparison code for the user to approve. Without a
@@ -2401,7 +2613,11 @@ pub async fn pairing_status(
 /// the input back.
 pub fn pairing_handler(action: &str) -> Result<(), String> {
     match action {
-        "createPairingCode" | "usePairingCode" => {
+        "createPairingCode"
+        | "usePairingCode"
+        | "createReceiverPairingCode"
+        | "confirmReceiverPairing"
+        | "cancelReceiverPairing" => {
             Err("Pairing actions run through the pairing_action command.".to_owned())
         }
         _ => Err("unknown pairing action".to_owned()),
@@ -4073,6 +4289,218 @@ mod tests {
         assert!(refused.contains("does not open"), "{refused}");
         assert!(!refused.contains(&privacy.key));
         assert!(!refused.contains(&privacy.token));
+    }
+
+    /// Registers this device as a receiver showing its
+    /// own code against the fake; returns the created
+    /// value.
+    fn register_receiver(state: &PairingFlowState, fake: &FlowTransport) -> serde_json::Value {
+        fake.queue(vec![
+            FlowResponse::Fixed(200, HEALTH_OK.to_owned()),
+            FlowResponse::CreatedSession,
+        ]);
+        flow_action(
+            state,
+            fake,
+            "createReceiverPairingCode",
+            None,
+            Some(ORIGIN),
+            None,
+            None,
+        )
+        .expect("registered")
+    }
+
+    /// Queues an approved receiver session whose sealed
+    /// transfer carries `comparison`, plus the
+    /// `verifyPrivacyKey` collection that opens under it.
+    fn queue_approved_receiver(
+        fake: &FlowTransport,
+        created: &serde_json::Value,
+        comparison: &str,
+    ) {
+        let request =
+            parse_pairing_qr_payload(created["code"].as_str().expect("code")).expect("qr");
+        let bound = bind_pairing_request_to_account(request, ACCOUNT_ID.to_owned()).expect("bound");
+        let mut privacy = transfer();
+        privacy.verification_code = comparison.to_owned();
+        let payload = encrypt_pairing_key(
+            &mut ShellHpke,
+            &mut FixedEntropy(7),
+            &bound,
+            VECTOR_APPROVING_DEVICE_ID,
+            &privacy,
+        )
+        .expect("sealed");
+        fake.queue(vec![
+            FlowResponse::Session(Some(ACCOUNT_ID.to_owned()), true),
+            FlowResponse::Fixed(
+                200,
+                serde_json::json!({
+                    "approving_device_id": VECTOR_APPROVING_DEVICE_ID,
+                    "encrypted_payload": payload,
+                })
+                .to_string(),
+            ),
+            FlowResponse::Fixed(200, manifest_body()),
+            FlowResponse::Fixed(
+                200,
+                serde_json::json!({ "revision": 1, "payload": collection_payload() }).to_string(),
+            ),
+        ]);
+    }
+
+    #[test]
+    fn receiver_qr_waits_verifies_then_confirms_before_pairing() {
+        let state = PairingFlowState::default();
+        let fake = FlowTransport::default();
+        // No normalized https origin, no session and
+        // nothing sent.
+        for origin in [
+            None,
+            Some(""),
+            Some("http://sync.example.com"),
+            Some("https://sync.example.com/"),
+        ] {
+            assert!(flow_action(
+                &state,
+                &fake,
+                "createReceiverPairingCode",
+                None,
+                origin,
+                None,
+                None,
+            )
+            .is_err());
+        }
+        assert!(fake.requests().is_empty());
+
+        let created = register_receiver(&state, &fake);
+        assert_eq!(created["state"], "created");
+        let comparison = created["comparisonCode"].as_str().expect("comparison");
+        assert_eq!(comparison.len(), 6);
+        // Confirming before approval refuses and keeps
+        // the waiting session.
+        assert!(flow_action(
+            &state,
+            &fake,
+            "confirmReceiverPairing",
+            None,
+            Some(ORIGIN),
+            None,
+            None,
+        )
+        .is_err());
+        fake.queue(vec![FlowResponse::Session(None, false)]);
+        assert_eq!(
+            flow_status(&state, &fake).expect("waiting")["state"],
+            "waiting"
+        );
+        // Claimed but not yet approved also waits.
+        fake.queue(vec![FlowResponse::Session(
+            Some(ACCOUNT_ID.to_owned()),
+            false,
+        )]);
+        assert_eq!(
+            flow_status(&state, &fake).expect("waiting")["state"],
+            "waiting"
+        );
+
+        // Approved: the transfer opens and its privacy
+        // key verifies, but pairing does not complete
+        // until the user confirms the code; the verify
+        // reply carries no transfer secret.
+        queue_approved_receiver(&fake, &created, comparison);
+        let verify = flow_status(&state, &fake).expect("verify");
+        assert_eq!(verify["state"], "verify");
+        assert_eq!(verify["origin"], ORIGIN);
+        assert_eq!(verify["comparisonCode"], comparison);
+        assert!(verify.get("transfer").is_none());
+        // A confirm for another origin refuses and keeps
+        // the held transfer.
+        assert!(flow_action(
+            &state,
+            &fake,
+            "confirmReceiverPairing",
+            None,
+            Some("https://other.example.com"),
+            None,
+            None,
+        )
+        .is_err());
+        let paired = flow_action(
+            &state,
+            &fake,
+            "confirmReceiverPairing",
+            None,
+            Some(ORIGIN),
+            None,
+            None,
+        )
+        .expect("paired");
+        assert_eq!(paired["state"], "paired");
+        assert_eq!(paired["transfer"]["verificationCode"], comparison);
+        assert_eq!(paired["transfer"]["key"], transfer().key);
+        assert!(flow_status(&state, &fake).is_err());
+    }
+
+    #[test]
+    fn receiver_qr_cancel_discards_waiting_and_verified_flows() {
+        // Cancelling while waiting cancels the session
+        // with the server.
+        let state = PairingFlowState::default();
+        let fake = FlowTransport::default();
+        register_receiver(&state, &fake);
+        fake.queue(vec![FlowResponse::Fixed(200, "{}".to_owned())]);
+        let cancelled = flow_action(
+            &state,
+            &fake,
+            "cancelReceiverPairing",
+            None,
+            Some(ORIGIN),
+            None,
+            None,
+        )
+        .expect("cancelled");
+        assert_eq!(cancelled["state"], "cancelled");
+        assert_eq!(
+            fake.requests().last().map(|(method, _)| method.as_str()),
+            Some("DELETE")
+        );
+        assert!(flow_status(&state, &fake).is_err());
+
+        // Cancelling at the verify stage drops the held
+        // transfer; a later confirm finds nothing.
+        let state = PairingFlowState::default();
+        let fake = FlowTransport::default();
+        let created = register_receiver(&state, &fake);
+        let comparison = created["comparisonCode"].as_str().expect("comparison");
+        queue_approved_receiver(&fake, &created, comparison);
+        assert_eq!(
+            flow_status(&state, &fake).expect("verify")["state"],
+            "verify"
+        );
+        let cancelled = flow_action(
+            &state,
+            &fake,
+            "cancelReceiverPairing",
+            None,
+            Some(ORIGIN),
+            None,
+            None,
+        )
+        .expect("cancelled");
+        assert_eq!(cancelled["state"], "cancelled");
+        assert!(flow_action(
+            &state,
+            &fake,
+            "confirmReceiverPairing",
+            None,
+            Some(ORIGIN),
+            None,
+            None,
+        )
+        .is_err());
     }
 
     #[test]

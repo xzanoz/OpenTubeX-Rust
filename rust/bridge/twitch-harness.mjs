@@ -148,6 +148,15 @@ const isNodeId = (value) =>
 // A node carrying its own error claim is not an item, however
 // valid its id: error/errors beside the node, a failure
 // status/state, or an ok/success/successful false.
+const stripInvisible = (value) => value.normalize('NFKC')
+  .replace(/[\p{Cf}\u034f\u180e\u115f\u1160\u2800\u3164\ufe00-\ufe0f\u{e0100}-\u{e01ef}]/gu, '')
+// Claim names compare normalized, as in the recorder: casing,
+// separators, dots, spaces, invisible characters, and
+// fullwidth spellings name the same claim.
+const normalizeName = (name) =>
+  stripInvisible(name).toLowerCase().replace(/[-_.\s]/g, '')
+const normClaim = (value) => typeof value === 'string'
+  ? stripInvisible(value).trim().toLowerCase() : value
 const FAILURE_STATUSES = new Set([
   'error', 'errored', 'failed', 'failure', 'unsuccessful',
   'denied', 'rejected', 'cancelled', 'canceled', 'expired',
@@ -155,18 +164,66 @@ const FAILURE_STATUSES = new Set([
   'pending', 'blocked', 'revoked', 'invalid', 'unavailable',
   'internal-error', 'service-unavailable', 'too-many-requests'
 ])
-const failureStatus = (value) =>
-  typeof value === 'string' &&
-  FAILURE_STATUSES.has(value.toLowerCase()
-    .replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, ''))
-const hasErrorShape = (obj) =>
-  Boolean(obj) && typeof obj === 'object' && !Array.isArray(obj) &&
-  (Boolean(obj.error) ||
-    (Array.isArray(obj.errors) ? obj.errors.length > 0
-      : Boolean(obj.errors)) ||
-    obj.ok === false || obj.success === false ||
-    obj.successful === false || obj.succeeded === false ||
-    failureStatus(obj.status) || failureStatus(obj.state))
+// A failure status with words around it ('denied by server')
+// is still that failure, as in the recorder.
+const failureStatus = (value) => {
+  if (typeof value !== 'string') return false
+  const normalized = stripInvisible(value).toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '')
+  return [...FAILURE_STATUSES].some((status) =>
+    normalized === status ||
+    normalized.startsWith(`${status}-`) ||
+    normalized.endsWith(`-${status}`) ||
+    normalized.includes(`-${status}-`))
+}
+const hasErrorShape = (obj) => {
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) {
+    return false
+  }
+  for (const [key, value] of Object.entries(obj)) {
+    const name = normalizeName(key)
+    const present = Array.isArray(value)
+      ? value.length > 0 : Boolean(value)
+    if ((((name.startsWith('err') || name.startsWith('failure') ||
+          name.startsWith('exception')) && present &&
+          name !== 'errorfree' &&
+          !((name === 'errorcount' || name === 'errorscount') &&
+            Number(value) === 0)) ||
+        (['ok', 'success', 'successful', 'issuccess',
+          'succeeded', 'passed'].includes(name) &&
+          (value === false || value === 0 ||
+            (typeof value === 'string' &&
+              ['false', 'no', 'off', '0'].includes(
+                normClaim(value))))) ||
+        (['failed', 'hasfailed', 'isfailed'].includes(name) &&
+          present &&
+          !(typeof value === 'string' &&
+            ['false', 'no', 'off', '0'].includes(
+              normClaim(value)))) ||
+        ((name === 'status' || name === 'state' ||
+            name.endsWith('status') || name.endsWith('state')) &&
+          failureStatus(value)))) {
+      return true
+    }
+  }
+  return false
+}
+// GraphQL errors under a normalized spelling (Error, a
+// fullwidth errors) veto like the plain key.
+const errorEntries = (obj) =>
+  obj && typeof obj === 'object'
+    ? Object.entries(obj)
+      .filter(([key, value]) => {
+        const name = normalizeName(key)
+        return Boolean(value) && name !== 'errorfree' &&
+          (name.startsWith('err') || name.endsWith('error') ||
+            name.endsWith('failure')) &&
+          !((name === 'errorcount' || name === 'errorscount') &&
+            Number(value) === 0)
+      })
+      .flatMap(([, value]) =>
+        Array.isArray(value) ? value : [value])
+    : []
 const edges = (node) => {
   if (!Array.isArray(node?.edges) || node.edges.length > MAX_ITEMS) {
     return []
@@ -187,49 +244,80 @@ const edges = (node) => {
 // console recorders. Basic as well as Bearer: an authorization
 // pattern alone eats the scheme word and leaves the credential.
 const redact = (value) => String(value)
+  // Fullwidth spellings name the same label or scheme as
+  // their plain forms (a fullwidth token label, Bearer, or
+  // colon), and an HTML-entity separator hides the same
+  // assignment: normalize both before any pattern runs, as
+  // the recorder's claim scan already does. Format
+  // characters (zero-width, bidi marks and isolates) and
+  // variation selectors split a label or a credential past
+  // every pattern below; they carry no evidence.
+  .normalize('NFKC')
+  .replace(/&#(?:61|x3d);?|&equals;?/gi, '=')
+  .replace(/&#(?:58|x3a);?|&colon;?/gi, ':')
+  .replace(/[\p{Cf}\u034f\u180e\u115f\u1160\u2800\u3164\ufe00-\ufe0f\u{e0100}-\u{e01ef}]/gu, '')
   .replace(/\b(Bearer|Basic)(?:\s*:\s*|\s+)[A-Za-z0-9._~+/=-]+/gi, '$1 [redacted]')
-  .replace(/oauth:[A-Za-z0-9_-]+/gi, 'oauth:[redacted]')
+  .replace(/oauth:[A-Za-z0-9._~+/=-]+/gi, 'oauth:[redacted]')
   // The shapes the shell redactor in desktop-session.sh
-  // already strips: a bare JWT, URL userinfo, an
-  // Authorization scheme other than Bearer/Basic (the
+  // already strips: a bare JWT, URL userinfo, an auth
+  // scheme other than Bearer/Basic (the
   // pattern below would eat only the scheme word and leave
   // the credential), a whole Cookie header (every pair,
   // not only the first; both eat to end of line, since
   // stopping at a quote would expose a quoted secret
   // whose label was eaten), and credential query parameters.
-  .replace(/\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/g,
+  .replace(/\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)?/g,
+    '[redacted]')
+  // Bare credential formats need no label to be secrets: a
+  // provider token in a heading or alert is still that
+  // token in the evidence.
+  .replace(/\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|AIza[A-Za-z0-9_-]{35}|xox[baprs]-[A-Za-z0-9-]{10,}|sk_(?:live|test)_[A-Za-z0-9]{16,}|sk-[A-Za-z0-9_-]{20,}|live_\d+_[A-Za-z0-9_-]{8,})/g,
     '[redacted]')
   // A PEM block is a secret whole: header, body, and an
   // unterminated body alike, never only its first line.
   .replace(/-----BEGIN[^-]*-----[\s\S]*?(?:-----END[^-]*-----|$)/g,
     '[redacted]')
-  .replace(/([A-Za-z][A-Za-z0-9+.-]*:\/\/)[^/@\s"]+@/g, '$1[redacted]@')
-  .replace(/\b(authorization["' ]*[:=]["' ]*)(?!(?:Bearer|Basic)\b)[^\n\r]*/gi,
+  .replace(/([A-Za-z][A-Za-z0-9+.-]*:\/\/)[^/\s"]+@/g, '$1[redacted]@')
+  .replace(/(^|[\s"'(\[#=;:<>])\/\/[^/\s"]+@/g, '$1//[redacted]@')
+  // A credential in a path segment needs no label either:
+  // /reset/<token> is that token in the evidence.
+  .replace(/(\/(?:reset|invite|magic[-_]?link|verify|verification|confirm|confirmation|recovery|token|secret|webhook|auth|session|signed|presigned)\/)[^\s/"'?&#]+/gi,
     '$1[redacted]')
-  .replace(/\b(cookie["' ]*[:=]["' ]*)[^\n\r]*/gi,
+  .replace(/\b(authorization["'\s]*[:=]["'\s]*)(?!(?:Bearer|Basic)\b)[^\n\r]*/gi,
     '$1[redacted]')
-  .replace(/([?&](?:code|otp|sig|signature|auth|key)=)[^&\s"]+/gi,
+  .replace(/\b(cookie["'\s]*[:=]["'\s]*)[^\n\r]*/gi,
     '$1[redacted]')
+  .replace(/([?&](?:code|otp|sig|signature|auth|key|token|access_token|refresh_token|api_key|client_secret|password|session|secret)=)[^&\s"]+/gi,
+    '$1[redacted]')
+  // A percent-encoded separator hides the same label:
+  // token%3D<value> in a heading is that token kept.
+  .replace(/\b(token|secret|api[-_. ]?key|client[-_. ]?id|password|session|auth|code|key)(%3d|%3a)([^\s&%"']+)/gi,
+    '$1$2[redacted]')
   // An unquoted passphrase or recovery phrase is spaces
   // and all: eating only its first word leaves the rest.
   // Quoted values are left to the quoted pattern below.
-  .replace(/\b(pass(?:word|phrase))(["']?\s*(?:[:=]\s*|(?:is|was)\s+))(?!\s*["'])[^\n\r}]+/gi,
+  .replace(/\b(pass(?:word|phrase))(["']?\s*(?:[:=]\s*|(?:is|was)\s+|\s+))(?!\s*["'])[^\n\r}]+/gi,
     '$1$2[redacted]')
-  .replace(/\b((?:recovery|seed)[-_ ]phrase|mnemonic|private[-_ ]key)(?:["']?\s*(?:[:=]\s*|(?:is|was)\s+)|\s+)(?!\s*["'])[^\n\r}]+/gi,
+  .replace(/\b((?:recovery|seed)[-_ ]phrase|mnemonic|private[-_. ]key)(?:["']?\s*(?:[:=]\s*|(?:is|was)\s+)|\s+)(?!\s*["'])[^\n\r}]+/gi,
     '$1 [redacted]')
+  // A secret named in a sentence is spaces and all the
+  // same way: 'token is <words>' keeps only its first
+  // word under the generic pattern below.
+  .replace(/\b((?:access|refresh|auth|id)[-_ ]?token|token|secret|api[-_. ]?key|client[-_. ]?secret|stream[-_. ]?key)(["']?\s*(?:is|was)\s+)(?!\s*["'])[^\n\r}]+/gi,
+    '$1$2[redacted]')
   // Bare labels too: a device code reported as plain
   // "code:", "key:", "auth:", or "pass:" is still a
   // credential. Word-edged, so author/keyboard survive.
-  .replace(/\b(code|key|auth|pass|mnemonic)(["']?\s*(?:[:=]\s*|(?:is|was)\s+))(["'])(?:(?!\3)[\s\S])*?(?:\3|$)/gi,
+  .replace(/\b(code|key|auth|pass|mnemonic|seed|webhook|dsn|hash)(["']?\s*(?:[:=]\s*|(?:is|was)\s+|(?:->|=>)\s*|[-|/]\s+))(["'])(?:\\[\s\S]|(?!\3)[\s\S])*?(?:\3|$)/gi,
     '$1$2$3[redacted]$3')
-  .replace(/\b(code|key|auth|pass|mnemonic)(["' :=]+(?:(?:is|was)["' :=]+)?)[^\s"',}]+/gi,
+  .replace(/\b(code|key|auth|pass|mnemonic|seed|webhook|dsn|hash)(["':=\s]+(?:(?:is|was)["':=\s]+|(?:->|=>)\s*|[-|/]\s+)?)[^\s"',}]+/gi,
     '$1$2[redacted]')
   // A quoted secret value can contain spaces, and an
   // unterminated quote (or one past the kept-text cap)
   // must not leave its later words behind.
-  .replace(/\b([\w-]*(?:api[-_ ]?key|client[-_ ]?id|(?:user|device|verification|auth|confirmation|security|recovery|login)[-_ ]?code|one[-_ ]?time[-_ ]?code|(?:recovery|seed)[-_ ]?phrase|secret[-_ ]?key|private[-_ ]?key|token|pass(?:word|wd|phrase|code)|pwd|pin(?:code)?|otp|totp|mfa|authorization|cookie|secret|session|credential|nonce|bearer|jwt|oauth|csrf|xsrf|signature|response)[\w-]*)(["']?\s*(?:[:=]\s*|(?:is|was)\s+))(["'])(?:(?!\3)[\s\S])*?(?:\3|$)/gi,
+  .replace(/\b([\w-]*(?:api[-_. ]?key|(?:stream|ssh|access|signing|encryption|decryption|auth|login|recovery|backup|webhook|channel|device|user|master)[-_ ]?key|key(?:store|pair)|pass[-_ ]?word|(?:recovery|backup|master)[-_ ]?seed|webhook|dsn|client[-_. ]?id|(?:user|device|verification|auth|confirmation|security|recovery|login)[-_ ]?code|one[-_ ]?time[-_ ]?code|(?:recovery|seed)[-_ ]?phrase|secret[-_. ]?key|private[-_. ]?key|token|pass(?:word|wd|phrase|code)|pwd|pin(?:code)?|otp|totp|mfa|authorization|cookie|secret|session|credential|nonce|bearer|jwt|oauth|csrf|xsrf|signature|response|verifier|assertion|attestation|digest|proof|magic[-_ ]?link|signed[-_ ]?url|presigned[-_ ]?url|(?:reset|invite)[-_ ]?link)[\w-]*)(["']?\s*(?:[:=]\s*|(?:is|was)\s+|(?:->|=>)\s*|[-|/]\s+))(["'])(?:\\[\s\S]|(?!\3)[\s\S])*?(?:\3|$)/gi,
     '$1$2$3[redacted]$3')
-  .replace(/\b([\w-]*(?:api[-_ ]?key|client[-_ ]?id|(?:user|device|verification|auth|confirmation|security|recovery|login)[-_ ]?code|one[-_ ]?time[-_ ]?code|(?:recovery|seed)[-_ ]?phrase|secret[-_ ]?key|private[-_ ]?key|token|pass(?:word|wd|phrase|code)|pwd|pin(?:code)?|otp|totp|mfa|authorization|cookie|secret|session|credential|nonce|bearer|jwt|oauth|csrf|xsrf|signature)[\w-]*)(["' :=]+(?:(?:is|was)["' :=]+)?)[^\s"',}]+/gi,
+  .replace(/\b([\w-]*(?:api[-_. ]?key|(?:stream|ssh|access|signing|encryption|decryption|auth|login|recovery|backup|webhook|channel|device|user|master)[-_ ]?key|key(?:store|pair)|pass[-_ ]?word|(?:recovery|backup|master)[-_ ]?seed|webhook|dsn|client[-_. ]?id|(?:user|device|verification|auth|confirmation|security|recovery|login)[-_ ]?code|one[-_ ]?time[-_ ]?code|(?:recovery|seed)[-_ ]?phrase|secret[-_. ]?key|private[-_. ]?key|token|pass(?:word|wd|phrase|code)|pwd|pin(?:code)?|otp|totp|mfa|authorization|cookie|secret|session|credential|nonce|bearer|jwt|oauth|csrf|xsrf|signature|response|verifier|assertion|attestation|digest|proof|magic[-_ ]?link|signed[-_ ]?url|presigned[-_ ]?url|(?:reset|invite)[-_ ]?link)[\w-]*)(["':=\s]+(?:(?:is|was)["':=\s]+|(?:->|=>)\s*|[-|/]\s+)?)[^\s"',}]+/gi,
     '$1$2[redacted]')
 // Sample fields are scalars: a string is redacted, a finite
 // number kept, and anything else (an object or list a broken
@@ -403,10 +491,8 @@ async function run(request, fetchImpl = fetch) {
       // pass, and neither is a singular error beside clean
       // data (on the document or inside its data container).
       graphqlErrors: [
-        ...(Array.isArray(doc?.errors) ? doc.errors
-          : doc?.errors ? [doc.errors] : []),
-        ...(doc?.error ? [doc.error] : []),
-        ...(doc?.data?.error ? [doc.data.error] : [])
+        ...errorEntries(doc),
+        ...errorEntries(doc?.data)
       ]
         .slice(0, 10)
         .map((e) => redactText(String(e?.message ?? e))),

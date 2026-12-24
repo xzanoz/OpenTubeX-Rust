@@ -122,7 +122,12 @@
     <code>await window.OpenTubeXBridge.browserGate({ sampleMs: 2000 })</code>
     and copy the returned JSON whole. Its <code>passed</code> is
     also always <code>false</code> and its verdict tops out at
-    <code>live-playback-observed-manual-pending</code>; running it
+    <code>live-playback-observed-manual-pending</code> (only with
+    <code>overridesUsed: []</code>: a player that did not come from
+    <code>createPlayer</code>, attached or passed in, is named
+    there and caps the verdict, and the page's actual
+    <code>&lt;video&gt;</code> element must advance with the player
+    state); running it
     on this harness page instead proves nothing about the app.</li>
   <li>Do every plain-web-phone <code>manual-pending</code> item in
     the checklist below by hand (dist-app screenshot, external

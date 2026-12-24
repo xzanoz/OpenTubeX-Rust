@@ -119,6 +119,15 @@ const isId = (value) =>
 // its owner/channel/result object excludes that item; a
 // document-level call stays shallow, so one bad item beside
 // clean ones excludes only itself.
+const stripInvisible = (value) => value.normalize('NFKC')
+  .replace(/[\p{Cf}\u034f\u180e\u115f\u1160\u2800\u3164\ufe00-\ufe0f\u{e0100}-\u{e01ef}]/gu, '');
+// Claim names compare normalized, as in the recorder: casing,
+// separators, dots, spaces, invisible characters, and
+// fullwidth spellings name the same claim.
+const normalizeName = (name) =>
+  stripInvisible(name).toLowerCase().replace(/[-_.\s]/g, '');
+const normClaim = (value) => typeof value === 'string'
+  ? stripInvisible(value).trim().toLowerCase() : value;
 const FAILURE_STATUSES = new Set([
   'error', 'errored', 'failed', 'failure', 'unsuccessful',
   'denied', 'rejected', 'cancelled', 'canceled', 'expired',
@@ -137,7 +146,7 @@ const FAILURE_STATUSES = new Set([
 // hyphen-bounded part of the normalized phrase.
 const failureStatus = (value) => {
   if (typeof value !== 'string') return false;
-  const normalized = value.toLowerCase()
+  const normalized = stripInvisible(value).toLowerCase()
     .replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
   return [...FAILURE_STATUSES].some((status) =>
     normalized === status ||
@@ -147,20 +156,14 @@ const failureStatus = (value) => {
 };
 function errorFields(json, top, budget = { left: 100_000 }) {
   if (!json || typeof json !== 'object') return false;
-  if (top && Boolean(json.detail)) return true;
-  if (top && json.code != null &&
-      !['0', '200', 'ok', 'success'].includes(
-        String(json.code).toLowerCase())) {
-    return true;
-  }
   for (const [key, value] of Object.entries(json)) {
     if (budget.left-- <= 0) return true;
-    const name = key.toLowerCase().replace(/[-_]/g, '');
+    const name = normalizeName(key);
     const present = Array.isArray(value) ? value.length > 0 : Boolean(value);
     if (name === 'errorcode') {
       if (present &&
           !['0', 'ok', 'success', 'none'].includes(
-            String(value).toLowerCase())) {
+            normClaim(String(value)))) {
         return true;
       }
     } else if (['errorcount', 'errorscount', 'failurecount',
@@ -178,7 +181,7 @@ function errorFields(json, top, budget = { left: 100_000 }) {
           (value === false || value === 0 ||
             (typeof value === 'string' &&
               ['false', 'no', 'off', '0'].includes(
-                value.trim().toLowerCase())))) ||
+                normClaim(value))))) ||
         (['truncated', 'incomplete', 'partial', 'cancelled',
           'canceled', 'expired', 'denied', 'rejected', 'revoked',
           'blocked', 'skipped', 'aborted', 'declined', 'banned',
@@ -190,17 +193,22 @@ function errorFields(json, top, budget = { left: 100_000 }) {
           (value === true || value === 1 ||
             (typeof value === 'string' &&
               ['true', 'yes', 'on', '1'].includes(
-                value.trim().toLowerCase())))) ||
+                normClaim(value))))) ||
         (['failed', 'hasfailed', 'isfailed', 'failedat'].includes(name) &&
           present &&
           !(typeof value === 'string' &&
             ['false', 'no', 'off', '0'].includes(
-              value.trim().toLowerCase()))) ||
+              normClaim(value)))) ||
         ((name === 'status' || name === 'state' ||
             name === 'result' || name === 'outcome' ||
             name === 'verdict') && failureStatus(value)) ||
         ((name === 'evidencetier' || name === 'tier') &&
-          value !== 'live' && value !== 'fetch')) {
+          normClaim(value) !== 'live' &&
+          normClaim(value) !== 'fetch') ||
+        (top && name === 'detail' && present) ||
+        (top && name === 'code' && value != null &&
+          !['0', '200', 'ok', 'success'].includes(
+            normClaim(String(value))))) {
       return true;
     }
   }
@@ -232,12 +240,12 @@ function hasErrors(json, deep = false) {
     // an item root is not the document top.
     if (!deep && top && !Array.isArray(current)) {
       for (const [key, value] of Object.entries(current)) {
-        const name = key.toLowerCase().replace(/[-_]/g, '');
+        const name = normalizeName(key);
         if ((name === 'live' || name === 'islive') &&
             (value === false || value === 0 ||
               (typeof value === 'string' &&
                 ['false', 'no', 'off', '0'].includes(
-                  value.trim().toLowerCase())))) return true;
+                  normClaim(value))))) return true;
       }
     }
     for (const value of Object.values(current)) {

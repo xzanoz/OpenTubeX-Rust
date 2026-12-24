@@ -1771,6 +1771,27 @@ fn parse_ump_response_inner(
                             });
                         }
                     }
+                } else if parsed.segment_error.is_none()
+                    && MediaHeader::decode(payload).is_some_and(|candidate| {
+                        candidate.header_id == header.as_ref().expect("header selected").header_id
+                    })
+                {
+                    // A second header reusing the selected id
+                    // redefines which segment the following MEDIA
+                    // parts belong to: the bridge's extraction
+                    // keys segments by header id, so the chunks
+                    // after it land on the new header and the
+                    // wanted segment comes back missing or
+                    // truncated to the tail chunks while this
+                    // parser, ignoring the redefinition, would
+                    // report it whole. Recorded like the other
+                    // unusable-segment errors, so a reload, head,
+                    // or refused token in the same answer still
+                    // outranks it; a header under a different id
+                    // (the other kind riding along) is untouched.
+                    parsed.segment_error =
+                        Some(Error::Protocol("duplicate MEDIA_HEADER header id".into()));
+                    media.clear();
                 }
             }
             part_id::MEDIA => {
@@ -4197,6 +4218,51 @@ mod tests {
         let parsed = parse_ump_response(&body, &wanted()).unwrap();
         assert_eq!(parsed.media, None);
         assert_eq!(parsed.segment_error, Some(Error::IncompleteSegment));
+    }
+
+    #[test]
+    fn duplicate_selected_header_id_makes_the_segment_unusable() {
+        // The bridge keys extracted segments by header id, so a
+        // second MEDIA_HEADER reusing the selected id moves the
+        // following chunks onto the new header: here it would
+        // deliver the 2-byte tail as the whole segment. The
+        // parser must record the segment unusable instead of
+        // reporting it whole, and a reload in the same answer
+        // still outranks that error.
+        let mut body = media_header(2, &wanted().format_id, 2, false, Some(5));
+        body.extend(media_part(part_id::MEDIA, 2, b"aud"));
+        body.extend(media_header(2, &wanted().format_id, 2, false, Some(2)));
+        body.extend(part(part_id::RELOAD_PLAYER_RESPONSE, &[]));
+        body.extend(media_part(part_id::MEDIA, 2, b"io"));
+        body.extend(media_part(part_id::MEDIA_END, 2, b""));
+        let parsed = parse_ump_response(&body, &wanted()).unwrap();
+        assert_eq!(parsed.media, None);
+        assert!(matches!(
+            parsed.segment_error,
+            Some(Error::Protocol(message)) if message.contains("duplicate")
+        ));
+        assert!(parsed.reload_player);
+
+        // Same id under another format: the wanted segment's
+        // chunks land on that header in the bridge and never
+        // extract, so it is unusable the same way.
+        let mut body = media_header(2, &wanted().format_id, 2, false, Some(5));
+        body.extend(media_header(2, &FormatId::new(137), 2, false, Some(5)));
+        body.extend(media_part(part_id::MEDIA, 2, b"audio"));
+        body.extend(media_part(part_id::MEDIA_END, 2, b""));
+        let parsed = parse_ump_response(&body, &wanted()).unwrap();
+        assert_eq!(parsed.media, None);
+        assert!(parsed.segment_error.is_some());
+
+        // A header under a different id riding along (the other
+        // kind) does not disturb the selected segment.
+        let mut body = media_header(2, &wanted().format_id, 2, false, Some(5));
+        body.extend(media_header(3, &FormatId::new(137), 2, false, Some(3)));
+        body.extend(media_part(part_id::MEDIA, 2, b"audio"));
+        body.extend(media_part(part_id::MEDIA_END, 2, b""));
+        let parsed = parse_ump_response(&body, &wanted()).unwrap();
+        assert_eq!(parsed.media.unwrap().data, b"audio");
+        assert_eq!(parsed.segment_error, None);
     }
 
     #[test]

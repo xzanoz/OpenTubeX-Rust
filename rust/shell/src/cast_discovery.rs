@@ -128,7 +128,7 @@ fn host() -> &'static Mutex<PresentationHost> {
 /// `po-token` mint window is not one. The numbered form must
 /// be canonical (no leading zeros), so `window-01` cannot
 /// alias `window-1`'s session owner below.
-fn renderer_window(label: &str) -> bool {
+pub(crate) fn renderer_window(label: &str) -> bool {
     label == "main"
         || label.strip_prefix("window-").is_some_and(|n| {
             !n.is_empty()

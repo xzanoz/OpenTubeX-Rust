@@ -52,6 +52,15 @@
 //! is never logged; a corrupt or oversized file is ignored, never
 //! a startup failure.
 //!
+//! Only shell windows may run the download commands (`main` /
+//! `window-<n>`, checked like the cast commands), so the
+//! isolated `po-token` mint window, which runs BotGuard code,
+//! and the `rumble-challenge` window cannot start, cancel, or
+//! delete downloads or open their files; Tauri capabilities do
+//! not gate custom commands. A refused call answers the same
+//! empty/false/error shape as "no such download", and runs no
+//! queue restore on the way.
+//!
 //! The Tauri commands at the bottom are the only part that needs
 //! Tauri. `rustc --edition 2021 --test --cfg ytdlp_standalone`
 //! removes them so the queue logic and its tests build without the
@@ -4155,6 +4164,25 @@ fn remove_file_in(registry: &Registry, id: u64, index: Option<usize>) -> Result<
     }))
 }
 
+/// Shell windows a download command may come from, mirroring
+/// `renderer_window` in `cast_discovery.rs`; the `po-token`
+/// mint window and the `rumble-challenge` window are not ones.
+/// The numbered form must be canonical (no leading zeros), as
+/// there, so labels cannot alias another window.
+fn check_renderer_window(label: &str) -> Result<(), String> {
+    let shell = label == "main"
+        || label.strip_prefix("window-").is_some_and(|n| {
+            !n.is_empty()
+                && n.bytes().all(|b| b.is_ascii_digit())
+                && (n == "0" || !n.starts_with('0'))
+        });
+    if shell {
+        Ok(())
+    } else {
+        Err("unknown window".to_string())
+    }
+}
+
 /// Restores the persisted queue on first use, with the same
 /// progress events a fresh download gets. The shell may also call
 /// `restore_persisted_queue` from its setup; whichever runs first
@@ -4189,6 +4217,7 @@ fn ensure_queue_restored(app: &tauri::AppHandle) {
 #[tauri::command]
 #[allow(clippy::too_many_arguments)] // flat Tauri command arguments
 pub fn ytdlp_download_start(
+    window: tauri::WebviewWindow,
     app: tauri::AppHandle,
     executable: Option<String>,
     binary_source: Option<String>,
@@ -4208,6 +4237,7 @@ pub fn ytdlp_download_start(
     cookies_browser_profile: Option<String>,
 ) -> Result<Value, String> {
     use tauri::{Emitter, Manager};
+    check_renderer_window(window.label())?;
     ensure_queue_restored(&app);
     let dir = app
         .path()
@@ -4272,7 +4302,10 @@ pub fn ytdlp_download_start(
 /// yet this run.
 #[cfg(not(ytdlp_standalone))]
 #[tauri::command]
-pub fn ytdlp_download_list(app: tauri::AppHandle) -> Vec<Value> {
+pub fn ytdlp_download_list(window: tauri::WebviewWindow, app: tauri::AppHandle) -> Vec<Value> {
+    if check_renderer_window(window.label()).is_err() {
+        return Vec::new();
+    }
     ensure_queue_restored(&app);
     list_downloads()
 }
@@ -4281,16 +4314,16 @@ pub fn ytdlp_download_list(app: tauri::AppHandle) -> Vec<Value> {
 /// one was found.
 #[cfg(not(ytdlp_standalone))]
 #[tauri::command]
-pub fn ytdlp_download_cancel(id: u64) -> bool {
-    cancel_download(id)
+pub fn ytdlp_download_cancel(window: tauri::WebviewWindow, id: u64) -> bool {
+    check_renderer_window(window.label()).is_ok() && cancel_download(id)
 }
 
 /// Pauses a waiting or running yt-dlp download. Returns whether
 /// it paused.
 #[cfg(not(ytdlp_standalone))]
 #[tauri::command]
-pub fn ytdlp_download_pause(id: u64) -> bool {
-    pause_download(id)
+pub fn ytdlp_download_pause(window: tauri::WebviewWindow, id: u64) -> bool {
+    check_renderer_window(window.label()).is_ok() && pause_download(id)
 }
 
 /// Resumes a paused or interrupted yt-dlp download, revalidating
@@ -4299,8 +4332,8 @@ pub fn ytdlp_download_pause(id: u64) -> bool {
 /// paused with the reason in its snapshot error.
 #[cfg(not(ytdlp_standalone))]
 #[tauri::command]
-pub fn ytdlp_download_resume(id: u64) -> bool {
-    resume_download(id)
+pub fn ytdlp_download_resume(window: tauri::WebviewWindow, id: u64) -> bool {
+    check_renderer_window(window.label()).is_ok() && resume_download(id)
 }
 
 /// Moves a waiting yt-dlp download one place earlier (`delta`
@@ -4308,15 +4341,20 @@ pub fn ytdlp_download_resume(id: u64) -> bool {
 /// moved.
 #[cfg(not(ytdlp_standalone))]
 #[tauri::command]
-pub fn ytdlp_download_move(id: u64, delta: i64) -> bool {
-    move_download(id, delta)
+pub fn ytdlp_download_move(window: tauri::WebviewWindow, id: u64, delta: i64) -> bool {
+    check_renderer_window(window.label()).is_ok() && move_download(id, delta)
 }
 
 /// Sanitized yt-dlp log of one download, capped at 200 lines;
 /// no file path or token appears in it.
 #[cfg(not(ytdlp_standalone))]
 #[tauri::command]
-pub fn ytdlp_download_log(id: u64, limit: Option<usize>) -> Result<Value, String> {
+pub fn ytdlp_download_log(
+    window: tauri::WebviewWindow,
+    id: u64,
+    limit: Option<usize>,
+) -> Result<Value, String> {
+    check_renderer_window(window.label())?;
     download_log(id, limit)
 }
 
@@ -4326,10 +4364,12 @@ pub fn ytdlp_download_log(id: u64, limit: Option<usize>) -> Result<Value, String
 #[cfg(not(ytdlp_standalone))]
 #[tauri::command]
 pub fn ytdlp_download_open(
+    window: tauri::WebviewWindow,
     id: u64,
     index: Option<usize>,
     folder: Option<bool>,
 ) -> Result<bool, String> {
+    check_renderer_window(window.label())?;
     open_download(id, index, folder.unwrap_or(false))
 }
 
@@ -4339,13 +4379,45 @@ pub fn ytdlp_download_open(
 /// queued downloads are refused.
 #[cfg(not(ytdlp_standalone))]
 #[tauri::command]
-pub fn ytdlp_download_remove_file(id: u64, index: Option<usize>) -> Result<Value, String> {
+pub fn ytdlp_download_remove_file(
+    window: tauri::WebviewWindow,
+    id: u64,
+    index: Option<usize>,
+) -> Result<Value, String> {
+    check_renderer_window(window.label())?;
     remove_download_file(id, index)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_shell_windows_may_run_download_commands() {
+        // The renderer windows the download UI runs in.
+        for label in ["main", "window-0", "window-2", "window-12"] {
+            assert!(check_renderer_window(label).is_ok(), "{label}");
+        }
+        // The isolated mint window (BotGuard code), the Rumble
+        // challenge window, and junk labels own no downloads;
+        // a leading zero does not alias another window. The
+        // refusal never echoes the label back.
+        for label in [
+            "po-token",
+            "rumble-challenge",
+            "window-",
+            "window-x",
+            "window-01",
+            "main-1",
+            "",
+        ] {
+            assert_eq!(
+                check_renderer_window(label).unwrap_err(),
+                "unknown window",
+                "{label}"
+            );
+        }
+    }
 
     fn video_request() -> DownloadRequest {
         DownloadRequest {

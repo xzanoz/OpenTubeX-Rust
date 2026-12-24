@@ -255,3 +255,19 @@ test('deep container errors, status phrases, fixture labels veto', async () => {
   assert.deepEqual(
     [report.results[0].ok, report.results[0].items], [true, 1]);
 });
+
+test('normalized claim spellings veto like their plain forms', async () => {
+  for (const extra of [
+    { 'ｃｏｄｅ': 403 },
+    { 'de\u200btail': 'gone' },
+    { 'ｅｒｒｏｒ': 'gone' },
+    { status: 'ｄｅｎｉｅｄ by server' },
+    { ok: 'ｆａｌｓｅ' },
+  ]) {
+    const fetchImpl = async () =>
+      Response.json({ data: [{ uuid: 'u1' }], ...extra });
+    const report = await runTrending(['peertube'], fetchImpl);
+    assert.equal(report.results[0].ok, false, JSON.stringify(extra));
+    assert.equal(report.passed, false);
+  }
+});

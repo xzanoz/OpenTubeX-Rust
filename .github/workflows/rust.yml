@@ -960,9 +960,12 @@ jobs:
           disable-animations: true
           emulator-options: -no-window -no-snapshot -noaudio -no-boot-anim -gpu swangle -skin 720x1600
           script: |
-            # Prove this is an emulator, not a device: a green run
-            # must never be read as physical-device verification.
-            test "$(adb shell getprop ro.kernel.qemu | tr -d '\r')" = 1
+            # Prove this is the claimed emulator, not a device or a
+            # different image: a green run must never be read as
+            # physical-device or other-API/ABI verification.
+            test "$(adb shell getprop ro.boot.qemu | tr -d '\r')" = 1 || test "$(adb shell getprop ro.kernel.qemu | tr -d '\r')" = 1
+            test "$(adb shell getprop ro.build.version.sdk | tr -d '\r')" = 35
+            test "$(adb shell getprop ro.product.cpu.abi | tr -d '\r')" = x86_64
             bash rust/ci/android-emulator-smoke.sh
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         id: upload-android
