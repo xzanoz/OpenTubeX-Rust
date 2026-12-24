@@ -1672,11 +1672,15 @@ mod tests {
             )
         );
         // A continuation's baked-in ID is replaced, never doubled.
-        let next = format!("https://api-v2.soundcloud.com/mixed-selections?offset=20&client_id={CLIENT_B}");
+        let next = format!(
+            "https://api-v2.soundcloud.com/mixed-selections?offset=20&client_id={CLIENT_B}"
+        );
         let url = trending_api_url(CLIENT_A, Some(&next)).unwrap();
         assert_eq!(
             url,
-            format!("https://api-v2.soundcloud.com/mixed-selections?offset=20&client_id={CLIENT_A}")
+            format!(
+                "https://api-v2.soundcloud.com/mixed-selections?offset=20&client_id={CLIENT_A}"
+            )
         );
         assert!(!url.contains(CLIENT_B));
         // Off-host, off-path, and malformed IDs are refused
