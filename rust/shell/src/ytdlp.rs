@@ -1574,14 +1574,16 @@ fn redact_credential_values(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut index = 0;
     while index < text.len() {
-        let matched = KEYS.iter().find(|key| {
-            lower[index..].starts_with(**key)
-                && (index == 0
-                    || !lower[..index]
-                        .chars()
-                        .next_back()
-                        .is_some_and(|c| c.is_ascii_alphanumeric()))
-        });
+        // No word boundary before the key: camelCase and
+        // prefixed keys (`accessToken`, `clientSecret`,
+        // `sessionToken`) name the same credential as their
+        // snake_case forms, and the separator check below is
+        // what keeps ordinary words (`tokenizer=`,
+        // `keyboard=`, `author:`) untouched, since no `=` or
+        // `:` follows the key inside them. A word merely
+        // ending in a key (`monkey=`) loses its value; in a
+        // log line that costs less than a leaked credential.
+        let matched = KEYS.iter().find(|key| lower[index..].starts_with(**key));
         let Some(key) = matched else {
             let ch = text[index..].chars().next().unwrap_or_default();
             out.push(ch);
@@ -1590,17 +1592,21 @@ fn redact_credential_values(text: &str) -> String {
         };
         // A suffixed key names the same credential:
         // `session_id`, `sessionId`, `secret_key`, and
-        // `api_key_id` redact like their bare key. The suffix
+        // `api_key_id` redact like their bare key, and so does
+        // a plural (`cookies:`, `tokens=`). The suffix
         // only counts when a separator follows it, so ordinary
         // words (`tokenizer=`, `keyboard=`) stay untouched.
-        let suffix_len = ["_id", "-id", "id", "_key", "-key", "key"]
-            .iter()
-            .find(|suffix| {
-                lower[index + key.len()..].starts_with(**suffix)
-                    && lower[index + key.len() + suffix.len()..]
-                        .starts_with([' ', '\t', '"', '\'', '=', ':'])
-            })
-            .map_or(0, |suffix| suffix.len());
+        let suffix_len = [
+            "_ids", "-ids", "ids", "_id", "-id", "id", "_keys", "-keys", "keys", "_key", "-key",
+            "key", "s",
+        ]
+        .iter()
+        .find(|suffix| {
+            lower[index + key.len()..].starts_with(**suffix)
+                && lower[index + key.len() + suffix.len()..]
+                    .starts_with([' ', '\t', '"', '\'', '=', ':'])
+        })
+        .map_or(0, |suffix| suffix.len());
         let after_key = index + key.len() + suffix_len;
         let rest = &text[after_key..];
         // Quoted keys and values (`"token": "…"`, `token='…'`)
@@ -6431,6 +6437,23 @@ mod tests {
             ),
             ("secret_key=keysecret retry".to_string(), "keysecret"),
             ("api_key_id=keysecret retry".to_string(), "keysecret"),
+            // CamelCase and plural keys name the same
+            // credential as their snake_case forms; a short
+            // value is under the bare-token rule, so only the
+            // key can catch it.
+            (
+                "{\"accessToken\": \"tokensecret\"}".to_string(),
+                "tokensecret",
+            ),
+            (
+                "clientSecret=clientsecret retry".to_string(),
+                "clientsecret",
+            ),
+            (
+                "cookies: session=firstsecret; theme=secondsecret".to_string(),
+                "secondsecret",
+            ),
+            ("tokens=tokensecret retry".to_string(), "tokensecret"),
             // A file name with spaces leaves no remainder
             // behind, in the download folder or elsewhere.
             (

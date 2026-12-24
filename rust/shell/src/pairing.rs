@@ -30,8 +30,15 @@
 //! over `ureq` — capabilities, create/get/claim/approve/
 //! consume/cancel on `/v1/pairing` — with every input and
 //! session record validated through core before it is sent
-//! or trusted, no redirects, a 60-second timeout, and a
-//! capped response body. The transport contract itself is
+//! or trusted, no redirects, a 60-second timeout, a
+//! capped response body, and the source client's busy
+//! retry: a 429/503 carrying `Retry-After` (the sync
+//! server sends it only when it rolled the request back,
+//! so resending cannot apply it twice) is retried twice
+//! after the asked delay, capped at five seconds, while
+//! a busy status without the header (a proxy's gateway
+//! error, after the server may have applied part of the
+//! request) is never resent. The transport contract itself is
 //! enforced in the client, not only in the `ureq`
 //! implementation: an unknown or informational final
 //! status, a redirect, a body past the cap, a record with
@@ -509,6 +516,11 @@ impl std::fmt::Debug for PairingHttpRequest {
 pub struct PairingHttpResponse {
     pub status: u16,
     pub body: String,
+    /// The busy delay a 429/503 asked for, in seconds, as
+    /// [`busy_retry_after_secs`] read it off `Retry-After`;
+    /// `None` on every other answer, so the client retries
+    /// only a refusal the server says it rolled back.
+    pub retry_after_secs: Option<u64>,
 }
 
 impl std::fmt::Debug for PairingHttpResponse {
@@ -517,6 +529,7 @@ impl std::fmt::Debug for PairingHttpResponse {
             .debug_struct("PairingHttpResponse")
             .field("status", &self.status)
             .field("body_bytes", &self.body.len())
+            .field("retry_after_secs", &self.retry_after_secs)
             .finish()
     }
 }
@@ -549,6 +562,38 @@ const MAX_EXCHANGE_RESPONSE_BYTES: usize = 64 * 1024;
 const MAX_ENCRYPTED_SYNC_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
 const EXCHANGE_TIMEOUT_SECS: u64 = 60;
 const ENCRYPTED_SYNC_TIMEOUT_SECS: u64 = 5 * 60;
+/// The source client's busy retry (`SERVER_BUSY_RETRIES`
+/// and its delay cap in `sync-server.js`): two resends,
+/// waiting at most five seconds however long the server
+/// asked for (it asks for thirty).
+const SERVER_BUSY_RETRIES: u32 = 2;
+const SERVER_BUSY_MAX_DELAY_SECS: u64 = 5;
+
+/// The delay a busy answer asks for, the source's
+/// `serverBusyRetryAfterMs` for the delta-seconds form
+/// the sync server sends: only a 429/503 carrying a
+/// `Retry-After` of plain digits counts, so a proxy's
+/// gateway error without the header is never resent.
+/// shortcut: the HTTP-date form the source also parses
+/// is not read here, because the server sends seconds
+/// and proxies answer without the header; a date-form
+/// refusal simply fails as it did before. Read it if a
+/// server in the wild starts sending dates.
+fn busy_retry_after_secs(status: u16, retry_after: Option<&str>) -> Option<u64> {
+    if !matches!(status, 429 | 503) {
+        return None;
+    }
+    let value = retry_after?.trim();
+    if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    // Saturating, as the source's `Number` of a huge
+    // digit string still caps at the delay maximum.
+    Some(value.bytes().fold(0u64, |secs, byte| {
+        secs.saturating_mul(10)
+            .saturating_add(u64::from(byte - b'0'))
+    }))
+}
 
 impl PairingTransport for UreqPairingTransport {
     fn send(
@@ -585,6 +630,13 @@ impl PairingTransport for UreqPairingTransport {
         }
         .map_err(|_| PairingExchangeError::Transport)?;
         let status = response.status().as_u16();
+        let retry_after_secs = busy_retry_after_secs(
+            status,
+            response
+                .headers()
+                .get("retry-after")
+                .and_then(|value| value.to_str().ok()),
+        );
         if (300..400).contains(&status) {
             return Err(PairingExchangeError::Transport);
         }
@@ -599,6 +651,7 @@ impl PairingTransport for UreqPairingTransport {
             return Ok(PairingHttpResponse {
                 status,
                 body: String::new(),
+                retry_after_secs,
             });
         }
         let mut bytes = Vec::new();
@@ -614,6 +667,7 @@ impl PairingTransport for UreqPairingTransport {
         Ok(PairingHttpResponse {
             status,
             body: String::from_utf8(bytes).map_err(|_| PairingExchangeError::InvalidResponse)?,
+            retry_after_secs,
         })
     }
 }
@@ -934,26 +988,47 @@ impl<T: PairingTransport> PairingClient<T> {
         // Nothing from the body reaches the error, so a
         // server cannot smuggle a secret or its own text
         // into a log through a refusal.
-        let response = match self.transport.send(&PairingHttpRequest {
-            method,
-            url: format!("{}{path}", self.origin),
-            headers,
-            body: body.map(|body| body.to_string()),
-            max_response_bytes,
-            timeout_secs,
-        }) {
-            Ok(response) => response,
-            Err(PairingExchangeError::Http(status)) if (400..600).contains(&status) => {
-                return Err(PairingExchangeError::Http(status));
+        let body = body.map(|body| body.to_string());
+        // The source client's busy retry, enforced here so
+        // every transport gets it: a 429/503 that asked for
+        // a delay is resent at most twice, waiting the
+        // asked delay capped at five seconds, because the
+        // server sends `Retry-After` only when it rolled
+        // the request back. A busy status without the
+        // delay, and every other answer, is final.
+        let mut retries = 0;
+        let response = loop {
+            let response = match self.transport.send(&PairingHttpRequest {
+                method,
+                url: format!("{}{path}", self.origin),
+                headers: headers.clone(),
+                body: body.clone(),
+                max_response_bytes,
+                timeout_secs,
+            }) {
+                Ok(response) => response,
+                Err(PairingExchangeError::Http(status)) if (400..600).contains(&status) => {
+                    return Err(PairingExchangeError::Http(status));
+                }
+                Err(PairingExchangeError::InvalidResponse) => {
+                    return Err(PairingExchangeError::InvalidResponse);
+                }
+                // A transport reporting a success, redirect, or
+                // unknown status as an error, or inventing a
+                // flow-level refusal (unsupported, verification),
+                // is a broken hop, not a server answer.
+                Err(_) => return Err(PairingExchangeError::Transport),
+            };
+            if retries >= SERVER_BUSY_RETRIES || !matches!(response.status, 429 | 503) {
+                break response;
             }
-            Err(PairingExchangeError::InvalidResponse) => {
-                return Err(PairingExchangeError::InvalidResponse);
-            }
-            // A transport reporting a success, redirect, or
-            // unknown status as an error, or inventing a
-            // flow-level refusal (unsupported, verification),
-            // is a broken hop, not a server answer.
-            Err(_) => return Err(PairingExchangeError::Transport),
+            let Some(delay_secs) = response.retry_after_secs else {
+                break response;
+            };
+            retries += 1;
+            std::thread::sleep(std::time::Duration::from_secs(
+                delay_secs.min(SERVER_BUSY_MAX_DELAY_SECS),
+            ));
         };
         match response.status {
             200..300 => {}
@@ -3440,7 +3515,11 @@ mod tests {
                 requests: Vec::new(),
                 responses: responses
                     .into_iter()
-                    .map(|(status, body)| PairingHttpResponse { status, body })
+                    .map(|(status, body)| PairingHttpResponse {
+                        status,
+                        body,
+                        retry_after_secs: None,
+                    })
                     .collect(),
             },
         )
@@ -3764,14 +3843,14 @@ mod tests {
         use std::io::{Read as _, Write as _};
         // One raw loopback answer per call, as in
         // `rss_refresh`'s transport test; no sync server.
-        let serve_once = |status_line: &str| {
+        let serve_once = |status_line: &str, extra_headers: &str| {
             let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
             let url = format!(
                 "http://{}/v1/pairing/x",
                 listener.local_addr().expect("addr")
             );
             let mut response = format!(
-                "HTTP/1.1 {status_line}\r\nContent-Length: 64\r\nConnection: close\r\n\r\n"
+                "HTTP/1.1 {status_line}\r\nContent-Length: 64\r\n{extra_headers}Connection: close\r\n\r\n"
             )
             .into_bytes();
             // Past the request's 16-byte cap and not UTF-8:
@@ -3806,18 +3885,99 @@ mod tests {
         // `InvalidResponse`; the body itself is dropped.
         for (status_line, status) in [("404 Not Found", 404), ("409 Conflict", 409)] {
             let response = UreqPairingTransport
-                .send(&request(serve_once(status_line)))
+                .send(&request(serve_once(status_line, "")))
                 .expect("error status kept");
             assert_eq!(response.status, status);
             assert!(response.body.is_empty());
+            assert_eq!(response.retry_after_secs, None);
         }
+        // A busy refusal carries its asked delay off the
+        // header, so the client can resend it; the same
+        // header on a non-busy status asks for nothing.
+        let response = UreqPairingTransport
+            .send(&request(serve_once(
+                "503 Service Unavailable",
+                "Retry-After: 30\r\n",
+            )))
+            .expect("busy status kept");
+        assert_eq!(response.status, 503);
+        assert_eq!(response.retry_after_secs, Some(30));
+        let response = UreqPairingTransport
+            .send(&request(serve_once("404 Not Found", "Retry-After: 30\r\n")))
+            .expect("error status kept");
+        assert_eq!(response.retry_after_secs, None);
         // The same body on a 2xx is still refused.
         assert_eq!(
             UreqPairingTransport
-                .send(&request(serve_once("200 OK")))
+                .send(&request(serve_once("200 OK", "")))
                 .expect_err("oversized binary 2xx body"),
             PairingExchangeError::InvalidResponse
         );
+    }
+
+    #[test]
+    fn exchange_retries_a_busy_server_that_asked_for_a_delay() {
+        // The source client resends a 429/503 carrying
+        // `Retry-After` twice, because the server sends it
+        // only when it rolled the request back; a busy
+        // status without the header may follow a partly
+        // applied request and is never resent. Delay zero
+        // keeps the test instant; the cap is the constant.
+        assert_eq!(busy_retry_after_secs(503, Some("30")), Some(30));
+        assert_eq!(busy_retry_after_secs(429, Some(" 0 ")), Some(0));
+        assert_eq!(busy_retry_after_secs(503, None), None);
+        assert_eq!(busy_retry_after_secs(503, Some("soon")), None);
+        assert_eq!(busy_retry_after_secs(500, Some("30")), None);
+        assert_eq!(
+            busy_retry_after_secs(503, Some("99999999999999999999999999")),
+            Some(u64::MAX)
+        );
+        let busy = |status: u16| PairingHttpResponse {
+            status,
+            body: "database busy".to_owned(),
+            retry_after_secs: Some(0),
+        };
+        let client_with = |responses: Vec<PairingHttpResponse>| {
+            PairingClient::with_transport(
+                ORIGIN,
+                Some("header.payload.signature"),
+                FakeTransport {
+                    requests: Vec::new(),
+                    responses: responses.into(),
+                },
+            )
+            .expect("client")
+        };
+        // Busy twice, then the health answer lands: three
+        // sends of the same request, then success.
+        let mut client = client_with(vec![
+            busy(503),
+            busy(429),
+            PairingHttpResponse {
+                status: 200,
+                body: r#"{"capabilities":{"key_pairing":1,"encrypted_sync":1,"live_sync":1}}"#
+                    .to_owned(),
+                retry_after_secs: None,
+            },
+        ]);
+        client.supports_pairing().expect("busy then ok");
+        assert_eq!(client.transport.requests.len(), 3);
+        // A server that stays busy gives up after the two
+        // resends, keeping the last status.
+        let mut client = client_with(vec![busy(503), busy(503), busy(503), busy(503)]);
+        assert_eq!(
+            client.supports_pairing(),
+            Err(PairingExchangeError::Http(503))
+        );
+        assert_eq!(client.transport.requests.len(), 3);
+        // No asked delay, no resend, however busy the
+        // status looks.
+        let mut client = exchange_client(vec![(503, "bad gateway".to_owned())]);
+        assert_eq!(
+            client.supports_pairing(),
+            Err(PairingExchangeError::Http(503))
+        );
+        assert_eq!(client.transport.requests.len(), 1);
     }
 
     #[test]
@@ -4131,14 +4291,20 @@ mod tests {
                 .pop_front()
                 .ok_or(PairingExchangeError::Transport)?;
             Ok(match response {
-                FlowResponse::Fixed(status, body) => PairingHttpResponse { status, body },
+                FlowResponse::Fixed(status, body) => PairingHttpResponse {
+                    status,
+                    body,
+                    retry_after_secs: None,
+                },
                 FlowResponse::CreatedSession => PairingHttpResponse {
                     status: 201,
                     body: self.session_body(None, false),
+                    retry_after_secs: None,
                 },
                 FlowResponse::Session(account_id, approved) => PairingHttpResponse {
                     status: 200,
                     body: self.session_body(account_id.as_deref(), approved),
+                    retry_after_secs: None,
                 },
             })
         }

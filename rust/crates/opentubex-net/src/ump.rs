@@ -532,7 +532,10 @@ pub struct UmpHostResponse {
     pub stream_protection_status: Option<i32>,
     /// The usable live head the returned answer carried, decoded,
     /// whenever it carried one (segment and reload answers
-    /// included, as the source publishes every head it sees).
+    /// included, as the source publishes every head it sees); a
+    /// head an earlier handshake answer carried rides along when
+    /// the returned answer carries none, since its raw bytes are
+    /// not returned for the bridge to extract it from.
     pub live_head: Option<SabrLiveHead>,
     pub signal: UmpHostSignal,
 }
@@ -940,7 +943,12 @@ impl UmpHost {
                     ump: response.body,
                     attempts: attempt,
                     stream_protection_status: protection_status,
-                    live_head: parsed.live_head,
+                    // A head an earlier handshake answer carried
+                    // is not in these raw bytes; keep it, as the
+                    // source publishes every head it sees.
+                    live_head: parsed
+                        .live_head
+                        .or_else(|| last_head.as_ref().map(|(head, _)| *head)),
                     signal: UmpHostSignal::ReloadPlayer,
                 });
             }
@@ -996,7 +1004,12 @@ impl UmpHost {
                     ump: response.body,
                     attempts: attempt,
                     stream_protection_status: protection_status,
-                    live_head: parsed.live_head,
+                    // Same retained-head merge as the reload
+                    // return above: the segment answer's raw
+                    // bytes do not carry the handshake head.
+                    live_head: parsed
+                        .live_head
+                        .or_else(|| last_head.as_ref().map(|(head, _)| *head)),
                     signal: UmpHostSignal::Segment,
                 });
             }
@@ -2075,13 +2088,26 @@ mod tests {
         let mut handshake_head = Vec::new();
         encode_ump_part(&mut handshake_head, part_id::SABR_REDIRECT, &redirect);
         handshake_head.extend_from_slice(&head);
-        let transport = QueueTransport::new(vec![handshake_head.clone(), handshake_head]);
-        let mut host = host();
-        host.max_attempts = 2;
-        let response = host.handle(&transport, &bridge_request()).unwrap();
+        let transport = QueueTransport::new(vec![handshake_head.clone(), handshake_head.clone()]);
+        let mut limited = host();
+        limited.max_attempts = 2;
+        let response = limited.handle(&transport, &bridge_request()).unwrap();
         assert_eq!(response.signal, UmpHostSignal::LiveHead);
         assert_eq!(response.attempts, 2);
         assert_eq!(response.ump, head);
+        assert_eq!(response.live_head.unwrap().sequence_number, 100);
+
+        // A head riding a handshake answer is not lost when the
+        // retry delivers the segment without one: the returned
+        // raw bytes are the segment answer alone, so the decoded
+        // head must ride the response, as the source publishes
+        // every head it sees on the way.
+        let segment = segment_ump(248, 1_700_000_000_000, 1, false, &[21]);
+        let transport = QueueTransport::new(vec![handshake_head, segment.clone()]);
+        let response = host().handle(&transport, &bridge_request()).unwrap();
+        assert_eq!(response.signal, UmpHostSignal::Segment);
+        assert_eq!(response.attempts, 2);
+        assert_eq!(response.ump, segment);
         assert_eq!(response.live_head.unwrap().sequence_number, 100);
     }
 

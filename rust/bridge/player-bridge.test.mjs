@@ -4201,6 +4201,63 @@ test('po-token remint: default mint, derived delay, throwing callbacks', async (
   }
 })
 
+// Scheduling the re-mint late (e.g. on an attestation-pending cue)
+// must derive the delay from the attestation time left, not the
+// full lifetime poTokenValidForSecs() reports: with 59s left of a
+// 120s lifetime and the default 60s lead, the timer is already due
+// (1s floor), not a minute past expiry. Mock bgutils/fetch only.
+test('po-token remint: late schedule derives from time left, not lifetime', async () => {
+  const realFetch = globalThis.fetch
+  const realNow = Date.now
+  globalThis.window = {}
+  globalThis.fetch = async url => url.includes('interpreter')
+    ? { ok: true, status: 200, text: async () => 'window.MockBgVm = {}' }
+    : { ok: true, status: 200, json: async () => ['integrity-token', 220, 100] }
+  try {
+    assert.equal(await mintPoToken({
+      bgutilsUrls: mockBgutilsUrls({
+        botguard: `export const BotGuardClient = { async create() {
+          return { async snapshot() { return 'botguard-response' } } } }`,
+        utils: `export const GOOG_API_KEY = 'mock-key'
+          export const buildURL = () => 'https://example.invalid/GenerateIT'`,
+        webpo: `export const WebPoMinter = { async create() {
+          return { mintAsWebsafeString: async videoId => \`token-for-\${videoId}\` } } }`
+      }),
+      videoId: 'vid1',
+      context: { client: { visitorData: 'visitor-1', clientVersion: 'mock' } },
+      initialAttestationData: { R: { bgChallenge: {
+        program: 'p', globalName: 'MockBgVm',
+        interpreterUrl: { privateDoNotAccessOrElseTrustedResourceUrlWrappedValue:
+          'https://www.youtube.com/interpreter.js' }
+      } } },
+      ytConfig: {}
+    }), 'token-for-vid1')
+    assert.equal(poTokenValidForSecs(), 120)
+    // 61s of the lifetime are already spent when the host schedules.
+    const mintedAt = realNow()
+    Date.now = () => mintedAt + 61_000
+    const delivered = []
+    const handle = schedulePoTokenRemint({
+      videoId: 'vid1',
+      mint: async () => 'fresh-token',
+      onToken: token => delivered.push(token)
+    })
+    Date.now = realNow
+    const deadline = realNow() + 2500
+    while (!delivered.length && realNow() < deadline) {
+      await new Promise(resolve => setTimeout(resolve, 5))
+    }
+    handle.cancel()
+    assert.deepEqual(delivered, ['fresh-token'])
+  } finally {
+    Date.now = realNow
+    globalThis.fetch = realFetch
+    delete globalThis.window
+    cancelPoTokenRemint()
+    discardAttestation()
+  }
+})
+
 // Browser gate (phone + player): the report the parent runs in a real
 // phone browser. Here it runs against stubs only, so the strongest
 // verdict available is live-playback-observed-manual-pending and
@@ -4568,6 +4625,23 @@ test('browserGate: stub phone, advancing sample, frozen/error/paused states', as
   assert.equal(hidden.verdict, 'ready-for-manual-check')
   assert.equal(hidden.passed, false)
   doc.visibilityState = 'visible'
+
+  // A seek in progress moves currentTime to its target without
+  // playing through the sample window: a playback-shaped delta
+  // while seeking is the jump, not observed playback.
+  state.seeking = true
+  video.seeking = true
+  video.currentTime = state.currentTime
+  setTimeout(() => { state.currentTime += 0.04; video.currentTime += 0.04 }, 10)
+  const seeking = await gate({ sampleMs: 40 })
+  assert.equal(byId(seeking)['player-live'].status, 'warn')
+  assert.equal(byId(seeking)['player-live'].detail.classification,
+    'seeking-not-playback')
+  assert.equal(byId(seeking)['player-live'].detail.sample.seeking, true)
+  assert.equal(seeking.verdict, 'ready-for-manual-check')
+  assert.equal(seeking.passed, false)
+  state.seeking = false
+  video.seeking = false
 
   // A stub attached through attachPlayer is still a stand-in: the
   // runbook call passes no player option, so without provenance

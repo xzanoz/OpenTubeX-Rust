@@ -3698,8 +3698,18 @@ struct CastInstance {
 /// only some records yields nothing for that instance, and the
 /// querier keeps listening). The address is the packet sender, as
 /// with DLNA: an A record naming a different host is not trusted to
-/// redirect the shell. Malformed packets parse to no devices.
+/// redirect the shell. The sender itself must be a private or
+/// link-local LAN address, like the SSDP sender in
+/// `parse_ssdp_location`: the discovery socket is bound to all
+/// interfaces, so a spoofed reply from a loopback or public source
+/// would otherwise become a remembered receiver and aim a later
+/// session connect (and the media-proxy allowlist) at a local
+/// service or internet host at the SRV port the reply named.
+/// Malformed packets parse to no devices.
 pub fn parse_mdns_response(packet: &[u8], sender: Ipv4Addr) -> Vec<CastDevice> {
+    if !(sender.is_private() || sender.is_link_local()) {
+        return Vec::new();
+    }
     let count = |at: usize| -> usize {
         packet
             .get(at..at + 2)
@@ -7718,6 +7728,35 @@ mod cast_tests {
                 model: Some("Chromecast Ultra".to_string()),
             }]
         );
+    }
+
+    #[test]
+    fn mdns_sender_must_be_a_lan_address() {
+        // A fully valid packet is still refused when the sender
+        // is not private or link-local: the discovery socket is
+        // bound to all interfaces, so a spoofed loopback or
+        // public source must not become a receiver a session
+        // later connects to at the SRV port it named.
+        let packet = chromecast_response(&["id=abc", "fn=TV", "ca=4101"], 8009);
+        for sender in [
+            Ipv4Addr::LOCALHOST,
+            Ipv4Addr::UNSPECIFIED,
+            Ipv4Addr::BROADCAST,
+            Ipv4Addr::new(224, 0, 0, 251),
+            Ipv4Addr::new(0, 1, 2, 3),
+            Ipv4Addr::new(8, 8, 8, 8),
+            Ipv4Addr::new(100, 64, 1, 1),
+            Ipv4Addr::new(192, 0, 2, 1),
+        ] {
+            assert!(parse_mdns_response(&packet, sender).is_empty(), "{sender}");
+        }
+        // Private and link-local senders still parse.
+        for sender in [
+            Ipv4Addr::new(192, 168, 1, 20),
+            Ipv4Addr::new(169, 254, 1, 20),
+        ] {
+            assert_eq!(parse_mdns_response(&packet, sender).len(), 1, "{sender}");
+        }
     }
 
     #[test]

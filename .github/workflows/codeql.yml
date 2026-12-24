@@ -9,7 +9,6 @@ on:
   schedule:
     - cron: '36 3 * * 5'
 
-cache-mode: none
 permissions: {}
 
 concurrency:
@@ -27,7 +26,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 60
 
-    cache-mode: write
+    # No explicit cache-mode: push and schedule runs keep the
+    # trusted write default for the CodeQL overlay cache, while
+    # pull-request runs keep the secure read-only default instead
+    # of an explicit write bypassing it.
     permissions:
       actions: read
       contents: read
@@ -73,6 +75,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
 
+    cache-mode: none
     permissions:
       actions: write
 

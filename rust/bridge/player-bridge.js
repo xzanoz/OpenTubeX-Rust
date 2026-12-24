@@ -5259,7 +5259,7 @@ export function cancelPoTokenRemint() {
  *   from the attestation lifetime and a failure stops the timer
  * @param {number} [options.delayMs] first-fire delay, overriding the above
  * @param {number} [options.validForSecs] attestation lifetime to derive
- *   the delay from; defaults to poTokenValidForSecs()
+ *   the delay from; defaults to the kept attestation's time left
  * @param {number} [options.leadSecs=60] re-mint this long before expiry
  * @returns {{cancel: () => void}} idempotent cancel handle; cancelling
  *   during an in-flight mint drops that token instead of delivering it
@@ -5282,7 +5282,15 @@ export function schedulePoTokenRemint(options = {}) {
   if (!Number.isFinite(leadSecs) || leadSecs < 0) {
     throw invalid('leadSecs must be a finite number >= 0')
   }
-  const validForSecs = options?.validForSecs ?? poValidForSecs
+  // Default lifetime is the time left, not poValidForSecs (the
+  // full lifetime poTokenValidForSecs reports): scheduling late,
+  // e.g. on an attestation-pending cue, must still fire before
+  // expiry instead of a full lifetime after scheduling. Capped at
+  // the full lifetime so a clock rollback cannot stretch it.
+  const validForSecs = options?.validForSecs ?? (poExpiresAtMs
+    ? Math.min(poValidForSecs,
+      Math.max(0, (poExpiresAtMs - Date.now()) / 1000))
+    : poValidForSecs)
   if (!Number.isFinite(validForSecs) || validForSecs < 0) {
     throw invalid('validForSecs must be a finite number >= 0')
   }
@@ -6195,6 +6203,7 @@ export async function browserGate(options = {}) {
     try {
       const first = player.getState()
       const videoFirstTime = video?.currentTime
+      const videoFirstSeeking = video?.seeking === true
       let state = first
       let sample = { sampleMs, sampled: false }
       if (sampleMs > 0) {
@@ -6261,12 +6270,19 @@ export async function browserGate(options = {}) {
           videoDelta >= expectedDeltaSec * 0.25 &&
           videoDelta <= expectedDeltaSec * 2 + 0.25 &&
           video.paused === false && video.ended === false &&
+          video.seeking !== true &&
           video.readyState >= 3 &&
           video.videoWidth > 0 && video.videoHeight > 0 &&
           Number.isFinite(state.currentTime) &&
           Math.abs(state.currentTime - video.currentTime) <= 1.5
         sample = {
           sampleMs, sampled: true,
+          // A seek in progress at either end moves currentTime to
+          // its target without playing through the window: the
+          // delta then measures the jump, not observed playback,
+          // however playback-shaped its size is.
+          seeking: first.seeking === true || state.seeking === true ||
+            videoFirstSeeking || video?.seeking === true,
           currentTimeDeltaSec: delta,
           expectedDeltaSec,
           advancing: delta != null &&
@@ -6319,7 +6335,7 @@ export async function browserGate(options = {}) {
       // paused === false on a frozen frame would otherwise read as
       // observed playback. Only a measured advance counts.
       liveObserved = playing && sample.sampled && sample.advancing &&
-        sample.element?.agrees === true
+        sample.seeking !== true && sample.element?.agrees === true
       // External evidence for the tiered verdict below: the loaded
       // external source (kind/mimeType only, never the URL) and an
       // advancing position measured over the sample window. A
@@ -6328,6 +6344,7 @@ export async function browserGate(options = {}) {
       externalPlaybackEvidence = state.external
         ? {
             advancing: sample.sampled && sample.advancing &&
+              sample.seeking !== true &&
               sample.element?.agrees === true,
             isLive: state.isLive === true,
             readyState: state.readyState ?? null,
@@ -6342,6 +6359,9 @@ export async function browserGate(options = {}) {
             : playing && sample.sampled &&
                 sample.currentTimeDeltaSec > sample.expectedDeltaSec * 2 + 0.25
               ? 'position-jumped'
+              : playing && sample.sampled && sample.advancing &&
+                  sample.seeking
+                ? 'seeking-not-playback'
               : playing && sample.sampled && sample.advancing &&
                   sample.element?.advancing &&
                   sample.element?.rendered?.ok === false

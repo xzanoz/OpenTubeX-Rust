@@ -1639,7 +1639,23 @@ test('leetspeak and reversed labels scrub; leet claims veto', () => {
     { note: '53cr37=planted-secret-9' },
     { note: 'terces=planted-secret-9' },
     { note: 'b34r3r planted-secret-9' },
-    { note: 'reraeb planted-secret-9' }
+    { note: 'reraeb planted-secret-9' },
+    // Short reversed labels, a compound with one half
+    // reversed, spaced spellings, and a camel compound
+    // label in a neutral field name the same credential.
+    { yek: 'planted-secret-9' },
+    { nip: 'planted-secret-9' },
+    { pto: 'planted-secret-9' },
+    { nekotAccess: 'planted-secret-9' },
+    { accessNekot: 'planted-secret-9' },
+    { tercesClient: 'planted-secret-9' },
+    { yekValue: 'planted-secret-9' },
+    { note: 'yek=planted-secret-9' },
+    { note: 'nekotAccess=planted-secret-9' },
+    { note: 'tokenValue=planted-secret-9' },
+    { note: 'n e k o t = planted-secret-9' },
+    { note: 't 0 k 3 n = planted-secret-9' },
+    { note: 's€cret=planted-secret-9' }
   ]) {
     const snapshot = complete({ live: true, ...extra })
     snapshot.chat.messages = [{ id: 'planted-secret-9' }]
@@ -1665,7 +1681,27 @@ test('leetspeak and reversed labels scrub; leet claims veto', () => {
     { chat: { status: 'sent', messages: [{ id: 'msg-1' }],
       ok: 'f41se' } },
     { chat: { status: 'sent', messages: [{ id: 'msg-1' }],
-      ok: 'eslaf' } }
+      ok: 'eslaf' } },
+    // A compound with one half reversed, a spaced spelling,
+    // and the short fail in either spelling veto the same.
+    { chat: { status: 'sent', messages: [{ id: 'msg-1' }],
+      hasDeliaf: true } },
+    { chat: { status: 'sent', messages: [{ id: 'msg-1' }],
+      deliafAt: '2026-01-01' } },
+    { chat: { status: 'sent', messages: [{ id: 'msg-1' }],
+      chatDeliaf: true } },
+    { chat: { status: 'sent', messages: [{ id: 'msg-1' }],
+      'd e l i a f': true } },
+    { chat: { status: 'sent', messages: [{ id: 'msg-1' }],
+      'f 4 1 l e d': true } },
+    { chat: { status: 'sent', messages: [{ id: 'msg-1' }],
+      result: 'd e l i a f' } },
+    { chat: { status: 'sent', messages: [{ id: 'msg-1' }],
+      result: 'f 4 1 l e d' } },
+    { chat: { status: 'sent', messages: [{ id: 'msg-1' }],
+      result: 'liaf' } },
+    { chat: { status: 'sent', messages: [{ id: 'msg-1' }],
+      result: 'f41l' } }
   ]) {
     assert.equal(
       recordTwitchAccountEvidence(complete({ live: true, ...extra }))
@@ -1673,10 +1709,21 @@ test('leetspeak and reversed labels scrub; leet claims veto', () => {
       false, JSON.stringify(extra))
   }
   // Ordinary numbers and lookalike neighbours are not labels
-  // or failures: the clean snapshot still passes.
-  assert.equal(recordTwitchAccountEvidence(complete({
+  // or failures: the clean snapshot still passes, even with
+  // the kept value posing as the chat id, a metadata tail on
+  // a label, and a notFailed denial beside the success.
+  const neighbours = complete({
     live: true,
     note: 'Top 10 hits 2024 h264 1080p error404 author=keepme ' +
-      'keyboard=keepme sign-in channel-points evil nip'
-  })).passed, true)
+      'keyboard=keepme sign-in channel-points evil nip ' +
+      'nipple=keepme deescalate=keepme a b c ' +
+      'tokenCount=keepme passwordLength=keepme',
+    nipple: 'keepme',
+    deescalate: 'keepme',
+    seedling: 'keepme',
+    authorship: 'keepme',
+    chat: { status: 'sent', messages: [{ id: 'keepme' }],
+      notFailed: true, chatFailed: false, hasNotFailed: true }
+  })
+  assert.equal(recordTwitchAccountEvidence(neighbours).passed, true)
 })

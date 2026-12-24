@@ -71,7 +71,10 @@
 //   or failed), a label split by separators (t-o-k-e-n), a
 //   label glued to its value by punctuation (token/<value>),
 //   an enabled:false beside a success, and a nested result of
-//   fail, exception, or false veto or scrub the same way.
+//   fail, exception, or false veto or scrub the same way, as
+//   do a short reversed label (yek, nip), a compound with one
+//   half reversed (nekotAccess, hasDeliaf), and a spaced
+//   leet or reversed spelling (t 0 k 3 n, d e l i a f).
 // - Input is bounded: the CLI reads the snapshot as a stream and
 //   refuses it over 2 MiB (a growing file or a device such as
 //   /dev/zero cannot slip past a size check), a section over
@@ -248,7 +251,7 @@ const LEET_WORDS = new Set(('token secret password passphrase passcode passwd ' 
   'passkey cookie session credential credentials nonce bearer oauth csrf xsrf ' +
   'signature otp totp mfa authorization twofactor entropy encryption decryption ' +
   'access refresh client stream private recovery verification device channel ' +
-  'login signing error errors errored failed failure failures exception fault ' +
+  'login signing error errors errored fail failed failure failures exception fault ' +
   'denied rejected cancelled canceled expired timeout unauthorized forbidden ' +
   'pending blocked revoked invalid declined aborted skipped partial incomplete ' +
   'unconfirmed unsuccessful banned suspended deleted disabled inactive ' +
@@ -262,7 +265,7 @@ const LEET_WORDS = new Set(('token secret password passphrase passcode passwd ' 
 const LEET_COMPOUND = new RegExp([...LEET_WORDS]
   .filter((word) => word.length >= 5).join('|'))
 const LEET = { 0: 'o', 1: 'il', 3: 'e', 4: 'a', 5: 's', 6: 'g', 7: 't',
-  8: 'b', 9: 'g', '@': 'a', $: 's', '!': 'i', '+': 't' }
+  8: 'b', 9: 'g', '@': 'a', $: 's', '!': 'i', '+': 't', '€': 'e' }
 const leetForms = (word) => {
   let forms = ['']
   for (const ch of word) {
@@ -274,29 +277,87 @@ const leetForms = (word) => {
 }
 const foldWord = (lower, exactOnly) => {
   if (lower.length < 2 || lower.length > 32 ||
-      LEET_WORDS.has(lower) ||
-      (!exactOnly && LEET_COMPOUND.test(lower))) return null
+      LEET_WORDS.has(lower)) return null
   const candidates = []
-  if (/[013456789@$!+]/.test(lower)) {
+  if (/[013456789@$!+€]/.test(lower)) {
     candidates.push(...leetForms(lower))
   }
-  if (lower.length >= 4) {
+  // A short reversed word (yek, nip, liaf) is the label or
+  // failure it spells backwards; two letters (ko for ok)
+  // stay unfolded, too close to ordinary codes.
+  if (lower.length >= 3) {
     const reversed = [...lower].reverse().join('')
     candidates.push(reversed, ...leetForms(reversed))
   }
+  // The whole word first: drowssap is password backwards,
+  // not a compound ending in a reversed pass.
+  const exact = candidates.find((candidate) =>
+    LEET_WORDS.has(candidate))
+  if (exact) return exact
+  // A compound with one half reversed (nekotAccess,
+  // accessNekot, hasDeliaf, yekValue) names the same label
+  // or claim as its plain compound. Fold only when the
+  // reversed half is exactly a known word, so author,
+  // seedling, and nipple keep their spelling; a short label
+  // keeps its camel boundary (yekValue folds to keyValue,
+  // not keyvalue) only before a field word.
+  if (!exactOnly && lower.length >= 6) {
+    for (let i = 2; i <= lower.length - 2; i++) {
+      const sides = [
+        [[...lower.slice(0, i)].reverse().join(''),
+          lower.slice(i), true],
+        [[...lower.slice(i)].reverse().join(''),
+          lower.slice(0, i), false]
+      ]
+      for (const [knownSide, rest, knownFirst] of sides) {
+        if (knownSide.length < 3) continue
+        const known = leetForms(knownSide)
+          .find((form) => LEET_WORDS.has(form))
+        // A two-letter rest beside a short known word is a
+        // spurious split (de|liaf inside deliaf), not a
+        // compound; deliafAt keeps its long known word.
+        if (!known || (rest.length < 3 && known.length < 5)) {
+          continue
+        }
+        const boundary = known.length >= 5 ||
+          /^(?:value|code|field|phrase|word|name|data|text|string|material|bytes|content|info|detail|entry|item|record|hash|digest|id|key)$/
+            .test(rest)
+        const capital = (word) =>
+          word[0].toUpperCase() + word.slice(1)
+        const candidate = knownFirst
+          ? known + (boundary ? capital(rest) : rest)
+          : rest + (boundary ? capital(known) : known)
+        if (candidate === lower) continue
+        return leetForms(candidate).find((form) =>
+          LEET_WORDS.has(form) || LEET_COMPOUND.test(form)) ??
+          candidate
+      }
+    }
+  }
+  if (!exactOnly && LEET_COMPOUND.test(lower)) return null
   return candidates.find((candidate) =>
-    LEET_WORDS.has(candidate) ||
-    (!exactOnly && LEET_COMPOUND.test(candidate))) ?? null
+    !exactOnly && LEET_COMPOUND.test(candidate)) ?? null
 }
 const foldLeetReversed = (value) => value
+  // A spaced spelling (t 0 k 3 n, d e l i a f) joins to
+  // the label or failure it poses as, like the plain spaced
+  // spelling collapseLabels already joins; a spaced run
+  // joining to no known word (a b c, Top 10) stays as written.
+  .replace(/\b[A-Za-z0-9@$!+€](?:\s[A-Za-z0-9@$!+€]){2,}\b/g,
+    (match) => {
+      const joined = match.replace(/\s/g, '').toLowerCase()
+      return LEET_WORDS.has(joined)
+        ? joined
+        : foldWord(joined, false) ?? match
+    })
   // A separator-joined spelling (4pi-k3y, yek_ipa,
   // nekot-ssecca) joins to the label it poses as; exact
   // joined forms only, so sign-in and channel-points keep
   // their spelling.
-  .replace(/\b[A-Za-z0-9@$!+]+(?:[-_.][A-Za-z0-9@$!+]+)+\b/g,
+  .replace(/\b[A-Za-z0-9@$!+€]+(?:[-_.][A-Za-z0-9@$!+€]+)+\b/g,
     (joined) => foldWord(
       joined.toLowerCase().replace(/[-_.]/g, ''), true) ?? joined)
-  .replace(/[!+]?[A-Za-z0-9@$]+(?:[!+][A-Za-z0-9@$]+)*/g,
+  .replace(/[!+]?[A-Za-z0-9@$€]+(?:[!+][A-Za-z0-9@$€]+)*/g,
     (token) => foldWord(token.toLowerCase(), false) ?? token)
 const stripInvisible = (value) => foldLeetReversed(
   foldLookalikes(decodeEscapes(
@@ -513,11 +574,14 @@ function scanSecrets (value) {
       } else if (!tainted && typeof entry === 'string') {
         // A credential shape in a neutral field (a note
         // quoting a Bearer header, a homepage URL carrying
-        // ?token=) is still that credential: collect the
-        // value so it cannot ride out as a whitelisted id.
+        // ?token=, a camel compound label such as
+        // tokenValue= or nekotAccess= folded to it) is still
+        // that credential: collect the value so it cannot
+        // ride out as a whitelisted id. A metadata tail
+        // (tokenCount=, passwordLength=) names no value.
         const shapes = foldLeetReversed(collapseLabels(
           stripInvisible(entry.slice(0, 10_000)))).matchAll(
-          /\b(?:Bearer|Basic)(?:\s*[:\-/._|]\s*|\s+)([A-Za-z0-9._~+/=-]+)|oauth(?:[:\-/._|]|\s+)([A-Za-z0-9._~+/=-]+)|\b(eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)?)|\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|AIza[A-Za-z0-9_-]{35}|xox[baprs]-[A-Za-z0-9-]{10,}|sk_(?:live|test)_[A-Za-z0-9]{16,}|sk-[A-Za-z0-9_-]{20,}|live_\d+_[A-Za-z0-9_-]{8,})|-----BEGIN[^-]*-----([\s\S]*?)(?:-----END[^-]*-----|$)|[A-Za-z][A-Za-z0-9+.-]*:\/\/[^/\s":@]+:([^\s"@]+)@|\/(?:reset|invite|magic[-_]?link|verify|verification|confirm|confirmation|recovery|token|secret|webhook|auth|session|signed|presigned)\/([^\s/"'?&#]+)|[?&](?:code|otp|sig|signature|auth|key|token|access_token|refresh_token|api_key|client_secret|client_id|password|session|secret|hmac|salt|passkey|seed|mnemonic|webhook|dsn|hash|pin|csrf|xsrf|nonce|jwt|bearer|oauth|credential|two_factor|2fa|entropy|encryption|decryption)=([^&\s"]+)|\b(?:authorization|set[-_]?cookie|cookie)["']?\s*[:=]\s*"?([^\n\r]+)|\b(?:token|secret|api[-_ ]?key|client[-_ ]?id|password|session|auth|code|key|hash|hmac|salt|passkey|seed|mnemonic|webhook|dsn|pin|otp|csrf|nonce|jwt|bearer|oauth|credential|entropy)(?:%3d|%3a|&#61;?|&#x3d;?|&#58;?|&#x3a;?|&equals;?|&colon;?)([^\s&%"']+)|["']?\b(?:access[-_]?token|refresh[-_]?token|token|secret|api[-_.]?key|client[-_.]?secret|client[-_.]?id|password|passwd|passphrase|session[-_]?id|sessionid|device[-_]?code|verification[-_]?code|stream[-_.]?key|private[-_.]?key|secret[-_.]?key|nonce|csrf|xsrf|signature|credential|bearer|jwt|oauth|otp|totp|pin|code|key|auth|pass|seed|mnemonic|webhook|dsn|hash|hmac|passkey|salt|two[-_]?factor|2fa|entropy|encryption|decryption)["']?(?:\s+(?:->|=>)\s+|\s*[:=\-/._|#@+(\[{<>\u2236\u02d0\ua789]+\s*|[,;](?!\s))["']?([^\s"',}]+)|["']?\b(?:token|secret|password|passphrase|api[-_.]?key|stream[-_.]?key|private[-_.]?key|hmac|passkey|salt|code|key|auth|seed|mnemonic)["']?\s+["']?([^\s"',}]{12,}|[^\s"',}]*[0-9_-][^\s"',}]*)/gi)
+          /\b(?:Bearer|Basic)(?:\s*[:\-/._|]\s*|\s+)([A-Za-z0-9._~+/=-]+)|oauth(?:[:\-/._|]|\s+)([A-Za-z0-9._~+/=-]+)|\b(eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)?)|\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|AIza[A-Za-z0-9_-]{35}|xox[baprs]-[A-Za-z0-9-]{10,}|sk_(?:live|test)_[A-Za-z0-9]{16,}|sk-[A-Za-z0-9_-]{20,}|live_\d+_[A-Za-z0-9_-]{8,})|-----BEGIN[^-]*-----([\s\S]*?)(?:-----END[^-]*-----|$)|[A-Za-z][A-Za-z0-9+.-]*:\/\/[^/\s":@]+:([^\s"@]+)@|\/(?:reset|invite|magic[-_]?link|verify|verification|confirm|confirmation|recovery|token|secret|webhook|auth|session|signed|presigned)\/([^\s/"'?&#]+)|[?&](?:code|otp|sig|signature|auth|key|token|access_token|refresh_token|api_key|client_secret|client_id|password|session|secret|hmac|salt|passkey|seed|mnemonic|webhook|dsn|hash|pin|csrf|xsrf|nonce|jwt|bearer|oauth|credential|two_factor|2fa|entropy|encryption|decryption)=([^&\s"]+)|\b(?:authorization|set[-_]?cookie|cookie)["']?\s*[:=]\s*"?([^\n\r]+)|\b(?:token|secret|api[-_ ]?key|client[-_ ]?id|password|session|auth|code|key|hash|hmac|salt|passkey|seed|mnemonic|webhook|dsn|pin|otp|csrf|nonce|jwt|bearer|oauth|credential|entropy)(?:%3d|%3a|&#61;?|&#x3d;?|&#58;?|&#x3a;?|&equals;?|&colon;?)([^\s&%"']+)|["']?\b(?:access[-_]?token|refresh[-_]?token|token|secret|api[-_.]?key|client[-_.]?secret|client[-_.]?id|password|passwd|passphrase|session[-_]?id|sessionid|device[-_]?code|verification[-_]?code|stream[-_.]?key|private[-_.]?key|secret[-_.]?key|nonce|csrf|xsrf|signature|credential|bearer|jwt|oauth|otp|totp|pin|code|key|auth|pass|seed|mnemonic|webhook|dsn|hash|hmac|passkey|salt|two[-_]?factor|2fa|entropy|encryption|decryption)["']?(?:\s+(?:->|=>)\s+|\s*[:=\-/._|#@+(\[{<>\u2236\u02d0\ua789]+\s*|[,;](?!\s))["']?([^\s"',}]+)|\b(?:token|secret|password|passphrase|streamkey|privatekey|apikey|clientsecret|clientid)(?:Value|Access|Client|Field|Data|Text|String|Material|Bytes|Content|Info|Detail|Entry|Item|Record|Hash|Digest|Key|Id|Code|Name)\s*[:=]\s*["']?([^\s"',}]+)|["']?\b(?:token|secret|password|passphrase|api[-_.]?key|stream[-_.]?key|private[-_.]?key|hmac|passkey|salt|code|key|auth|seed|mnemonic)["']?\s+["']?([^\s"',}]{12,}|[^\s"',}]*[0-9_-][^\s"',}]*)/gi)
         let shaped = false
         for (const match of shapes) {
           shaped = true
@@ -697,7 +761,13 @@ function deepError (section) {
           // beside it exactly as a status field would.
           ((CLAIM_FIELDS.has(bare) || FAILURE_FIELDS.has(bare)) &&
             isFailureStatus(entry)) ||
-          (['failed', 'failedat'].includes(bare) && present &&
+          // A failed claim named by suffix (chatFailed, and
+          // chatDeliaf folded to it) vetoes like the bare
+          // form; notFailed and neverFailed are its denial.
+          ((bare === 'failedat' ||
+              (bare.endsWith('failed') &&
+                !bare.endsWith('notfailed') &&
+                !bare.endsWith('neverfailed'))) && present &&
             !(typeof entry === 'string' &&
               ['false', 'no', 'off', '0', 'nope', 'nottrue', 'untrue', 'negative'].includes(
                 normClaim(entry)))) ||
