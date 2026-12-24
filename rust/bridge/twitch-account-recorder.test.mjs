@@ -328,3 +328,115 @@ test('console skeleton placeholders stay manual-pending until filled', () => {
   filled.follow.follows[0].id = '456'
   assert.equal(recordTwitchAccountEvidence(filled).passed, true)
 })
+
+test('a section without a success status is not evidence', () => {
+  // A bare follows/messages list, or one whose section claims no
+  // status, may predate the session; only the console skeleton's
+  // state-derived success status counts, ids notwithstanding.
+  const report = recordTwitchAccountEvidence(complete({
+    live: true,
+    chat: [{ id: 'msg-1' }],
+    redeem: { redemptions: [{ id: 'red-1' }] },
+    follow: { follows: [{ id: '456' }] }
+  }))
+  assert.equal(report.passed, false)
+  for (const name of ['chat', 'redeem', 'follow']) {
+    assert.deepEqual(
+      [report.sections[name].ok, report.sections[name].reason,
+        report.sections[name].items],
+      [false, 'status missing', 1], name)
+  }
+})
+
+test('contradictory failure fields veto beside a success status', () => {
+  const report = recordTwitchAccountEvidence(complete({
+    live: true,
+    chat: {
+      status: 'sent', messages: [{ id: 'msg-1' }], errors: 'send failed'
+    },
+    redeem: {
+      status: 'redeemed',
+      redemptions: [{ id: 'red-1', ok: false }]
+    },
+    follow: {
+      status: 'following', follows: [{ id: '456' }], failed: true
+    },
+    signIn: {
+      method: 'device-code', status: 'signed-in', success: false,
+      user: { id: '123', login: 'someuser' }
+    }
+  }))
+  assert.equal(report.passed, false)
+  for (const section of Object.values(report.sections)) {
+    assert.deepEqual([section.ok, section.reason],
+      [false, 'error reported'])
+  }
+})
+
+test('capturedAt must be strict ISO 8601 with a timezone', () => {
+  for (const capturedAt of [
+    '2026-12-24', 'Dec 24 2026', '2026-12-24T06:00:00',
+    '2026-02-30T00:00:00Z', '2026-12-24T25:00:00Z',
+    '2026-12-24T06:00:00+08:99', 1766553600000
+  ]) {
+    const report = recordTwitchAccountEvidence(
+      complete({ live: true, capturedAt }))
+    assert.deepEqual([report.passed, report.capturedAt],
+      [false, null], String(capturedAt))
+  }
+  // The same instant with a numeric offset is the console shape
+  // written from another timezone, and still passes.
+  const offset = recordTwitchAccountEvidence(
+    complete({ live: true, capturedAt: '2026-12-24T14:00:00+08:00' }))
+  assert.deepEqual([offset.passed, offset.capturedAt],
+    [true, '2026-12-24T06:00:00.000Z'])
+})
+
+test('oversized sections and deep nesting fail closed, never crash', () => {
+  const many = recordTwitchAccountEvidence(complete({
+    live: true,
+    chat: {
+      status: 'sent',
+      messages: Array.from({ length: 1001 }, (_, i) => ({ id: `msg-${i}` }))
+    }
+  }))
+  assert.deepEqual(
+    [many.passed, many.sections.chat.ok, many.sections.chat.reason],
+    [false, false, 'too many items'])
+
+  // A secret buried 50k objects deep is counted, not echoed, and
+  // the walk does not overflow the stack.
+  const snapshot = complete({ live: true })
+  let deep = snapshot
+  for (let i = 0; i < 50_000; i++) {
+    deep.next = {}
+    deep = deep.next
+  }
+  deep['x-api-key'] = 'planted-deep-key'
+  deep['device-code'] = 'planted-deep-code'
+  const report = recordTwitchAccountEvidence(snapshot)
+  assert.equal(report.passed, true)
+  assert.equal(report.secretsDropped, 2)
+  assert.ok(!JSON.stringify(report).includes('planted-deep'))
+})
+
+test('CLI refuses an oversized snapshot without echoing it', () => {
+  const planted = 'planted-oversized-token'
+  const run = spawnSync(process.execPath, [recorder, '-'], {
+    encoding: 'utf8',
+    input: JSON.stringify({ live: true, pad: planted.repeat(100_000) })
+  })
+  assert.equal(run.status, 2)
+  assert.match(run.stderr, /snapshot too large/)
+  assert.ok(!run.stderr.includes(planted))
+  assert.ok(!run.stdout.includes(planted))
+
+  const dir = mkdtempSync(join(tmpdir(), 'twitch-recorder-'))
+  const file = join(dir, 'snapshot.json')
+  writeFileSync(file, JSON.stringify({ pad: planted.repeat(100_000) }))
+  const fromFile = spawnSync(process.execPath, [recorder, file],
+    { encoding: 'utf8' })
+  assert.equal(fromFile.status, 2)
+  assert.match(fromFile.stderr, /snapshot too large/)
+  assert.ok(!fromFile.stderr.includes(planted))
+})

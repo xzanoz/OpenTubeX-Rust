@@ -192,9 +192,9 @@ jobs:
   # Installer signing is wired but certificate-free by default:
   # with no secrets set every bundle below is unsigned, exactly as
   # before. To sign, add the repository secrets named in the
-  # forwarding step before the bundle step; only non-empty values
-  # are exported, because the bundler treats a set-but-empty
-  # APPLE_CERTIFICATE as a certificate to import and fails.
+  # bundle step's env; empty values are unset there, because the
+  # bundler treats a set-but-empty APPLE_CERTIFICATE as a
+  # certificate to import and fails.
   #   macOS sign:      APPLE_CERTIFICATE (base64 .p12),
   #                    APPLE_CERTIFICATE_PASSWORD, and optionally
   #                    APPLE_SIGNING_IDENTITY (otherwise inferred
@@ -288,6 +288,8 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         timeout-minutes: 5
+        with:
+          persist-credentials: false
       - name: Install Tauri Linux dependencies
         if: runner.os == 'Linux'
         timeout-minutes: 10
@@ -334,21 +336,28 @@ jobs:
       - if: steps.tauri-cli-cache.outputs.cache-hit != 'true'
         run: cargo install --locked tauri-cli --version "^2"
         timeout-minutes: 15
-      # Forward signing secrets only when set (see the job
-      # comment above for what each one does). Values stay masked
-      # by GitHub; nothing is printed. Apple secrets go only to
-      # the macOS leg, the one leg that can use them; exporting
-      # them into the Linux and Windows legs too would widen
-      # where a certificate and API key sit in the environment
-      # for no benefit, so the env expressions below yield an
-      # empty value off macOS instead of placing the secret in
-      # that leg's step environment at all; the RUNNER_OS guard
-      # in the script stays as a second check. The updater
-      # key is forwarded everywhere because every leg can
-      # produce updater artifacts.
-      - name: Forward signing secrets that are set
+      # Explicit --bundles per OS, matching bundle.targets in
+      # tauri.conf.json, so each runner only builds formats it
+      # can produce. Updater artifacts are enabled only when a
+      # signing key secret exists and pubkey has been filled in
+      # (see the job comment); with either missing the build is
+      # exactly the unsigned bundle from before, never a failure
+      # for a half-configured updater. bash on every OS so the
+      # conditional is one script; windows-latest ships Git Bash.
+      - name: Bundle installers for this OS
+        working-directory: rust/shell
         shell: bash
-        timeout-minutes: 5
+        timeout-minutes: 30
+        # Signing secrets live only in this step's environment,
+        # not in GITHUB_ENV where every later step (verify,
+        # upload) would inherit them. Apple secrets go only to
+        # the macOS leg, the one leg that can use them; the env
+        # expressions yield an empty value off macOS instead of
+        # placing the secret in that leg at all. The updater key
+        # is present on every leg because every leg can produce
+        # updater artifacts. Empty values are unset at the top
+        # of the script: the bundler treats a set-but-empty
+        # APPLE_CERTIFICATE as a certificate to import.
         env:
           APPLE_CERTIFICATE: ${{ matrix.os == 'macos-latest' && secrets.APPLE_CERTIFICATE || '' }}
           APPLE_CERTIFICATE_PASSWORD: ${{ matrix.os == 'macos-latest' && secrets.APPLE_CERTIFICATE_PASSWORD || '' }}
@@ -366,43 +375,8 @@ jobs:
               APPLE_TEAM_ID APPLE_API_KEY APPLE_API_ISSUER \
               TAURI_SIGNING_PRIVATE_KEY \
               TAURI_SIGNING_PRIVATE_KEY_PASSWORD; do
-            case "$name" in
-              APPLE_*)
-                [ "$RUNNER_OS" = "macOS" ] || continue
-                ;;
-            esac
-            if [ -n "${!name}" ]; then
-              # Heredoc form: TAURI_SIGNING_PRIVATE_KEY is
-              # multi-line, and name=value would truncate it at
-              # the first newline. The delimiter is random and
-              # checked against the value, so a secret that
-              # happens to contain a fixed delimiter line cannot
-              # end the heredoc early and inject extra env vars.
-              delimiter="EOF_SIGNING_ENV_${RANDOM}_${RANDOM}"
-              while case "${!name}" in *"$delimiter"*) true ;; *) false ;; esac; do
-                delimiter="EOF_SIGNING_ENV_${RANDOM}_${RANDOM}"
-              done
-              {
-                echo "$name<<$delimiter"
-                printf '%s\n' "${!name}"
-                echo "$delimiter"
-              } >> "$GITHUB_ENV"
-              echo "signing env set: $name"
-            fi
+            if [ -z "${!name:-}" ]; then unset "$name"; fi
           done
-      # Explicit --bundles per OS, matching bundle.targets in
-      # tauri.conf.json, so each runner only builds formats it
-      # can produce. Updater artifacts are enabled only when a
-      # signing key secret exists and pubkey has been filled in
-      # (see the job comment); with either missing the build is
-      # exactly the unsigned bundle from before, never a failure
-      # for a half-configured updater. bash on every OS so the
-      # conditional is one script; windows-latest ships Git Bash.
-      - name: Bundle installers for this OS
-        working-directory: rust/shell
-        shell: bash
-        timeout-minutes: 30
-        run: |
           # The cargo cache above restores target/ including any
           # previous bundle/; drop it so the upload below can
           # only contain installers this run produced.
@@ -565,8 +539,9 @@ jobs:
   #     ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS,
   #     ANDROID_KEY_PASSWORD); none of that is wired yet, and
   #     the debug APK below does not use it.
-  #   iOS device/IPA: APPLE_DEVELOPMENT_TEAM (forwarded below
-  #     when set; overrides bundle.iOS.developmentTeam, unset in
+  #   iOS device/IPA: APPLE_DEVELOPMENT_TEAM (passed to the
+  #     build step below when set; overrides
+  #     bundle.iOS.developmentTeam, unset in
   #     tauri.conf.json) plus a signing certificate and
   #     provisioning profile, or APPLE_API_KEY + APPLE_API_ISSUER
   #     + APPLE_API_KEY_PATH for automatic management. The
@@ -601,6 +576,8 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         timeout-minutes: 5
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
         timeout-minutes: 10
         with:
@@ -994,6 +971,8 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         timeout-minutes: 5
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
         timeout-minutes: 10
         with:
@@ -1033,28 +1012,6 @@ jobs:
       - if: steps.tauri-cli-cache.outputs.cache-hit != 'true'
         run: cargo install --locked tauri-cli --version "^2"
         timeout-minutes: 15
-      # Only forwarded when set, same reason as the shell job:
-      # an empty value is not the same as unset for the CLI.
-      # Heredoc form with a random delimiter, also as in the
-      # shell job, so a value containing a newline cannot end
-      # the assignment early and inject extra env vars.
-      - name: Forward Apple development team if set
-        shell: bash
-        timeout-minutes: 5
-        env:
-          APPLE_DEVELOPMENT_TEAM: ${{ secrets.APPLE_DEVELOPMENT_TEAM }}
-        run: |
-          if [ -n "$APPLE_DEVELOPMENT_TEAM" ]; then
-            delimiter="EOF_TEAM_ENV_${RANDOM}_${RANDOM}"
-            while case "$APPLE_DEVELOPMENT_TEAM" in *"$delimiter"*) true ;; *) false ;; esac; do
-              delimiter="EOF_TEAM_ENV_${RANDOM}_${RANDOM}"
-            done
-            {
-              echo "APPLE_DEVELOPMENT_TEAM<<$delimiter"
-              printf '%s\n' "$APPLE_DEVELOPMENT_TEAM"
-              echo "$delimiter"
-            } >> "$GITHUB_ENV"
-          fi
       # A simulator build needs an installed iOS runtime, not
       # just the iPhoneOS SDK; without one the Tauri CLI offers
       # to download the platform interactively, which in CI
@@ -1089,7 +1046,16 @@ jobs:
         id: build-ios
         working-directory: rust/shell
         timeout-minutes: 25
+        # Step-scoped, not GITHUB_ENV: only this build can use
+        # the team, so verify/upload steps never inherit it.
+        # Unset when empty, same reason as the shell job: an
+        # empty value is not the same as unset for the CLI.
+        env:
+          APPLE_DEVELOPMENT_TEAM: ${{ secrets.APPLE_DEVELOPMENT_TEAM }}
         run: |
+          if [ -z "${APPLE_DEVELOPMENT_TEAM:-}" ]; then
+            unset APPLE_DEVELOPMENT_TEAM
+          fi
           if [ ! -d gen/apple ]; then
             cargo tauri ios init
           fi
@@ -1245,6 +1211,11 @@ jobs:
             !rust/shell/gen/apple/.build/**
             !rust/shell/gen/apple/.tauri/**
             !rust/shell/gen/apple/**/xcuserdata/**
+            !rust/shell/gen/apple/**/*.p12
+            !rust/shell/gen/apple/**/*.p8
+            !rust/shell/gen/apple/**/*.mobileprovision
+            !rust/shell/gen/apple/**/*.provisionprofile
+            !rust/shell/gen/apple/**/*.keystore
           include-hidden-files: true
           if-no-files-found: error
           retention-days: 14
@@ -1280,8 +1251,12 @@ jobs:
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        timeout-minutes: 5
+        with:
+          persist-credentials: false
       - name: State tvOS status and check it stays true
         shell: bash
+        timeout-minutes: 5
         run: |
           set -euo pipefail
           # The native Swift app is the only tvOS build. If it is

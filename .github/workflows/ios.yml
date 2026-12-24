@@ -261,6 +261,7 @@ jobs:
           ios/TestResults
           ios/youtube-proxy-tunnels.jsonl
         if-no-files-found: ignore
+        retention-days: 7
 
   device:
     name: Package unsigned iOS IPA (not a device test)

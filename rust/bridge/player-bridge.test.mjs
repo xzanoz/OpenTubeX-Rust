@@ -1590,6 +1590,75 @@ test('SABR live manifest: head, window, continuation, retime, stop', async () =>
 // no format.segments and no segmentDurationSec estimate to lean on.
 // Hand-built index bytes + mock Shaka only; no real SABR session,
 // decoding, or playback is proven.
+// Offline UMP hardening, mirroring the net parser: wrapped proto
+// ints do not alias wanted values, server error text is reduced
+// to an identifier, metadata/empty frames charge a budget, and a
+// live head with a negative or inverted window is not trusted.
+test('SABR UMP parser: wrapped ints, error kind, budgets, head shape', () => {
+  const headerWithItag = itag => {
+    const formatId = []
+    protoField(formatId, 1, itag)
+    protoField(formatId, 2, 1700000000000)
+    const header = []
+    protoField(header, 1, 1)
+    protoField(header, 9, 2)
+    protoField(header, 11, 6000)
+    protoField(header, 12, 6000)
+    protoBytes(header, 13, formatId)
+    protoField(header, 14, 3)
+    return [
+      ...umpPart(20, header),
+      ...umpPart(21, [1, 1, 2, 3]),
+      ...umpPart(22, [1])
+    ]
+  }
+  assert.equal(
+    parseSabrUmpResponse(new Uint8Array(headerWithItag(248)))
+      .segments[0].formatId,
+    '248-1700000000000-')
+  assert.equal(
+    parseSabrUmpResponse(new Uint8Array(headerWithItag(2 ** 32 + 248)))
+      .segments[0].formatId,
+    null)
+
+  const protection = []
+  protoField(protection, 1, 2 ** 32 + 3)
+  assert.equal(
+    parseSabrUmpResponse(new Uint8Array(umpPart(58, protection)))
+      .streamProtectionStatus,
+    null)
+
+  const errorWithKind = kind => {
+    const payload = []
+    protoBytes(payload, 1, [...new TextEncoder().encode(kind)])
+    protoField(payload, 2, 7)
+    return parseSabrUmpResponse(new Uint8Array(umpPart(44, payload))).sabrError
+  }
+  assert.deepEqual(errorWithKind('SABR_ERROR_X'),
+    { type: 'SABR_ERROR_X', code: 7 })
+  assert.deepEqual(errorWithKind('bad kind! '.repeat(20)),
+    { type: 'unknown', code: 7 })
+
+  for (const part of [umpPart(43, []), umpPart(21, [1])]) {
+    const body = []
+    for (let i = 0; i <= 4096; i++) body.push(...part)
+    assert.throws(() => parseSabrUmpResponse(new Uint8Array(body)),
+      error => error.code === 'player/operation-failed' &&
+        error.message.includes('too many metadata parts'))
+  }
+
+  assert.equal(
+    parseSabrLiveHead({ headSequenceNumber: 100, headTimeMs: -1 }), null)
+  const inverted = parseSabrLiveHead({
+    headSequenceNumber: 100, headTimeMs: 594000,
+    minSeekableTimeTicks: 590000, minSeekableTimescale: 1000,
+    maxSeekableTimeTicks: 582000, maxSeekableTimescale: 1000
+  })
+  assert.deepEqual(
+    [inverted.minSeekableTimeMs, inverted.maxSeekableTimeMs],
+    [594000, 594000])
+})
+
 test('SABR VOD segments from sidx/cues: derivation, fallback, honest errors', async () => {
   const u32 = value => [(value >>> 24) & 255, (value >>> 16) & 255,
     (value >>> 8) & 255, value & 255]
@@ -2288,6 +2357,12 @@ test('po-token: validation rejects before any import or mint; no attestation is 
   assert.equal(poTokenValidForSecs(), 0)
   assert.equal(await mintFromAttestation('vid1'), null)
   await rejectsWithCode(mintFromAttestation(''), 'po-token/invalid-argument')
+  // The content binding is a video id of YouTube's shape, capped
+  // like the shell's: anything else never reaches a minter.
+  for (const videoId of ['vid 1', 'vid/1', 'v'.repeat(65)]) {
+    await rejectsWithCode(mintFromAttestation(videoId),
+      'po-token/invalid-argument')
+  }
   // bgutilsUrls point nowhere: reaching the import would change the code,
   // so invalid-argument proves validation ran first and nothing minted.
   const nowhere = {

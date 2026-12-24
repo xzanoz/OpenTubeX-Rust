@@ -877,8 +877,15 @@ const SABR_MAX_PREDICTED_LIVE_SEGMENTS = 3
 
 function sabrTicksToMs(ticks, timescale) {
   const value = Number(ticks)
-  return ticks != null && timescale > 0 && Number.isFinite(value)
+  return ticks != null && timescale > 0 && Number.isFinite(value) &&
+    value >= 0
     ? value * 1000 / timescale : undefined
+}
+
+// Seekable bounds that invert would drive the window math
+// negative; both fall back to the head time, as in the net parser.
+function sabrSeekablePair(min, max, timeMs) {
+  return min <= max ? [min, max] : [timeMs, timeMs]
 }
 
 /**
@@ -892,14 +899,18 @@ export function parseSabrLiveHead(liveMetadata, receivedAtMs = Date.now()) {
   const sequenceNumber = Number(liveMetadata.headSequenceNumber)
   const timeMs = Number(liveMetadata.headTimeMs)
   if (!Number.isSafeInteger(sequenceNumber) || sequenceNumber <= 0 ||
-      !Number.isFinite(timeMs)) return null
+      !Number.isFinite(timeMs) || timeMs < 0) return null
+  const [minSeekableTimeMs, maxSeekableTimeMs] = sabrSeekablePair(
+    sabrTicksToMs(liveMetadata.minSeekableTimeTicks,
+      liveMetadata.minSeekableTimescale) ?? timeMs,
+    sabrTicksToMs(liveMetadata.maxSeekableTimeTicks,
+      liveMetadata.maxSeekableTimescale) ?? timeMs,
+    timeMs)
   return {
     sequenceNumber,
     timeMs,
-    minSeekableTimeMs: sabrTicksToMs(liveMetadata.minSeekableTimeTicks,
-      liveMetadata.minSeekableTimescale) ?? timeMs,
-    maxSeekableTimeMs: sabrTicksToMs(liveMetadata.maxSeekableTimeTicks,
-      liveMetadata.maxSeekableTimescale) ?? timeMs,
+    minSeekableTimeMs,
+    maxSeekableTimeMs,
     receivedAtMs
   }
 }
@@ -913,14 +924,17 @@ function normalizeSabrLiveHead(head) {
   const sequenceNumber = Number(head.sequenceNumber)
   const timeMs = Number(head.timeMs)
   if (!Number.isSafeInteger(sequenceNumber) || sequenceNumber <= 0 ||
-      !Number.isFinite(timeMs)) return null
-  const seekable = value => Number.isFinite(Number(value)) && value != null
+      !Number.isFinite(timeMs) || timeMs < 0) return null
+  const seekable = value => Number.isFinite(Number(value)) && value != null &&
+    Number(value) >= 0
     ? Number(value) : timeMs
+  const [minSeekableTimeMs, maxSeekableTimeMs] = sabrSeekablePair(
+    seekable(head.minSeekableTimeMs), seekable(head.maxSeekableTimeMs), timeMs)
   return {
     sequenceNumber,
     timeMs,
-    minSeekableTimeMs: seekable(head.minSeekableTimeMs),
-    maxSeekableTimeMs: seekable(head.maxSeekableTimeMs),
+    minSeekableTimeMs,
+    maxSeekableTimeMs,
     receivedAtMs: Number.isFinite(Number(head.receivedAtMs)) &&
       head.receivedAtMs != null ? Number(head.receivedAtMs) : Date.now()
   }
@@ -1722,6 +1736,24 @@ const SABR_UMP_PART = {
   SABR_CONTEXT_UPDATE: 57, STREAM_PROTECTION_STATUS: 58
 }
 const SABR_MAX_RESPONSE_BYTES = 128 * 1024 * 1024 // sabrProtocol.js budget
+// The net parser's budgets, mirrored: non-media parts and empty
+// MEDIA frames charge one entry budget, and one segment's chunk
+// list is capped (data-bearing chunks are bounded by their bytes,
+// but a 1-byte chunk still costs a list entry here).
+const SABR_MAX_METADATA_PARTS = 4096
+const SABR_MAX_MEDIA_CHUNKS = 65536
+const SABR_MAX_XTAGS_BYTES = 256
+
+// A proto int32/int64 field as this parser may trust it: a real
+// number (never a bytes field Number() would coerce), integral,
+// and inside the range the field means. A wrapped value
+// (2^32 + 137) must not alias itag 137 or protection status 3.
+const sabrIntIn = (value, min, max) =>
+  typeof value === 'number' && Number.isSafeInteger(value) &&
+  value >= min && value <= max ? value : null
+const sabrInt32 = value => sabrIntIn(value, -0x80000000, 0x7fffffff)
+const sabrNonNegInt = (value, max = Number.MAX_SAFE_INTEGER) =>
+  sabrIntIn(value, 0, max)
 
 function readUmpVarint(bytes, offset) {
   const first = bytes[offset]
@@ -1799,6 +1831,10 @@ export function parseSabrUmpResponse(input) {
     throw bridgeFail('player/operation-failed',
       'SABR UMP response is not bytes (ArrayBuffer or typed array)')
   }
+  if (bytes.length > SABR_MAX_RESPONSE_BYTES) {
+    throw bridgeFail('player/operation-failed',
+      'SABR UMP response exceeds the 128 MiB budget')
+  }
   const parsed = {
     segments: [], partTypes: {}, redirect: false, reloadPlayer: false,
     sabrError: null, streamProtectionStatus: null,
@@ -1808,6 +1844,12 @@ export function parseSabrUmpResponse(input) {
   const byHeaderId = new Map()
   const fail = message => bridgeFail('player/operation-failed',
     `SABR UMP response ${message}`)
+  let metadataParts = 0
+  const chargeMetadata = () => {
+    if (++metadataParts > SABR_MAX_METADATA_PARTS) {
+      throw fail('carries too many metadata parts')
+    }
+  }
   let offset = 0
   try {
     while (offset < bytes.length) {
@@ -1824,28 +1866,51 @@ export function parseSabrUmpResponse(input) {
       parsed.partTypes[type[0]] = (parsed.partTypes[type[0]] ?? 0) + 1
       switch (type[0]) {
         case SABR_UMP_PART.MEDIA_HEADER: {
+          chargeMetadata()
           const segment = {
             chunks: [], byteLength: 0, complete: false, data: null,
             headerId: null, isInitialization: false, sequenceNumber: null,
             startMs: null, durationMs: null, expectedBytes: null,
             itag: null, lastModified: '0', xtags: ''
           }
+          let formatValid = true
           for (const [number, value] of sabrProtoFields(payload)) {
-            if (number === 1) segment.headerId = value
-            else if (number === 8) segment.isInitialization = !!value
-            else if (number === 9) segment.sequenceNumber = value
-            else if (number === 11) segment.startMs = value
-            else if (number === 12) segment.durationMs = value
+            if (number === 1) {
+              segment.headerId = sabrNonNegInt(value, 0xffffffff)
+            } else if (number === 8) {
+              segment.isInitialization = typeof value === 'number' && !!value
+            } else if (number === 9) {
+              segment.sequenceNumber = sabrNonNegInt(value, 0x7fffffff)
+            } else if (number === 11) segment.startMs = sabrNonNegInt(value)
+            else if (number === 12) segment.durationMs = sabrNonNegInt(value)
             else if (number === 13 && value instanceof Uint8Array) {
               for (const [field, fieldValue] of sabrProtoFields(value)) {
-                if (field === 1) segment.itag = fieldValue
-                else if (field === 2) segment.lastModified = String(fieldValue)
-                else if (field === 3 && fieldValue instanceof Uint8Array) {
-                  segment.xtags = new TextDecoder().decode(fieldValue)
+                if (field === 1) {
+                  segment.itag = sabrIntIn(fieldValue, 1, 0x7fffffff)
+                  if (segment.itag == null) formatValid = false
+                } else if (field === 2) {
+                  // Past the safe-integer range String() would
+                  // name a different format than the server sent.
+                  const lastModified = sabrNonNegInt(fieldValue)
+                  if (lastModified == null) formatValid = false
+                  else segment.lastModified = String(lastModified)
+                } else if (field === 3 && fieldValue instanceof Uint8Array) {
+                  // Reject, not truncate: a cut value could alias
+                  // the wanted format's xtags (the net rule).
+                  if (fieldValue.length > SABR_MAX_XTAGS_BYTES) {
+                    formatValid = false
+                  } else {
+                    segment.xtags = new TextDecoder().decode(fieldValue)
+                  }
                 }
               }
-            } else if (number === 14) segment.expectedBytes = value
+            } else if (number === 14) {
+              // A present but unusable length stays a mismatch
+              // (-1), never a null the byte-length check skips.
+              segment.expectedBytes = sabrNonNegInt(value) ?? -1
+            }
           }
+          if (!formatValid) segment.itag = null
           segment.formatId = segment.itag == null ? null
             : `${segment.itag}-${segment.lastModified}-${segment.xtags}`
           byHeaderId.set(segment.headerId, segment)
@@ -1854,57 +1919,83 @@ export function parseSabrUmpResponse(input) {
         }
         case SABR_UMP_PART.MEDIA: {
           const headerId = readUmpVarint(payload, 0)
+          // An empty frame advances nothing; charge it like a
+          // metadata part so empty frames cannot loop unbounded.
+          if (!headerId || headerId[1] >= payload.length) chargeMetadata()
           const segment = headerId && byHeaderId.get(headerId[0])
-          if (segment) {
+          if (segment && headerId[1] < payload.length) {
+            if (segment.chunks.length >= SABR_MAX_MEDIA_CHUNKS) {
+              throw fail('carries too many MEDIA chunks for one segment')
+            }
             segment.chunks.push(payload.subarray(headerId[1]))
             segment.byteLength += payload.length - headerId[1]
           }
           break
         }
         case SABR_UMP_PART.MEDIA_END: {
+          chargeMetadata()
           const headerId = readUmpVarint(payload, 0)
           const segment = headerId && byHeaderId.get(headerId[0])
           if (segment) segment.complete = true
           break
         }
         case SABR_UMP_PART.NEXT_REQUEST_POLICY:
+          chargeMetadata()
           parsed.nextRequestPolicy = true
           for (const [number, value] of sabrProtoFields(payload)) {
-            if (number === 4) parsed.backoffTimeMs = value
+            if (number === 4) parsed.backoffTimeMs = sabrInt32(value)
           }
           break
         case SABR_UMP_PART.SABR_CONTEXT_UPDATE:
+          chargeMetadata()
           // Presence only: the context bytes are host session state
           // to echo on the next POST, never bridge data.
           parsed.contextUpdate = true
           break
-        case SABR_UMP_PART.SABR_REDIRECT: parsed.redirect = true; break
+        case SABR_UMP_PART.SABR_REDIRECT:
+          chargeMetadata()
+          parsed.redirect = true
+          break
         case SABR_UMP_PART.SABR_ERROR: {
-          let kind = ''
+          chargeMetadata()
+          let kind = 'unknown'
           let code = 0
           for (const [number, value] of sabrProtoFields(payload)) {
             if (number === 1 && value instanceof Uint8Array) {
-              kind = new TextDecoder().decode(value)
-            } else if (number === 2) code = value
+              // Server text echoed into errors/events: only the
+              // short identifier shape, judged before decoding,
+              // as in the net parser.
+              const decoded = value.length >= 1 && value.length <= 64
+                ? new TextDecoder().decode(value) : ''
+              kind = /^[A-Za-z0-9_-]+$/.test(decoded) ? decoded : 'unknown'
+            } else if (number === 2) code = sabrInt32(value) ?? 0
           }
           parsed.sabrError = { type: kind, code }
           break
         }
         case SABR_UMP_PART.RELOAD_PLAYER_RESPONSE:
+          chargeMetadata()
           parsed.reloadPlayer = true
           break
         case SABR_UMP_PART.STREAM_PROTECTION_STATUS:
+          chargeMetadata()
           for (const [number, value] of sabrProtoFields(payload)) {
-            if (number === 1) parsed.streamProtectionStatus = value
-            else if (number === 2) parsed.streamProtectionMaxRetries = value
+            if (number === 1) parsed.streamProtectionStatus = sabrInt32(value)
+            else if (number === 2) {
+              parsed.streamProtectionMaxRetries = sabrInt32(value)
+            }
           }
           break
         case SABR_UMP_PART.LIVE_METADATA: {
+          chargeMetadata()
           // SabrLiveMetadata fields: 3 headSequenceNumber,
           // 4 headTimeMs, 12/13 min seekable ticks/timescale,
           // 14/15 max seekable ticks/timescale.
           const metadata = {}
           for (const [number, value] of sabrProtoFields(payload)) {
+            // Numeric fields only: a bytes field must not coerce
+            // through Number() into a head the server never sent.
+            if (typeof value !== 'number') continue
             if (number === 3) metadata.headSequenceNumber = value
             else if (number === 4) metadata.headTimeMs = value
             else if (number === 12) metadata.minSeekableTimeTicks = value
@@ -1915,7 +2006,9 @@ export function parseSabrUmpResponse(input) {
           parsed.liveHead = parseSabrLiveHead(metadata) ?? parsed.liveHead
           break
         }
-        default: break // context updates and unknown parts: host session state
+        default:
+          chargeMetadata()
+          break // unknown parts: host session state
       }
     }
   } catch (error) {
@@ -3840,6 +3933,28 @@ const PO_MAX_VALID_FOR_SECS = 86_400
 // The interpreter answer is evaluated; cap it before eval. Real
 // BotGuard interpreters are far below this.
 const PO_MAX_INTERPRETER_CHARS = 4 * 1024 * 1024
+// Mint input/output budgets, mirroring the shell/net caps: the
+// content binding is a video id of the shape YouTube uses, the
+// challenge program fits the whole-attestation budget, and a
+// minted token is websafe base64 within the shell's token cap.
+// Anything else is a broken or hostile answer, not a token to
+// hand the host (which would copy it into every segment request).
+const PO_MAX_PROGRAM_CHARS = 1024 * 1024
+const PO_MAX_INTEGRITY_TOKEN_CHARS = 64 * 1024
+const PO_MAX_TOKEN_CHARS = 16 * 1024
+
+function requirePoVideoId(videoId) {
+  if (typeof videoId !== 'string' || videoId.length > 64 ||
+      !/^[A-Za-z0-9_-]+$/.test(videoId)) {
+    throw invalidArgument(
+      'videoId must be 1-64 characters of [A-Za-z0-9_-]',
+      'po-token/invalid-argument')
+  }
+}
+
+const isPoToken = token => typeof token === 'string' &&
+  token.length <= PO_MAX_TOKEN_CHARS &&
+  /^[A-Za-z0-9_-]+={0,2}$/.test(token)
 
 async function poRequest(deadline, url, init, read) {
   const controller = new AbortController()
@@ -3909,7 +4024,7 @@ function isLocalBgutilsUrl(key, url) {
 async function mintPoTokenInner(options = {}) {
   const { videoId, context, initialAttestationData, ytConfig } = options ?? {}
   const poInvalid = message => invalidArgument(message, 'po-token/invalid-argument')
-  requireNonEmptyString(videoId, 'videoId', 'po-token/invalid-argument')
+  requirePoVideoId(videoId)
   const hostBgutilsUrls = openTubeXHost()?.bgutilsUrls
   const bgutilsUrls = {}
   for (const key of ['botguard', 'utils', 'webpo']) {
@@ -4012,10 +4127,13 @@ async function mintPoTokenInner(options = {}) {
   }
   if (typeof challengeData.bgChallenge.program !== 'string' ||
       !challengeData.bgChallenge.program ||
+      challengeData.bgChallenge.program.length > PO_MAX_PROGRAM_CHARS ||
       typeof challengeData.bgChallenge.globalName !== 'string' ||
-      !challengeData.bgChallenge.globalName) {
+      !challengeData.bgChallenge.globalName ||
+      challengeData.bgChallenge.globalName.length > 256 ||
+      !/^[!-~]+$/.test(challengeData.bgChallenge.globalName)) {
     throw bridgeFail('po-token/challenge-failed',
-      'BotGuard challenge has no program/globalName')
+      'BotGuard challenge has no usable program/globalName')
   }
 
   let interpreterJavascript
@@ -4061,7 +4179,8 @@ async function mintPoTokenInner(options = {}) {
     if (!r.ok) throw new Error(`GenerateIT failed with status ${r.status}`)
     return r.json()
   })
-  if (typeof response?.[0] !== 'string' || !response[0]) {
+  if (typeof response?.[0] !== 'string' || !response[0] ||
+      response[0].length > PO_MAX_INTEGRITY_TOKEN_CHARS) {
     throw bridgeFail('po-token/mint-failed', 'Could not get integrity token')
   }
 
@@ -4069,7 +4188,7 @@ async function mintPoTokenInner(options = {}) {
   const validForSecs = Math.min(PO_MAX_VALID_FOR_SECS,
     Math.max(0, Number(response[1]) - (Number(response[2]) || 0)) || 0)
   const token = await minter.mintAsWebsafeString(videoId)
-  if (typeof token !== 'string' || !token) {
+  if (!isPoToken(token)) {
     // A minter that yields nothing is not a live attestation; drop it
     // so mintFromAttestation does not reuse it (unless a newer mint
     // has already superseded this one). The token itself is never
@@ -4106,11 +4225,11 @@ export async function mintPoToken(options = {}) {
 
 /** Mints from the current attestation without a BotGuard run; null if none. */
 export async function mintFromAttestation(videoId) {
-  requireNonEmptyString(videoId, 'videoId', 'po-token/invalid-argument')
+  requirePoVideoId(videoId)
   if (!poMinter) return null
   try {
     const token = await poMinter.mintAsWebsafeString(videoId)
-    if (typeof token !== 'string' || !token) {
+    if (!isPoToken(token)) {
       throw bridgeFail('po-token/mint-failed', 'Minting from attestation returned no token')
     }
     return token

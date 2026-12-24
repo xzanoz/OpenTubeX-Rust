@@ -1998,72 +1998,239 @@ pub struct PairingCode {
     pub invite: bool,
     pub origin: String,
     pub session_id: String,
+    /// QR codes only: the six-digit code both devices show
+    /// before approval (`pairingComparisonCode` in the source),
+    /// so the panel can display it next to the request.
+    pub comparison_code: Option<String>,
+    /// QR codes only: the device asking to be paired.
+    pub recipient_device_name: Option<String>,
     pub payload: Value,
 }
 
-/// Validates a pasted pairing code far enough to hand it to the
-/// shell: prefix, base64url JSON object, protocol version, an
-/// https origin, and the session fields of its kind. The pairing
-/// cryptography itself stays with the shell/sync stack.
+/// Validates a pasted pairing code with the core codec
+/// ([`opentubex_core::sync_pairing_payload`]): canonical
+/// base64url fields of the protocol sizes, a normalized https
+/// origin, and no extra fields. Anything else is the source's
+/// one invalid-code message. The network exchange and the HPKE
+/// key transfer stay with the shell, through the caller
+/// functions below.
 pub fn parse_pairing_code(raw: &str) -> Result<PairingCode, String> {
+    use opentubex_core::sync_pairing_payload::{
+        pairing_comparison_code, parse_pairing_invite_payload, parse_pairing_qr_payload,
+    };
     let raw = raw.trim();
-    let (invite, encoded) = if let Some(rest) = raw.strip_prefix("opentubex-pairing-invite:") {
-        (true, rest)
-    } else if let Some(rest) = raw.strip_prefix("opentubex-pairing:") {
-        (false, rest)
-    } else {
-        return Err("This is not a valid OpenTubeX pairing code".to_owned());
+    if let Some(invite) = parse_pairing_invite_payload(raw) {
+        return Ok(PairingCode {
+            invite: true,
+            origin: invite.origin.clone(),
+            session_id: invite.session_id.clone(),
+            comparison_code: None,
+            recipient_device_name: None,
+            payload: serde_json::json!({
+                "version": 1,
+                "origin": invite.origin,
+                "sessionId": invite.session_id,
+                "pairingSecret": invite.pairing_secret,
+                "recipientToken": invite.recipient_token,
+                "accountId": invite.account_id,
+            }),
+        });
+    }
+    if let Some(request) = parse_pairing_qr_payload(raw) {
+        return Ok(PairingCode {
+            invite: false,
+            origin: request.origin.clone(),
+            session_id: request.session_id.clone(),
+            comparison_code: pairing_comparison_code(&request),
+            recipient_device_name: Some(request.recipient_device_name.clone()),
+            payload: serde_json::json!({
+                "version": 1,
+                "origin": request.origin,
+                "sessionId": request.session_id,
+                "recipientPublicKey": request.recipient_public_key,
+                "recipientDeviceId": request.recipient_device_id,
+                "recipientDeviceName": request.recipient_device_name,
+                "pairingSecret": request.pairing_secret,
+            }),
+        });
+    }
+    Err(opentubex_core::sync_server_pairing::INVALID_PAIRING_CODE_MESSAGE.to_owned())
+}
+
+/// The renderer's CSPRNG for the core pairing transfer:
+/// `crypto.getRandomValues`, reached through `Reflect` like the
+/// other shell plumbing so no new dependency enters. Off wasm
+/// there is no browser crypto, so every draw fails and the
+/// caller functions below return `None` instead of minting
+/// secrets from a weaker source.
+pub struct BrowserEntropy;
+
+impl opentubex_core::sync_pairing_transfer::EntropySource for BrowserEntropy {
+    fn fill(&mut self, dest: &mut [u8]) -> bool {
+        #[cfg(target_arch = "wasm32")]
+        {
+            use leptos::web_sys::js_sys::{Function, Reflect, Uint8Array};
+            use wasm_bindgen::{JsCast, JsValue};
+            let Some(window) = leptos::web_sys::window().map(JsValue::from) else {
+                return false;
+            };
+            let get = |object: &JsValue, name: &str| {
+                Reflect::get(object, &JsValue::from_str(name))
+                    .ok()
+                    .filter(|value| !value.is_undefined() && !value.is_null())
+            };
+            let Some(crypto) = get(&window, "crypto") else {
+                return false;
+            };
+            let Some(fill) =
+                get(&crypto, "getRandomValues").and_then(|value| value.dyn_into::<Function>().ok())
+            else {
+                return false;
+            };
+            let array = Uint8Array::new_with_length(dest.len() as u32);
+            if fill.call1(&crypto, &array).is_err() {
+                return false;
+            }
+            array.copy_to(dest);
+            true
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let _ = dest;
+            false
+        }
+    }
+}
+
+/// Mints the invite a connected device shows the device being
+/// added, framed as its `opentubex-pairing-invite:` code. No
+/// HPKE is involved on this side; registering the session with
+/// the sync server stays with the shell. `origin` must already
+/// be normalized.
+pub fn pairing_invite_code(
+    entropy: &mut dyn opentubex_core::sync_pairing_transfer::EntropySource,
+    origin: &str,
+    account_id: &str,
+) -> Option<(opentubex_core::sync_pairing_payload::PairingInvite, String)> {
+    let invite =
+        opentubex_core::sync_pairing_transfer::create_pairing_invite(entropy, origin, account_id)?;
+    let code = opentubex_core::sync_pairing_payload::create_pairing_invite_payload(&invite)?;
+    Some((invite, code))
+}
+
+/// What the device being added holds while it waits for
+/// approval: the recipient (private key included), the QR code
+/// it shows, and the comparison code both devices display.
+pub struct PairingReceiver<K> {
+    pub recipient: opentubex_core::sync_pairing_transfer::PairingRecipient<K>,
+    pub origin: String,
+    pub code: String,
+    pub comparison_code: String,
+}
+
+/// Builds the receiver for a pasted invite code, or for a fresh
+/// session at `origin` when there is no invite. The recipient
+/// key pair is the one step that needs the shell's HPKE
+/// adapter; everything else is core.
+pub fn pairing_receiver<H: opentubex_core::sync_pairing_transfer::PairingHpke>(
+    hpke: &mut H,
+    entropy: &mut dyn opentubex_core::sync_pairing_transfer::EntropySource,
+    device_name: &str,
+    saved_device_id: Option<&str>,
+    invite_code: Option<&str>,
+    origin: &str,
+) -> Option<PairingReceiver<H::RecipientPrivateKey>> {
+    use opentubex_core::sync_pairing_payload::{
+        create_pairing_qr_payload, pairing_comparison_code, parse_pairing_invite_payload,
     };
-    if encoded.len() > 2048 {
-        return Err("This is not a valid OpenTubeX pairing code".to_owned());
-    }
-    let bytes = base64_url_decode(encoded)
-        .ok_or_else(|| "This is not a valid OpenTubeX pairing code".to_owned())?;
-    let payload: Value = serde_json::from_slice(&bytes)
-        .map_err(|_| "This is not a valid OpenTubeX pairing code".to_owned())?;
-    let fields: &[&str] = if invite {
-        &[
-            "version",
-            "origin",
-            "sessionId",
-            "pairingSecret",
-            "recipientToken",
-            "accountId",
-        ]
-    } else {
-        &[
-            "version",
-            "origin",
-            "sessionId",
-            "recipientPublicKey",
-            "recipientDeviceId",
-            "recipientDeviceName",
-            "pairingSecret",
-        ]
+    use opentubex_core::sync_pairing_transfer::{create_pairing_recipient, create_pairing_request};
+    let invite = match invite_code {
+        Some(code) => Some(parse_pairing_invite_payload(code.trim())?),
+        None => None,
     };
-    let Some(map) = payload.as_object() else {
-        return Err("This is not a valid OpenTubeX pairing code".to_owned());
-    };
-    if map.len() != fields.len() || !fields.iter().all(|field| map.contains_key(*field)) {
-        return Err("This is not a valid OpenTubeX pairing code".to_owned());
-    }
-    if payload.get("version").and_then(Value::as_i64) != Some(1) {
-        return Err("This is not a valid OpenTubeX pairing code".to_owned());
-    }
-    let origin = text(&payload, "origin");
-    if !origin.starts_with("https://") || origin.ends_with('/') || origin[8..].contains('/') {
-        return Err("This is not a valid OpenTubeX pairing code".to_owned());
-    }
-    let session_id = text(&payload, "sessionId");
-    if session_id.is_empty() || text(&payload, "pairingSecret").is_empty() {
-        return Err("This is not a valid OpenTubeX pairing code".to_owned());
-    }
-    Ok(PairingCode {
-        invite,
+    let origin = invite
+        .as_ref()
+        .map_or_else(|| origin.to_owned(), |invite| invite.origin.clone());
+    let recipient =
+        create_pairing_recipient(hpke, entropy, device_name, saved_device_id, invite.as_ref())?;
+    let request = create_pairing_request(&recipient, &origin)?;
+    Some(PairingReceiver {
+        recipient,
         origin,
-        session_id,
-        payload,
+        code: create_pairing_qr_payload(&request)?,
+        comparison_code: pairing_comparison_code(&request)?,
     })
+}
+
+/// Approving side: seals the privacy transfer to the device
+/// whose QR code was pasted, bound to `account_id`. The
+/// verification code inside is the comparison code the panel
+/// showed, or a fresh random one when it showed none, as in
+/// the source. Needs the shell's HPKE adapter to seal.
+pub fn pairing_seal<H: opentubex_core::sync_pairing_transfer::PairingHpke>(
+    hpke: &mut H,
+    entropy: &mut dyn opentubex_core::sync_pairing_transfer::EntropySource,
+    request_code: &str,
+    account_id: &str,
+    approving_device_id: &str,
+    privacy: &opentubex_core::sync_pairing_transfer::PairingPrivacyTransfer,
+    comparison_code: &str,
+) -> Result<String, opentubex_core::sync_pairing_transfer::PairingTransferError> {
+    use opentubex_core::sync_pairing::approval_verification_code;
+    use opentubex_core::sync_pairing_payload::{
+        bind_pairing_request_to_account, parse_pairing_qr_payload,
+    };
+    use opentubex_core::sync_pairing_transfer::{
+        encrypt_pairing_key, random_pairing_verification_code, PairingTransferError,
+    };
+    let bound = parse_pairing_qr_payload(request_code.trim())
+        .and_then(|request| bind_pairing_request_to_account(request, account_id.to_owned()))
+        .ok_or(PairingTransferError::Failed)?;
+    let random_code = if comparison_code.is_empty() {
+        random_pairing_verification_code(entropy).ok_or(PairingTransferError::Failed)?
+    } else {
+        String::new()
+    };
+    let mut privacy = privacy.clone();
+    privacy.verification_code =
+        approval_verification_code(comparison_code, &random_code).to_owned();
+    encrypt_pairing_key(hpke, entropy, &bound, approving_device_id, &privacy)
+}
+
+/// Receiving side: opens the sealed transfer the server relayed
+/// and checks its verification code against the comparison code
+/// this device showed. Needs the shell's HPKE adapter to open.
+pub fn pairing_open<H: opentubex_core::sync_pairing_transfer::PairingHpke>(
+    hpke: &mut H,
+    receiver: &PairingReceiver<H::RecipientPrivateKey>,
+    account_id: &str,
+    approving_device_id: &str,
+    payload: &str,
+) -> Result<
+    (
+        opentubex_core::sync_pairing_transfer::PairingPrivacyTransfer,
+        opentubex_core::sync_pairing::ReceiverConfirmation,
+    ),
+    opentubex_core::sync_pairing_transfer::PairingTransferError,
+> {
+    use opentubex_core::sync_pairing::receiver_confirmation;
+    use opentubex_core::sync_pairing_payload::bind_pairing_request_to_account;
+    use opentubex_core::sync_pairing_transfer::{
+        create_pairing_request, decrypt_pairing_key, PairingTransferError,
+    };
+    let bound = create_pairing_request(&receiver.recipient, &receiver.origin)
+        .and_then(|request| bind_pairing_request_to_account(request, account_id.to_owned()))
+        .ok_or(PairingTransferError::UnauthenticatedResponse)?;
+    let transfer = decrypt_pairing_key(
+        hpke,
+        &bound,
+        approving_device_id,
+        &receiver.recipient.recipient_key,
+        payload,
+    )?;
+    let confirmation =
+        receiver_confirmation(&receiver.comparison_code, &transfer.verification_code);
+    Ok((transfer, confirmation))
 }
 
 /// Pairing request for the `on_pairing` prop. `Use` carries a
@@ -2125,8 +2292,11 @@ pub enum PairingState {
         device_name: String,
     },
     /// Code the shell minted for the other device to enter.
+    /// `comparison_code` is the six-digit code the other device
+    /// shows too, when this side is the one being added.
     Created {
         code: String,
+        comparison_code: Option<String>,
     },
     Using {
         origin: String,
@@ -2168,36 +2338,6 @@ impl PairingState {
             Self::Error(message) => Some(message.clone()),
         }
     }
-}
-
-/// Unpadded base64url decoding, canonical spelling only.
-fn base64_url_decode(value: &str) -> Option<Vec<u8>> {
-    if value.is_empty() || value.len() % 4 == 1 {
-        return None;
-    }
-    let mut out = Vec::with_capacity(value.len() * 3 / 4);
-    let mut acc: u32 = 0;
-    let mut bits = 0;
-    for byte in value.bytes() {
-        let digit = match byte {
-            b'A'..=b'Z' => byte - b'A',
-            b'a'..=b'z' => byte - b'a' + 26,
-            b'0'..=b'9' => byte - b'0' + 52,
-            b'-' => 62,
-            b'_' => 63,
-            _ => return None,
-        } as u32;
-        acc = (acc << 6) | digit;
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            out.push((acc >> bits) as u8);
-        }
-    }
-    if bits > 0 && acc & ((1 << bits) - 1) != 0 {
-        return None;
-    }
-    Some(out)
 }
 
 /// Percent-encodes a text document for a `data:` download link.
@@ -3944,7 +4084,17 @@ pub fn Settings(
                                                     };
                                                     pairing_state
                                                         .set(PairingState::pending(&request));
-                                                    set_pairing_status.set(String::new());
+                                                    // A QR code carries the
+                                                    // comparison code both
+                                                    // devices must agree on.
+                                                    set_pairing_status.set(
+                                                        match &parsed.comparison_code {
+                                                            Some(comparison) => format!(
+                                                                "Comparison code {comparison}. Check it matches the other device."
+                                                            ),
+                                                            None => String::new(),
+                                                        },
+                                                    );
                                                     if let Some(on_pairing) = on_pairing {
                                                         on_pairing.run(request);
                                                     } else if let Some(action) = on_action {
@@ -3972,9 +4122,12 @@ pub fn Settings(
                                 }}
                                 {move || {
                                     let state = pairing_state.get();
-                                    let created_code = match &state {
-                                        PairingState::Created { code } => Some(code.clone()),
-                                        _ => None,
+                                    let (created_code, comparison_code) = match &state {
+                                        PairingState::Created {
+                                            code,
+                                            comparison_code,
+                                        } => (Some(code.clone()), comparison_code.clone()),
+                                        _ => (None, None),
                                     };
                                     state.status_text().map(|text| {
                                         view! {
@@ -3996,6 +4149,15 @@ pub fn Settings(
                                                         )
                                                         prop:value=code
                                                     ></textarea>
+                                                }
+                                            })}
+                                            {comparison_code.map(|comparison| {
+                                                view! {
+                                                    <p class="setting-status" role="status">
+                                                        {format!(
+                                                            "Comparison code {comparison}. Check it matches the other device."
+                                                        )}
+                                                    </p>
                                                 }
                                             })}
                                         }
@@ -6058,49 +6220,218 @@ mod tests {
 
     #[test]
     fn pairing_code_validation_matches_protocol_shape() {
-        // base64url JSON, invite fields, https origin.
-        let payload = json!({
-            "version": 1,
-            "origin": "https://sync.example.com",
-            "sessionId": "abc",
-            "pairingSecret": "secret",
-            "recipientToken": "token",
-            "accountId": "account"
-        });
-        let encoded = {
-            // Test-local base64url encoder.
-            const ALPHABET: &[u8] =
-                b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-            let bytes = payload.to_string().into_bytes();
-            let mut out = String::new();
-            for chunk in bytes.chunks(3) {
-                let first = chunk[0] as u32;
-                let second = *chunk.get(1).unwrap_or(&0) as u32;
-                let third = *chunk.get(2).unwrap_or(&0) as u32;
-                let triple = (first << 16) | (second << 8) | third;
-                out.push(ALPHABET[(triple >> 18) as usize & 63] as char);
-                out.push(ALPHABET[(triple >> 12) as usize & 63] as char);
-                if chunk.len() > 1 {
-                    out.push(ALPHABET[(triple >> 6) as usize & 63] as char);
-                }
-                if chunk.len() > 2 {
-                    out.push(ALPHABET[triple as usize & 63] as char);
-                }
-            }
-            out
+        // Canonical protocol fields, as the core codec requires:
+        // 32-byte identifiers are 43 base64url chars, the device
+        // id 22, and the account id a UUID.
+        let invite = opentubex_core::sync_pairing_payload::PairingInvite {
+            origin: "https://sync.example.com".to_owned(),
+            session_id: format!("{}A", "A".repeat(42)),
+            pairing_secret: format!("{}A", "B".repeat(42)),
+            recipient_token: format!("{}A", "C".repeat(42)),
+            account_id: "0198e2d4-8ad2-7f73-8d6e-4f076707ce25".to_owned(),
         };
-        let parsed = parse_pairing_code(&format!("opentubex-pairing-invite:{encoded}")).unwrap();
+        let code =
+            opentubex_core::sync_pairing_payload::create_pairing_invite_payload(&invite).unwrap();
+        let parsed = parse_pairing_code(&code).unwrap();
         assert!(parsed.invite);
         assert_eq!(parsed.origin, "https://sync.example.com");
-        assert_eq!(parsed.session_id, "abc");
+        assert_eq!(parsed.session_id, format!("{}A", "A".repeat(42)));
+        assert_eq!(parsed.comparison_code, None);
+
+        // A QR request parses with its comparison code, the same
+        // one the core codec derives for the other device.
+        let request = opentubex_core::sync_pairing_payload::PairingQrRequest {
+            origin: "https://sync.example.com".to_owned(),
+            session_id: format!("{}A", "A".repeat(42)),
+            recipient_public_key: format!("{}A", "D".repeat(42)),
+            recipient_device_id: format!("{}A", "E".repeat(21)),
+            recipient_device_name: "Phone".to_owned(),
+            pairing_secret: format!("{}A", "B".repeat(42)),
+        };
+        let code =
+            opentubex_core::sync_pairing_payload::create_pairing_qr_payload(&request).unwrap();
+        let parsed = parse_pairing_code(&code).unwrap();
+        assert!(!parsed.invite);
+        assert_eq!(parsed.recipient_device_name.as_deref(), Some("Phone"));
+        assert_eq!(
+            parsed.comparison_code,
+            opentubex_core::sync_pairing_payload::pairing_comparison_code(&request)
+        );
+        assert_eq!(parsed.comparison_code.as_ref().map(String::len), Some(6));
+
+        // Short fields, a non-https origin, and junk are the
+        // source's one invalid-code message.
         for bad in [
             "",
             "opentubex-pairing-invite:not!base64",
             "https://sync.example.com",
             "opentubex-pairing-invite:e30", // {}
         ] {
-            assert!(parse_pairing_code(bad).is_err(), "{bad}");
+            assert_eq!(
+                parse_pairing_code(bad).unwrap_err(),
+                "This is not a valid OpenTubeX pairing code",
+                "{bad}"
+            );
         }
+    }
+
+    #[test]
+    fn pairing_callers_round_trip_invite_receiver_and_transfer() {
+        use opentubex_core::sync_pairing::ReceiverConfirmation;
+        use opentubex_core::sync_pairing_transfer::{
+            EntropySource, PairingHpke, PairingPrivacyTransfer, PairingTransferError,
+        };
+
+        // Scripted entropy and a wiring-only HPKE stand-in, like
+        // the core transfer tests: not cryptography.
+        struct Scripted(std::collections::VecDeque<Vec<u8>>);
+        impl EntropySource for Scripted {
+            fn fill(&mut self, dest: &mut [u8]) -> bool {
+                match self.0.pop_front() {
+                    Some(chunk) if chunk.len() == dest.len() => {
+                        dest.copy_from_slice(&chunk);
+                        true
+                    }
+                    _ => false,
+                }
+            }
+        }
+        #[derive(Default)]
+        struct FakeHpke;
+        impl PairingHpke for FakeHpke {
+            type RecipientPrivateKey = [u8; 32];
+            fn generate_recipient_key_pair(
+                &mut self,
+                entropy: &mut dyn EntropySource,
+            ) -> Option<([u8; 32], [u8; 32])> {
+                let mut private = [0u8; 32];
+                entropy.fill(&mut private).then_some(())?;
+                let mut public = private;
+                public.reverse();
+                Some((public, private))
+            }
+            fn seal(
+                &mut self,
+                entropy: &mut dyn EntropySource,
+                recipient_public_key: &[u8; 32],
+                psk_id: &[u8],
+                psk: &[u8],
+                info: &[u8],
+                additional_data: &[u8],
+                plaintext: &[u8],
+            ) -> Option<([u8; 32], Vec<u8>)> {
+                let mut encapsulated = [0u8; 32];
+                entropy.fill(&mut encapsulated).then_some(())?;
+                let key = recipient_public_key[0]
+                    ^ psk[0]
+                    ^ info[0]
+                    ^ additional_data.iter().fold(0u8, |acc, byte| acc ^ byte);
+                let mut ciphertext: Vec<u8> = plaintext.iter().map(|byte| byte ^ key).collect();
+                ciphertext.push(psk_id.len() as u8);
+                Some((encapsulated, ciphertext))
+            }
+            fn open(
+                &mut self,
+                recipient_key: &[u8; 32],
+                _encapsulated_key: &[u8; 32],
+                psk_id: &[u8],
+                psk: &[u8],
+                info: &[u8],
+                additional_data: &[u8],
+                ciphertext: &[u8],
+            ) -> Option<Vec<u8>> {
+                let (tag, body) = ciphertext.split_last()?;
+                if *tag != psk_id.len() as u8 {
+                    return None;
+                }
+                let mut public = *recipient_key;
+                public.reverse();
+                let key = public[0]
+                    ^ psk[0]
+                    ^ info[0]
+                    ^ additional_data.iter().fold(0u8, |acc, byte| acc ^ byte);
+                Some(body.iter().map(|byte| byte ^ key).collect())
+            }
+        }
+
+        let origin = "https://sync.example.com";
+        let account_id = "0198e2d4-8ad2-7f73-8d6e-4f076707ce25";
+        // Connected device mints an invite; no HPKE involved.
+        let mut entropy = Scripted(vec![vec![1u8; 32], vec![2u8; 32], vec![3u8; 32]].into());
+        let (invite, invite_code) =
+            pairing_invite_code(&mut entropy, origin, account_id).expect("invite");
+        assert!(parse_pairing_code(&invite_code).unwrap().invite);
+
+        // New device builds its receiver from the invite and
+        // shows a QR code whose comparison code the panel parse
+        // derives identically.
+        let mut hpke = FakeHpke;
+        let mut entropy = Scripted(vec![vec![7u8; 32], vec![8u8; 16]].into());
+        let receiver = pairing_receiver(
+            &mut hpke,
+            &mut entropy,
+            "Phone",
+            None,
+            Some(&invite_code),
+            origin,
+        )
+        .expect("receiver");
+        assert_eq!(receiver.recipient.session_id, invite.session_id);
+        let parsed = parse_pairing_code(&receiver.code).unwrap();
+        assert_eq!(
+            parsed.comparison_code.as_deref(),
+            Some(receiver.comparison_code.as_str())
+        );
+
+        // Approving device seals with the shown comparison code;
+        // the receiver opens it and confirms completion.
+        let approving_device_id = format!("{}A", "E".repeat(21));
+        let privacy = PairingPrivacyTransfer {
+            username: "sync-user".to_owned(),
+            token: "header.payload.signature".to_owned(),
+            key: "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=".to_owned(),
+            salt: "AAECAwQFBgcICQoLDA0ODw==".to_owned(),
+            version: 1,
+            verification_code: String::new(),
+        };
+        let mut entropy = Scripted(vec![vec![6u8; 32]].into());
+        let sealed = pairing_seal(
+            &mut hpke,
+            &mut entropy,
+            &receiver.code,
+            account_id,
+            &approving_device_id,
+            &privacy,
+            &receiver.comparison_code,
+        )
+        .expect("sealed");
+        let (transfer, confirmation) = pairing_open(
+            &mut hpke,
+            &receiver,
+            account_id,
+            &approving_device_id,
+            &sealed,
+        )
+        .expect("opened");
+        assert_eq!(confirmation, ReceiverConfirmation::Complete);
+        assert_eq!(transfer.verification_code, receiver.comparison_code);
+        assert_eq!(transfer.username, "sync-user");
+
+        // Another approving device cannot open the transfer.
+        assert_eq!(
+            pairing_open(
+                &mut hpke,
+                &receiver,
+                account_id,
+                &format!("{}A", "F".repeat(21)),
+                &sealed
+            )
+            .map(|_| ()),
+            Err(PairingTransferError::UnauthenticatedResponse)
+        );
+        // Browser entropy has no source off wasm.
+        #[cfg(not(target_arch = "wasm32"))]
+        assert!(!BrowserEntropy.fill(&mut [0u8; 4]));
     }
 
     #[test]
@@ -6212,6 +6543,7 @@ mod tests {
             (
                 PairingState::Created {
                     code: "opentubex-pairing-invite:abc".to_owned(),
+                    comparison_code: Some("042731".to_owned()),
                 },
                 "Enter this pairing code on the other device.",
             ),

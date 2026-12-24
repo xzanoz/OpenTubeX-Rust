@@ -74,6 +74,16 @@ test('played time: honest playback, stalls, and rate', () => {
   ]
   assert.ok(playedFromSamples(laundered).playedSeconds < 60)
 
+  // Seek-threshold slack is never credited per sample: media
+  // advancing 0.84 s per 0.5 s of wall at 1x is not a seek, but
+  // it also cannot clear 60 s inside ~36 s of wall time.
+  const slacky = samples(
+    Array.from({ length: 73 }, (_, i) => i * 0.84))
+  const slackyResult = playedFromSamples(slacky)
+  assert.equal(slackyResult.seeksDetected, 0)
+  assert.ok(slackyResult.playedSeconds <= 36.5,
+    `played ${slackyResult.playedSeconds}`)
+
   // Garbage samples are skipped, never thrown on.
   assert.deepEqual(
     playedFromSamples([null, { currentTime: 'x' }, undefined]),

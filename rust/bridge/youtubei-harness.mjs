@@ -294,7 +294,10 @@ function playedFromSamples(samples) {
       seeksDetected++
       playedSeconds += Math.max(0, Math.min(delta, expected))
     } else if (delta > 0) {
-      playedSeconds += Math.min(delta, expected + 0.35)
+      // The 0.35 s is seek-threshold slack, never credited: at
+      // 500 ms sampling, crediting it per sample would let
+      // 0.85 s of media per 0.5 s of wall clear 60 s in ~36 s.
+      playedSeconds += Math.min(delta, expected)
     }
   }
   return { playedSeconds, seeksDetected }

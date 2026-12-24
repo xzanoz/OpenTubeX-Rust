@@ -1086,6 +1086,120 @@ fn parse_hex_color(value: &str) -> Option<(u8, u8, u8)> {
     }
 }
 
+/// Every `CUSTOM_THEME_COLORS` field in `src/customTheme.js`
+/// with the CSS property the original renderer sets for it
+/// and its `LEGACY_CUSTOM_THEME_COLOR_FALLBACKS` field, if
+/// any. The shell emits all of them, like
+/// `getThemeAppearance`, on top of the simplified renderer
+/// tokens above.
+#[cfg(any(target_arch = "wasm32", test))]
+#[rustfmt::skip]
+const CUSTOM_THEME_COLOR_PROPERTIES: [(&str, &str, Option<&str>); 59] = [
+    ("primaryText", "--primary-text-color", None),
+    ("secondaryText", "--secondary-text-color", None),
+    ("tertiaryText", "--tertiary-text-color", None),
+    ("border", "--border-color", Some("tertiaryText")),
+    ("subtleSurface", "--subtle-surface-color", Some("tertiaryText")),
+    ("title", "--title-color", None),
+    ("selectionBackground", "--selection-background-color", Some("primary")),
+    ("selectionText", "--selection-text-color", Some("textWithPrimary")),
+    ("logoPrimary", "--logo-primary-color", None),
+    ("logoSecondary", "--logo-secondary-color", None),
+    ("logoTertiary", "--logo-tertiary-color", None),
+    ("logoPressed", "--logo-pressed-color", Some("logoTertiary")),
+    ("background", "--bg-color", None),
+    ("cardBackground", "--card-bg-color", None),
+    ("secondaryCardBackground", "--secondary-card-bg-color", None),
+    ("watchedThumbnailOverlay", "--watched-thumbnail-overlay-color", None),
+    ("thumbnailBadgeBackground", "--thumbnail-badge-bg-color", None),
+    ("favoriteIcon", "--favorite-icon-color", None),
+    ("error", "--red-500", None),
+    ("scrollbar", "--scrollbar-color", None),
+    ("scrollbarHover", "--scrollbar-color-hover", None),
+    ("scrollbarActive", "--scrollbar-color-active", None),
+    ("scrollbarTextHover", "--scrollbar-text-color-hover", None),
+    ("dropdownHover", "--dropdown-item-hover-color", Some("scrollbarHover")),
+    ("dropdownHoverText", "--dropdown-item-hover-text-color", Some("scrollbarTextHover")),
+    ("sideNav", "--side-nav-color", None),
+    ("sideNavHover", "--side-nav-hover-color", None),
+    ("sideNavHoverText", "--side-nav-hover-text-color", None),
+    ("sideNavActive", "--side-nav-active-color", None),
+    ("sideNavActiveText", "--side-nav-active-text-color", None),
+    ("headerHover", "--header-button-hover-color", Some("sideNavHover")),
+    ("headerHoverText", "--header-button-hover-text-color", Some("sideNavHoverText")),
+    ("headerPressed", "--header-button-pressed-color", Some("tertiaryText")),
+    ("headerPressedText", "--header-button-pressed-text-color", Some("sideNavActiveText")),
+    ("coloredHeaderHover", "--colored-header-button-hover-color", Some("primaryHover")),
+    ("coloredHeaderHoverText", "--colored-header-button-hover-text-color", Some("textWithPrimary")),
+    ("coloredHeaderPressed", "--colored-header-button-pressed-color", Some("primaryActive")),
+    ("coloredHeaderPressedText", "--colored-header-button-pressed-text-color", Some("textWithPrimary")),
+    ("searchBar", "--search-bar-color", None),
+    ("settingsSearchBar", "--settings-search-bar-color", None),
+    ("instanceMenu", "--instance-menu-color", None),
+    ("primaryInput", "--primary-input-color", None),
+    ("primaryShadow", "--primary-shadow-color", None),
+    ("primary", "--primary-color", None),
+    ("primaryHover", "--primary-color-hover", None),
+    ("primaryActive", "--primary-color-active", None),
+    ("textWithPrimary", "--text-with-main-color", None),
+    ("accent", "--accent-color", None),
+    ("accentHover", "--accent-color-hover", None),
+    ("accentActive", "--accent-color-active", None),
+    ("accentLight", "--accent-color-light", None),
+    ("accentVisited", "--accent-color-visited", None),
+    ("textWithAccent", "--text-with-accent-color", None),
+    ("link", "--link-color", None),
+    ("linkVisited", "--link-visited-color", None),
+    ("destructive", "--destructive-color", None),
+    ("destructiveHover", "--destructive-hover-color", None),
+    ("destructiveActive", "--destructive-active-color", None),
+    ("destructiveText", "--destructive-text-color", None),
+];
+
+/// `CUSTOM_THEME_BLURS` in `src/customTheme.js`: the color
+/// field whose alpha gates the blur, and its property.
+#[cfg(any(target_arch = "wasm32", test))]
+const CUSTOM_THEME_BLUR_PROPERTIES: [(&str, &str); 6] = [
+    ("cardBackground", "--card-bg-blur"),
+    ("secondaryCardBackground", "--secondary-card-blur"),
+    ("searchBar", "--search-bar-blur"),
+    ("settingsSearchBar", "--settings-search-bar-blur"),
+    ("primaryInput", "--primary-input-blur"),
+    ("thumbnailBadgeBackground", "--thumbnail-badge-blur"),
+];
+
+/// A strict `#rrggbb` / `#rrggbbaa` color, the
+/// `HEX_COLOR_PATTERN` of `src/customTheme.js`, as RGBA
+/// channels. Anything else is rejected, so a stored custom
+/// theme can never inject CSS through a color value.
+#[cfg(any(target_arch = "wasm32", test))]
+fn parse_hex_color_alpha(value: &str) -> Option<(u8, u8, u8, u8)> {
+    let hex = value.strip_prefix('#')?;
+    if !matches!(hex.len(), 6 | 8) || !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    let channel = |index: usize| u8::from_str_radix(&hex[index..index + 2], 16).ok();
+    Some((
+        channel(0)?,
+        channel(2)?,
+        channel(4)?,
+        if hex.len() == 8 { channel(6)? } else { 255 },
+    ))
+}
+
+/// An RGBA color rewritten from its parsed channels: plain
+/// hex when opaque, `rgba()` when the stored alpha shows.
+#[cfg(any(target_arch = "wasm32", test))]
+fn css_hex_color((red, green, blue, alpha): (u8, u8, u8, u8)) -> String {
+    if alpha == 255 {
+        format!("#{red:02x}{green:02x}{blue:02x}")
+    } else {
+        let alpha = format!("{:.3}", f64::from(alpha) / 255.0);
+        let alpha = alpha.trim_end_matches('0').trim_end_matches('.');
+        format!("rgba({red}, {green}, {blue}, {alpha})")
+    }
+}
+
 /// The custom palette for a resolved `custom:<id>` theme: the
 /// colors from the `customThemes` setting (the array itself,
 /// or its JSON spelling, as in
@@ -1111,11 +1225,12 @@ fn custom_theme_palette(
         Value::String(raw) => serde_json::from_str(raw).ok()?,
         other => other.clone(),
     };
-    let colors = doc
+    let theme = doc
         .as_array()?
         .iter()
-        .find(|item| item.get("id").and_then(Value::as_str) == Some(id))?
-        .get("colors")?;
+        .find(|item| item.get("id").and_then(Value::as_str) == Some(id))?;
+    let colors = theme.get("colors")?;
+    let blurs = theme.get("blurs");
     let color = |key: &str| {
         colors
             .get(key)
@@ -1189,6 +1304,93 @@ fn custom_theme_palette(
             ),
         ));
     }
+    // Every remaining `CUSTOM_THEME_COLORS` field under its
+    // original property name, alpha included, like
+    // `getThemeAppearance` in `src/renderer/helpers/customTheme.js`.
+    // A field applies only when it parses as strict
+    // `#rrggbb`/`#rrggbbaa`; a missing or broken one takes its
+    // legacy fallback field, and the three colors
+    // `normalizeCustomTheme` derives (watched overlay, badge,
+    // scrollbar pressed) derive the same way. Anything still
+    // unresolved emits nothing, so no token paints a guess.
+    let rgba = |key: &str| {
+        colors
+            .get(key)
+            .and_then(Value::as_str)
+            .and_then(parse_hex_color_alpha)
+    };
+    let resolved = |field: &str, fallback: Option<&str>| {
+        rgba(field)
+            .or_else(|| fallback.and_then(rgba))
+            .or_else(|| match field {
+                "watchedThumbnailOverlay" => {
+                    rgba("background").map(|(red, green, blue, _)| (red, green, blue, 0xb3))
+                }
+                "thumbnailBadgeBackground" => {
+                    rgba("cardBackground").map(|(red, green, blue, alpha)| {
+                        (red, green, blue, (f64::from(alpha) * 0.85).round() as u8)
+                    })
+                }
+                "scrollbarActive" => rgba("scrollbarHover").map(|(red, green, blue, alpha)| {
+                    let hover_alpha = f64::from(alpha) / 255.0;
+                    let mixed_alpha = hover_alpha * 0.8 + 0.2;
+                    let mix = |channel: u8| {
+                        ((f64::from(channel) * hover_alpha * 0.8 + 255.0 * 0.2) / mixed_alpha)
+                            .round() as u8
+                    };
+                    (
+                        mix(red),
+                        mix(green),
+                        mix(blue),
+                        (mixed_alpha * 255.0).round() as u8,
+                    )
+                }),
+                _ => None,
+            })
+    };
+    for (field, property, fallback) in CUSTOM_THEME_COLOR_PROPERTIES {
+        if let Some(value) = resolved(field, fallback) {
+            properties.push((property, css_hex_color(value)));
+        }
+    }
+    // `hexColorToRgbComponents(colors.accent)`, as the
+    // original renderer sets it beside the color properties.
+    properties.push((
+        "--accent-color-rgb",
+        format!("{} {} {}", accent.0, accent.1, accent.2),
+    ));
+    // `CUSTOM_THEME_BLURS` through `customThemeBackdropBlur`:
+    // a blur only shows over a translucent color, strengths
+    // clamp to the 0..=40 `normalizeCustomTheme` keeps, and
+    // a missing badge blur derives from the card blur when
+    // the card itself is translucent.
+    let blur_strength = |field: &str| {
+        blurs
+            .and_then(|blurs| blurs.get(field))
+            .and_then(Value::as_f64)
+            .filter(|value| value.is_finite())
+            .map(|value| value.round().clamp(0.0, 40.0))
+    };
+    for (field, property) in CUSTOM_THEME_BLUR_PROPERTIES {
+        let strength = blur_strength(field).unwrap_or_else(|| {
+            if field == "thumbnailBadgeBackground"
+                && rgba("cardBackground").is_some_and(|(_, _, _, alpha)| alpha < 255)
+            {
+                blur_strength("cardBackground").unwrap_or(0.0)
+            } else {
+                0.0
+            }
+        });
+        let translucent = resolved(field, None).is_some_and(|(_, _, _, alpha)| alpha < 255);
+        properties.push((
+            property,
+            if translucent && strength > 0.0 {
+                format!("blur({strength:.0}px)")
+            } else {
+                "none".to_owned()
+            },
+        ));
+    }
     Some((light, properties))
 }
 
@@ -1244,6 +1446,30 @@ fn apply_theme(data: &AppData) {
         let Some(style) = promise::get(&root, "style") else {
             return;
         };
+        // Clear every custom-theme property first, like
+        // `applyThemeToDocument`, so switching back to a
+        // built-in theme (whose palette does not name them,
+        // and the black palette skips some simplified tokens)
+        // never leaves the old custom colors painting.
+        for property in CUSTOM_THEME_COLOR_PROPERTIES
+            .iter()
+            .map(|(_, property, _)| *property)
+            .chain(
+                CUSTOM_THEME_BLUR_PROPERTIES
+                    .iter()
+                    .map(|(_, property)| *property),
+            )
+            .chain([
+                "--accent-color-rgb",
+                "--text",
+                "--text-muted",
+                "--border",
+                "--error",
+                "--shadow",
+            ])
+        {
+            let _ = promise::call(&style, "removeProperty", &[JsValue::from_str(property)]);
+        }
         let custom = custom_theme_palette(data.setting("customThemes"), &theme);
         let light = custom.as_ref().map_or(light, |(light, _)| *light);
         let black = matches!(theme.as_str(), "black" | "materialBlack");
@@ -5153,19 +5379,7 @@ fn merge_twitch_account_follows(
                 .map(str::to_owned)
                 .collect()
         });
-    let pending: Vec<(String, bool)> = state
-        .and_then(|state| state.get("pendingFollows"))
-        .and_then(Value::as_array)
-        .map(|changes| {
-            changes
-                .iter()
-                .filter_map(|change| {
-                    let pair = change.as_array()?;
-                    Some((pair.first()?.as_str()?.to_owned(), pair.get(1)?.as_bool()?))
-                })
-                .collect()
-        })
-        .unwrap_or_default();
+    let pending = twitch_pending_follows(data, sign_in_id);
     let diff = opentubex_core::youtube_sync_merge::diff_account_channels(
         previous.as_deref(),
         remote,
@@ -5238,6 +5452,148 @@ fn merge_twitch_account_follows(
         }),
     );
     (added, diff.removed_ids.len())
+}
+
+/// The pending follow changes saved for one sign-in
+/// (`pendingFollows` in `twitchAccountSyncState`): follows and
+/// unfollows made here that did not reach Twitch, as
+/// `(channel id, follow)`. Another sign-in's state, or none,
+/// has none.
+fn twitch_pending_follows(data: &AppData, sign_in_id: &str) -> Vec<(String, bool)> {
+    data.setting("twitchAccountSyncState")
+        .filter(|state| state.get("key").and_then(Value::as_str) == Some(sign_in_id))
+        .and_then(|state| state.get("pendingFollows"))
+        .and_then(Value::as_array)
+        .map(|changes| {
+            changes
+                .iter()
+                .filter_map(|change| {
+                    let pair = change.as_array()?;
+                    Some((pair.first()?.as_str()?.to_owned(), pair.get(1)?.as_bool()?))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Writes the pending changes left for one sign-in back into
+/// its sync state, leaving the comparison base and sync time
+/// for the merge that follows to rewrite. A state belonging to
+/// another sign-in is left alone.
+fn set_twitch_pending_follows(data: &mut AppData, sign_in_id: &str, pending: &[(String, bool)]) {
+    let Some(mut state) = data
+        .setting("twitchAccountSyncState")
+        .filter(|state| state.get("key").and_then(Value::as_str) == Some(sign_in_id))
+        .and_then(Value::as_object)
+        .cloned()
+    else {
+        return;
+    };
+    state.insert(
+        "pendingFollows".into(),
+        Value::Array(
+            pending
+                .iter()
+                .map(|(id, follow)| json!([id, follow]))
+                .collect(),
+        ),
+    );
+    data.settings
+        .insert("twitchAccountSyncState".into(), Value::Object(state));
+}
+
+/// What one sync does with the pending changes
+/// (`sendPendingFollows` in `twitchFollowSync.js`, read against
+/// the account list this sync just fetched, because the shell
+/// sends a follow by login, not by channel id): `send` is
+/// `(channel id, login, name, follow)` still to reach Twitch,
+/// in saved order; `settled` is channel ids needing nothing
+/// sent, because the change was undone here since or Twitch
+/// already holds the wanted state. A change whose login
+/// neither list names is in neither: it stays pending rather
+/// than being dropped or guessed.
+type TwitchPendingResend = (Vec<(String, String, String, bool)>, Vec<String>);
+
+fn twitch_pending_resend_plan(
+    data: &AppData,
+    sign_in_id: &str,
+    remote: &[(String, String, String)],
+) -> TwitchPendingResend {
+    let pending = twitch_pending_follows(data, sign_in_id);
+    let due = opentubex_core::youtube_sync_merge::pending_account_channel_changes(
+        Some(&pending),
+        &twitch_local_follow_ids(data),
+    );
+    let mut send = Vec::new();
+    let mut settled: Vec<String> = pending
+        .iter()
+        .filter(|change| !due.contains(change))
+        .map(|(id, _)| id.clone())
+        .collect();
+    for (id, follow) in due {
+        let remote_entry = remote.iter().find(|(remote_id, _, _)| *remote_id == id);
+        if remote_entry.is_some() == follow {
+            settled.push(id);
+            continue;
+        }
+        // A pending follow's login comes from the local entry;
+        // a pending unfollow's entry is already gone here, so
+        // its login comes from the account list.
+        let local_entry = data
+            .setting("followedChannels")
+            .and_then(Value::as_array)
+            .and_then(|channels| {
+                channels.iter().find(|channel| {
+                    channel.get("platform").and_then(Value::as_str) == Some("twitch")
+                        && channel.get("id").and_then(Value::as_str) == Some(id.as_str())
+                })
+            });
+        let login = remote_entry
+            .map(|(_, login, _)| login.clone())
+            .or_else(|| local_entry.and_then(twitch_follow_entry_login));
+        if let Some(login) = login {
+            let name = local_entry
+                .and_then(|channel| channel.get("name"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .map(str::to_owned)
+                .or_else(|| remote_entry.map(|(_, _, name)| name.clone()))
+                .unwrap_or_else(|| login.clone());
+            send.push((id, login, name, follow));
+        }
+    }
+    (send, settled)
+}
+
+/// The pending changes left after a resend round: settled and
+/// sent ones drop, and a failed one goes last
+/// (`updatePendingAccountChannelChanges`), so a change Twitch
+/// keeps refusing cannot hold up the ones behind it at the
+/// next sync.
+fn twitch_pending_remaining(
+    pending: &[(String, bool)],
+    settled: &[String],
+    sent: &[String],
+    failed: Option<&(String, bool)>,
+) -> Vec<(String, bool)> {
+    let done: Vec<String> = settled.iter().chain(sent).cloned().collect();
+    let kept: Vec<(String, bool)> = pending
+        .iter()
+        .filter(|(id, _)| !done.contains(id))
+        .cloned()
+        .collect();
+    match failed {
+        Some((id, follow)) => {
+            opentubex_core::youtube_sync_merge::update_pending_account_channel_changes(
+                Some(&kept),
+                &[],
+                std::slice::from_ref(id),
+                *follow,
+            )
+        }
+        None => kept,
+    }
 }
 
 /// Whether a panel-open sync may read Twitch again: at most
@@ -5391,12 +5747,15 @@ fn twitch_following_mirror(data: &AppData, login: &str) -> bool {
     twitch_following_from_data(data, login).unwrap_or(false)
 }
 
-/// Reads the account's follows through the shell and merges
-/// them into the local mirror ([`merge_twitch_account_follows`]),
-/// then the panel's follow state reads that mirror. Runs when
-/// a panel opens on a verified account and right after
-/// sign-in, never on a timer; panel opens are throttled to
-/// once a minute, a sign-in forces. A failed read keeps the
+/// Reads the account's follows through the shell, sends the
+/// pending follow changes again ([`twitch_pending_resend_plan`]),
+/// and merges the account list into the local mirror
+/// ([`merge_twitch_account_follows`]), then the panel's follow
+/// state reads that mirror. Runs when a panel opens on a
+/// verified account and right after sign-in, never on a timer;
+/// panel opens are throttled to once a minute, a sign-in
+/// forces, so a pending change is resent at sign-in and at
+/// every sync after that until it lands. A failed read keeps the
 /// mirror as it was and says so on the panel, with the follow
 /// state read from that mirror rather than left unknown.
 fn sync_twitch_account_follows(
@@ -5438,17 +5797,14 @@ fn sync_twitch_account_follows(
                         settle(signals);
                     }
                     Some((sign_in_id, remote)) => {
-                        data.update(|data| {
-                            merge_twitch_account_follows(
-                                data,
-                                &sign_in_id,
-                                &remote,
-                                &local_at_read,
-                                now_ms(),
-                            );
-                        });
-                        signals.follow_action.update(|action| action.succeed());
-                        settle(signals);
+                        send_pending_twitch_follows(
+                            data,
+                            signals,
+                            login,
+                            sign_in_id,
+                            remote,
+                            local_at_read,
+                        );
                     }
                     None => {
                         signals.follow_action.update(|action| {
@@ -5467,6 +5823,151 @@ fn sync_twitch_account_follows(
                     settle(signals);
                 }
             }
+        }),
+    );
+}
+
+/// Sends the pending follow changes again, one at a time in
+/// saved order, before the merge: otherwise the merge would
+/// read a change that never reached Twitch as one made there.
+/// The first failure stops the round instead of repeating it;
+/// that change and the ones behind it stay pending for the
+/// next sync, and the merge still lands what Twitch listed.
+/// Signing out mid-round abandons it with nothing merged, like
+/// a list read for an account that is no longer signed in.
+#[allow(clippy::too_many_arguments)]
+fn send_pending_twitch_follows(
+    data: RwSignal<AppData>,
+    signals: TwitchSignals,
+    login: Option<String>,
+    sign_in_id: String,
+    remote: Vec<(String, String, String)>,
+    local_at_read: std::collections::HashSet<String>,
+) {
+    let pending = twitch_pending_follows(&data.get_untracked(), &sign_in_id);
+    let (send, settled) = twitch_pending_resend_plan(&data.get_untracked(), &sign_in_id, &remote);
+    push_pending_twitch_follows(
+        data,
+        signals,
+        login,
+        sign_in_id,
+        remote,
+        local_at_read,
+        pending,
+        settled,
+        send,
+        Vec::new(),
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_pending_twitch_follows(
+    data: RwSignal<AppData>,
+    signals: TwitchSignals,
+    login: Option<String>,
+    sign_in_id: String,
+    mut remote: Vec<(String, String, String)>,
+    local_at_read: std::collections::HashSet<String>,
+    pending: Vec<(String, bool)>,
+    settled: Vec<String>,
+    send: Vec<(String, String, String, bool)>,
+    mut sent: Vec<String>,
+) {
+    let finish_sign_in_id = sign_in_id.clone();
+    let finish_local_at_read = local_at_read.clone();
+    let finish = move |data: RwSignal<AppData>,
+                       signals: TwitchSignals,
+                       login: Option<String>,
+                       remaining: Vec<(String, bool)>,
+                       remote: &[(String, String, String)],
+                       error: Option<String>| {
+        data.update(|data| {
+            set_twitch_pending_follows(data, &finish_sign_in_id, &remaining);
+            merge_twitch_account_follows(
+                data,
+                &finish_sign_in_id,
+                remote,
+                &finish_local_at_read,
+                now_ms(),
+            );
+        });
+        match error {
+            Some(message) => signals
+                .follow_action
+                .update(|action| action.fail("Sending pending follows", &message)),
+            None => signals.follow_action.update(|action| action.succeed()),
+        }
+        if let Some(login) = &login {
+            signals
+                .following
+                .set(Some(twitch_following_mirror(&data.get_untracked(), login)));
+        }
+    };
+    let Some((id, channel_login, name, follow)) = send.get(sent.len()).cloned() else {
+        let remaining = twitch_pending_remaining(&pending, &settled, &sent, None);
+        finish(data, signals, login, remaining, &remote, None);
+        return;
+    };
+    if signals.account.get_untracked().is_none() {
+        signals.follow_action.update(|action| action.succeed());
+        if let Some(login) = &login {
+            signals
+                .following
+                .set(Some(twitch_following_mirror(&data.get_untracked(), login)));
+        }
+        return;
+    }
+    invoke_shell(
+        "twitch_set_follow",
+        json!({ "login": channel_login, "follow": follow }),
+        Box::new(move |reply| {
+            let confirmed = matches!(reply, Ok(ref value) if value.as_bool() == Some(follow));
+            if !confirmed {
+                let message = match reply {
+                    Err(message) => message,
+                    Ok(_) => "The follow update was not confirmed.".to_owned(),
+                };
+                let remaining = twitch_pending_remaining(
+                    &pending,
+                    &settled,
+                    &sent,
+                    Some(&(id.clone(), follow)),
+                );
+                finish(
+                    data,
+                    signals,
+                    login,
+                    remaining,
+                    &remote,
+                    Some(format!(
+                        "{message} Pending follows stay saved and are sent again at the next sync."
+                    )),
+                );
+                return;
+            }
+            // Mirror the confirmed answer, and fold it into the
+            // account list the merge is about to read, so a
+            // resent unfollow is not added back from the list
+            // Twitch gave before it landed.
+            data.update(|data| set_twitch_followed(data, &channel_login, follow));
+            if follow {
+                remote.push((id.clone(), channel_login, name));
+            } else {
+                remote.retain(|(remote_id, _, _)| *remote_id != id);
+            }
+            sent.push(id);
+            push_pending_twitch_follows(
+                data,
+                signals,
+                login,
+                sign_in_id,
+                remote,
+                local_at_read,
+                pending,
+                settled,
+                send,
+                sent,
+            );
         }),
     );
 }
@@ -10898,6 +11399,135 @@ mod tests {
     }
 
     #[test]
+    fn twitch_pending_follows_resend_plan_and_remaining() {
+        // Local list: 7 followed here, 9 unfollowed here, 11
+        // followed here. Account list: 9 and 13 followed there.
+        let mut data = AppData::default();
+        data.settings.insert(
+            "followedChannels".into(),
+            json!([
+                { "platform": "twitch", "id": "7", "name": "Seven",
+                  "url": "https://www.twitch.tv/seven" },
+                { "platform": "twitch", "id": "11", "name": "Eleven",
+                  "url": "https://www.twitch.tv/eleven" },
+            ]),
+        );
+        data.settings.insert(
+            "twitchAccountSyncState".into(),
+            json!({
+                "key": "sign-in-1", "follows": ["9", "13"],
+                "pendingFollows": [
+                    ["7", true], ["9", false], ["11", true],
+                    ["13", false], ["15", true], ["17", false],
+                ],
+                "syncedAt": 1_000,
+            }),
+        );
+        let remote = vec![
+            ("9".to_owned(), "nine".to_owned(), "Nine".to_owned()),
+            (
+                "13".to_owned(),
+                "thirteen".to_owned(),
+                "Thirteen".to_owned(),
+            ),
+        ];
+        let pending = twitch_pending_follows(&data, "sign-in-1");
+        assert_eq!(pending.len(), 6);
+        assert!(twitch_pending_follows(&data, "sign-in-2").is_empty());
+
+        // 7, 9, 11, and 13 still need sending: a follow's login
+        // from the local entry, an unfollow's from the account
+        // list. Settled without sending: 15 (its follow was
+        // undone here) and 17 (already unfollowed on Twitch).
+        let (send, settled) = twitch_pending_resend_plan(&data, "sign-in-1", &remote);
+        assert_eq!(
+            send,
+            vec![
+                ("7".to_owned(), "seven".to_owned(), "Seven".to_owned(), true),
+                ("9".to_owned(), "nine".to_owned(), "Nine".to_owned(), false),
+                (
+                    "11".to_owned(),
+                    "eleven".to_owned(),
+                    "Eleven".to_owned(),
+                    true
+                ),
+                (
+                    "13".to_owned(),
+                    "thirteen".to_owned(),
+                    "Thirteen".to_owned(),
+                    false
+                ),
+            ]
+        );
+        assert_eq!(settled, vec!["15".to_owned(), "17".to_owned()]);
+
+        // Already in the wanted state on Twitch settles too:
+        // 7 followed there, 9 no longer followed there.
+        let remote_after = vec![("7".to_owned(), "seven".to_owned(), "Seven".to_owned())];
+        let (send, settled) = twitch_pending_resend_plan(&data, "sign-in-1", &remote_after);
+        assert!(send.iter().all(|(id, _, _, _)| id != "7" && id != "9"));
+        assert!(settled.contains(&"7".to_owned()));
+        assert!(settled.contains(&"9".to_owned()));
+
+        // A failed resend goes last, settled and sent drop, the
+        // rest keeps its order for the next sync.
+        let remaining = twitch_pending_remaining(
+            &pending,
+            &["15".to_owned()],
+            &["7".to_owned()],
+            Some(&("9".to_owned(), false)),
+        );
+        assert_eq!(
+            remaining,
+            vec![
+                ("11".to_owned(), true),
+                ("13".to_owned(), false),
+                ("17".to_owned(), false),
+                ("9".to_owned(), false),
+            ]
+        );
+
+        // Writing the remainder back keeps the base and sync
+        // time, and another sign-in's state is untouched.
+        set_twitch_pending_follows(&mut data, "sign-in-2", &[]);
+        assert_eq!(twitch_pending_follows(&data, "sign-in-1"), pending);
+        set_twitch_pending_follows(&mut data, "sign-in-1", &remaining);
+        assert_eq!(
+            data.setting("twitchAccountSyncState"),
+            Some(&json!({
+                "key": "sign-in-1", "follows": ["9", "13"],
+                "pendingFollows": [["11", true], ["13", false], ["17", false], ["9", false]],
+                "syncedAt": 1_000,
+            }))
+        );
+
+        // After a resent unfollow lands and leaves the account
+        // list, the merge does not add the channel back; while
+        // it is still pending, the merge keeps it out too.
+        let mut data = AppData::default();
+        data.settings.insert("followedChannels".into(), json!([]));
+        data.settings.insert(
+            "twitchAccountSyncState".into(),
+            json!({
+                "key": "sign-in-1", "follows": ["9"],
+                "pendingFollows": [["9", false]], "syncedAt": 1_000,
+            }),
+        );
+        let at_read = twitch_local_follow_ids(&data);
+        merge_twitch_account_follows(&mut data, "sign-in-1", &remote[..1], &at_read, 2_000);
+        assert!(!twitch_following_mirror(&data, "nine"));
+        assert_eq!(
+            twitch_pending_follows(&data, "sign-in-1"),
+            vec![("9".to_owned(), false)]
+        );
+        set_twitch_pending_follows(&mut data, "sign-in-1", &[]);
+        let at_read = twitch_local_follow_ids(&data);
+        merge_twitch_account_follows(&mut data, "sign-in-1", &[], &at_read, 3_000);
+        assert!(!twitch_following_mirror(&data, "nine"));
+        assert!(twitch_pending_follows(&data, "sign-in-1").is_empty());
+    }
+
+    #[test]
     fn twitch_follow_source_and_merge_once_per_account() {
         // One source at a time: the account only signed in in
         // the shell; the local list on the plain web (even with
@@ -12376,6 +13006,65 @@ mod tests {
                 "{absent} in {properties:?}"
             );
         }
+        // The remaining original fields apply under their
+        // `CUSTOM_THEME_COLORS` property names: alpha hex
+        // rewrites to `rgba()`, a broken field takes its
+        // legacy fallback, missing watched/badge/scrollbar
+        // colors derive like `normalizeCustomTheme`, and
+        // blurs only show over translucent colors with the
+        // strength clamped to 40.
+        let stored = json!([{
+            "id": "orig",
+            "blurs": { "cardBackground": 99, "searchBar": 12 },
+            "colors": {
+                "background": "#101418",
+                "accent": "#2196f3",
+                "primary": "#f44336",
+                "textWithPrimary": "#ffffff",
+                "cardBackground": "#242424d9",
+                "searchBar": "#262626",
+                "tertiaryText": "#999999",
+                "subtleSurface": "red; } body { display: none",
+                "scrollbarHover": "#757575",
+                "link": "#90CAF9",
+                "destructive": "#12345",
+                "favoriteIcon": "#6eaa73ff"
+            }
+        }]);
+        let (_, properties) = custom_theme_palette(Some(&stored), "custom:orig").expect("valid");
+        for expected in [
+            ("--bg-color", "#101418"),
+            ("--accent-color", "#2196f3"),
+            ("--accent-color-rgb", "33 150 243"),
+            ("--card-bg-color", "rgba(36, 36, 36, 0.851)"),
+            ("--selection-background-color", "#f44336"),
+            ("--selection-text-color", "#ffffff"),
+            ("--subtle-surface-color", "#999999"),
+            (
+                "--watched-thumbnail-overlay-color",
+                "rgba(16, 20, 24, 0.702)",
+            ),
+            ("--thumbnail-badge-bg-color", "rgba(36, 36, 36, 0.722)"),
+            ("--scrollbar-color-active", "#919191"),
+            ("--link-color", "#90caf9"),
+            ("--favorite-icon-color", "#6eaa73"),
+            ("--card-bg-blur", "blur(40px)"),
+            ("--thumbnail-badge-blur", "blur(40px)"),
+            ("--search-bar-blur", "none"),
+            ("--secondary-card-blur", "none"),
+        ] {
+            assert!(
+                properties.contains(&(expected.0, expected.1.to_owned())),
+                "{expected:?} in {properties:?}"
+            );
+        }
+        // A broken field with no fallback emits nothing.
+        assert!(
+            !properties
+                .iter()
+                .any(|(name, _)| *name == "--destructive-color"),
+            "{properties:?}"
+        );
         // Luminance decides at the midpoint.
         for (background, light) in [("#7f7f7f", false), ("#808080", true)] {
             let stored = json!([{

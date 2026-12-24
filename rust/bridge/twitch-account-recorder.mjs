@@ -34,26 +34,36 @@
 //
 // Rules, same as the anonymous harnesses beside this file:
 // - passed is true only with complete live evidence: live === true,
-//   a parseable capturedAt that is not in the future, and all four
-//   sections ok. A fixture, however clean, records passed false
-//   and stays manual-pending.
-// - An item without an id does not count: a chat message, a
-//   redemption, or a follow with no identity is not evidence, and
-//   duplicate ids count once. A reported error vetoes its section
-//   even beside identified items.
+//   a strict ISO 8601 capturedAt with a timezone that is not in
+//   the future, and all four sections ok. A fixture, however
+//   clean, records passed false and stays manual-pending.
+// - Every section must claim a success status itself: a bare item
+//   list, or a list whose section carries no status, is not
+//   evidence the action happened in this session (a follows list
+//   exported from elsewhere reads the same). An item without an
+//   id does not count either, and duplicate ids count once. A
+//   reported error vetoes its section even beside identified
+//   items, as does a contradictory ok/success false or failed
+//   true on the section or any item in it.
+// - Input is bounded: the CLI refuses a snapshot over 2 MiB and a
+//   section over 1000 items fails closed instead of being
+//   truncated, so a huge or deeply nested snapshot cannot crash
+//   the recorder or smuggle an error past the veto.
 // - Token/secret values are never printed or stored. The report is
 //   built from a whitelist (ids, validated logins, allowlisted
 //   statuses, counts); raw error text and unknown fields are
 //   dropped, and secret-shaped fields are only counted.
 // Exit code: 0 passed, 1 recorded but not passed, 2 bad input.
 
-import { readFile } from 'node:fs/promises'
+import { readFile, stat } from 'node:fs/promises'
 import { pathToFileURL } from 'node:url'
 
 const SECRET_KEY =
-  /token|secret|password|passwd|authorization|cookie|device_?code|user_?code|api_?key|credential|session|bearer|private_?key/i
+  /token|secret|password|passwd|authorization|cookie|device[-_]?code|user[-_]?code|api[-_]?key|credential|session|bearer|private[-_]?key|one[-_]?time[-_]?code/i
 const ID_PATTERN = /^[\w-]{1,64}$/
 const LOGIN_PATTERN = /^[A-Za-z0-9_]{1,25}$/
+const MAX_ITEMS = 1000
+const MAX_INPUT_BYTES = 2 * 1024 * 1024
 
 const isObject = (value) =>
   value !== null && typeof value === 'object' && !Array.isArray(value)
@@ -70,13 +80,24 @@ const validId = (value) =>
 const validLogin = (value) =>
   typeof value === 'string' && LOGIN_PATTERN.test(value) ? value : null
 
-function countSecrets (value, seen = new WeakSet()) {
-  if (!value || typeof value !== 'object' || seen.has(value)) return 0
-  seen.add(value)
+// Iterative with a node budget: a deeply nested snapshot must
+// not overflow the stack, and past the budget the count is a
+// floor, never a reason to keep walking forever.
+function countSecrets (value) {
+  const seen = new WeakSet()
+  const stack = [value]
   let count = 0
-  for (const [key, entry] of Object.entries(value)) {
-    if (SECRET_KEY.test(key) && entry != null && entry !== '') count++
-    else count += countSecrets(entry, seen)
+  let budget = 100_000
+  while (stack.length > 0 && budget-- > 0) {
+    const current = stack.pop()
+    if (!current || typeof current !== 'object' || seen.has(current)) {
+      continue
+    }
+    seen.add(current)
+    for (const [key, entry] of Object.entries(current)) {
+      if (SECRET_KEY.test(key) && entry != null && entry !== '') count++
+      else if (entry && typeof entry === 'object') stack.push(entry)
+    }
   }
   return count
 }
@@ -106,10 +127,18 @@ const statusOf = (section) =>
     ? section.status.toLowerCase()
     : null
 
+// errors may arrive as a string or object, not only a list, and
+// a success status beside ok/success false or failed true is a
+// contradiction: either way the section does not pass.
 const hasError = (section) =>
   isObject(section) &&
   (Boolean(section.error) ||
-    (Array.isArray(section.errors) && section.errors.length > 0))
+    (Array.isArray(section.errors)
+      ? section.errors.length > 0
+      : Boolean(section.errors)) ||
+    section.ok === false ||
+    section.success === false ||
+    section.failed === true)
 
 // Count distinct identified items. An item whose own status is
 // present but not a success status is a failed attempt, not
@@ -137,23 +166,31 @@ function verdict (section, { listKeys, idKeys, successStatuses }) {
   }
   const status = statusOf(section)
   const items = itemsOf(section, listKeys)
-  const ids = identified(items, idKeys, successStatuses)
-  const base = {
-    items: ids.length,
-    ids,
-    status: status !== null && successStatuses.includes(status)
-      ? status
-      : status === null
-        ? null
-        : 'not-success'
+  const shownStatus = status !== null && successStatuses.includes(status)
+    ? status
+    : status === null
+      ? null
+      : 'not-success'
+  // Fail closed rather than truncate: an error veto sitting past
+  // the cap must not be skipped into a pass.
+  if (items.length > MAX_ITEMS) {
+    return {
+      ok: false, items: 0, ids: [], status: shownStatus,
+      reason: 'too many items'
+    }
   }
+  const ids = identified(items, idKeys, successStatuses)
+  const base = { items: ids.length, ids, status: shownStatus }
   // An error on the section or on any item in it vetoes the
   // section, even beside identified items: a failed send that
   // still carries an id is not evidence the send worked.
   if (hasError(section) || items.some((item) => hasError(item))) {
     return { ...base, ok: false, reason: 'error reported' }
   }
-  if (status !== null && !successStatuses.includes(status)) {
+  if (status === null) {
+    return { ...base, ok: false, reason: 'status missing' }
+  }
+  if (!successStatuses.includes(status)) {
     return { ...base, ok: false, reason: 'status is not a success status' }
   }
   if (ids.length === 0) {
@@ -214,6 +251,45 @@ function signInVerdict (section) {
   }
 }
 
+// Only the shape the desktop console emits (toISOString) or the
+// same instant written with a numeric offset. Loose strings the
+// Date parser would guess at, a missing timezone, and rolled-
+// over components (2026-02-30 silently becoming March) are not
+// a capture time.
+const CAPTURED_AT_PATTERN =
+  /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?(Z|[+-]\d{2}:\d{2})$/
+
+function parseCapturedAt (value) {
+  const match = typeof value === 'string'
+    ? CAPTURED_AT_PATTERN.exec(value)
+    : null
+  if (!match) return null
+  const [, year, month, day, hour, minute, second, fraction, zone] = match
+  const millis = fraction ? Number(fraction.slice(0, 3).padEnd(3, '0')) : 0
+  const offsetMinutes = zone === 'Z'
+    ? 0
+    : (zone[0] === '-' ? -1 : 1) *
+      (Number(zone.slice(1, 3)) * 60 + Number(zone.slice(4, 6)))
+  const epoch = Date.UTC(
+    Number(year), Number(month) - 1, Number(day),
+    Number(hour), Number(minute), Number(second), millis) -
+    offsetMinutes * 60_000
+  const parsed = new Date(value)
+  if (parsed.getTime() !== epoch) return null
+  // Date.UTC rolls over the same way the parser does, so also
+  // read the components back: any drift means the snapshot
+  // named a day or hour that never was.
+  const stated = new Date(epoch + offsetMinutes * 60_000)
+  const roundTrips =
+    stated.getUTCFullYear() === Number(year) &&
+    stated.getUTCMonth() === Number(month) - 1 &&
+    stated.getUTCDate() === Number(day) &&
+    stated.getUTCHours() === Number(hour) &&
+    stated.getUTCMinutes() === Number(minute) &&
+    stated.getUTCSeconds() === Number(second)
+  return roundTrips ? parsed : null
+}
+
 export function recordTwitchAccountEvidence (snapshot) {
   // The console JSON wraps the skeleton as recorderSnapshot;
   // only the skeleton is evidence, the wrapper's state log (and
@@ -241,16 +317,13 @@ export function recordTwitchAccountEvidence (snapshot) {
       successStatuses: ['following', 'followed', 'success', 'ok']
     })
   }
-  const captured = typeof input.capturedAt === 'string'
-    ? new Date(input.capturedAt)
-    : null
+  const captured = parseCapturedAt(input.capturedAt)
   // A capture time in the future is a fixture or a forged
   // snapshot, not a session that already happened; a small
   // clock skew between the session machine and this one is
   // the only allowance.
   const capturedAt =
-    captured && !Number.isNaN(captured.getTime()) &&
-      captured.getTime() <= Date.now() + 5 * 60_000
+    captured && captured.getTime() <= Date.now() + 5 * 60_000
       ? captured.toISOString()
       : null
   const allOk = Object.values(sections).every((section) => section.ok)
@@ -290,19 +363,35 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     try {
       const text = arg === '-'
         ? await new Promise((resolve, reject) => {
-            let data = ''
-            process.stdin.setEncoding('utf8')
-            process.stdin.on('data', (chunk) => { data += chunk })
-            process.stdin.on('end', () => resolve(data))
+            const chunks = []
+            let bytes = 0
+            process.stdin.on('data', (chunk) => {
+              bytes += chunk.length
+              if (bytes > MAX_INPUT_BYTES) {
+                process.stdin.destroy()
+                reject(new Error('snapshot too large'))
+                return
+              }
+              chunks.push(chunk)
+            })
+            process.stdin.on('end', () =>
+              resolve(Buffer.concat(chunks).toString('utf8')))
             process.stdin.on('error', reject)
           })
-        : await readFile(arg, 'utf8')
+        : await (async () => {
+            if ((await stat(arg)).size > MAX_INPUT_BYTES) {
+              throw new Error('snapshot too large')
+            }
+            return readFile(arg, 'utf8')
+          })()
       const report = recordTwitchAccountEvidence(JSON.parse(text))
       console.log(JSON.stringify(report, null, 2))
       process.exitCode = report.passed ? 0 : 1
-    } catch {
+    } catch (error) {
       // Never echo the input: a snapshot can carry secrets.
-      console.error('twitch-account-recorder: snapshot is not readable JSON')
+      console.error(error?.message === 'snapshot too large'
+        ? 'twitch-account-recorder: snapshot too large'
+        : 'twitch-account-recorder: snapshot is not readable JSON')
       process.exitCode = 2
     }
   }

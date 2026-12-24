@@ -660,6 +660,7 @@ jobs:
 
     - name: Sign Android APKs with the nightly key
       shell: bash
+      timeout-minutes: 10
       env:
         ANDROID_NIGHTLY_KEYSTORE_BASE64: ${{ secrets.ANDROID_NIGHTLY_KEYSTORE_BASE64 }}
         ANDROID_NIGHTLY_STORE_PASSWORD: ${{ secrets.ANDROID_NIGHTLY_KEYSTORE_PASSWORD }}

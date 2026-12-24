@@ -513,13 +513,33 @@ fn validate_interpreter_url(url: &str) -> Result<(), Error> {
 /// runs; a challenge without them cannot mint, so it fails here
 /// with the field named instead of inside the bridge.
 fn validate_challenge(challenge_data: &Value) -> Result<(), Error> {
-    for field in ["program", "globalName"] {
-        let present = challenge_data["bgChallenge"][field]
-            .as_str()
-            .is_some_and(|value| !value.is_empty());
-        if !present {
-            return Err(Error::Protocol(format!("bgChallenge {field} is missing")));
-        }
+    // Presence is not enough on the caller-built path, where no
+    // page/answer size cap ran first: the program rides into the
+    // mint as code-shaped data and the global name is a JS global
+    // lookup, so both stay inside the budgets the fetched paths
+    // already enforce (whole-attestation cap; a short visible
+    // name, never whitespace or controls).
+    let program = challenge_data["bgChallenge"]["program"]
+        .as_str()
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| Error::Protocol("bgChallenge program is missing".into()))?;
+    if program.len() > MAX_ATTESTATION_BYTES {
+        return Err(Error::TooLarge {
+            what: "bgChallenge program",
+        });
+    }
+    let global_name = challenge_data["bgChallenge"]["globalName"]
+        .as_str()
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| Error::Protocol("bgChallenge globalName is missing".into()))?;
+    if global_name.len() > 256
+        || !global_name
+            .bytes()
+            .all(|byte| (0x21..=0x7e).contains(&byte))
+    {
+        return Err(Error::Protocol(
+            "bgChallenge globalName has an unexpected shape".into(),
+        ));
     }
     Ok(())
 }
@@ -1049,6 +1069,26 @@ mod tests {
             let transport = QueueTransport::ok(vec![]);
             let error = resolve_attestation(&transport, raw, None).unwrap_err();
             assert!(error.to_string().contains("interpreterUrl"), "{error}");
+            assert!(transport.seen.borrow().is_empty());
+        }
+
+        // Caller-built challenges get the fetched paths' budgets:
+        // an oversized program or a global name that is not a
+        // short visible name never reaches the mint.
+        for (field, value, needle) in [
+            (
+                "program",
+                json!("x".repeat(MAX_ATTESTATION_BYTES + 1)),
+                "program",
+            ),
+            ("globalName", json!("Bg Vm"), "globalName"),
+            ("globalName", json!("x".repeat(257)), "globalName"),
+        ] {
+            let mut raw = parse_watch_page(WATCH_PAGE).unwrap();
+            raw.initial_attestation_data["R"]["bgChallenge"][field] = value;
+            let transport = QueueTransport::ok(vec![]);
+            let error = resolve_attestation(&transport, raw, None).unwrap_err();
+            assert!(error.to_string().contains(needle), "{error}");
             assert!(transport.seen.borrow().is_empty());
         }
     }

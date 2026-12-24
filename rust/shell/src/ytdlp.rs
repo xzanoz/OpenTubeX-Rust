@@ -3005,7 +3005,11 @@ pub fn ytdlp_download_log(id: u64, limit: Option<usize>) -> Result<Value, String
 /// resolving outside the job's download folder are refused.
 #[cfg(not(ytdlp_standalone))]
 #[tauri::command]
-pub fn ytdlp_download_open(id: u64, index: Option<usize>, folder: Option<bool>) -> Result<bool, String> {
+pub fn ytdlp_download_open(
+    id: u64,
+    index: Option<usize>,
+    folder: Option<bool>,
+) -> Result<bool, String> {
     open_download(id, index, folder.unwrap_or(false))
 }
 

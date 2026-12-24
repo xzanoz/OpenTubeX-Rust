@@ -354,6 +354,7 @@ jobs:
           android/app/build/reports/androidTests/connected
           android/app/build/outputs/androidTest-results/connected
         if-no-files-found: ignore
+        retention-days: 7
 
     # Read by the Flaky Tests workflow.
     - name: Upload flaky tests

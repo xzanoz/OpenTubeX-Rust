@@ -192,15 +192,25 @@ impl UmpHostRequest {
                 .and_then(Value::as_str)
                 .filter(|kind| matches!(*kind, "audio" | "video" | "live"))
                 .map(str::to_owned),
+            // Timeline numbers outside the shapes the manifest
+            // carries are dropped like an unknown stream kind: a
+            // negative sequence/start or a resolution no viewport
+            // has must not ride into the segment request (where
+            // the encode casts would wrap them onto the wire).
             sequence_number: request
                 .get("sequenceNumber")
                 .and_then(Value::as_i64)
-                .and_then(|value| i32::try_from(value).ok()),
-            start_time_ms: request.get("startTimeMs").and_then(Value::as_i64),
+                .and_then(|value| i32::try_from(value).ok())
+                .filter(|value| *value >= 0),
+            start_time_ms: request
+                .get("startTimeMs")
+                .and_then(Value::as_i64)
+                .filter(|value| (0..=LIVE_HEAD_TIME_MS).contains(value)),
             resolution: request
                 .get("resolution")
                 .and_then(Value::as_i64)
-                .and_then(|value| i32::try_from(value).ok()),
+                .and_then(|value| i32::try_from(value).ok())
+                .filter(|value| (0..=16_384).contains(value)),
             video_format: request
                 .get("videoFormatId")
                 .and_then(Value::as_str)
@@ -603,13 +613,20 @@ impl UmpHost {
             caption_format: self.caption_format.clone(),
             initialization_format_ids,
             buffered_ranges,
+            // Hand-built requests get the same timeline bounds
+            // `from_bridge_json` applies.
             player_time_ms: if request.is_live_head {
                 LIVE_HEAD_TIME_MS
             } else {
-                request.start_time_ms.unwrap_or_default()
+                request
+                    .start_time_ms
+                    .unwrap_or_default()
+                    .clamp(0, LIVE_HEAD_TIME_MS)
             },
             bandwidth_estimate: self.bandwidth_estimate,
-            sticky_resolution: request.resolution,
+            sticky_resolution: request
+                .resolution
+                .filter(|value| (0..=16_384).contains(value)),
             playback_rate: self.playback_rate,
             enabled_track_types_bitfield: if self.caption_format.is_some() {
                 7
@@ -621,7 +638,9 @@ impl UmpHost {
             drc_enabled: request.drc_enabled,
             enable_voice_boost: request.enable_voice_boost,
             viewport_width: self.viewport_width,
-            viewport_height: self.viewport_height.or(request.resolution),
+            viewport_height: self.viewport_height.or(request
+                .resolution
+                .filter(|value| (0..=16_384).contains(value))),
             po_token: request.po_token.clone(),
             playback_cookie: session.playback_cookie.clone(),
             client_info: request.client_info.clone(),
@@ -1285,6 +1304,20 @@ mod tests {
         assert_eq!(request.stream_kind, None);
         assert!(!format!("{request:?}").contains("mock-cpn"));
         assert!(!format!("{request:?}").contains("googlevideo.com"));
+
+        // Out-of-shape timeline numbers are dropped, not wrapped
+        // onto the wire by the request encode casts.
+        let mut odd = bridge_request();
+        odd["sequenceNumber"] = json!(-1);
+        odd["startTimeMs"] = json!(-5000);
+        odd["resolution"] = json!(1_000_000);
+        let request = UmpHostRequest::from_bridge_json(&odd).unwrap();
+        assert_eq!(request.sequence_number, None);
+        assert_eq!(request.start_time_ms, None);
+        assert_eq!(request.resolution, None);
+        let segment = host().segment_request(&request).unwrap();
+        assert_eq!(segment.player_time_ms, 0);
+        assert_eq!(segment.sticky_resolution, None);
 
         // A hand-built request with an off-allowlist URL cannot
         // start a session through segment_request either.

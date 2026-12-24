@@ -93,6 +93,7 @@ jobs:
           tvos/TestResults.xcresult
           tvos/TestResults
         if-no-files-found: ignore
+        retention-days: 7
 
   device:
     name: Package unsigned Apple TV IPA (not a device test)

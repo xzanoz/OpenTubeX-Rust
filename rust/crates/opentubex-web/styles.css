@@ -954,3 +954,65 @@ input[type="checkbox"], input[type="radio"] {
 @media (max-width: 720px) {
   .externalLoadMore { width: 100%; }
 }
+
+/* Custom themes: the original CUSTOM_THEME_COLORS properties
+   (src/customTheme.js) the shell sets on the root, wired to
+   the surfaces this renderer has. Scoped to a custom theme
+   so built-in palettes keep their exact look; every value
+   falls back to the simplified token it refines. */
+html[data-theme^="custom:"] ::selection {
+  background: var(--selection-background-color, var(--accent));
+  color: var(--selection-text-color, #fff);
+}
+html[data-theme^="custom:"] {
+  scrollbar-color: var(--scrollbar-color, var(--border)) transparent;
+}
+html[data-theme^="custom:"] ::-webkit-scrollbar-thumb {
+  background: var(--scrollbar-color, var(--border));
+}
+html[data-theme^="custom:"] ::-webkit-scrollbar-thumb:hover {
+  background: var(--scrollbar-color-hover, var(--scrollbar-color, var(--border)));
+}
+html[data-theme^="custom:"] ::-webkit-scrollbar-thumb:active {
+  background: var(--scrollbar-color-active, var(--scrollbar-color-hover, var(--border)));
+}
+html[data-theme^="custom:"] a { color: var(--link-color, inherit); }
+html[data-theme^="custom:"] a:visited { color: var(--link-visited-color, var(--link-color, inherit)); }
+html[data-theme^="custom:"] .title,
+html[data-theme^="custom:"] .h3Title,
+html[data-theme^="custom:"] .item-title,
+html[data-theme^="custom:"] .watch-title { color: var(--title-color, var(--text)); }
+html[data-theme^="custom:"] .verified,
+html[data-theme^="custom:"] .summaryLabel { color: var(--tertiary-text-color, var(--text-muted)); }
+html[data-theme^="custom:"] .side-nav { background: var(--side-nav-color, var(--bg-raised)); }
+html[data-theme^="custom:"] .side-nav button:hover,
+html[data-theme^="custom:"] .side-nav a:hover {
+  background: var(--side-nav-hover-color, var(--bg-hover));
+  color: var(--side-nav-hover-text-color, var(--text));
+}
+html[data-theme^="custom:"] .side-nav button:active,
+html[data-theme^="custom:"] .side-nav a:active {
+  background: var(--side-nav-active-color, var(--bg-hover));
+  color: var(--side-nav-active-text-color, var(--text));
+}
+html[data-theme^="custom:"] .platform-menu-list button:hover,
+html[data-theme^="custom:"] .settings-panels > nav button:hover {
+  background: var(--dropdown-item-hover-color, var(--bg-hover));
+  color: var(--dropdown-item-hover-text-color, var(--text));
+}
+html[data-theme^="custom:"] .videoDuration {
+  background: var(--thumbnail-badge-bg-color, rgba(0, 0, 0, 0.8));
+  backdrop-filter: var(--thumbnail-badge-blur, none);
+}
+html[data-theme^="custom:"] .videoDuration.live { color: var(--text-with-accent-color, #fff); }
+html[data-theme^="custom:"] .watch-description,
+html[data-theme^="custom:"] .summaryCard {
+  background: var(--secondary-card-bg-color, var(--bg-raised));
+  backdrop-filter: var(--secondary-card-blur, none);
+}
+html[data-theme^="custom:"] .postCard,
+html[data-theme^="custom:"] .playlist-header { backdrop-filter: var(--card-bg-blur, none); }
+html[data-theme^="custom:"] .statBar { background: var(--subtle-surface-color, var(--bg-hover)); }
+html[data-theme^="custom:"] input,
+html[data-theme^="custom:"] select,
+html[data-theme^="custom:"] textarea { backdrop-filter: var(--search-bar-blur, none); }

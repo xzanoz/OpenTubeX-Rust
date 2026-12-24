@@ -178,7 +178,7 @@
       report.maxCurrentTime = Math.max(
         report.maxCurrentTime ?? video.currentTime, video.currentTime)
       if (lastTime != null && lastWall != null) {
-        const elapsed = (now - lastWall) / 1000
+        const elapsed = Math.max(0, (now - lastWall) / 1000)
         const expected = video.paused
           ? 0
           : elapsed * (video.playbackRate || 1)
@@ -189,8 +189,10 @@
         } else if (delta > 0) {
           // Normal advance or a partial stall: count only the
           // media time that moved, capped at the wall-clock
-          // expectation so jitter cannot inflate it.
-          report.playedSeconds += Math.min(delta, expected + 0.35)
+          // expectation. The 0.35 s above is seek-threshold
+          // slack, never credited per poll, or it would add up
+          // to a 60 s verdict well inside 60 s of wall time.
+          report.playedSeconds += Math.min(delta, expected)
         }
       }
       lastTime = video.currentTime

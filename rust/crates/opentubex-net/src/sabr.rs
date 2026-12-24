@@ -245,7 +245,7 @@ impl FormatId {
         for field in ProtoFields::new(bytes) {
             let (number, value) = field.ok()?;
             match (number, value) {
-                (1, ProtoValue::Varint(v)) => format.itag = v as i32,
+                (1, ProtoValue::Varint(v)) => format.itag = proto_i32(v)?,
                 (2, ProtoValue::Varint(v)) => format.last_modified = v,
                 (3, ProtoValue::Bytes(v)) => {
                     // Reject, not truncate: a cut value could alias
@@ -621,18 +621,30 @@ impl SabrLiveHead {
         }
         let sequence_number =
             sequence_number.filter(|seq| (1..=9_007_199_254_740_991).contains(seq))?;
-        let time_ms = time_ms?;
+        // A negative head time names no place on the timeline,
+        // the same class the media header rejects.
+        let time_ms = time_ms.filter(|time| *time >= 0)?;
         let ticks_to_ms = |ticks: Option<i64>, timescale: Option<i64>| match (ticks, timescale) {
-            (Some(ticks), Some(timescale)) if timescale > 0 => {
+            (Some(ticks), Some(timescale)) if ticks >= 0 && timescale > 0 => {
                 ticks as f64 * 1000.0 / timescale as f64
             }
             _ => time_ms as f64,
         };
+        let min_seekable_time_ms = ticks_to_ms(min_ticks, min_timescale);
+        let max_seekable_time_ms = ticks_to_ms(max_ticks, max_timescale);
+        // An inverted window would drive the seekable-segment
+        // math negative; both bounds fall back to the head time.
+        let (min_seekable_time_ms, max_seekable_time_ms) =
+            if min_seekable_time_ms <= max_seekable_time_ms {
+                (min_seekable_time_ms, max_seekable_time_ms)
+            } else {
+                (time_ms as f64, time_ms as f64)
+            };
         Some(Self {
             sequence_number,
             time_ms,
-            min_seekable_time_ms: ticks_to_ms(min_ticks, min_timescale),
-            max_seekable_time_ms: ticks_to_ms(max_ticks, max_timescale),
+            min_seekable_time_ms,
+            max_seekable_time_ms,
         })
     }
 }
@@ -1151,6 +1163,18 @@ pub fn parse_ump_response(bytes: &[u8], wanted: &WantedSegment) -> Result<Parsed
                 }
             }
             part_id::MEDIA => {
+                // An empty MEDIA part copies nothing and advances
+                // nothing; charge it like other non-media parts so
+                // a body of empty frames cannot loop unbounded
+                // inside the media cap. Data-bearing parts are
+                // bounded by the bytes they carry.
+                let empty = match read_ump_varint(payload) {
+                    Some((_, used)) => used >= payload.len(),
+                    None => true,
+                };
+                if empty {
+                    charge_metadata(1, 0)?;
+                }
                 if let Some(selected) = &header {
                     let (header_id, used) = read_ump_varint(payload)
                         .ok_or_else(|| Error::Protocol("MEDIA part without header id".into()))?;
@@ -1192,13 +1216,18 @@ pub fn parse_ump_response(bytes: &[u8], wanted: &WantedSegment) -> Result<Parsed
                 // session apply step would have ignored. A later
                 // valid redirect still replaces an earlier one; an
                 // invalid one leaves the stored value untouched.
-                // Length is judged on the slice, before any copy.
-                if let Some(url) = proto_bytes_field(payload, 1)
+                // Length is judged on the slice, before any copy,
+                // and charged whether or not the target passes:
+                // charging only stored redirects let a body of
+                // invalid ones allocate a fresh string per part
+                // outside the metadata budget.
+                let url = proto_bytes_field(payload, 1);
+                charge_metadata(1, url.map_or(0, |url| url.len().min(MAX_SABR_URL_BYTES)))?;
+                if let Some(url) = url
                     .filter(|url| url.len() <= MAX_SABR_URL_BYTES)
                     .map(|url| String::from_utf8_lossy(url).into_owned())
                 {
                     if validate_sabr_url(&url).is_ok() {
-                        charge_metadata(1, url.len())?;
                         parsed.redirect_url = Some(url);
                     }
                 }
@@ -1221,13 +1250,15 @@ pub fn parse_ump_response(bytes: &[u8], wanted: &WantedSegment) -> Result<Parsed
                 };
                 return Err(Error::Sabr {
                     kind,
-                    code: proto_varint_field(payload, 2).unwrap_or_default() as i32,
+                    code: proto_varint_field(payload, 2)
+                        .and_then(proto_i32)
+                        .unwrap_or_default(),
                 });
             }
             part_id::STREAM_PROTECTION_STATUS => {
                 charge_metadata(1, 0)?;
                 parsed.stream_protection_status =
-                    proto_varint_field(payload, 1).map(|status| status as i32);
+                    proto_varint_field(payload, 1).and_then(proto_i32);
             }
             part_id::SABR_CONTEXT_UPDATE => {
                 // Same charge-before-copy as the playback cookie.
@@ -1318,9 +1349,9 @@ impl MediaHeader {
         for field in ProtoFields::new(bytes) {
             let (number, value) = field.ok()?;
             match (number, value) {
-                (1, ProtoValue::Varint(v)) => header.header_id = v as u32,
+                (1, ProtoValue::Varint(v)) => header.header_id = u32::try_from(v).ok()?,
                 (8, ProtoValue::Varint(v)) => header.is_initialization = v != 0,
-                (9, ProtoValue::Varint(v)) => header.sequence_number = v as i32,
+                (9, ProtoValue::Varint(v)) => header.sequence_number = proto_i32(v)?,
                 (11, ProtoValue::Varint(v)) => header.start_ms = v as i64,
                 (12, ProtoValue::Varint(v)) => header.duration_ms = Some(v as i64),
                 (13, ProtoValue::Bytes(v)) => header.format_id = FormatId::decode(v),
@@ -1335,7 +1366,9 @@ impl MediaHeader {
 impl NextRequestPolicy {
     fn decode(bytes: &[u8]) -> Self {
         Self {
-            backoff_time_ms: proto_varint_field(bytes, 4).unwrap_or_default() as i32,
+            backoff_time_ms: proto_varint_field(bytes, 4)
+                .and_then(proto_i32)
+                .unwrap_or_default(),
             playback_cookie: proto_bytes_field(bytes, 7).map(<[u8]>::to_vec),
         }
     }
@@ -1355,19 +1388,21 @@ impl SabrContextSendingPolicy {
             // Store at most one past the metadata entry cap: a
             // packed run of one-byte varints must not expand into
             // an unbounded list before the caller can reject it.
-            let capped = |list: &mut Vec<i32>, value: i32| {
+            let capped = |list: &mut Vec<i32>, value: u64| {
                 if list.len() <= MAX_UMP_METADATA_ENTRIES {
-                    list.push(value);
+                    if let Some(value) = proto_i32(value) {
+                        list.push(value);
+                    }
                 }
             };
             match value {
                 // proto2 repeated int32: unpacked varints, but a
                 // packed length-delimited run means the same list.
-                ProtoValue::Varint(v) => capped(list, v as i32),
+                ProtoValue::Varint(v) => capped(list, v),
                 ProtoValue::Bytes(packed) => {
                     let mut rest = ProtoFields { rest: packed };
                     while let Some(v) = rest.take_varint() {
-                        capped(list, v as i32);
+                        capped(list, v);
                     }
                 }
                 _ => {}
@@ -1380,7 +1415,7 @@ impl SabrContextSendingPolicy {
 impl SabrContextUpdate {
     fn decode(bytes: &[u8]) -> Option<Self> {
         Some(Self {
-            context_type: proto_varint_field(bytes, 1)? as i32,
+            context_type: proto_i32(proto_varint_field(bytes, 1)?)?,
             value: proto_bytes_field(bytes, 3).unwrap_or_default().to_vec(),
             send_by_default: proto_varint_field(bytes, 4).unwrap_or_default() != 0,
             keep_existing: proto_varint_field(bytes, 5).unwrap_or_default() == 2,
@@ -2591,6 +2626,14 @@ impl<'a> Iterator for ProtoFields<'a> {
 // Both stop at the first malformed field: scanning past it would
 // reinterpret payload bytes as fields and could surface a value
 // the sender never framed as one.
+/// A proto `int32` on the wire: sign-extended to 64 bits when
+/// negative, so decode through `i64` and reject anything that
+/// does not fit instead of wrapping (`2^32 + 137` must not alias
+/// itag 137, nor `2^32 + 3` protection status 3).
+fn proto_i32(value: u64) -> Option<i32> {
+    i32::try_from(value as i64).ok()
+}
+
 fn proto_varint_field(bytes: &[u8], wanted: u32) -> Option<u64> {
     for field in ProtoFields::new(bytes) {
         match field {
@@ -2896,6 +2939,29 @@ mod tests {
         both.extend(part(part_id::LIVE_METADATA, &junk));
         let parsed = parse_ump_response(&both, &wanted()).unwrap();
         assert_eq!(parsed.live_head.unwrap().sequence_number, 100);
+
+        // A negative head time is no head; negative seekable
+        // ticks and an inverted seekable window fall back to the
+        // head time instead of driving window math negative.
+        let mut negative = Vec::new();
+        put_varint_field(&mut negative, 3, 100);
+        put_varint_field(&mut negative, 4, (-1i64) as u64);
+        let parsed =
+            parse_ump_response(&part(part_id::LIVE_METADATA, &negative), &wanted()).unwrap();
+        assert_eq!(parsed.live_head, None);
+        let mut inverted = Vec::new();
+        put_varint_field(&mut inverted, 3, 100);
+        put_varint_field(&mut inverted, 4, 594_000);
+        put_varint_field(&mut inverted, 12, (-60_000i64) as u64);
+        put_varint_field(&mut inverted, 13, 1_000);
+        put_varint_field(&mut inverted, 14, 582_000);
+        put_varint_field(&mut inverted, 15, 1_000);
+        let head = parse_ump_response(&part(part_id::LIVE_METADATA, &inverted), &wanted())
+            .unwrap()
+            .live_head
+            .unwrap();
+        assert_eq!(head.min_seekable_time_ms, 594_000.0);
+        assert_eq!(head.max_seekable_time_ms, 594_000.0);
 
         // Edge media cut short after the head is dropped, not an
         // IncompleteSegment error swallowing the head.
@@ -3279,6 +3345,24 @@ mod tests {
             );
         }
 
+        // Invalid redirects charge the budget too: they allocate
+        // a candidate string per part even though none is stored.
+        let mut redirect = Vec::new();
+        put_bytes_field(&mut redirect, 1, b"https://evil.example/videoplayback");
+        let mut body = Vec::new();
+        for _ in 0..=MAX_UMP_METADATA_ENTRIES {
+            body.extend(part(part_id::SABR_REDIRECT, &redirect));
+        }
+        assert_eq!(parse_ump_response(&body, &wanted()), Err(Error::TooLarge));
+
+        // Empty MEDIA frames charge the entry budget; they carry
+        // no bytes the media cap could bound them by.
+        let mut body = Vec::new();
+        for _ in 0..=MAX_UMP_METADATA_ENTRIES {
+            body.extend(media_part(part_id::MEDIA, 1, b""));
+        }
+        assert_eq!(parse_ump_response(&body, &wanted()), Err(Error::TooLarge));
+
         // An over-long xtags in a received header neither copies
         // nor aliases the wanted format; the string form refuses
         // it too.
@@ -3292,6 +3376,47 @@ mod tests {
         body.extend(media_part(part_id::MEDIA, 1, b"abc"));
         body.extend(media_part(part_id::MEDIA_END, 1, b""));
         assert_eq!(parse_ump_response(&body, &wanted()).unwrap().media, None);
+    }
+
+    #[test]
+    fn proto_int32_fields_do_not_wrap_onto_wanted_values() {
+        // Sign-extended negatives still decode; a value one
+        // 2^32 turn above the wanted one must not alias it.
+        assert_eq!(proto_i32((-1i64) as u64), Some(-1));
+        assert_eq!(proto_i32((1u64 << 32) + 251), None);
+
+        let header_with = |itag: u64, sequence: u64| {
+            let mut format_id = Vec::new();
+            put_varint_field(&mut format_id, 1, itag);
+            put_varint_field(&mut format_id, 2, 123);
+            let mut header = Vec::new();
+            put_varint_field(&mut header, 1, 1);
+            put_varint_field(&mut header, 9, sequence);
+            put_varint_field(&mut header, 11, 10_000);
+            put_varint_field(&mut header, 12, 5_000);
+            put_bytes_field(&mut header, 13, &format_id);
+            put_varint_field(&mut header, 14, 3);
+            let mut body = part(part_id::MEDIA_HEADER, &header);
+            body.extend(media_part(part_id::MEDIA, 1, b"abc"));
+            body.extend(media_part(part_id::MEDIA_END, 1, b""));
+            body
+        };
+        for body in [
+            header_with((1u64 << 32) + 251, 2),
+            header_with(251, (1u64 << 32) + 2),
+        ] {
+            assert_eq!(parse_ump_response(&body, &wanted()).unwrap().media, None);
+        }
+
+        // Protection status 2^32+3 is not status 3.
+        let mut protection = Vec::new();
+        put_varint_field(&mut protection, 1, (1u64 << 32) + 3);
+        let parsed = parse_ump_response(
+            &part(part_id::STREAM_PROTECTION_STATUS, &protection),
+            &wanted(),
+        )
+        .unwrap();
+        assert_eq!(parsed.stream_protection_status, None);
     }
 
     #[test]

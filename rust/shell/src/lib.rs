@@ -28,6 +28,7 @@ use serde_json::Value;
 
 mod attestation_command;
 mod bilibili_proxy;
+mod cast_discovery;
 mod invidious_route;
 pub mod native_media;
 pub mod parity_audit;
@@ -3724,6 +3725,7 @@ pub fn run() {
             cast_select_device,
             cast_start,
             cast_stop,
+            cast_discovery::remote_cast_discover,
             tab_session_save,
             tab_session_load,
             tab_session_clear,
