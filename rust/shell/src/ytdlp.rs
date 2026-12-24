@@ -5580,6 +5580,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(unix)]
     fn temporary_test_root(name: &str) -> PathBuf {
         let root = std::env::temp_dir().join(format!(
             "opentubex-ytdlp-{name}-{}-{}",

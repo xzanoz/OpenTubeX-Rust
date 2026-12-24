@@ -605,6 +605,7 @@ struct CastHoldSync {
     held: bool,
 }
 
+#[cfg_attr(any(target_os = "android", target_os = "ios"), allow(dead_code))]
 impl CastHoldSync {
     /// The transition to apply for `wanted`, if it differs
     /// from the hold already in force.
