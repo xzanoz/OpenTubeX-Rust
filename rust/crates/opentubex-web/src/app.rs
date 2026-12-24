@@ -1063,13 +1063,103 @@ fn resolved_theme(data: &AppData, system_dark: bool) -> (String, bool) {
     (theme, light)
 }
 
+/// A strict `#rgb` / `#rrggbb` color as RGB channels. Anything
+/// else (named colors, alpha suffixes, CSS fragments) is
+/// rejected, so a stored custom theme can never inject CSS
+/// through a color value.
+#[cfg(any(target_arch = "wasm32", test))]
+fn parse_hex_color(value: &str) -> Option<(u8, u8, u8)> {
+    let hex = value.strip_prefix('#')?;
+    if !matches!(hex.len(), 3 | 6) || !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    let channel = |text: &str| u8::from_str_radix(text, 16).ok();
+    if hex.len() == 3 {
+        let nibble = |index: usize| channel(&hex[index..index + 1]).map(|value| value * 17);
+        Some((nibble(0)?, nibble(1)?, nibble(2)?))
+    } else {
+        Some((
+            channel(&hex[0..2])?,
+            channel(&hex[2..4])?,
+            channel(&hex[4..6])?,
+        ))
+    }
+}
+
+/// The custom palette for a resolved `custom:<id>` theme: the
+/// background and accent from the `customThemes` setting (the
+/// array itself, or its JSON spelling, as in
+/// `screens::misc::custom_theme_seed`), as inline custom
+/// properties over the built-in light/dark palette, plus
+/// whether the background luminance reads as light (the same
+/// weighted luminance `upsert_custom_theme` stores as
+/// `isDark`). `None` for a non-custom theme, a missing id, or
+/// a missing/invalid color, so the caller falls back to the
+/// built-in palette instead of painting a broken theme.
+#[cfg(any(target_arch = "wasm32", test))]
+fn custom_theme_palette(
+    custom_themes: Option<&Value>,
+    theme: &str,
+) -> Option<(bool, Vec<(&'static str, String)>)> {
+    let id = theme.strip_prefix("custom:").filter(|id| !id.is_empty())?;
+    let doc = match custom_themes? {
+        Value::String(raw) => serde_json::from_str(raw).ok()?,
+        other => other.clone(),
+    };
+    let colors = doc
+        .as_array()?
+        .iter()
+        .find(|item| item.get("id").and_then(Value::as_str) == Some(id))?
+        .get("colors")?;
+    let color = |key: &str| {
+        colors
+            .get(key)
+            .and_then(Value::as_str)
+            .and_then(parse_hex_color)
+    };
+    let background = color("background")?;
+    // The editor seed falls back from accent to primary; the
+    // same fallback here keeps imported themes painting.
+    let accent = color("accent").or_else(|| color("primary"))?;
+    let luminance = 0.2126 * f64::from(background.0)
+        + 0.7152 * f64::from(background.1)
+        + 0.0722 * f64::from(background.2);
+    let light = luminance >= 128.0;
+    let hex = |(red, green, blue): (u8, u8, u8)| format!("#{red:02x}{green:02x}{blue:02x}");
+    Some((
+        light,
+        vec![
+            (
+                "color-scheme",
+                if light { "light" } else { "dark" }.to_owned(),
+            ),
+            ("--bg", hex(background)),
+            ("--accent", hex(accent)),
+            ("--accent-hover", hex(accent)),
+            (
+                "--accent-soft",
+                format!(
+                    "rgba({}, {}, {}, {})",
+                    accent.0,
+                    accent.1,
+                    accent.2,
+                    if light { "0.1" } else { "0.16" }
+                ),
+            ),
+        ],
+    ))
+}
+
 /// Applies the resolved theme to the document root: the
 /// `data-theme` / `data-main-color` / `data-sec-color`
 /// attributes and the light, dark, or black palette from
 /// `styles.css` as inline custom properties, so a Settings
 /// change (or an import) repaints at once instead of waiting
 /// for the OS scheme. Named themes share their light/dark
-/// palette until their own tokens land in `styles.css`.
+/// palette until their own tokens land in `styles.css`; a
+/// `custom:<id>` theme overlays its stored background and
+/// accent on the palette its luminance selects, and a missing
+/// or broken custom theme keeps the built-in palette.
 fn apply_theme(data: &AppData) {
     #[cfg(target_arch = "wasm32")]
     {
@@ -1112,6 +1202,8 @@ fn apply_theme(data: &AppData) {
         let Some(style) = promise::get(&root, "style") else {
             return;
         };
+        let custom = custom_theme_palette(data.setting("customThemes"), &theme);
+        let light = custom.as_ref().map_or(light, |(light, _)| *light);
         let black = matches!(theme.as_str(), "black" | "materialBlack");
         let palette: &[(&str, &str)] = if light {
             &[
@@ -1123,6 +1215,8 @@ fn apply_theme(data: &AppData) {
                 ("--text", "#0f0f0f"),
                 ("--text-muted", "#606060"),
                 ("--border", "#e0e0e0"),
+                ("--accent", "#e62117"),
+                ("--accent-hover", "#c81e15"),
                 ("--accent-soft", "rgba(230, 33, 23, 0.1)"),
                 ("--error", "#c81e15"),
                 ("--shadow", "0 8px 24px rgba(0, 0, 0, 0.14)"),
@@ -1134,6 +1228,9 @@ fn apply_theme(data: &AppData) {
                 ("--bg-raised", "#0a0a0a"),
                 ("--bg-hover", "#1a1a1a"),
                 ("--bg-input", "#000"),
+                ("--accent", "#e62117"),
+                ("--accent-hover", "#c81e15"),
+                ("--accent-soft", "rgba(230, 33, 23, 0.16)"),
             ]
         } else {
             &[
@@ -1145,6 +1242,8 @@ fn apply_theme(data: &AppData) {
                 ("--text", "#f1f1f1"),
                 ("--text-muted", "#aaa"),
                 ("--border", "#303030"),
+                ("--accent", "#e62117"),
+                ("--accent-hover", "#c81e15"),
                 ("--accent-soft", "rgba(230, 33, 23, 0.16)"),
                 ("--error", "#ff6b61"),
                 ("--shadow", "0 8px 24px rgba(0, 0, 0, 0.45)"),
@@ -1156,6 +1255,15 @@ fn apply_theme(data: &AppData) {
                 "setProperty",
                 &[JsValue::from_str(name), JsValue::from_str(value)],
             );
+        }
+        if let Some((_, properties)) = &custom {
+            for (name, value) in properties {
+                let _ = promise::call(
+                    &style,
+                    "setProperty",
+                    &[JsValue::from_str(name), JsValue::from_str(value)],
+                );
+            }
         }
     }
     #[cfg(not(target_arch = "wasm32"))]
@@ -2092,9 +2200,9 @@ fn run_download_bulk(
 /// `src/main/ytDlpDownloads.js`, peers ordered by
 /// `compareQueuedDownloads`). Returns whether anything changed.
 /// File deletion is not here: that is the shell's
-/// `download_remove`. The move edits the carrier only; the shell
-/// has no `ytdlp_download_move` yet, so its own queue drain order
-/// does not follow until that command exists.
+/// `download_remove`. The move edits the carrier here and the
+/// shell command `ytdlp_download_move` swaps the same order in
+/// the shell queue, whose drain follows `queuePosition`.
 fn apply_download_list_action(data: &mut AppData, id: i64, action: &str) -> bool {
     let Some(carrier) = data.settings.get_mut("ytDlpDownloads") else {
         return false;
@@ -11366,6 +11474,75 @@ mod tests {
         });
         assert!(!state.is_pending());
         assert!(matches!(state, PairingState::Error(_)));
+    }
+
+    #[test]
+    fn custom_theme_palette_validates_hex_and_falls_back() {
+        // Valid dark theme in the web shell's JSON spelling;
+        // `#rgb` expands and the accent softens from its RGB.
+        let stored =
+            json!(r##"[{"id":"mine","colors":{"background":"#101418","accent":"#F80"}}]"##);
+        let (light, properties) =
+            custom_theme_palette(Some(&stored), "custom:mine").expect("valid");
+        assert!(!light, "dark background reads as dark");
+        assert!(properties.contains(&("--bg", "#101418".to_owned())));
+        assert!(properties.contains(&("--accent", "#ff8800".to_owned())));
+        assert!(properties.contains(&("--accent-soft", "rgba(255, 136, 0, 0.16)".to_owned())));
+        assert!(properties.contains(&("color-scheme", "dark".to_owned())));
+        // Valid light theme as a stored array; a missing accent
+        // falls back to primary like the editor seed.
+        let stored = json!([{
+            "id": "paper",
+            "colors": { "background": "#FAFAFA", "primary": "#0055ff" }
+        }]);
+        let (light, properties) =
+            custom_theme_palette(Some(&stored), "custom:paper").expect("valid");
+        assert!(light, "light background reads as light");
+        assert!(properties.contains(&("--bg", "#fafafa".to_owned())));
+        assert!(properties.contains(&("--accent", "#0055ff".to_owned())));
+        // Luminance decides at the midpoint.
+        for (background, light) in [("#7f7f7f", false), ("#808080", true)] {
+            let stored = json!([{
+                "id": "mid",
+                "colors": { "background": background, "accent": "#000000" }
+            }]);
+            assert_eq!(
+                custom_theme_palette(Some(&stored), "custom:mid").map(|(light, _)| light),
+                Some(light),
+                "{background}"
+            );
+        }
+        // Broken or injecting colors are rejected whole, so
+        // apply_theme keeps the built-in palette.
+        for colors in [
+            json!({ "background": "red", "accent": "#ff8800" }),
+            json!({ "background": "#101418", "accent": "#12345" }),
+            json!({ "background": "#101418", "accent": "#ff8800ff" }),
+            json!({ "background": "#fff; } body { display: none", "accent": "#ff8800" }),
+            json!({ "background": "#101418" }),
+            json!({ "accent": "#ff8800" }),
+        ] {
+            let stored = json!([{ "id": "mine", "colors": colors }]);
+            assert_eq!(
+                custom_theme_palette(Some(&stored), "custom:mine"),
+                None,
+                "{stored}"
+            );
+        }
+        // A missing id, a missing setting, malformed JSON, and
+        // a built-in theme all fall back the same way.
+        let stored = json!([{
+            "id": "mine",
+            "colors": { "background": "#101418", "accent": "#ff8800" }
+        }]);
+        assert_eq!(custom_theme_palette(Some(&stored), "custom:gone"), None);
+        assert_eq!(custom_theme_palette(None, "custom:mine"), None);
+        assert_eq!(
+            custom_theme_palette(Some(&json!("[not json")), "custom:mine"),
+            None
+        );
+        assert_eq!(custom_theme_palette(Some(&stored), "dracula"), None);
+        assert_eq!(custom_theme_palette(Some(&stored), "custom:"), None);
     }
 
     #[test]

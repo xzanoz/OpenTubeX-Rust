@@ -3,13 +3,15 @@
 //! `src/ytDlpArguments.js` that guard it.
 //!
 //! Caller boundary: installing the yt-dlp/FFmpeg binaries, settings,
-//! the download queue, and persisted records stay with the caller,
-//! which passes the binary source, cookie source, and destination
-//! folder in. This module resolves the executable (managed folder,
-//! custom path, or `PATH`), validates the request, builds the
-//! argument vector, spawns the binary directly (never through a
-//! shell, so no argument is ever re-parsed), reads its progress
-//! lines, and can pause, resume, and cancel the whole process tree.
+//! and persisted records stay with the caller, which passes the
+//! binary source, cookie source, and destination folder in. This
+//! module resolves the executable (managed folder, custom path, or
+//! `PATH`), validates the request, builds the argument vector,
+//! spawns the binary directly (never through a shell, so no argument
+//! is ever re-parsed), reads its progress lines, and can pause,
+//! resume, and cancel the whole process tree. At most `MAX_ACTIVE`
+//! downloads run at once; the rest wait in a queue ordered by
+//! `queuePosition` and start automatically as slots free up.
 //!
 //! A playlist download splits into parallel yt-dlp processes like
 //! the source (`splitDownloadArguments`): remote playlists give each
@@ -17,7 +19,8 @@
 //! cookie file is checked out per process and merged back on exit
 //! (`src/main/ytDlpCookieFile.js`), so parallel parts cannot discard
 //! each other's rotated cookies. The temporary-folder dance and the
-//! persisted queue are not ported here.
+//! persisted queue records are not ported here; the in-memory queue
+//! is.
 
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader};
@@ -38,6 +41,9 @@ const CANCEL_GRACE: Duration = Duration::from_secs(5);
 /// Remembered finished downloads, like the native download list.
 const MAX_REMEMBERED: usize = 50;
 const MAX_ACTIVE: usize = 4;
+/// Waiting downloads kept in the queue; past this a new download is
+/// refused instead of queueing without bound.
+const MAX_QUEUED: usize = 50;
 /// The source keeps only the last stderr lines for the error text.
 const MAX_ERROR_LINES: usize = 5;
 
@@ -1026,6 +1032,9 @@ pub struct Job {
     /// never started is still waiting in the queue; one that
     /// started is not, as in the source's move action.
     started: AtomicBool,
+    /// Everything needed to run the job, held while it waits in the
+    /// queue and taken when it starts.
+    launch: Mutex<Option<Launch>>,
 }
 
 impl Job {
@@ -1044,6 +1053,7 @@ impl Job {
             paused: AtomicBool::new(false),
             queue_position: Mutex::new(id),
             started: AtomicBool::new(false),
+            launch: Mutex::new(None),
         }
     }
 
@@ -1061,13 +1071,19 @@ impl Job {
             && !self.started.load(Ordering::Relaxed)
     }
 
-    fn is_active(&self) -> bool {
-        self.status.lock().is_ok_and(|status| {
-            matches!(
-                status.as_str(),
-                "downloading" | "processing" | "pausing" | "paused"
-            )
-        })
+    /// Holds one of the `MAX_ACTIVE` run slots: running, or paused
+    /// after it started (its processes still exist, stopped). A
+    /// queued or paused-before-starting job holds no slot.
+    fn occupies_slot(&self) -> bool {
+        match self.status().as_str() {
+            "downloading" | "processing" | "pausing" => true,
+            "paused" => self.started.load(Ordering::Relaxed),
+            _ => false,
+        }
+    }
+
+    fn is_finished(&self) -> bool {
+        matches!(self.status().as_str(), "completed" | "failed" | "cancelled")
     }
 
     pub fn snapshot(&self) -> Value {
@@ -1128,19 +1144,35 @@ impl Job {
 
 type Notify = Arc<dyn Fn(Value) + Send + Sync>;
 
+/// What a queued job needs when its turn comes.
+struct Launch {
+    executable: PathBuf,
+    parts: Vec<Vec<String>>,
+    line_token: String,
+    notify: Notify,
+}
+
 struct Registry {
     jobs: Mutex<HashMap<u64, Arc<Job>>>,
     order: Mutex<Vec<u64>>,
     next_id: AtomicU64,
 }
 
-fn registry() -> &'static Registry {
-    static REGISTRY: OnceLock<Registry> = OnceLock::new();
-    REGISTRY.get_or_init(|| Registry {
-        jobs: Mutex::new(HashMap::new()),
-        order: Mutex::new(Vec::new()),
-        next_id: AtomicU64::new(0),
-    })
+impl Registry {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            jobs: Mutex::new(HashMap::new()),
+            order: Mutex::new(Vec::new()),
+            next_id: AtomicU64::new(0),
+        })
+    }
+}
+
+/// The process-wide registry the Tauri commands use. Queue logic
+/// takes a registry so tests can run an isolated one.
+fn registry() -> &'static Arc<Registry> {
+    static REGISTRY: OnceLock<Arc<Registry>> = OnceLock::new();
+    REGISTRY.get_or_init(Registry::new)
 }
 
 fn random_token() -> String {
@@ -1434,10 +1466,95 @@ fn run_part(
     (success, error_lines)
 }
 
-/// Validates and starts one download on a worker thread. Returns
-/// the job snapshot; progress arrives through `notify` and
+/// Runs a claimed job on a worker thread; when it finishes, fails,
+/// or is cancelled, the freed slot drains the queue.
+fn spawn_launch(registry: &Arc<Registry>, job: &Arc<Job>, launch: Launch) {
+    (launch.notify)(job.snapshot());
+    let registry = Arc::clone(registry);
+    let job = Arc::clone(job);
+    std::thread::spawn(move || {
+        run(
+            &job,
+            &launch.executable,
+            &launch.parts,
+            &launch.line_token,
+            &launch.notify,
+        );
+        drain_queue(&registry);
+    });
+}
+
+/// Starts waiting downloads while run slots are free, earliest
+/// `queuePosition` first, so `move_download` reordering decides who
+/// goes next. A paused-before-starting job is skipped until it is
+/// resumed; it keeps its place for then.
+fn drain_queue(registry: &Arc<Registry>) {
+    loop {
+        let claimed = {
+            let Ok(jobs) = registry.jobs.lock() else {
+                return;
+            };
+            if jobs.values().filter(|job| job.occupies_slot()).count() >= MAX_ACTIVE {
+                return;
+            }
+            let mut waiting: Vec<Arc<Job>> = jobs
+                .values()
+                .filter(|job| {
+                    job.status() == "queued"
+                        && job.launch.lock().is_ok_and(|launch| launch.is_some())
+                })
+                .cloned()
+                .collect();
+            waiting.sort_by_key(|job| (job.queue_position(), job.id));
+            let Some(job) = waiting.into_iter().next() else {
+                return;
+            };
+            // Claim under the status lock so a pause or cancel of
+            // the waiting job cannot interleave: whichever takes
+            // the lock first wins, and the loser sees the new
+            // status.
+            {
+                let Ok(mut status) = job.status.lock() else {
+                    return;
+                };
+                if *status != "queued" {
+                    continue;
+                }
+                *status = "downloading".to_string();
+            }
+            let launch = job.launch.lock().ok().and_then(|mut slot| slot.take());
+            match launch {
+                Some(launch) => (job, launch),
+                None => {
+                    // Claimed but nothing to run (cancel cleared
+                    // it first); fail it instead of looping on it.
+                    if let Ok(mut slot) = job.error.lock() {
+                        *slot = Some("download was cancelled before it started".to_string());
+                    }
+                    job.set_status("failed");
+                    continue;
+                }
+            }
+        };
+        spawn_launch(registry, &claimed.0, claimed.1);
+    }
+}
+
+/// Validates and starts one download on a worker thread, or queues
+/// it when every run slot is taken. Returns the job snapshot
+/// (`queued` while it waits); progress arrives through `notify` and
 /// `list_downloads`.
 pub fn start_download(
+    executable: &Path,
+    download_dir: &Path,
+    request: &DownloadRequest,
+    notify: Notify,
+) -> Result<Value, String> {
+    start_in(registry(), executable, download_dir, request, notify)
+}
+
+fn start_in(
+    registry: &Arc<Registry>,
     executable: &Path,
     download_dir: &Path,
     request: &DownloadRequest,
@@ -1453,22 +1570,42 @@ pub fn start_download(
     // A playlist takes the free slots for parallel parts, like the
     // source; one download still counts as one active job.
     let parts = split_download_args(request, &args, MAX_ACTIVE);
-    let registry = registry();
     let job = Arc::new(Job::new(
         registry.next_id.fetch_add(1, Ordering::Relaxed) + 1,
     ));
-    {
+    if let Ok(mut slot) = job.launch.lock() {
+        *slot = Some(Launch {
+            executable: executable.to_path_buf(),
+            parts,
+            line_token,
+            notify,
+        });
+    }
+    let queued = {
         let mut jobs = registry.jobs.lock().map_err(|e| e.to_string())?;
-        if jobs.values().filter(|job| job.is_active()).count() >= MAX_ACTIVE {
-            return Err(format!("too many active downloads (limit {MAX_ACTIVE})"));
+        // Queue when every slot is taken, and also behind downloads
+        // already waiting, so a new one never jumps the queue. Only
+        // a full queue refuses, with the limit named.
+        let slots_taken = jobs.values().filter(|job| job.occupies_slot()).count();
+        let waiting = jobs.values().filter(|job| job.is_queue_pending()).count();
+        let queued = slots_taken >= MAX_ACTIVE || jobs.values().any(|job| job.status() == "queued");
+        if queued && waiting >= MAX_QUEUED {
+            return Err(format!(
+                "download queue is full (limit {MAX_QUEUED} waiting downloads)"
+            ));
+        }
+        if queued {
+            job.set_status("queued");
         }
         jobs.insert(job.id, Arc::clone(&job));
         let mut order = registry.order.lock().map_err(|e| e.to_string())?;
         order.push(job.id);
         while order.len() > MAX_REMEMBERED {
+            // Only finished downloads are forgotten; a waiting or
+            // running one must stay reachable for pause/cancel/move.
             match order
                 .iter()
-                .position(|id| jobs.get(id).is_some_and(|job| !job.is_active()))
+                .position(|id| jobs.get(id).is_some_and(|job| job.is_finished()))
             {
                 Some(index) => {
                     let evicted = order.remove(index);
@@ -1477,10 +1614,20 @@ pub fn start_download(
                 None => break,
             }
         }
-    }
+        queued
+    };
     let snapshot = job.snapshot();
-    let executable: PathBuf = executable.to_path_buf();
-    std::thread::spawn(move || run(&job, &executable, &parts, &line_token, &notify));
+    if queued {
+        // Normally every slot is taken and this does nothing; if
+        // one freed in the meantime, the earliest waiting download
+        // (never this one ahead of it) starts now.
+        drain_queue(registry);
+    } else {
+        let launch = job.launch.lock().ok().and_then(|mut slot| slot.take());
+        if let Some(launch) = launch {
+            spawn_launch(registry, &job, launch);
+        }
+    }
     Ok(snapshot)
 }
 
@@ -1497,43 +1644,95 @@ pub fn list_downloads() -> Vec<Value> {
         .collect()
 }
 
-/// Asks an active download to stop: flags it and signals its whole
-/// process tree now; the worker force-kills after the grace period.
-/// Returns whether a running download was found.
-fn find_job(id: u64) -> Option<Arc<Job>> {
-    registry()
+fn find_job(registry: &Registry, id: u64) -> Option<Arc<Job>> {
+    registry
         .jobs
         .lock()
         .ok()
         .and_then(|jobs| jobs.get(&id).cloned())
 }
 
+/// Cancels a download. A waiting one leaves the queue at once and
+/// never starts; it held no run slot, so cancelling it starts
+/// nothing in its place. A running one is flagged and its whole
+/// process tree signalled now, the worker force-kills after the
+/// grace period, and the queue drains when the worker exits.
+/// Returns whether a waiting or running download was found.
 pub fn cancel_download(id: u64) -> bool {
-    match find_job(id) {
-        Some(job) if job.is_active() => {
-            job.cancel.store(true, Ordering::Relaxed);
-            // A stopped process cannot act on TERM.
-            job.signal_parts("CONT");
-            job.paused.store(false, Ordering::Relaxed);
-            job.signal_parts("TERM");
-            true
-        }
-        _ => false,
-    }
+    cancel_in(registry(), id)
 }
 
-/// Pauses an active download: `SIGSTOP` to every part's process
-/// tree, all or none, as in the source. Windows has no `SIGSTOP`,
-/// so there the download is marked `pausing` and runs to its end
-/// while the queue stays paused. Returns whether it paused.
-pub fn pause_download(id: u64) -> bool {
-    let Some(job) = find_job(id) else {
+fn cancel_in(registry: &Arc<Registry>, id: u64) -> bool {
+    let Some(job) = find_job(registry, id) else {
         return false;
     };
-    let status = job.status();
-    if !matches!(status.as_str(), "downloading" | "processing")
-        || job.cancel.load(Ordering::Relaxed)
-    {
+    // Claim a waiting job under the status lock, against the
+    // drain claiming it to run.
+    let waiting = {
+        let Ok(mut status) = job.status.lock() else {
+            return false;
+        };
+        if matches!(status.as_str(), "queued" | "paused") && !job.started.load(Ordering::Relaxed) {
+            *status = "cancelled".to_string();
+            true
+        } else if matches!(
+            status.as_str(),
+            "downloading" | "processing" | "pausing" | "paused"
+        ) {
+            false
+        } else {
+            return false;
+        }
+    };
+    job.cancel.store(true, Ordering::Relaxed);
+    job.paused.store(false, Ordering::Relaxed);
+    if waiting {
+        if let Ok(mut slot) = job.launch.lock() {
+            *slot = None;
+        }
+        // No slot freed; this only self-heals if one was idle.
+        drain_queue(registry);
+        return true;
+    }
+    // A stopped process cannot act on TERM.
+    job.signal_parts("CONT");
+    job.signal_parts("TERM");
+    true
+}
+
+/// Pauses a download. A waiting one stays in the queue as `paused`
+/// and is skipped by the drain until resumed. A running one gets
+/// `SIGSTOP` to every part's process tree, all or none, as in the
+/// source; Windows has no `SIGSTOP`, so there it is marked
+/// `pausing` and runs to its end. Returns whether it paused.
+pub fn pause_download(id: u64) -> bool {
+    pause_in(registry(), id)
+}
+
+fn pause_in(registry: &Registry, id: u64) -> bool {
+    let Some(job) = find_job(registry, id) else {
+        return false;
+    };
+    if job.cancel.load(Ordering::Relaxed) {
+        return false;
+    }
+    // Claim a waiting job under the status lock, against the
+    // drain claiming it to run.
+    let status = {
+        let Ok(mut status) = job.status.lock() else {
+            return false;
+        };
+        if *status == "queued" && !job.started.load(Ordering::Relaxed) {
+            if let Ok(mut slot) = job.resume_status.lock() {
+                *slot = "queued".to_string();
+            }
+            job.paused.store(true, Ordering::Relaxed);
+            *status = "paused".to_string();
+            return true;
+        }
+        status.clone()
+    };
+    if !matches!(status.as_str(), "downloading" | "processing") {
         return false;
     }
     if let Ok(mut slot) = job.resume_status.lock() {
@@ -1548,12 +1747,31 @@ pub fn pause_download(id: u64) -> bool {
     true
 }
 
-/// Resumes a paused download with `SIGCONT`, or clears a Windows
-/// `pausing` mark. Returns whether it resumed.
+/// Resumes a paused download: a waiting one returns to `queued`
+/// and starts at once if a slot is free, a running one gets
+/// `SIGCONT`, and a Windows `pausing` mark is cleared. Returns
+/// whether it resumed.
 pub fn resume_download(id: u64) -> bool {
-    let Some(job) = find_job(id) else {
+    resume_in(registry(), id)
+}
+
+fn resume_in(registry: &Arc<Registry>, id: u64) -> bool {
+    let Some(job) = find_job(registry, id) else {
         return false;
     };
+    if job.status() == "paused" && !job.started.load(Ordering::Relaxed) {
+        let Ok(mut status) = job.status.lock() else {
+            return false;
+        };
+        if *status != "paused" {
+            return false;
+        }
+        job.paused.store(false, Ordering::Relaxed);
+        *status = "queued".to_string();
+        drop(status);
+        drain_queue(registry);
+        return true;
+    }
     match job.status().as_str() {
         "paused" => {
             job.signal_parts("CONT");
@@ -1578,16 +1796,17 @@ pub fn resume_download(id: u64) -> bool {
 /// still waiting (`queued`, or `paused` before they ever started),
 /// ordered by `compareQueuedDownloads`. A download at the edge,
 /// one already running or finished, an unknown id, and any other
-/// `delta` do not move. Returns whether it moved.
-///
-/// No shell path queues a job yet: `start_download` runs at once
-/// or refuses past `MAX_ACTIVE`, so today this only reorders jobs
-/// a future queue leaves waiting, and never a running download.
+/// `delta` do not move. Returns whether it moved. The drain
+/// starts waiting downloads in this order, so moving one earlier
+/// makes it start sooner when a slot frees.
 pub fn move_download(id: u64, delta: i64) -> bool {
+    move_in(registry(), id, delta)
+}
+
+fn move_in(registry: &Registry, id: u64, delta: i64) -> bool {
     if delta != -1 && delta != 1 {
         return false;
     }
-    let registry = registry();
     let Ok(jobs) = registry.jobs.lock() else {
         return false;
     };
@@ -1712,14 +1931,15 @@ pub fn ytdlp_download_list() -> Vec<Value> {
     list_downloads()
 }
 
-/// Cancels a running yt-dlp download and its process tree. Returns
-/// whether a running download was found.
+/// Cancels a waiting or running yt-dlp download. Returns whether
+/// one was found.
 #[tauri::command]
 pub fn ytdlp_download_cancel(id: u64) -> bool {
     cancel_download(id)
 }
 
-/// Pauses a running yt-dlp download. Returns whether it paused.
+/// Pauses a waiting or running yt-dlp download. Returns whether
+/// it paused.
 #[tauri::command]
 pub fn ytdlp_download_pause(id: u64) -> bool {
     pause_download(id)
@@ -2475,5 +2695,276 @@ mod tests {
         destinations.sort();
         assert_eq!(destinations, ["/dl/1.mp4", "/dl/2.mp4"]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An isolated registry plus a stand-in yt-dlp that logs each
+    /// video id it starts and blocks until the test releases that
+    /// id, so queue tests control exactly when a slot frees.
+    #[cfg(unix)]
+    struct QueueFixture {
+        registry: Arc<Registry>,
+        dir: PathBuf,
+        script: PathBuf,
+        log: PathBuf,
+    }
+
+    #[cfg(unix)]
+    impl QueueFixture {
+        fn new(name: &str) -> Self {
+            use std::os::unix::fs::PermissionsExt;
+            let dir = std::env::temp_dir().join(format!(
+                "opentubex-queue-{name}-{}-{}",
+                std::process::id(),
+                random_token()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            let log = dir.join("started.log");
+            let script = dir.join("yt-dlp");
+            std::fs::write(
+                &script,
+                format!(
+                    "#!/bin/sh\n\
+                     for arg in \"$@\"; do case \"$arg\" in *watch?v=*) id=${{arg##*v=}};; esac; done\n\
+                     id=${{id%%&*}}\n\
+                     echo \"$id\" >> '{}'\n\
+                     while [ ! -f '{}/release-'\"$id\" ]; do sleep 0.05; done\n",
+                    log.display(),
+                    dir.display()
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+            Self {
+                registry: Registry::new(),
+                dir,
+                script,
+                log,
+            }
+        }
+
+        fn start(&self, video_id: &str) -> (u64, Value) {
+            let request = DownloadRequest {
+                video_id: Some(video_id.to_string()),
+                mode: "video".to_string(),
+                ..Default::default()
+            };
+            let notify: Notify = Arc::new(|_| {});
+            let snapshot = start_in(
+                &self.registry,
+                &self.script,
+                Path::new("/dl"),
+                &request,
+                notify,
+            )
+            .unwrap();
+            (snapshot["id"].as_u64().unwrap(), snapshot)
+        }
+
+        fn status(&self, id: u64) -> String {
+            find_job(&self.registry, id).unwrap().status()
+        }
+
+        fn started_log(&self) -> Vec<String> {
+            std::fs::read_to_string(&self.log)
+                .unwrap_or_default()
+                .lines()
+                .map(str::to_string)
+                .collect()
+        }
+
+        fn release(&self, video_id: &str) {
+            std::fs::write(self.dir.join(format!("release-{video_id}")), "").unwrap();
+        }
+
+        fn wait_until(&self, what: &str, mut check: impl FnMut(&Self) -> bool) {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !check(self) {
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out waiting for {what}; log: {:?}",
+                    self.started_log()
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+
+        /// Releases every listed video and waits for all jobs to
+        /// finish, so no stand-in process outlives the test.
+        fn finish(&self, videos: &[&str], jobs: &[u64]) {
+            for video in videos {
+                self.release(video);
+            }
+            self.wait_until("all jobs finished", |fixture| {
+                jobs.iter()
+                    .all(|id| find_job(&fixture.registry, *id).is_some_and(|job| job.is_finished()))
+            });
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+
+        /// Fills every run slot; returns the active video ids and
+        /// job ids.
+        fn fill_slots(&self) -> (Vec<&'static str>, Vec<u64>) {
+            let videos = vec!["active00001", "active00002", "active00003", "active00004"];
+            let jobs = videos
+                .iter()
+                .map(|video| {
+                    let (id, snapshot) = self.start(video);
+                    assert_eq!(snapshot["status"], "downloading", "{snapshot}");
+                    id
+                })
+                .collect();
+            self.wait_until("all slots running", |fixture| {
+                fixture.started_log().len() == MAX_ACTIVE
+            });
+            (videos, jobs)
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn queue_waits_when_full_and_drains_in_order() {
+        let fixture = QueueFixture::new("drain");
+        let (mut videos, mut jobs) = fixture.fill_slots();
+        let (first, snapshot) = fixture.start("queued00001");
+        assert_eq!(snapshot["status"], "queued", "{snapshot}");
+        assert_eq!(snapshot["started"], false);
+        let (second, snapshot) = fixture.start("queued00002");
+        assert_eq!(snapshot["status"], "queued", "{snapshot}");
+        videos.extend(["queued00001", "queued00002"]);
+        jobs.extend([first, second]);
+
+        // Neither waiting download starts while every slot is taken.
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(fixture.started_log().len(), MAX_ACTIVE);
+        assert_eq!(fixture.status(first), "queued");
+        assert_eq!(fixture.status(second), "queued");
+
+        // One slot frees: the earlier waiting download takes it,
+        // the later one keeps waiting.
+        fixture.release(videos[0]);
+        fixture.wait_until("first queued starts", |fixture| {
+            fixture.status(first) == "downloading"
+                && fixture.started_log().iter().any(|id| id == "queued00001")
+        });
+        assert_eq!(fixture.status(second), "queued");
+        assert!(!fixture.started_log().iter().any(|id| id == "queued00002"));
+
+        fixture.release(videos[1]);
+        fixture.wait_until("second queued starts", |fixture| {
+            fixture.status(second) == "downloading"
+        });
+        fixture.finish(&videos, &jobs);
+        for id in &jobs {
+            assert_eq!(fixture.status(*id), "completed");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn move_changes_which_waiting_download_drains_first() {
+        let fixture = QueueFixture::new("move");
+        let (mut videos, mut jobs) = fixture.fill_slots();
+        let mut waiting = Vec::new();
+        for video in ["waiting0001", "waiting0002", "waiting0003"] {
+            let (id, snapshot) = fixture.start(video);
+            assert_eq!(snapshot["status"], "queued", "{snapshot}");
+            waiting.push(id);
+            videos.push(video);
+            jobs.push(id);
+        }
+        // Move the last waiting download to the front.
+        assert!(move_in(&fixture.registry, waiting[2], -1));
+        assert!(move_in(&fixture.registry, waiting[2], -1));
+
+        fixture.release(videos[0]);
+        fixture.wait_until("moved download starts first", |fixture| {
+            fixture.status(waiting[2]) == "downloading"
+        });
+        assert_eq!(fixture.status(waiting[0]), "queued");
+        assert_eq!(fixture.status(waiting[1]), "queued");
+        fixture.finish(&videos, &jobs);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cancelling_a_waiting_download_starts_nothing() {
+        let fixture = QueueFixture::new("cancel");
+        let (mut videos, mut jobs) = fixture.fill_slots();
+        let (cancelled, _) = fixture.start("queued00001");
+        let (next, _) = fixture.start("queued00002");
+        videos.extend(["queued00001", "queued00002"]);
+        jobs.extend([cancelled, next]);
+
+        assert!(cancel_in(&fixture.registry, cancelled));
+        assert!(!cancel_in(&fixture.registry, cancelled));
+        assert_eq!(fixture.status(cancelled), "cancelled");
+        // It held no slot, so the next waiting download must not
+        // start in its place while the slots stay full.
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(fixture.status(next), "queued");
+        assert_eq!(fixture.started_log().len(), MAX_ACTIVE);
+
+        // When a slot really frees, the surviving waiting download
+        // starts and the cancelled one never does.
+        fixture.release(videos[0]);
+        fixture.wait_until("next queued starts", |fixture| {
+            fixture.status(next) == "downloading"
+        });
+        assert!(!fixture.started_log().iter().any(|id| id == "queued00001"));
+        fixture.finish(&videos, &jobs);
+        assert_eq!(fixture.status(cancelled), "cancelled");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn paused_waiting_download_is_skipped_until_resumed() {
+        let fixture = QueueFixture::new("pause");
+        let (mut videos, mut jobs) = fixture.fill_slots();
+        let (paused, _) = fixture.start("queued00001");
+        let (next, _) = fixture.start("queued00002");
+        videos.extend(["queued00001", "queued00002"]);
+        jobs.extend([paused, next]);
+
+        assert!(pause_in(&fixture.registry, paused));
+        assert_eq!(fixture.status(paused), "paused");
+        fixture.release(videos[0]);
+        fixture.wait_until("unpaused queued starts", |fixture| {
+            fixture.status(next) == "downloading"
+        });
+        assert_eq!(fixture.status(paused), "paused");
+        assert!(!fixture.started_log().iter().any(|id| id == "queued00001"));
+
+        // Resumed while full it queues again, then drains normally.
+        assert!(resume_in(&fixture.registry, paused));
+        assert_eq!(fixture.status(paused), "queued");
+        fixture.release(videos[1]);
+        fixture.wait_until("resumed download starts", |fixture| {
+            fixture.status(paused) == "downloading"
+        });
+        fixture.finish(&videos, &jobs);
+    }
+
+    #[test]
+    fn full_queue_refuses_with_the_limit_named() {
+        let registry = Registry::new();
+        {
+            let mut jobs = registry.jobs.lock().unwrap();
+            for id in 1..=MAX_QUEUED as u64 {
+                let job = Arc::new(Job::new(id));
+                job.set_status("queued");
+                jobs.insert(id, job);
+            }
+        }
+        let notify: Notify = Arc::new(|_| {});
+        let error = start_in(
+            &registry,
+            Path::new("/bin/true"),
+            Path::new("/dl"),
+            &video_request(),
+            notify,
+        )
+        .unwrap_err();
+        assert!(error.contains("queue is full"), "{error}");
+        assert!(error.contains(&MAX_QUEUED.to_string()), "{error}");
     }
 }

@@ -536,6 +536,9 @@ jobs:
     name: Build Android APK
     if: github.repository == 'OpenTubeX/OpenTubeX' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
+    # Bound execution (default is 360): a hung Gradle or Docker step
+    # must not hold the runner for 6h.
+    timeout-minutes: 120
 
     cache-mode: write
     permissions:
@@ -782,6 +785,9 @@ jobs:
     needs: [build, android, ios, tvos]
     if: github.event_name == 'workflow_dispatch' && inputs.publishNightly && github.ref == 'refs/heads/development'
     runs-on: ubuntu-latest
+    # Bound execution (default is 360): downloading artifacts and
+    # creating the release should finish well within an hour.
+    timeout-minutes: 60
 
     permissions:
       actions: read
@@ -912,6 +918,9 @@ jobs:
     # Publication outputs remain usable if pruning old releases fails afterward.
     if: ${{ !cancelled() && needs.publish-nightly.outputs.tag != '' }}
     runs-on: ubuntu-latest
+    # Bound execution (default is 360): the asset wait retries for many
+    # minutes, but a hung API call must not hold the leg for 6h.
+    timeout-minutes: 120
     permissions:
       contents: read
     strategy:

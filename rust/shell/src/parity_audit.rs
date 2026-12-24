@@ -68,7 +68,7 @@
 //! session-metadata budget, gate/external recorder
 //! verdicts keeping `passed: false` on incomplete
 //! evidence, and CI Apple secrets scoped to the
-//! macOS leg), and `7ab1118` (documentation
+//! macOS leg), `7ab1118` (documentation
 //! alignment only here: the Twitch account
 //! evidence recorder,
 //! rust/bridge/twitch-account-recorder.mjs, offline
@@ -77,14 +77,28 @@
 //! no live account run recorded and watching still
 //! needing no account; and the downloads move
 //! action in the renderer carrier only, with no
-//! shell `ytdlp_download_move` yet; no item was
+//! shell `ytdlp_download_move` yet), and `34f7282`
+//! (documentation alignment only here: the shell
+//! `ytdlp_download_move` exists and the renderer
+//! invokes it and the shell queue now drains in
+//! queuePosition order in code, in-memory only and
+//! not proven on a desktop; `twitch_account_validate` is wired and
+//! called by the renderer, not proven live; the
+//! custom theme editor edits `customThemes` and
+//! web `apply_theme` applies its background and
+//! accent in code, other tokens still built-in;
+//! the sync pairing payload codec exists in core,
+//! HPKE key transfer not wired; the Google Cast
+//! mDNS TXT parser exists in core, with no UI
+//! wiring; and build-workflow artifact uploads set
+//! `if-no-files-found: error`; no item was
 //! re-audited and no P0 status rose). Test counts,
-//! last known: web 460, net 164, bridge 89/89,
+//! last known: web 461, net 164, bridge 89/89,
 //! bridge Twitch account recorder 10/10; in CI run
-//! 51527840827 (at `7ab1118`) Conflicts and tvos
-//! succeeded and the rest were still running or
-//! queued; running or queued is not a pass, and
-//! none of that closes a P0 below.
+//! 51531022372 (at `34f7282`) Conflicts and tvos
+//! succeeded, the web/rust jobs were still running
+//! and the rest were queued; running or queued is
+//! not a pass, and none of that closes a P0 below.
 //!
 //! This module is documentation plus the pure decisions the wiring
 //! uses (`menu_spec`, `menu_item_visible`, `tauri_accelerator`,
@@ -139,7 +153,7 @@
 //! proof (deep-link delivery, PO mint, SABR/UMP playback
 //! in a packaged shell, presentation transitions) is
 //! missing. The five live-proof P0 gates in
-//! `RUST-MIGRATION.md` all stay open at `7ab1118`:
+//! `RUST-MIGRATION.md` all stay open at `34f7282`:
 //! (1) a PO-token mint inside the packaged app, now
 //! blocked only by live proof, not by missing wiring;
 //! (2) YouTube/SABR playback end to end, sustained and
@@ -156,11 +170,12 @@
 //! load-more is wired in code for the non-Twitch and Twitch
 //! home/search routes (`f16d4bc`, Twitch at `9ac8078`), not yet proven
 //! live, so it closes none of the five
-//! P0 gates. Web 460 tests (net 164, bridge 89/89,
+//! P0 gates. Web 461 tests (net 164, bridge 89/89,
 //! bridge Twitch account recorder 10/10, last
-//! known) and CI run 51527840827 (at `7ab1118`)
-//! (Conflicts and tvos succeeded; the rest still
-//! running or queued) close none of them.
+//! known) and CI run 51531022372 (at `34f7282`)
+//! (Conflicts and tvos succeeded; the web/rust jobs
+//! still running and the rest queued) close none
+//! of them.
 //! A headless-Chromium harness run did decode
 //! real SABR segments (`currentTime` 2.398 s,
 //! `playbackProven: true`), but `STREAM_PROTECTION_STATUS`
@@ -531,11 +546,20 @@ pub const PARITY_AUDIT: &[ParityItem] = &[
         shell_rust: "datastore_documents/upsert/remove commands over \
                      the Rust datastore; the shell reads individual \
                      settings (openDeepLinksInNewWindow). No sync, \
-                     backup archive, or import/export wiring.",
+                     backup archive, or import/export wiring. The \
+                     sync pairing payload codec exists in core \
+                     (sync_pairing_payload.rs); HPKE key transfer \
+                     stays with the caller and is not wired. The \
+                     custom theme editor edits customThemes and \
+                     web apply_theme applies its background and \
+                     accent in code; other custom tokens still \
+                     follow the built-in palette.",
         status: ParityStatus::Partial,
         next_step: "Renderer data screens decide what is missing; \
                     sync/backup need their own design, not a shell \
-                    command copy.",
+                    command copy; wire HPKE key transfer and make \
+                    map the remaining custom theme tokens before \
+                    claiming either works end to end.",
     },
     ParityItem {
         area: "Downloads and yt-dlp",
@@ -543,17 +567,18 @@ pub const PARITY_AUDIT: &[ParityItem] = &[
                    downloadmedia:// streaming (downloadQueue.js).",
         shell_rust: "download_start/list/cancel/pause/resume/remove \
                      plus ytdlp_* commands; finished downloads \
-                     notify. The renderer move-earlier/move-later \
-                     actions swap queuePosition in the \
-                     ytDlpDownloads carrier only; the shell has \
-                     no ytdlp_download_move yet, so its own \
-                     queue drain order does not follow a move. \
-                     No downloadmedia:// scheme.",
+                     notify. The shell ytdlp_download_move command \
+                     exists, the renderer move-earlier/ \
+                     move-later actions invoke it, and the shell \
+                     queue is real in code: start_download queues \
+                     past 4 active and drain follows \
+                     queuePosition, so a move changes start order. \
+                     The queue is in-memory only and not proven \
+                     on a desktop. No downloadmedia:// scheme.",
         status: ParityStatus::Partial,
-        next_step: "Add the shell ytdlp_download_move command so \
-                    the shell queue drain order follows the \
-                    renderer move; verify queue persistence and \
-                    resume across restarts on a real desktop; \
+        next_step: "Verify the shell queue and move drain \
+                    order on a real desktop; queue persistence \
+                    and resume across restarts are not wired; \
                     scheme only if the renderer requests those \
                     URLs.",
     },
@@ -564,11 +589,15 @@ pub const PARITY_AUDIT: &[ParityItem] = &[
                    dlnaCast.js, chromecast.js, fcast.js).",
         shell_rust: "cast_discover/select_device/start/stop commands \
                      over the Rust cast code; no power-save hold \
-                     (see blocker item).",
+                     (see blocker item). The Google Cast mDNS TXT \
+                     parser exists in core (cast_mdns_txt.rs) with \
+                     no UI wiring and no socket wiring.",
         status: ParityStatus::Partial,
-        next_step: "Needs physical DLNA/Chromecast/FCast receivers \
-                    to claim parity; CI cannot prove discovery or \
-                    playback on a LAN.",
+        next_step: "Wire the cast TXT parser into discovery and \
+                    the device picker UI; needs physical DLNA/ \
+                    Chromecast/FCast receivers to claim parity; \
+                    CI cannot prove discovery or playback on a \
+                    LAN.",
     },
     ParityItem {
         area: "Innertube and SABR data path",
@@ -947,7 +976,7 @@ pub const PARITY_AUDIT: &[ParityItem] = &[
     },
 ];
 
-/// The remaining gaps at HEAD `7ab1118`, ranked P0 (SABR
+/// The remaining gaps at HEAD `34f7282`, ranked P0 (SABR
 /// playback cannot start in a shipped build) through P3
 /// (polish and dedupe). Each entry is (priority, area in
 /// `PARITY_AUDIT`, file evidence), in priority order. The
@@ -975,13 +1004,20 @@ pub const PARITY_AUDIT: &[ParityItem] = &[
 /// `c8870cf` for the shell test compile fix, and
 /// at `00a70cd` for the mint caps, SABR played-time
 /// verdict, gate/external recorder verdicts, and CI
-/// secret scoping, and at `7ab1118` for the Twitch
+/// secret scoping, at `7ab1118` for the Twitch
 /// account evidence recorder (rust/bridge/
 /// twitch-account-recorder.mjs, harness only, no
 /// live account run) and the downloads move action
-/// (renderer carrier only, no shell
-/// ytdlp_download_move yet; test counts last known
-/// web 460, net 164, bridge 89/89, bridge Twitch
+/// (renderer carrier only then), and at `34f7282`
+/// for the shell ytdlp_download_move without a real
+/// shell queue, twitch_account_validate wired but
+/// not proven live, the custom theme editor without
+/// apply_theme reading customThemes, the sync
+/// pairing payload codec without HPKE wiring, the
+/// cast TXT parser without UI wiring, and the
+/// build-workflow artifact `if-no-files-found:
+/// error`; test counts last known
+/// web 461, net 164, bridge 89/89, bridge Twitch
 /// account recorder 10/10; the
 /// SoundCloud/PeerTube/Rumble trending endpoint fixes
 /// from `96dd1a3` replace the endpoints that failed the
@@ -989,9 +1025,10 @@ pub const PARITY_AUDIT: &[ParityItem] = &[
 /// proof claimed, and continuation load-more is
 /// wired in code for the non-Twitch home/search
 /// route and Twitch live/search, not yet proven live;
-/// in CI run 51527840827 (at `7ab1118`) Conflicts and
-/// tvos succeeded and the rest were still running or
-/// queued, which is not a pass); the rest stand
+/// in CI run 51531022372 (at `34f7282`) Conflicts and
+/// tvos succeeded, the web/rust jobs were still
+/// running and the rest were queued, which is not a
+/// pass); the rest stand
 /// as last audited. Closed and therefore absent: the
 /// renderer PO-mint dispatch (opentubex-web
 /// screens/misc.rs, player.rs), the tray_cancel_closing
@@ -1038,11 +1075,17 @@ pub const NEXT_GAPS: &[(&str, &str, &str)] = &[
     ("P1", "Innertube and SABR data path",
      "SABR live and segment indexes are code, not proof (live-proof P0 gates 1 and 2): the bridge (rust/bridge/player-bridge.js buildMinimalSabrManifest, parseSabrSegmentIndex, SabrLiveWindow over the LIVE_METADATA head), the net live-head decode (ump.rs SabrLiveHead/live_head_only since de4e891), the attestation failure surface and po_token_status mint gating in the watch renderer (de4e891), and the structured reload signal (net UmpHostSignal::ReloadPlayer in rust/crates/opentubex-net/src/ump.rs, bridge sabr:reload-player) are mock/unit-tested only, LOGIN_REQUIRED classification and retry backoff (rust/crates/opentubex-net/src/innertube.rs) mint nothing on their own while a live attested mint is unproven, and no live SABR stream or live reload has played for real. The harness --browser run (rust/bridge/youtubei-harness.mjs, rust/bridge/README.md) decoded real SABR segments in headless Chromium (currentTime 2.398 s, playbackProven true) anonymously with no PO token, but STREAM_PROTECTION_STATUS stayed 2, sustained long-video playback is not live-verified, and no real mint or SABR/UMP playback is proven in a desktop or packaged shell build."),
     ("P1", "External routes (Twitch and friends)",
-     "External home/search and Twitch are wired code, not live proof (live-proof P0 gate 5): since e6e67a4 the non-Twitch platforms (SoundCloud, Bilibili, Dailymotion, PeerTube, media.ccc, Odysee, Rumble) load home and search through ExternalTarget::Home and screens/external_home.rs ExternalHomeScreen, planned and folded by external_home_requests/external_home_document in rust/crates/opentubex-web/src/data.rs, and since 5abca00 twitch_shell_state in app.rs supplies rewards and the sign-in/sign-out/send/redeem/follow callbacks as Some in the shell (rust/shell/src/twitch_account.rs, token never reaches the renderer; None and honest not-wired states on the plain web), with Twitch live chat reading anonymously over the IRC WebSocket (TwitchChatPanel in screens/external.rs); the SoundCloud/PeerTube/Rumble trending endpoints were fixed in code at 96dd1a3 (formatted at 4c6f27c) after the earlier live check failed on the old endpoints, with no new live or desktop proof claimed, and continuation load-more is wired in code for non-Twitch home/search (f16d4bc) and Twitch live/search at 9ac8078 (data.rs twitch_page_requests, app.rs load_more_external, TwitchScreen props), not yet proven live, so load-more closes none of the five live-proof P0 gates and gate 5 stays open; Rumble browser-check detection from the page head (net rumble_text.rs is_browser_check) and challenge/fetch user-agent alignment landed in code at de4e891, still not proven live; yet no platform has a recorded desktop home/search, open/challenge/play, or Twitch sign-in/send/redeem/follow run and embed/live playback is unproven there; the external recorder verdicts were hardened at 00a70cd and at 7ab1118 rust/bridge/twitch-account-recorder.mjs exists, an offline snapshot-to-verdict recorder for those account outcomes (passed only on complete live evidence, secrets counted never printed; bridge recorder tests last known 10/10), recorder harness only with no live proof, watching still needs no account, and gate 5 stays open. (SoundCloud permalink, Odysee reference and playlist, and Bilibili series load through external_followup_requests in rust/crates/opentubex-web/src/data.rs; categories are Twitch-only in the original too.)"),
+     "External home/search and Twitch are wired code, not live proof (live-proof P0 gate 5): since e6e67a4 the non-Twitch platforms (SoundCloud, Bilibili, Dailymotion, PeerTube, media.ccc, Odysee, Rumble) load home and search through ExternalTarget::Home and screens/external_home.rs ExternalHomeScreen, planned and folded by external_home_requests/external_home_document in rust/crates/opentubex-web/src/data.rs, and since 5abca00 twitch_shell_state in app.rs supplies rewards and the sign-in/sign-out/send/redeem/follow callbacks as Some in the shell (rust/shell/src/twitch_account.rs, token never reaches the renderer; None and honest not-wired states on the plain web), with Twitch live chat reading anonymously over the IRC WebSocket (TwitchChatPanel in screens/external.rs); the SoundCloud/PeerTube/Rumble trending endpoints were fixed in code at 96dd1a3 (formatted at 4c6f27c) after the earlier live check failed on the old endpoints, with no new live or desktop proof claimed, and continuation load-more is wired in code for non-Twitch home/search (f16d4bc) and Twitch live/search at 9ac8078 (data.rs twitch_page_requests, app.rs load_more_external, TwitchScreen props), not yet proven live, so load-more closes none of the five live-proof P0 gates and gate 5 stays open; Rumble browser-check detection from the page head (net rumble_text.rs is_browser_check) and challenge/fetch user-agent alignment landed in code at de4e891, still not proven live; yet no platform has a recorded desktop home/search, open/challenge/play, or Twitch sign-in/send/redeem/follow run and embed/live playback is unproven there; the external recorder verdicts were hardened at 00a70cd and at 7ab1118 rust/bridge/twitch-account-recorder.mjs exists, an offline snapshot-to-verdict recorder for those account outcomes (passed only on complete live evidence, secrets counted never printed; bridge recorder tests last known 10/10), recorder harness only with no live proof, watching still needs no account, and gate 5 stays open; at 34f7282 twitch_account_validate is wired in the shell (rust/shell/src/twitch_account.rs) and called by the renderer (app.rs), with no live validation run recorded. (SoundCloud permalink, Odysee reference and playlist, and Bilibili series load through external_followup_requests in rust/crates/opentubex-web/src/data.rs; categories are Twitch-only in the original too.)"),
     ("P1", "Mobile (Android/iOS)",
      "CI builds only (live-proof P0 gate 4): Android debug APK from the tracked rust/shell/gen/android project and unsigned iOS simulator app with gen/apple generated in-job on macOS, not yet committed (CI uploads the generated gen/apple project as a review artifact and queues the macOS shell leg and iOS job FIFO per ref with queue: max, .github/workflows/rust.yml; at e6e67a4 android succeeded and iOS and macOS were still pending, and a pending job is not a pass), no emulator/simulator/device run and no signed release; mobile window takes no session proxy, PO webview refuses Android and iOS and po_token_status reports the play-without-po-token fallback and the watch renderer now calls it once on mount and gates minting on it (rust/shell/src/po_token.rs), not yet proven on a device, deep-link delivery unproven, tvOS has no Tauri target."),
     ("P2", "Downloads and yt-dlp",
-     "The renderer move-earlier/move-later actions swap queuePosition in the ytDlpDownloads carrier only (rust/crates/opentubex-web/src/app.rs apply_download_list_action/move_download_in_carrier); the shell has no ytdlp_download_move command yet, so its own queue drain order does not follow a move."),
+     "The shell downloads queue is real in code (rust/shell/src/ytdlp.rs: start_download queues past 4 active, drain follows queuePosition, ytdlp_download_move changes start order) and the downloads screen shows queued rank, but the queue is in-memory only and no desktop run proves it."),
+    ("P2", "Datastore and settings data",
+     "The custom theme editor edits and deletes customThemes (rust/crates/opentubex-web/src/screens/misc.rs) and apply_theme in rust/crates/opentubex-web/src/app.rs applies the background and accent in code, but the remaining custom tokens still follow the built-in palette and no live run proves it."),
+    ("P2", "Datastore and settings data",
+     "The sync pairing payload codec exists in core (rust/crates/opentubex-core/src/sync_pairing_payload.rs), but HPKE key transfer stays with the caller and is not wired, so pairing cannot complete end to end."),
+    ("P2", "Cast and external playback",
+     "The Google Cast mDNS TXT parser exists in core (rust/crates/opentubex-core/src/cast_mdns_txt.rs), but it has no UI wiring and is not wired to a socket, so it discovers nothing by itself."),
     ("P2", "Tray, dock, and taskbar media controls",
      "Media items, new-window item, SET_TRAY_ICON selectable/monochrome icons, dock/thumbnail-toolbar buttons, and quit confirmation absent from rust/shell/src/tray.rs; labels English only."),
     ("P2", "Application menu",

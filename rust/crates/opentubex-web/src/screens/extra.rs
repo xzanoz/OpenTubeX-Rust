@@ -1553,14 +1553,19 @@ pub fn partition_downloads(downloads: &[Download]) -> DownloadSections {
             DownloadSection::Canceled => sections.canceled.push(download.clone()),
         }
     }
+    // `compareQueuedDownloads`: queue position (id when absent),
+    // then id, so the shown order is the order moves swap within.
     sections
         .queued
-        .sort_by_key(|download| download.queue_position.unwrap_or(download.id));
+        .sort_by_key(|download| (download.queue_position.unwrap_or(download.id), download.id));
     sections
 }
 
-/// One queued row's place in the queue: 1-based position for the
-/// status text and whether it can move each way.
+/// One waiting row's place in the queue: 1-based position among the
+/// waiting rows for the status text and whether it can move each
+/// way. The stored `queuePosition` is only the sort key (a counter
+/// that need not start at 1), so the position shown is the rank it
+/// sorts to, as Downloads.vue passes `index + 1`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct QueuePlace {
     pub position: i64,
@@ -1568,11 +1573,40 @@ pub struct QueuePlace {
     pub can_move_later: bool,
 }
 
+/// Place of `queued[index]`, which must already be in queue order
+/// ([`partition_downloads`]). A row that is not waiting (downloading,
+/// a started pause, finished) or an index past the end has no place
+/// and cannot move. Moving swaps the effective queue position
+/// (`queuePosition`, else id) with the neighboring waiting row, so a
+/// neighbor with the same effective position cannot be swapped past
+/// and that direction stays disabled instead of offering a dead move.
 pub fn queue_place(queued: &[Download], index: usize) -> QueuePlace {
+    let none = QueuePlace {
+        position: 0,
+        can_move_earlier: false,
+        can_move_later: false,
+    };
+    let Some(download) = queued.get(index) else {
+        return none;
+    };
+    if !download.is_queue_pending() {
+        return none;
+    }
+    let effective = |row: &Download| row.queue_position.unwrap_or(row.id);
+    let earlier = queued[..index]
+        .iter()
+        .rev()
+        .find(|row| row.is_queue_pending());
+    let later = queued[index + 1..]
+        .iter()
+        .find(|row| row.is_queue_pending());
     QueuePlace {
-        position: index as i64 + 1,
-        can_move_earlier: index > 0,
-        can_move_later: index + 1 < queued.len(),
+        position: queued[..=index]
+            .iter()
+            .filter(|row| row.is_queue_pending())
+            .count() as i64,
+        can_move_earlier: earlier.is_some_and(|row| effective(row) != effective(download)),
+        can_move_later: later.is_some_and(|row| effective(row) != effective(download)),
     }
 }
 
@@ -1894,6 +1928,17 @@ pub fn download_action_label(action_id: &str) -> String {
     tr(key, fallback)
 }
 
+/// Decorative arrow beside a move label (DownloadRow's `arrow-up` /
+/// `arrow-down`), drawn as the inline stroke icons elsewhere in the
+/// web screens; other actions keep their text label alone.
+pub fn download_move_icon_path(action_id: &str) -> Option<&'static str> {
+    match action_id {
+        "move-earlier" => Some("M8 13V3M4 6.5 8 2.5l4 4"),
+        "move-later" => Some("M8 3v10M4 9.5l4 4 4-4"),
+        _ => None,
+    }
+}
+
 /// What a running download is doing, more precisely than its status
 /// (`downloadActivityText`): yt-dlp retries and sleeps from its last
 /// output line, the transfer step, or the post-processor name.
@@ -2097,30 +2142,43 @@ pub fn recording_status_text(download: &Download) -> String {
 
 /// The row's status line: recording or activity text first, then the
 /// status itself. Completed and canceled rows say nothing, and an
-/// unknown status reads as failed, as in DownloadRow.
+/// unknown status reads as failed, as in DownloadRow. A waiting row
+/// (queued, or paused before it ever started) keeps its queue
+/// position beside the reason it waits, so queued and paused rows
+/// stay distinct without hiding where they sit; a downloading or
+/// started-paused row never claims a queue position.
 pub fn download_status_text(download: &Download, queue_position: i64) -> String {
     if download.is_recording() {
         return recording_status_text(download);
     }
+    let queued_position = (download.is_queue_pending() && queue_position > 0).then(|| {
+        tr_format(
+            "Downloads.Queued Position",
+            "Queued, position {position}",
+            &[("position", &queue_position.to_string())],
+        )
+    });
+    let with_position = |text: String| match &queued_position {
+        Some(position) => format!("{text} • {position}"),
+        None => text,
+    };
     let activity = download_activity_text(download);
     if !activity.is_empty() {
-        return activity;
+        return with_position(activity);
     }
     match download.status.as_str() {
         "queued" => match download.waiting_for.as_str() {
-            "unmetered" => tr(
+            "unmetered" => with_position(tr(
                 "Downloads.Waiting for Unmetered Network",
                 "Waiting for an unmetered network",
-            ),
-            "charging" => tr("Downloads.Waiting for Charging", "Waiting for a charger"),
-            _ if queue_position > 0 => tr_format(
-                "Downloads.Queued Position",
-                "Queued, position {position}",
-                &[("position", &queue_position.to_string())],
-            ),
-            _ => tr("Downloads.Queued", "Queued"),
+            )),
+            "charging" => with_position(tr(
+                "Downloads.Waiting for Charging",
+                "Waiting for a charger",
+            )),
+            _ => queued_position.unwrap_or_else(|| tr("Downloads.Queued", "Queued")),
         },
-        "paused" => tr("Downloads.Paused", "Paused"),
+        "paused" => with_position(tr("Downloads.Paused", "Paused")),
         "pausing" => tr("Downloads.Pausing", "Pausing"),
         "downloading" => tr("Downloads.Downloading", "Downloading"),
         "preparing" => tr("Downloads.Preparing", "Preparing"),
@@ -2550,6 +2608,7 @@ fn download_row(
                 .map(|action| {
                     view! {
                         <button
+                            type="button"
                             disabled=!action.enabled || on_action.is_none()
                             on:click=move |_| {
                                 if let Some(on_action) = on_action {
@@ -2557,6 +2616,26 @@ fn download_row(
                                 }
                             }
                         >
+                            {download_move_icon_path(action.id).map(|path| {
+                                view! {
+                                    <svg
+                                        aria-hidden="true"
+                                        focusable="false"
+                                        width="16"
+                                        height="16"
+                                        viewBox="0 0 16 16"
+                                    >
+                                        <path
+                                            d=path
+                                            fill="none"
+                                            stroke="currentColor"
+                                            stroke-width="1.6"
+                                            stroke-linecap="round"
+                                            stroke-linejoin="round"
+                                        />
+                                    </svg>
+                                }
+                            })}
                             {download_action_label(action.id)}
                         </button>
                     }
@@ -7308,6 +7387,56 @@ mod tests {
         );
         assert_eq!(queue_place(&queued, 2).position, 3);
         assert!(!queue_place(&queued, 2).can_move_later);
+        // The stored queuePosition is a sort counter, not the rank:
+        // positions 10 and 20 still read as first and second.
+        let sparse = downloads_from_value(&json!({
+            "1": {"status": "queued", "queuePosition": 10},
+            "2": {"status": "paused", "queuePosition": 20}
+        }));
+        let sparse = partition_downloads(&sparse).queued;
+        assert_eq!(queue_place(&sparse, 0).position, 1);
+        assert_eq!(queue_place(&sparse, 1).position, 2);
+        assert!(queue_place(&sparse, 1).can_move_earlier);
+        // Equal effective positions cannot swap, whether the tie is
+        // two stored values or one stored value meeting an id.
+        let tied = downloads_from_value(&json!({
+            "1": {"status": "queued", "queuePosition": 5},
+            "2": {"status": "queued", "queuePosition": 5},
+            "5": {"status": "queued"}
+        }));
+        let tied = partition_downloads(&tied).queued;
+        assert_eq!(
+            tied.iter().map(|d| d.id).collect::<Vec<_>>(),
+            [1, 2, 5],
+            "ties order by id, as compareQueuedDownloads does"
+        );
+        assert!(!queue_place(&tied, 0).can_move_later);
+        assert!(!queue_place(&tied, 1).can_move_earlier);
+        assert!(!queue_place(&tied, 2).can_move_earlier);
+        // Rows that are not waiting have no place and cannot move,
+        // and they do not count toward a waiting row's position.
+        let mut started_pause = download(3, "paused");
+        started_pause.started = true;
+        let mixed = [
+            download(1, "downloading"),
+            download(2, "queued"),
+            started_pause,
+            download(4, "queued"),
+        ];
+        assert_eq!(queue_place(&mixed, 0).position, 0);
+        assert!(!queue_place(&mixed, 0).can_move_later);
+        assert_eq!(queue_place(&mixed, 2).position, 0);
+        assert_eq!(queue_place(&mixed, 3).position, 2);
+        assert!(queue_place(&mixed, 3).can_move_earlier);
+        assert_eq!(queue_place(&mixed, 4).position, 0);
+        // Move labels carry distinct arrows; other actions none.
+        assert!(download_move_icon_path("move-earlier").is_some());
+        assert!(download_move_icon_path("move-later").is_some());
+        assert_ne!(
+            download_move_icon_path("move-earlier"),
+            download_move_icon_path("move-later")
+        );
+        assert_eq!(download_move_icon_path("pause"), None);
     }
 
     #[test]
@@ -7328,14 +7457,32 @@ mod tests {
 
         let mut queued = download(2, "queued");
         assert_eq!(download_status_text(&queued, 3), "Queued, position 3");
+        assert_eq!(download_status_text(&queued, 0), "Queued");
+        // Waiting on the charger or on tool setup keeps the place.
         queued.waiting_for = "charging".to_owned();
-        assert_eq!(download_status_text(&queued, 3), "Waiting for a charger");
+        assert_eq!(
+            download_status_text(&queued, 3),
+            "Waiting for a charger • Queued, position 3"
+        );
         queued.step = "setup".to_owned();
         queued.waiting_for = String::new();
         assert!(queued.shows_progress());
         assert_eq!(
             download_status_text(&queued, 1),
-            "Setting up yt-dlp and FFmpeg…"
+            "Setting up yt-dlp and FFmpeg… • Queued, position 1"
+        );
+        // A pause that never started waits in the queue and says so;
+        // a started pause and a running transfer claim no position.
+        assert_eq!(
+            download_status_text(&download(6, "paused"), 2),
+            "Paused • Queued, position 2"
+        );
+        let mut started_pause = download(6, "paused");
+        started_pause.started = true;
+        assert_eq!(download_status_text(&started_pause, 2), "Paused");
+        assert_eq!(
+            download_status_text(&download(6, "downloading"), 2),
+            "Downloading"
         );
         assert_eq!(download_status_text(&download(3, "completed"), 0), "");
         assert_eq!(download_status_text(&download(3, "cancelled"), 0), "");

@@ -3,25 +3,40 @@
 //! `createPairingQrPayload`, `parsePairingQrPayload`,
 //! `createPairingInvitePayload`, and `parsePairingInvitePayload`,
 //! with the composite `validatePairingRequest` and
-//! `validatePairingInvite` checks behind them.
+//! `validatePairingInvite` checks behind them. The bound request
+//! (`bindPairingRequestToAccount`), the request rebuilt from an
+//! invite session (`pairingRequestFromInviteSession`, expiry
+//! included), and the key payload plaintext validation inside
+//! `encryptPairingKey`/`decryptPairingKey` live here too.
 //!
 //! Caller boundary: randomness (`createPairingInvite`,
 //! `createPairingRecipient`), HPKE key transfer, and the SHA-256
 //! behind the comparison code stay with the caller, as does mapping
 //! a `None` parse result to
 //! [`crate::sync_server_pairing::INVALID_PAIRING_CODE_MESSAGE`].
+//! `syncServerTokenAccountId` also stays with the caller: its
+//! claims are general JSON, not one of these canonical payloads.
 //! The protocol version is fixed at
-//! [`crate::sync_server_pairing::PAIRING_PROTOCOL_VERSION`], so the
-//! structs below do not carry it. One accepted divergence: a device
-//! name containing a lone UTF-16 surrogate escape, which JavaScript
-//! strings can hold and Rust strings cannot, is rejected here; it
-//! cannot come from a real device name field.
+//! [`crate::sync_server_pairing::PAIRING_PROTOCOL_VERSION`] and the
+//! privacy format at
+//! [`crate::sync_server_pairing::PRIVACY_FORMAT_VERSION`], so the
+//! structs below do not carry them. Accepted divergences, all
+//! stricter than the source: a device name containing a lone
+//! UTF-16 surrogate escape, which JavaScript strings can hold and
+//! Rust strings cannot, is rejected here, as are IPv6-literal
+//! origins and an `@` in the origin path, which
+//! [`crate::sync_server_pairing::is_normalized_pairing_origin`]
+//! does not accept. None can come from a real device name field or
+//! a sync server origin the app itself produced.
 
 use crate::sync_server_pairing::{
     base64_url_to_bytes, bytes_to_base64_url, has_exact_fields, is_normalized_pairing_origin,
-    is_valid_account_id, payload_body, payload_fits, DEVICE_ID_BYTES, INVITE_FIELDS,
+    is_valid_account_id, is_valid_token, is_valid_username, is_valid_verification_code,
+    pairing_session_matches_request, payload_body, payload_fits, PairingRequest, PairingSession,
+    AES_256_KEY_BYTES, DEVICE_ID_BYTES, INVITE_FIELDS, KEY_FIELDS, MAX_ENCRYPTED_PAYLOAD_BYTES,
     PAIRING_INVITE_PREFIX, PAIRING_PROTOCOL_VERSION, PAIRING_QR_PREFIX, PAIRING_SECRET_BYTES,
-    QR_FIELDS, RECIPIENT_TOKEN_BYTES, SESSION_ID_BYTES, X25519_PUBLIC_KEY_BYTES,
+    PRIVACY_FORMAT_VERSION, PRIVACY_SALT_BYTES, QR_FIELDS, RECIPIENT_TOKEN_BYTES, SESSION_ID_BYTES,
+    X25519_PUBLIC_KEY_BYTES,
 };
 use crate::sync_server_protocol::is_valid_sync_server_device_name;
 
@@ -52,25 +67,194 @@ fn is_canonical_base64_url(value: &str, expected_length: usize) -> bool {
     base64_url_to_bytes(value, Some(expected_length)).is_some()
 }
 
+/// The source's `normalizePairingOrigin` requires the URL parser's
+/// serialization to reproduce the input, so anything the parser
+/// would rewrite is rejected. `is_normalized_pairing_origin`
+/// covers most of that; this adds the rewrites it misses:
+/// non-ASCII (percent-encoded path, punycoded host), the path
+/// percent-encode set, a percent-encoded host, percent-encoded
+/// dot segments, a port past 65535, and a host that ends in a
+/// number without being a canonical dotted quad, which the parser
+/// reads as an IPv4 address in some other spelling.
+fn is_wire_pairing_origin(origin: &str) -> bool {
+    if !is_normalized_pairing_origin(origin)
+        || !origin.is_ascii()
+        || origin.contains(['"', '<', '>', '`', '^', '{', '}'])
+    {
+        return false;
+    }
+    let rest = &origin["https://".len()..];
+    let (authority, path) = match rest.find('/') {
+        Some(index) => (&rest[..index], &rest[index..]),
+        None => (rest, ""),
+    };
+    if authority.contains('%')
+        || path.split('/').any(|segment| {
+            [".%2e", "%2e.", "%2e", "%2e%2e"]
+                .iter()
+                .any(|dot| segment.eq_ignore_ascii_case(dot))
+        })
+    {
+        return false;
+    }
+    let (host, port) = if let Some(end) = authority.find(']') {
+        (&authority[..=end], authority[end + 1..].strip_prefix(':'))
+    } else {
+        match authority.rsplit_once(':') {
+            Some((host, port)) => (host, Some(port)),
+            None => (authority, None),
+        }
+    };
+    if port.is_some_and(|port| port.parse::<u64>().map_or(true, |port| port > 65535)) {
+        return false;
+    }
+    is_canonical_host(host)
+}
+
+fn is_canonical_host(host: &str) -> bool {
+    if host.starts_with('[') {
+        // IPv6 literals are already rejected upstream; do not
+        // second-guess that check here.
+        return true;
+    }
+    let parts: Vec<&str> = host.split('.').collect();
+    let mut checked = parts.as_slice();
+    if checked.len() > 1 && checked.last() == Some(&"") {
+        checked = &checked[..checked.len() - 1];
+    }
+    let ends_in_number = checked.last().is_some_and(|last| {
+        !last.is_empty()
+            && (last.bytes().all(|byte| byte.is_ascii_digit())
+                || last
+                    .strip_prefix("0x")
+                    .is_some_and(|hex| hex.bytes().all(|byte| byte.is_ascii_hexdigit())))
+    });
+    !ends_in_number
+        || (parts.len() == 4
+            && parts.iter().all(|part| {
+                !part.is_empty()
+                    && part.bytes().all(|byte| byte.is_ascii_digit())
+                    && (part.len() == 1 || !part.starts_with('0'))
+                    && part.parse::<u16>().is_ok_and(|octet| octet <= 255)
+            }))
+}
+
+/// JavaScript `trim` also strips U+FEFF, which Rust `trim` keeps,
+/// so a name or username edged with it is untrimmed in the source
+/// and rejected there.
+fn has_no_bom_edges(value: &str) -> bool {
+    !value.starts_with('\u{feff}') && !value.ends_with('\u{feff}')
+}
+
+fn is_wire_device_name(name: &str) -> bool {
+    is_valid_sync_server_device_name(name) && has_no_bom_edges(name)
+}
+
 /// Every field of a QR request in its accepted shape: normalized
 /// HTTPS origin, canonical base64url identifiers of the protocol
 /// sizes, and a valid device name.
 pub fn is_valid_pairing_qr_request(request: &PairingQrRequest) -> bool {
-    is_normalized_pairing_origin(&request.origin)
+    is_wire_pairing_origin(&request.origin)
         && is_canonical_base64_url(&request.session_id, SESSION_ID_BYTES)
         && is_canonical_base64_url(&request.recipient_public_key, X25519_PUBLIC_KEY_BYTES)
         && is_canonical_base64_url(&request.recipient_device_id, DEVICE_ID_BYTES)
-        && is_valid_sync_server_device_name(&request.recipient_device_name)
+        && is_wire_device_name(&request.recipient_device_name)
         && is_canonical_base64_url(&request.pairing_secret, PAIRING_SECRET_BYTES)
 }
 
 /// Every field of an invite in its accepted shape.
 pub fn is_valid_pairing_invite(invite: &PairingInvite) -> bool {
-    is_normalized_pairing_origin(&invite.origin)
+    is_wire_pairing_origin(&invite.origin)
         && is_canonical_base64_url(&invite.session_id, SESSION_ID_BYTES)
         && is_canonical_base64_url(&invite.pairing_secret, PAIRING_SECRET_BYTES)
         && is_canonical_base64_url(&invite.recipient_token, RECIPIENT_TOKEN_BYTES)
         && is_valid_account_id(&invite.account_id)
+}
+
+/// A QR request bound to the account that may approve it
+/// (`validateBoundPairingRequest`, the `BOUND_REQUEST_FIELDS`
+/// shape). Never a wire payload itself; it is what the encryption
+/// context and the session match are checked against.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BoundPairingQrRequest {
+    pub request: PairingQrRequest,
+    pub account_id: String,
+}
+
+pub fn is_valid_bound_pairing_qr_request(bound: &BoundPairingQrRequest) -> bool {
+    is_valid_pairing_qr_request(&bound.request) && is_valid_account_id(&bound.account_id)
+}
+
+/// `bindPairingRequestToAccount`.
+pub fn bind_pairing_request_to_account(
+    request: PairingQrRequest,
+    account_id: String,
+) -> Option<BoundPairingQrRequest> {
+    let bound = BoundPairingQrRequest {
+        request,
+        account_id,
+    };
+    is_valid_bound_pairing_qr_request(&bound).then_some(bound)
+}
+
+/// The largest integer JavaScript represents exactly; the source
+/// requires `expires_at` to be a safe integer.
+const MAX_SAFE_INTEGER_MS: i64 = 9_007_199_254_740_991;
+
+/// `pairingRequestFromInviteSession`: rebuilds the pairing request
+/// from an unclaimed session a new device created for this
+/// device's invite. The session must echo the invite, still be
+/// unclaimed and unapproved, and not have expired at `now_ms`
+/// (the source compares against `Date.now()`).
+pub fn pairing_request_from_invite_session(
+    invite: &PairingInvite,
+    session: &PairingSession<'_>,
+    now_ms: i64,
+) -> Option<PairingQrRequest> {
+    if !is_valid_pairing_invite(invite) || session.expires_at_ms > MAX_SAFE_INTEGER_MS {
+        return None;
+    }
+    let request = PairingQrRequest {
+        origin: invite.origin.clone(),
+        session_id: invite.session_id.clone(),
+        recipient_public_key: session.recipient_public_key.to_owned(),
+        recipient_device_id: session.recipient_device_id.to_owned(),
+        recipient_device_name: session.recipient_device_name.to_owned(),
+        pairing_secret: invite.pairing_secret.clone(),
+    };
+    if !is_valid_pairing_qr_request(&request) {
+        return None;
+    }
+    let expected = PairingRequest {
+        session_id: &request.session_id,
+        account_id: None,
+        recipient_public_key: &request.recipient_public_key,
+        recipient_device_id: &request.recipient_device_id,
+        recipient_device_name: &request.recipient_device_name,
+    };
+    pairing_session_matches_request(session, &expected, false, now_ms).then_some(request)
+}
+
+/// The plaintext sealed by HPKE in `encryptPairingKey` and checked
+/// after opening in `decryptPairingKey` (the `KEY_FIELDS` shape).
+/// Key and salt are canonical base64url here; the caller converts
+/// to and from the standard base64 the privacy store keeps.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PairingKeyPayload {
+    pub username: String,
+    pub token: String,
+    pub privacy_key: String,
+    pub privacy_salt: String,
+    pub verification_code: String,
+}
+
+pub fn is_valid_pairing_key_payload(payload: &PairingKeyPayload) -> bool {
+    is_valid_username(&payload.username)
+        && has_no_bom_edges(&payload.username)
+        && is_valid_token(&payload.token)
+        && is_canonical_base64_url(&payload.privacy_key, AES_256_KEY_BYTES)
+        && is_canonical_base64_url(&payload.privacy_salt, PRIVACY_SALT_BYTES)
+        && is_valid_verification_code(&payload.verification_code)
 }
 
 /// `JSON.stringify` escaping: quotes, backslashes, and control
@@ -112,9 +296,12 @@ fn serialize_fields(fields: &[(&str, FieldValue)]) -> String {
         out.push(':');
         match value {
             FieldValue::Text(text) => escape_json_string(text, &mut out),
-            // The only number in either payload is the version, and
-            // validation has already pinned it to the protocol one.
-            FieldValue::Number(_) => out.push_str(&PAIRING_PROTOCOL_VERSION.to_string()),
+            // The only numbers in these payloads are the version
+            // and the privacy format, both pinned to 1 by
+            // validation. Any other value formats to something the
+            // canonical comparison rejects, as `JSON.stringify`
+            // would not reproduce its spelling either.
+            FieldValue::Number(number) => out.push_str(&number.to_string()),
         }
     }
     out.push('}');
@@ -169,6 +356,35 @@ fn pairing_invite_json(invite: &PairingInvite) -> String {
             FieldValue::Text(invite.recipient_token.clone()),
         ),
         ("accountId", FieldValue::Text(invite.account_id.clone())),
+    ])
+}
+
+/// The canonical JSON of a key payload, in `KEY_FIELDS` order:
+/// the exact plaintext `encryptPairingKey` seals, for a payload
+/// that passes [`is_valid_pairing_key_payload`]. A privacy format
+/// other than [`PRIVACY_FORMAT_VERSION`] is the caller's
+/// unsupported-format error, checked before this is built.
+pub fn pairing_key_payload_json(payload: &PairingKeyPayload) -> String {
+    serialize_fields(&[
+        (
+            "version",
+            FieldValue::Number(PAIRING_PROTOCOL_VERSION as f64),
+        ),
+        ("username", FieldValue::Text(payload.username.clone())),
+        ("token", FieldValue::Text(payload.token.clone())),
+        ("privacyKey", FieldValue::Text(payload.privacy_key.clone())),
+        (
+            "privacySalt",
+            FieldValue::Text(payload.privacy_salt.clone()),
+        ),
+        (
+            "privacyFormat",
+            FieldValue::Number(PRIVACY_FORMAT_VERSION as f64),
+        ),
+        (
+            "verificationCode",
+            FieldValue::Text(payload.verification_code.clone()),
+        ),
     ])
 }
 
@@ -338,16 +554,21 @@ impl FlatObjectParser<'_> {
 }
 
 /// `decodePayload`: prefix and size cap, canonical base64url,
-/// fatal UTF-8, then the source's strictness rule that
-/// re-serializing the parsed value reproduces the input byte for
-/// byte, which rejects whitespace, non-canonical escapes, and
-/// alternate number spellings. Field order is the sender's, as in
-/// the source; exact-field and value validation happen in the
-/// callers below.
+/// fatal UTF-8, then the canonical-object rule below.
 fn decode_payload(prefix: &str, payload: &str) -> Option<Vec<(String, FieldValue)>> {
     let body = payload_body(prefix, payload)?;
     let bytes = base64_url_to_bytes(body, None)?;
     let serialized = String::from_utf8(bytes).ok()?;
+    parse_canonical_flat_object(&serialized)
+}
+
+/// The source's strictness rule shared by every payload here:
+/// re-serializing the parsed value reproduces the input byte for
+/// byte, which rejects whitespace, non-canonical escapes, and
+/// alternate number spellings. Field order is the sender's, as in
+/// the source; exact-field and value validation happen in the
+/// callers.
+fn parse_canonical_flat_object(serialized: &str) -> Option<Vec<(String, FieldValue)>> {
     let fields = FlatObjectParser {
         chars: serialized.chars().peekable(),
     }
@@ -376,11 +597,14 @@ fn text_field<'a>(fields: &'a [(String, FieldValue)], name: &str) -> Option<&'a 
     })
 }
 
-fn has_protocol_version(fields: &[(String, FieldValue)]) -> bool {
+fn has_number_field(fields: &[(String, FieldValue)], name: &str, expected: u8) -> bool {
     fields.iter().any(|(key, value)| {
-        key == "version"
-            && matches!(value, FieldValue::Number(number) if *number == PAIRING_PROTOCOL_VERSION as f64)
+        key == name && matches!(value, FieldValue::Number(number) if *number == expected as f64)
     })
+}
+
+fn has_protocol_version(fields: &[(String, FieldValue)]) -> bool {
+    has_number_field(fields, "version", PAIRING_PROTOCOL_VERSION)
 }
 
 /// `parsePairingQrPayload`.
@@ -416,6 +640,34 @@ pub fn parse_pairing_invite_payload(payload: &str) -> Option<PairingInvite> {
         account_id: text_field(&fields, "accountId")?.to_owned(),
     };
     is_valid_pairing_invite(&invite).then_some(invite)
+}
+
+/// The plaintext check inside `decryptPairingKey`, after the
+/// caller has opened the HPKE payload and decoded fatal UTF-8:
+/// exact `KEY_FIELDS`, canonical serialization, protocol version
+/// and privacy format, then every field value. The framed payload
+/// cap bounds the plaintext, so anything longer is rejected
+/// before parsing.
+pub fn parse_pairing_key_plaintext(serialized: &str) -> Option<PairingKeyPayload> {
+    if serialized.len() > MAX_ENCRYPTED_PAYLOAD_BYTES {
+        return None;
+    }
+    let fields = parse_canonical_flat_object(serialized)?;
+    let keys: Vec<&str> = fields.iter().map(|(key, _)| key.as_str()).collect();
+    if !has_exact_fields(&keys, KEY_FIELDS)
+        || !has_protocol_version(&fields)
+        || !has_number_field(&fields, "privacyFormat", PRIVACY_FORMAT_VERSION)
+    {
+        return None;
+    }
+    let payload = PairingKeyPayload {
+        username: text_field(&fields, "username")?.to_owned(),
+        token: text_field(&fields, "token")?.to_owned(),
+        privacy_key: text_field(&fields, "privacyKey")?.to_owned(),
+        privacy_salt: text_field(&fields, "privacySalt")?.to_owned(),
+        verification_code: text_field(&fields, "verificationCode")?.to_owned(),
+    };
+    is_valid_pairing_key_payload(&payload).then_some(payload)
 }
 
 #[cfg(test)]
@@ -582,5 +834,324 @@ mod tests {
         assert_eq!(parse_pairing_qr_payload(&non_utf8), None);
         assert_eq!(parse_pairing_qr_payload(PAIRING_QR_PREFIX), None);
         assert_eq!(parse_pairing_qr_payload(""), None);
+    }
+
+    #[test]
+    fn origins_the_url_parser_would_rewrite_reject() {
+        // Each of these serializes to something else under the
+        // source's `new URL`, so `normalizePairingOrigin` throws.
+        for origin in [
+            "https://example.com/café",
+            "https://büro.example.com",
+            "https://example.com/a/%2e%2e/b",
+            "https://example.com/%2E",
+            "https://example.com/a\"b",
+            "https://example.com/a<b",
+            "https://example.com/a`b",
+            "https://example.com/a^b",
+            "https://example.com/a{b}",
+            "https://%65xample.com",
+            "https://0x7f.1",
+            "https://127.1",
+            "https://2130706433",
+            "https://127.0.0.1.",
+            "https://01.2.3.4",
+            "https://256.0.0.1",
+            "https://example.123",
+            "https://example.com:65536",
+            "https://example.com:99999999999999999999",
+        ] {
+            let mut request = qr_request();
+            request.origin = origin.to_owned();
+            assert_eq!(create_pairing_qr_payload(&request), None, "{origin}");
+            assert_eq!(
+                parse_pairing_qr_payload(&payload_of(
+                    PAIRING_QR_PREFIX,
+                    &pairing_qr_request_json(&request)
+                )),
+                None,
+                "{origin}"
+            );
+        }
+        // And these the parser reproduces exactly.
+        for origin in [
+            "https://127.0.0.1",
+            "https://example.com.",
+            "https://example.com/a|b",
+            "https://example.com/%41",
+            "https://exa_mple.com",
+            "https://example.com:65535",
+        ] {
+            let mut request = qr_request();
+            request.origin = origin.to_owned();
+            let payload = create_pairing_qr_payload(&request).expect(origin);
+            assert_eq!(parse_pairing_qr_payload(&payload), Some(request));
+        }
+    }
+
+    #[test]
+    fn bom_edged_device_name_rejects() {
+        // JavaScript trim strips U+FEFF; the source sees an
+        // untrimmed name and throws.
+        for name in ["\u{feff}Phone", "Phone\u{feff}"] {
+            let mut request = qr_request();
+            request.recipient_device_name = name.to_owned();
+            assert_eq!(create_pairing_qr_payload(&request), None);
+            assert_eq!(
+                parse_pairing_qr_payload(&payload_of(
+                    PAIRING_QR_PREFIX,
+                    &pairing_qr_request_json(&request)
+                )),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn malformed_json_shapes_reject() {
+        let json = pairing_qr_request_json(&qr_request());
+        for variant in [
+            // Version with the wrong type or spelling.
+            json.replacen("\"version\":1", "\"version\":\"1\"", 1),
+            json.replacen("\"version\":1", "\"version\":01", 1),
+            json.replacen("\"version\":1", "\"version\":-1", 1),
+            json.replacen("\"version\":1", "\"version\":1e0", 1),
+            json.replacen("\"version\":1", "\"version\":true", 1),
+            json.replacen("\"version\":1", "\"version\":null", 1),
+            // Nested and array values where strings belong.
+            json.replacen(
+                "\"origin\":\"https://sync.example.com\"",
+                "\"origin\":[\"https://sync.example.com\"]",
+                1,
+            ),
+            json.replacen(
+                "\"origin\":\"https://sync.example.com\"",
+                "\"origin\":{\"host\":\"sync.example.com\"}",
+                1,
+            ),
+            // Trailing data after the object.
+            format!("{json} "),
+            format!("{json}{{}}"),
+            // Not an object at all.
+            "[]".to_owned(),
+            "\"opentubex-pairing\"".to_owned(),
+            "1".to_owned(),
+            String::new(),
+        ] {
+            assert_eq!(
+                parse_pairing_qr_payload(&payload_of(PAIRING_QR_PREFIX, &variant)),
+                None,
+                "{variant}"
+            );
+        }
+        // Padded and standard-alphabet bodies are not canonical
+        // base64url.
+        assert_eq!(parse_pairing_qr_payload(&format!("{QR_PAYLOAD}=")), None);
+        let body = QR_PAYLOAD.strip_prefix(PAIRING_QR_PREFIX).unwrap();
+        assert_eq!(
+            parse_pairing_qr_payload(&format!("{PAIRING_QR_PREFIX}+{}", &body[1..])),
+            None
+        );
+    }
+
+    #[test]
+    fn bound_request_requires_valid_request_and_account() {
+        let account_id = invite().account_id;
+        let bound =
+            bind_pairing_request_to_account(qr_request(), account_id.clone()).expect("binds");
+        assert!(is_valid_bound_pairing_qr_request(&bound));
+        assert_eq!(bound.request, qr_request());
+        assert_eq!(
+            bind_pairing_request_to_account(qr_request(), "not-an-account".to_owned()),
+            None
+        );
+        assert_eq!(
+            bind_pairing_request_to_account(qr_request(), account_id.to_uppercase()),
+            None
+        );
+        let mut broken = qr_request();
+        broken.pairing_secret = "short".to_owned();
+        assert_eq!(bind_pairing_request_to_account(broken, account_id), None);
+    }
+
+    fn invite_session<'a>(
+        invite: &'a PairingInvite,
+        request: &'a PairingQrRequest,
+    ) -> PairingSession<'a> {
+        PairingSession {
+            keys: crate::sync_server_pairing::SESSION_FIELDS,
+            version: PAIRING_PROTOCOL_VERSION,
+            id: &invite.session_id,
+            account_id: None,
+            recipient_public_key: &request.recipient_public_key,
+            recipient_device_id: &request.recipient_device_id,
+            recipient_device_name: &request.recipient_device_name,
+            approving_device_id: None,
+            expires_at_ms: 2_000,
+            approved: false,
+        }
+    }
+
+    #[test]
+    fn request_rebuilds_only_from_a_live_unclaimed_invite_session() {
+        let invite = invite();
+        let request = qr_request();
+        let session = invite_session(&invite, &request);
+        assert_eq!(
+            pairing_request_from_invite_session(&invite, &session, 1_000),
+            Some(request.clone())
+        );
+        // Expired at and past the deadline, and past the largest
+        // safe integer even while still in the future.
+        assert_eq!(
+            pairing_request_from_invite_session(&invite, &session, 2_000),
+            None
+        );
+        let unsafe_expiry = PairingSession {
+            expires_at_ms: MAX_SAFE_INTEGER_MS + 1,
+            ..session
+        };
+        assert_eq!(
+            pairing_request_from_invite_session(&invite, &unsafe_expiry, 1_000),
+            None
+        );
+        let max_expiry = PairingSession {
+            expires_at_ms: MAX_SAFE_INTEGER_MS,
+            ..session
+        };
+        assert!(pairing_request_from_invite_session(&invite, &max_expiry, 1_000).is_some());
+        // Claimed, approved, foreign, malformed, or wrong-version
+        // sessions, as in the source test.
+        let claimed = PairingSession {
+            account_id: Some(&invite.account_id),
+            ..session
+        };
+        assert_eq!(
+            pairing_request_from_invite_session(&invite, &claimed, 1_000),
+            None
+        );
+        let approved = PairingSession {
+            approved: true,
+            ..session
+        };
+        assert_eq!(
+            pairing_request_from_invite_session(&invite, &approved, 1_000),
+            None
+        );
+        let foreign = PairingSession {
+            id: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            ..session
+        };
+        assert_eq!(
+            pairing_request_from_invite_session(&invite, &foreign, 1_000),
+            None
+        );
+        let short_key = PairingSession {
+            recipient_public_key: "short",
+            ..session
+        };
+        assert_eq!(
+            pairing_request_from_invite_session(&invite, &short_key, 1_000),
+            None
+        );
+        let wrong_version = PairingSession {
+            version: 2,
+            ..session
+        };
+        assert_eq!(
+            pairing_request_from_invite_session(&invite, &wrong_version, 1_000),
+            None
+        );
+        let extra_field = PairingSession {
+            keys: &["version"],
+            ..session
+        };
+        assert_eq!(
+            pairing_request_from_invite_session(&invite, &extra_field, 1_000),
+            None
+        );
+    }
+
+    fn key_payload() -> PairingKeyPayload {
+        PairingKeyPayload {
+            username: "sync-user".to_owned(),
+            token: "header.payload.signature".to_owned(),
+            privacy_key: "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8".to_owned(),
+            privacy_salt: "AAECAwQFBgcICQoLDA0ODw".to_owned(),
+            verification_code: "042731".to_owned(),
+        }
+    }
+
+    #[test]
+    fn key_plaintext_matches_source_shape_and_round_trips() {
+        let payload = key_payload();
+        assert!(is_valid_pairing_key_payload(&payload));
+        let json = pairing_key_payload_json(&payload);
+        assert_eq!(
+            json,
+            "{\"version\":1,\"username\":\"sync-user\",\"token\":\"header.payload.signature\",\"privacyKey\":\"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8\",\"privacySalt\":\"AAECAwQFBgcICQoLDA0ODw\",\"privacyFormat\":1,\"verificationCode\":\"042731\"}"
+        );
+        assert_eq!(parse_pairing_key_plaintext(&json), Some(payload));
+    }
+
+    #[test]
+    fn key_plaintext_rejects_wrong_version_format_and_fields() {
+        let json = pairing_key_payload_json(&key_payload());
+        for variant in [
+            json.replacen("\"version\":1", "\"version\":2", 1),
+            json.replacen("\"privacyFormat\":1", "\"privacyFormat\":2", 1),
+            json.replacen("\"privacyFormat\":1", "\"privacyFormat\":\"1\"", 1),
+            json.replacen("\"privacyFormat\":1", "\"privacyFormat\":1.0", 1),
+            json.replacen('{', "{ ", 1),
+            json.replacen('}', ",\"unexpected\":1}", 1),
+            json.replacen(",\"verificationCode\":\"042731\"", "", 1),
+            json.replacen(
+                "\"verificationCode\":\"042731\"",
+                "\"verificationCode\":\"42731\"",
+                1,
+            ),
+            json.replacen(
+                "\"verificationCode\":\"042731\"",
+                "\"verificationCode\":\"04273a\"",
+                1,
+            ),
+            // Padded standard base64 is not the wire form.
+            json.replacen(
+                "\"privacyKey\":\"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8\"",
+                "\"privacyKey\":\"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=\"",
+                1,
+            ),
+            json.replacen(
+                "\"privacySalt\":\"AAECAwQFBgcICQoLDA0ODw\"",
+                "\"privacySalt\":\"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8\"",
+                1,
+            ),
+            json.replacen(
+                "\"username\":\"sync-user\"",
+                "\"username\":\" sync-user\"",
+                1,
+            ),
+            json.replacen(
+                "\"token\":\"header.payload.signature\"",
+                "\"token\":\"a/b\"",
+                1,
+            ),
+        ] {
+            assert_eq!(parse_pairing_key_plaintext(&variant), None, "{variant}");
+        }
+        let mut bom_username = key_payload();
+        bom_username.username = "\u{feff}sync-user".to_owned();
+        assert!(!is_valid_pairing_key_payload(&bom_username));
+        assert_eq!(
+            parse_pairing_key_plaintext(&pairing_key_payload_json(&bom_username)),
+            None
+        );
+        // Longer than any framed payload could carry.
+        let mut long_token = key_payload();
+        long_token.token = "a".repeat(MAX_ENCRYPTED_PAYLOAD_BYTES);
+        assert_eq!(
+            parse_pairing_key_plaintext(&pairing_key_payload_json(&long_token)),
+            None
+        );
     }
 }

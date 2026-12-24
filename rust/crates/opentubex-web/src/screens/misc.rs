@@ -542,6 +542,7 @@ pub fn theme_change(key: &str, value: &Value) -> Option<ThemeChange> {
 pub enum CustomThemeAction {
     Create,
     Edit { id: String },
+    Delete { id: String },
 }
 
 impl CustomThemeAction {
@@ -552,6 +553,10 @@ impl CustomThemeAction {
             Self::Create => ("createCustomTheme".to_owned(), Value::Null),
             Self::Edit { id } => (
                 "editCustomTheme".to_owned(),
+                serde_json::json!({ "id": id }),
+            ),
+            Self::Delete { id } => (
+                "deleteCustomTheme".to_owned(),
                 serde_json::json!({ "id": id }),
             ),
         }
@@ -1169,6 +1174,47 @@ pub fn upsert_custom_theme(
         colors.insert(key.to_owned(), Value::String(accent.to_lowercase()));
     }
     Some((serde_json::to_string(&themes).ok()?, format!("custom:{id}")))
+}
+
+/// Deletes a theme from a `customThemes` value, like the web
+/// `deleteCustomTheme` filter in `helpers/customTheme.js`:
+/// every entry with that id goes. Returns the new
+/// `customThemes` JSON text, or `None` when no theme has
+/// that id, so a stale delete saves nothing.
+pub fn delete_custom_theme(value: &Value, id: &str) -> Option<String> {
+    let mut themes = custom_themes_list(value);
+    let before = themes.len();
+    themes.retain(|theme| text(theme, "id") != id);
+    if themes.len() == before {
+        return None;
+    }
+    serde_json::to_string(&themes).ok()
+}
+
+/// Setting repairs after deleting custom theme `id`: a theme
+/// select still naming it falls back like
+/// `sanitizeAppearanceSettings` in `useAppTheme.js`
+/// (`resolveBaseTheme` to `system`, the system light/dark
+/// picks to `DEFAULT_SYSTEM_THEMES`). Returns the
+/// `(key, fallback)` writes still needed, in apply order.
+pub fn deleted_custom_theme_repairs(
+    id: &str,
+    base_theme: &str,
+    system_light_theme: &str,
+    system_dark_theme: &str,
+) -> Vec<(&'static str, &'static str)> {
+    let deleted = format!("custom:{id}");
+    let mut repairs = Vec::new();
+    if base_theme == deleted {
+        repairs.push(("baseTheme", "system"));
+    }
+    if system_light_theme == deleted {
+        repairs.push(("systemLightTheme", "openTubeXLight"));
+    }
+    if system_dark_theme == deleted {
+        repairs.push(("systemDarkTheme", "openTubeXDark"));
+    }
+    repairs
 }
 
 /// Turns a text row for a known select into a select in its Vue
@@ -2586,9 +2632,10 @@ pub fn Settings(
     applied_theme: Option<RwSignal<Option<ThemeChange>>>,
     /// Custom-theme editor requests from the Appearance panel.
     /// Falls back to `on_action` (`createCustomTheme` /
-    /// `editCustomTheme`) when only that is wired, and to the
-    /// in-screen background/accent editor (saving through
-    /// `on_change` like every row) when neither is.
+    /// `editCustomTheme` / `deleteCustomTheme`) when only that
+    /// is wired, and to the in-screen background/accent editor
+    /// (saving and deleting through `on_change` like every
+    /// row) when neither is.
     #[prop(optional)]
     on_custom_theme: Option<Callback<CustomThemeAction>>,
     /// Pairing requests from the Sync panel: create a code for
@@ -2604,7 +2651,8 @@ pub fn Settings(
     #[prop(optional)]
     pairing_state: Option<RwSignal<PairingState>>,
     /// Custom-control actions the web screen cannot finish alone:
-    /// `createCustomTheme` / `editCustomTheme` (`{id}`),
+    /// `createCustomTheme` / `editCustomTheme` /
+    /// `deleteCustomTheme` (`{id}`),
     /// `createPairingCode` (`{deviceName}`) and `usePairingCode`
     /// (`{code, origin, invite, deviceName}`). Without it (and
     /// without the typed props above) the theme buttons open the
@@ -2756,6 +2804,9 @@ pub fn Settings(
     let (editor_name, set_editor_name) = signal(String::new());
     let (editor_background, set_editor_background) = signal("#121212".to_owned());
     let (editor_accent, set_editor_accent) = signal("#2196f3".to_owned());
+    // Custom theme awaiting delete confirmation, `(id, name)`,
+    // like the Vue editor's delete prompt.
+    let (delete_confirm, set_delete_confirm) = signal(None::<(String, String)>);
     let (instance_error, set_instance_error) = signal(false);
     let (panel, set_panel) = signal(SETTINGS_PANELS[0].0.to_owned());
     let (query, set_query) = signal(String::new());
@@ -3237,6 +3288,11 @@ pub fn Settings(
                                 </button>
                                 {custom_id.map(|id| {
                                     let seed = edit_seed.clone();
+                                    let delete_id = id.clone();
+                                    let delete_name = seed
+                                        .as_ref()
+                                        .map(|(name, _, _)| name.clone())
+                                        .unwrap_or_else(|| id.clone());
                                     view! {
                                         <button
                                             type="button"
@@ -3268,6 +3324,163 @@ pub fn Settings(
                                                 "Edit Custom Theme",
                                             )}
                                         </button>
+                                        <button
+                                            type="button"
+                                            on:click=move |_| {
+                                                set_delete_confirm.set(Some((
+                                                    delete_id.clone(),
+                                                    delete_name.clone(),
+                                                )));
+                                            }
+                                        >
+                                            {tr(
+                                                "Settings.Theme Settings.Custom Theme.Delete Theme",
+                                                "Delete theme",
+                                            )}
+                                        </button>
+                                        {move || {
+                                            delete_confirm.get().map(|(id, name)| {
+                                                let confirm_id = id.clone();
+                                                view! {
+                                                    <div class="custom-theme-delete-confirm">
+                                                        <p>
+                                                            {tr_format(
+                                                                "Settings.Theme Settings.Custom Theme.Delete Theme Confirmation",
+                                                                "Delete \u{201c}{name}\u{201d}? This cannot be undone.",
+                                                                &[("name", &name)],
+                                                            )}
+                                                        </p>
+                                                        <button
+                                                            type="button"
+                                                            on:click=move |_| {
+                                                                set_delete_confirm.set(None);
+                                                                let request =
+                                                                    CustomThemeAction::Delete {
+                                                                        id: confirm_id.clone(),
+                                                                    };
+                                                                if let Some(on_custom_theme) =
+                                                                    on_custom_theme
+                                                                {
+                                                                    on_custom_theme.run(request);
+                                                                    return;
+                                                                }
+                                                                if let Some(action) = on_action {
+                                                                    action.run(
+                                                                        request.action_payload(),
+                                                                    );
+                                                                    return;
+                                                                }
+                                                                let current = defs.get_untracked();
+                                                                let stored = current
+                                                                    .iter()
+                                                                    .find(|def| {
+                                                                        def.key == "customThemes"
+                                                                    })
+                                                                    .map(|def| def.value.clone())
+                                                                    .unwrap_or(Value::Null);
+                                                                let repairs =
+                                                                    deleted_custom_theme_repairs(
+                                                                        &confirm_id,
+                                                                        setting_text(
+                                                                            &current,
+                                                                            "baseTheme",
+                                                                            "system",
+                                                                        ),
+                                                                        setting_text(
+                                                                            &current,
+                                                                            "systemLightTheme",
+                                                                            "openTubeXLight",
+                                                                        ),
+                                                                        setting_text(
+                                                                            &current,
+                                                                            "systemDarkTheme",
+                                                                            "openTubeXDark",
+                                                                        ),
+                                                                    );
+                                                                let deleted =
+                                                                    delete_custom_theme(
+                                                                        &stored,
+                                                                        &confirm_id,
+                                                                    )
+                                                                    .is_some_and(|json_text| {
+                                                                        apply(
+                                                                            "customThemes"
+                                                                                .to_owned(),
+                                                                            Value::String(
+                                                                                json_text,
+                                                                            ),
+                                                                        )
+                                                                    });
+                                                                if !deleted {
+                                                                    set_theme_status.set(tr(
+                                                                        "Settings.Theme Settings.Custom Theme.Unable to Delete",
+                                                                        "Unable to delete the custom theme",
+                                                                    ));
+                                                                    return;
+                                                                }
+                                                                // No select may keep naming
+                                                                // the deleted theme.
+                                                                for (key, fallback) in repairs {
+                                                                    apply(
+                                                                        key.to_owned(),
+                                                                        Value::String(
+                                                                            fallback.to_owned(),
+                                                                        ),
+                                                                    );
+                                                                }
+                                                                let gone =
+                                                                    format!("custom:{confirm_id}");
+                                                                set_defs.update(|defs| {
+                                                                    for def in defs.iter_mut() {
+                                                                        if matches!(
+                                                                            def.key.as_str(),
+                                                                            "baseTheme"
+                                                                                | "systemLightTheme"
+                                                                                | "systemDarkTheme"
+                                                                        ) {
+                                                                            if let SettingKind::Select(
+                                                                                options,
+                                                                            ) = &mut def.kind
+                                                                            {
+                                                                                options.retain(
+                                                                                    |(value, _)| {
+                                                                                        *value != gone
+                                                                                    },
+                                                                                );
+                                                                            }
+                                                                        }
+                                                                    }
+                                                                });
+                                                                if editor_edit_id
+                                                                    .get_untracked()
+                                                                    .as_deref()
+                                                                    == Some(confirm_id.as_str())
+                                                                {
+                                                                    set_editor_open.set(false);
+                                                                }
+                                                                set_theme_status.set(tr(
+                                                                    "Settings.Theme Settings.Custom Theme.Theme Deleted",
+                                                                    "Custom theme deleted",
+                                                                ));
+                                                            }
+                                                        >
+                                                            {tr(
+                                                                "Settings.Theme Settings.Custom Theme.Delete Theme",
+                                                                "Delete theme",
+                                                            )}
+                                                        </button>
+                                                        <button
+                                                            type="button"
+                                                            on:click=move |_| {
+                                                                set_delete_confirm.set(None)
+                                                            }
+                                                        >
+                                                            {tr("Cancel", "Cancel")}
+                                                        </button>
+                                                    </div>
+                                                }
+                                            })
+                                        }}
                                     }
                                 })}
                                 {move || {
@@ -5922,6 +6135,13 @@ mod tests {
             ("editCustomTheme".to_owned(), json!({ "id": "mine" }))
         );
         assert_eq!(
+            CustomThemeAction::Delete {
+                id: "mine".to_owned()
+            }
+            .action_payload(),
+            ("deleteCustomTheme".to_owned(), json!({ "id": "mine" }))
+        );
+        assert_eq!(
             PairingAction::Create {
                 device_name: "phone".to_owned()
             }
@@ -6086,6 +6306,42 @@ mod tests {
             upsert_custom_theme(&themes, Some("gone"), "X", "#000000", "#00ff00"),
             None
         );
+    }
+
+    #[test]
+    fn custom_theme_delete_removes_and_repairs_selects() {
+        let themes = json!([
+            {"id": "mine", "name": "My Theme"},
+            {"id": "other", "name": "Other"},
+            {"id": "mine", "name": "Duplicate"}
+        ]);
+        // Every entry with the id goes, like the web filter;
+        // the JSON spelling of the carrier works too.
+        let json_text = delete_custom_theme(&themes, "mine").expect("delete");
+        let remaining: Value = serde_json::from_str(&json_text).expect("json text");
+        assert_eq!(remaining, json!([{"id": "other", "name": "Other"}]));
+        assert_eq!(
+            delete_custom_theme(&json!(json_text), "other").expect("delete last"),
+            "[]"
+        );
+        // A stale id deletes nothing.
+        assert_eq!(delete_custom_theme(&themes, "gone"), None);
+        assert_eq!(delete_custom_theme(&Value::Null, "mine"), None);
+
+        // Selects naming the deleted theme fall back like
+        // `sanitizeAppearanceSettings`; others stay untouched.
+        assert_eq!(
+            deleted_custom_theme_repairs("mine", "custom:mine", "custom:mine", "custom:other"),
+            vec![
+                ("baseTheme", "system"),
+                ("systemLightTheme", "openTubeXLight")
+            ]
+        );
+        assert_eq!(
+            deleted_custom_theme_repairs("mine", "dark", "light", "custom:mine"),
+            vec![("systemDarkTheme", "openTubeXDark")]
+        );
+        assert!(deleted_custom_theme_repairs("mine", "system", "light", "dark").is_empty());
     }
 
     #[test]
