@@ -5615,6 +5615,52 @@ export async function browserGate(options = {}) {
         const videoDelta = Number.isFinite(video?.currentTime) &&
             Number.isFinite(videoFirstTime)
           ? video.currentTime - videoFirstTime : null
+        // Advancing is not observed playback when nobody can see
+        // the element: a display:none, visibility:hidden, opacity:0,
+        // 1px, detached, or scrolled-offscreen <video> keeps
+        // advancing with a real intrinsic frame, so the live
+        // verdict also needs the element rendered at a watchable
+        // size inside the viewport. Computed style / viewport
+        // bounds are only judged where the host exposes them (a
+        // real browser always does; a Node stub may not).
+        let rect = null
+        try {
+          rect = typeof video?.getBoundingClientRect === 'function'
+            ? video.getBoundingClientRect() : null
+        } catch { rect = null }
+        let style = null
+        try {
+          style = typeof win?.getComputedStyle === 'function' && video
+            ? win.getComputedStyle(video) : null
+        } catch { style = null }
+        const rendered = {
+          connected: video?.isConnected === true,
+          width: Number.isFinite(rect?.width) ? rect.width : null,
+          height: Number.isFinite(rect?.height) ? rect.height : null,
+          inViewport: rect && Number.isFinite(win?.innerWidth) &&
+              Number.isFinite(win?.innerHeight)
+            ? rect.bottom > 0 && rect.right > 0 &&
+              rect.top < win.innerHeight && rect.left < win.innerWidth
+            : null,
+          visibleStyle: style
+            ? style.display !== 'none' &&
+              style.visibility !== 'hidden' &&
+              style.visibility !== 'collapse' &&
+              !(Number.parseFloat(style.opacity) === 0)
+            : null
+        }
+        rendered.ok = rendered.connected &&
+          rendered.width >= 96 && rendered.height >= 54 &&
+          rendered.inViewport !== false &&
+          rendered.visibleStyle !== false
+        const elementAdvancing = videoDelta != null &&
+          videoDelta >= expectedDeltaSec * 0.25 &&
+          videoDelta <= expectedDeltaSec * 2 + 0.25 &&
+          video.paused === false && video.ended === false &&
+          video.readyState >= 3 &&
+          video.videoWidth > 0 && video.videoHeight > 0 &&
+          Number.isFinite(state.currentTime) &&
+          Math.abs(state.currentTime - video.currentTime) <= 1.5
         sample = {
           sampleMs, sampled: true,
           currentTimeDeltaSec: delta,
@@ -5624,14 +5670,9 @@ export async function browserGate(options = {}) {
             delta <= expectedDeltaSec * 2 + 0.25,
           element: {
             currentTimeDeltaSec: videoDelta,
-            agrees: videoDelta != null &&
-              videoDelta >= expectedDeltaSec * 0.25 &&
-              videoDelta <= expectedDeltaSec * 2 + 0.25 &&
-              video.paused === false && video.ended === false &&
-              video.readyState >= 3 &&
-              video.videoWidth > 0 && video.videoHeight > 0 &&
-              Number.isFinite(state.currentTime) &&
-              Math.abs(state.currentTime - video.currentTime) <= 1.5
+            advancing: elementAdvancing,
+            rendered,
+            agrees: elementAdvancing && rendered.ok
           }
         }
       }
@@ -5697,6 +5738,10 @@ export async function browserGate(options = {}) {
             : playing && sample.sampled &&
                 sample.currentTimeDeltaSec > sample.expectedDeltaSec * 2 + 0.25
               ? 'position-jumped'
+              : playing && sample.sampled && sample.advancing &&
+                  sample.element?.advancing &&
+                  sample.element?.rendered?.ok === false
+                ? 'video-element-not-rendered'
               : playing && sample.sampled && sample.advancing
                 ? 'player-state-not-on-video-element'
               : playing && !sample.sampled ? 'playing-snapshot-not-sampled'

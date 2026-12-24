@@ -26,6 +26,10 @@ jobs:
 
     runs-on: ubuntu-slim
     timeout-minutes: 10
+    concurrency:
+      group: no-response
+      queue: max
+      cancel-in-progress: false
 
     permissions:
       issues: write

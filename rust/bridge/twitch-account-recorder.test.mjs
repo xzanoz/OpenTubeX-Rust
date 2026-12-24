@@ -1443,3 +1443,83 @@ test('claim failure values veto; neutral console shapes scrub', () => {
     assert.ok(!JSON.stringify(report).includes('planted-neutral'))
   }
 })
+
+test('encoded labels scrub; encoded claims and failed clicks veto', () => {
+  // An accented or encoded spelling of the token label in a
+  // neutral field is collected like the plain one, double
+  // encoding included, so the value cannot ride out as an id.
+  for (const note of [
+    't\u0301oken=planted-neutral',
+    't\u00f3ken=planted-neutral',
+    '&#116;oken=planted-neutral',
+    '&#x74;oken=planted-neutral',
+    '%74oken=planted-neutral',
+    '%2574oken=planted-neutral',
+    'tok\\u0065n=planted-neutral',
+    'tok\\x65n=planted-neutral'
+  ]) {
+    const snapshot = complete({ live: true, note })
+    snapshot.chat.messages = [{ id: 'planted-neutral' }]
+    const report = recordTwitchAccountEvidence(snapshot)
+    assert.deepEqual([report.passed, report.sections.chat.ids],
+      [false, []], note)
+    assert.ok(!JSON.stringify(report).includes('planted-neutral'))
+  }
+
+  // The same spellings on a failure claim veto beside clean
+  // sections, as do separators inside the claim itself.
+  for (const extra of [
+    { chat: { status: 'sent', messages: [{ id: 'msg-1' }],
+      ok: 'f\u0301ailed' } },
+    { chat: { status: 'sent', messages: [{ id: 'msg-1' }],
+      ok: '&#102;ailed' } },
+    { chat: { status: 'sent', messages: [{ id: 'msg-1' }],
+      ok: '%66ailed' } },
+    { chat: { status: 'sent', messages: [{ id: 'msg-1' }],
+      ok: 'fai-led' } },
+    { chat: { status: 'sent', messages: [{ id: 'msg-1' }],
+      ok: 'f a l s e' } },
+    { chat: { status: 'sent', messages: [{ id: 'msg-1' }],
+      kind: 'dry_run' } },
+    { kind: 'manual pending' },
+    { chat: { status: 'sent', messages: [{ id: 'msg-1' }],
+      '&#101;rror': 'boom' } },
+    { chat: { status: 'sent', messages: [{ id: 'msg-1' }],
+      'e\u0301rror': 'boom' } },
+    // Following only yourself under a username label is the
+    // follow-self the login label already vetoed.
+    { follow: { status: 'following',
+      follows: [{ id: '999', username: 'someuser' }] } }
+  ]) {
+    assert.equal(
+      recordTwitchAccountEvidence(complete({ live: true, ...extra }))
+        .passed,
+      false, JSON.stringify(extra))
+  }
+  assert.equal(recordTwitchAccountEvidence(complete({
+    live: true,
+    note: 'hashtag: keepme, 100% coverage',
+    follow: { status: 'following',
+      follows: [{ id: '456', username: 'somechannel' }] }
+  })).passed, true)
+
+  // A wrapper click that itself claims failure is not the
+  // enabled click the skeleton claims from; clean clicks
+  // beside the skeleton still pass.
+  const wrap = (clicks) => recordTwitchAccountEvidence({
+    passed: false,
+    verdict: 'manual-pending',
+    recorderSnapshot: complete({ live: true }),
+    clicks
+  }).passed
+  assert.equal(wrap([
+    { kind: 'chat-send', disabled: false, failed: true },
+    { kind: 'redeem', disabled: false, ok: false },
+    { kind: 'follow', disabled: false, status: 'failed' }
+  ]), false)
+  assert.equal(wrap([
+    { kind: 'chat-send', disabled: false },
+    { kind: 'redeem', disabled: false },
+    { kind: 'follow', disabled: false }
+  ]), true)
+})

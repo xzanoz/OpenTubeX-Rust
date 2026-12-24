@@ -452,6 +452,10 @@ function fakeVideo() {
     readyState: 4, volume: 0.8, muted: false, playbackRate: 1, loop: false,
     videoWidth: 1280, videoHeight: 720, error: null,
     buffered: { length: 1, start: () => 0, end: () => 50 },
+    isConnected: true,
+    getBoundingClientRect: () => ({
+      width: 390, height: 219, top: 0, left: 0, right: 390, bottom: 219
+    }),
     play: async () => { video.paused = false },
     pause: () => { video.paused = true }
   })
@@ -4044,6 +4048,9 @@ test('browserGate: stub phone, advancing sample, frozen/error/paused states', as
     },
     screen: { width: 390, height: 844, orientation: { type: 'portrait-primary' } },
     matchMedia: query => ({ matches: query === '(pointer: coarse)' }),
+    getComputedStyle: () => ({
+      display: 'block', visibility: 'visible', opacity: '1'
+    }),
     MediaSource: { isTypeSupported: mime => !mime.includes('av01') },
     OpenTubeXBridge
   }
@@ -4110,6 +4117,8 @@ test('browserGate: stub phone, advancing sample, frozen/error/paused states', as
   assert.equal(byId(live)['player-live'].status, 'pass')
   assert.equal(byId(live)['player-live'].detail.classification, 'playing-observed')
   assert.equal(byId(live)['player-live'].detail.sample.advancing, true)
+  assert.equal(
+    byId(live)['player-live'].detail.sample.element.rendered.ok, true)
   assert.equal(byId(live)['player-live'].detail.bufferedAheadSec, 44.96)
   assert.equal(byId(live)['viewport'].status, 'pass')
   assert.equal(byId(live)['viewport'].detail.phoneViewport, true)
@@ -4294,6 +4303,46 @@ test('browserGate: stub phone, advancing sample, frozen/error/paused states', as
     false)
   assert.equal(detached.verdict, 'ready-for-manual-check')
   assert.equal(detached.passed, false)
+
+  // Advancing on an element nobody can see is not observed
+  // playback either: display:none, a 1px box, and a box scrolled
+  // wholly offscreen all keep advancing with a real frame, so
+  // each withholds the live verdict as not-rendered.
+  const renderedRect = video.getBoundingClientRect
+  const visibleStyle = win.getComputedStyle
+  for (const hide of [
+    () => {
+      win.getComputedStyle = () => ({
+        display: 'none', visibility: 'visible', opacity: '1'
+      })
+    },
+    () => {
+      video.getBoundingClientRect = () => ({
+        width: 1, height: 1, top: 0, left: 0, right: 1, bottom: 1
+      })
+    },
+    () => {
+      video.getBoundingClientRect = () => ({
+        width: 390, height: 219, top: 900, left: 0, right: 390,
+        bottom: 1119
+      })
+    }
+  ]) {
+    hide()
+    video.currentTime = state.currentTime
+    setTimeout(() => { state.currentTime += 0.04; video.currentTime += 0.04 }, 10)
+    const notRendered = await gate({ sampleMs: 40 })
+    assert.equal(byId(notRendered)['player-live'].status, 'warn')
+    assert.equal(byId(notRendered)['player-live'].detail.classification,
+      'video-element-not-rendered')
+    assert.equal(
+      byId(notRendered)['player-live'].detail.sample.element.rendered.ok,
+      false)
+    assert.equal(notRendered.verdict, 'ready-for-manual-check')
+    assert.equal(notRendered.passed, false)
+    video.getBoundingClientRect = renderedRect
+    win.getComputedStyle = visibleStyle
+  }
 
   // Paused after load, then a media error: warn, then blocked.
   state.paused = true

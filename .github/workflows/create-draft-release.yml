@@ -21,6 +21,11 @@ on:
 cache-mode: none
 permissions: {}
 
+concurrency:
+  group: create-draft-release-${{ inputs.version }}
+  queue: max
+  cancel-in-progress: false
+
 jobs:
   resolve-target:
     name: Resolve release target

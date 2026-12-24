@@ -20,6 +20,10 @@ jobs:
       github.event.workflow_run.run_attempt < 3
     runs-on: ubuntu-slim
     timeout-minutes: 10
+    concurrency:
+      group: retry-unscheduled-${{ github.event.workflow_run.id }}
+      queue: max
+      cancel-in-progress: false
 
     permissions:
       actions: write

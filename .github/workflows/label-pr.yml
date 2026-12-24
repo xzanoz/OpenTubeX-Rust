@@ -14,6 +14,10 @@ jobs:
 
     runs-on: ubuntu-slim
     timeout-minutes: 10
+    concurrency:
+      group: label-pr-${{ github.event.pull_request.number }}
+      queue: max
+      cancel-in-progress: false
     if: ${{ !github.event.pull_request.draft }}
     steps:
     - uses: actions/labeler@bf12e9b00b37c5c0ca2b87b79b2daf7891dbda13 # v7.0.0

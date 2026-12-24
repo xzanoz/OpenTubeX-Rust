@@ -58,7 +58,11 @@
 //! comparison code matches the approving device, as the
 //! source's receiver confirm stage does, so whoever
 //! scanned the code cannot silently join this device to
-//! their account. [`pairing_status`] also polls a minted
+//! their account. Cancelling drops a waiting receiver
+//! or invite session with the server best-effort (the
+//! source `closeReceiver` / `releaseInvite`), so a
+//! cancelled invite cannot still be approved.
+//! [`pairing_status`] also polls a minted
 //! invite (the source
 //! `pollInvite`: 404 until the other device registers,
 //! then the request rebuilt from that session for the
@@ -2025,10 +2029,14 @@ fn pairing_action_with<T: PairingTransport>(
             // The receiver-QR confirm stage: confirm hands
             // the verified transfer over, cancel drops it
             // (wiped) or cancels a still-waiting receiver
-            // session with the server, best-effort. A flow
-            // that is neither is restored untouched, so a
-            // stray confirm cannot destroy a waiting
-            // invite or approval.
+            // or invite session with the server,
+            // best-effort (the source `closeReceiver` /
+            // `releaseInvite`: a cancelled invite's
+            // registered session is deleted so it cannot
+            // be approved later). A flow that is neither,
+            // or a cancel naming another origin, is
+            // restored untouched, so a stray confirm or
+            // cancel cannot destroy a waiting flow.
             let replaced = state.begin()?;
             match replaced {
                 Some(PairingFlow::ReceiverConfirm(flow))
@@ -2054,10 +2062,40 @@ fn pairing_action_with<T: PairingTransport>(
                         }))
                     }
                 }
-                Some(PairingFlow::Recipient(flow)) if action == "cancelReceiverPairing" => {
+                Some(PairingFlow::Recipient(flow))
+                    if action == "cancelReceiverPairing"
+                        && origin
+                            .map(str::trim)
+                            .filter(|origin| !origin.is_empty())
+                            .is_none_or(|origin| origin == flow.origin) =>
+                {
                     let origin = flow.origin.clone();
                     cancel_replaced(
                         Some(PairingFlow::Recipient(flow)),
+                        None,
+                        &mut make_transport,
+                    );
+                    state.finish(None);
+                    Ok(serde_json::json!({
+                        "state": "cancelled",
+                        "origin": origin,
+                    }))
+                }
+                Some(PairingFlow::Inviter {
+                    invite,
+                    expires_at_ms,
+                }) if action == "cancelReceiverPairing"
+                    && origin
+                        .map(str::trim)
+                        .filter(|origin| !origin.is_empty())
+                        .is_none_or(|origin| origin == invite.origin) =>
+                {
+                    let origin = invite.origin.clone();
+                    cancel_replaced(
+                        Some(PairingFlow::Inviter {
+                            invite,
+                            expires_at_ms,
+                        }),
                         None,
                         &mut make_transport,
                     );
@@ -3922,6 +3960,80 @@ mod tests {
         })
         .expect_err("expired");
         assert!(refused.contains("changed"), "{refused}");
+        assert!(flow_status(&state, &fake)
+            .expect_err("cleared")
+            .contains("No pairing session"));
+    }
+
+    #[test]
+    fn inviter_cancel_deletes_the_registered_session() {
+        // The invited device registered and the poll
+        // landed at confirm; cancelling there deletes
+        // the session with the server (the source
+        // `releaseInvite`) instead of leaving it
+        // approvable, and clears the flow.
+        let state = PairingFlowState::default();
+        let fake = FlowTransport::default();
+        let created = flow_action(
+            &state,
+            &fake,
+            "createPairingCode",
+            None,
+            Some(ORIGIN),
+            None,
+            Some(ACCOUNT_ID),
+        )
+        .expect("created");
+        let invite =
+            parse_pairing_invite_payload(created["code"].as_str().expect("code")).expect("invite");
+        fake.queue(vec![FlowResponse::Fixed(
+            200,
+            invite_session_body(&invite.session_id, None),
+        )]);
+        assert_eq!(
+            flow_status(&state, &fake).expect("confirm")["state"],
+            "confirm"
+        );
+
+        // A cancel naming another origin restores the
+        // invite untouched: the next poll confirms again.
+        assert!(flow_action(
+            &state,
+            &fake,
+            "cancelReceiverPairing",
+            None,
+            Some("https://other.example.com"),
+            None,
+            None,
+        )
+        .is_err());
+        fake.queue(vec![FlowResponse::Fixed(
+            200,
+            invite_session_body(&invite.session_id, None),
+        )]);
+        assert_eq!(
+            flow_status(&state, &fake).expect("confirm")["state"],
+            "confirm"
+        );
+
+        fake.queue(vec![FlowResponse::Fixed(200, "{}".to_owned())]);
+        let cancelled = flow_action(
+            &state,
+            &fake,
+            "cancelReceiverPairing",
+            None,
+            Some(ORIGIN),
+            None,
+            None,
+        )
+        .expect("cancelled");
+        assert_eq!(cancelled["state"], "cancelled");
+        assert_eq!(cancelled["origin"], ORIGIN);
+        assert!(!cancelled.to_string().contains(&invite.pairing_secret));
+        let requests = fake.requests();
+        let (method, url) = requests.last().expect("delete");
+        assert_eq!(method, "DELETE");
+        assert!(url.ends_with(&invite.session_id), "{url}");
         assert!(flow_status(&state, &fake)
             .expect_err("cleared")
             .contains("No pairing session"));

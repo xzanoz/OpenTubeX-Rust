@@ -1010,14 +1010,112 @@ fn validate_sabr_ump_url(url: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Whether a bridge format names a format the net host accepts,
+/// restating its `parse_format` / `FormatId::parse` rules: a
+/// positive i32 itag, a u64 `lastModified` (string of at most 20
+/// digits, or a JSON unsigned integer; absent is the unset 0), and
+/// `xtags` absent, null, or a string of at most 256 bytes. The
+/// `formatId` string form is `itag-lastModified-xtags` whole, at
+/// most 288 bytes, xtags last so it may carry hyphens. A present
+/// `format` object that fails is not rescued by a `formatId`
+/// beside it, as in the net parse.
+fn sabr_ump_format_ok(request: &Value) -> bool {
+    const MAX_XTAGS_BYTES: usize = 256;
+    if let Some(format) = request.get("format").filter(|value| value.is_object()) {
+        let itag_ok = format
+            .get("itag")
+            .and_then(Value::as_i64)
+            .and_then(|itag| i32::try_from(itag).ok())
+            .is_some_and(|itag| itag > 0);
+        // Itag 0 is the unset default a header omitting the field
+        // decodes to; it names no format. A float or negative
+        // lastModified is not the unset 0 either: aliasing it
+        // there could match a header that omits the field.
+        let last_modified_ok = match format.get("lastModified") {
+            None => true,
+            Some(Value::String(text)) => text.len() <= 20 && text.parse::<u64>().is_ok(),
+            Some(value) => value.as_u64().is_some(),
+        };
+        // An over-long or non-string xtags is refused, not
+        // dropped: dropping it would alias this format to the
+        // same itag/lastModified without xtags.
+        let xtags_ok = match format.get("xtags") {
+            None | Some(Value::Null) => true,
+            Some(Value::String(text)) => text.len() <= MAX_XTAGS_BYTES,
+            Some(_) => false,
+        };
+        return itag_ok && last_modified_ok && xtags_ok;
+    }
+    let Some(format_id) = request.get("formatId").and_then(Value::as_str) else {
+        return false;
+    };
+    if format_id.len() > 10 + 1 + 20 + 1 + MAX_XTAGS_BYTES {
+        return false;
+    }
+    let Some((itag, rest)) = format_id.split_once('-') else {
+        return false;
+    };
+    let Some((last_modified, xtags)) = rest.split_once('-') else {
+        return false;
+    };
+    itag.parse::<i32>().is_ok_and(|itag| itag > 0)
+        && last_modified.parse::<u64>().is_ok()
+        && xtags.len() <= MAX_XTAGS_BYTES
+}
+
+/// Whether a session field (`poToken`, `ustreamerConfig`) is one
+/// the net host accepts, restating its `decode_base64_field`:
+/// absent (or null, which the caller's field lookup already
+/// skips) is the empty value, a string must be base64 in the
+/// standard or URL-safe alphabet with optional trailing padding,
+/// no lone trailing sextet, and at most 64 KiB decoded, judged by
+/// encoded length first so nothing oversized is scanned whole.
+/// Anything else is refused here instead of crossing to a
+/// plain-web hook that would only hand it to a host rejecting it.
+fn sabr_ump_session_field_ok(value: Option<&Value>) -> bool {
+    const MAX_SESSION_BYTES: usize = 64 * 1024;
+    const MAX_SESSION_BASE64_BYTES: usize = MAX_SESSION_BYTES.div_ceil(3) * 4;
+    let Some(value) = value else {
+        return true;
+    };
+    let Some(text) = value.as_str() else {
+        return false;
+    };
+    if text.len() > MAX_SESSION_BASE64_BYTES {
+        return false;
+    }
+    let mut sextets = 0usize;
+    let mut padding = false;
+    for byte in text.bytes() {
+        if byte == b'=' {
+            // Padding ends the value; anything after it that is
+            // not more padding is corruption, not a longer token.
+            padding = true;
+        } else if padding
+            || !matches!(byte, b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'+' | b'-' | b'/' | b'_')
+        {
+            return false;
+        } else {
+            sextets += 1;
+        }
+    }
+    // A lone trailing sextet cannot name a byte.
+    if sextets % 4 == 1 {
+        return false;
+    }
+    let decoded = sextets / 4 * 3 + (sextets % 4).saturating_sub(1);
+    decoded <= MAX_SESSION_BYTES
+}
+
 /// Validates one bridge `sabrUmpRequest` plain-data request before
 /// it crosses to the host hook, mirroring the shell command's
-/// checks and the net crate's `UmpHostRequest::from_bridge_json`
-/// minimum: a JSON object under the size cap, a SABR endpoint URL
-/// (`url`, falling back to the nested `sabrData.url` copy the
-/// bridge also forwards), and a format (`format.itag`, or the
-/// `itag-lastModified-xtags` `formatId` string). Failures name the
-/// field, never its value: the URL and token are session material.
+/// checks and the net crate's `UmpHostRequest::from_bridge_json`:
+/// a JSON object under the size cap, a SABR endpoint URL (`url`,
+/// falling back to the nested `sabrData.url` copy the bridge also
+/// forwards), a format the host parse accepts
+/// ([`sabr_ump_format_ok`]), and session fields it can decode
+/// ([`sabr_ump_session_field_ok`]). Failures name the field, never
+/// its value: the URL and token are session material.
 pub fn validate_sabr_ump_request(request: &Value) -> Result<(), String> {
     if !request.is_object() {
         return Err("SABR UMP request must be a JSON object".to_owned());
@@ -1043,20 +1141,13 @@ pub fn validate_sabr_ump_request(request: &Value) -> Result<(), String> {
         .filter(|url| !url.trim().is_empty())
         .ok_or_else(|| "SABR UMP request has no url".to_owned())?;
     validate_sabr_ump_url(url)?;
-    let format_ok = match request.get("format").filter(|value| value.is_object()) {
-        Some(format) => format
-            .get("itag")
-            .and_then(Value::as_i64)
-            .is_some_and(|itag| i32::try_from(itag).is_ok()),
-        None => request
-            .get("formatId")
-            .and_then(Value::as_str)
-            .and_then(|format_id| format_id.split('-').next())
-            .and_then(|itag| itag.parse::<i32>().ok())
-            .is_some(),
-    };
-    if !format_ok {
+    if !sabr_ump_format_ok(request) {
         return Err("SABR UMP request has no format".to_owned());
+    }
+    for name in ["poToken", "ustreamerConfig"] {
+        if !sabr_ump_session_field_ok(field(name)) {
+            return Err(format!("SABR UMP request {name} is not base64"));
+        }
     }
     Ok(())
 }
@@ -8845,6 +8936,87 @@ mod tests {
         assert!(validate_sabr_ump_request(&oversized)
             .unwrap_err()
             .contains("over"));
+        // Format shapes the net host parse rejects are refused
+        // here too, not forwarded to fail at the hook: itag 0 or
+        // negative names no format, a float/negative/over-long
+        // lastModified is not the unset 0, over-long or non-string
+        // xtags would alias the format, and a formatId is the
+        // whole itag-lastModified-xtags string, not its first
+        // field. A present-but-bad format object is not rescued
+        // by a good formatId beside it.
+        let url = "https://rr1---sn-example.googlevideo.com/videoplayback";
+        for bad in [
+            json!({ "url": url, "format": { "itag": 0 } }),
+            json!({ "url": url, "format": { "itag": -140 } }),
+            json!({ "url": url, "format": { "itag": 140, "lastModified": -1 } }),
+            json!({ "url": url, "format": { "itag": 140, "lastModified": 1.5 } }),
+            json!({ "url": url, "format": { "itag": 140, "lastModified": "1".repeat(21) } }),
+            json!({ "url": url, "format": { "itag": 140, "xtags": "x".repeat(257) } }),
+            json!({ "url": url, "format": { "itag": 140, "xtags": 7 } }),
+            json!({ "url": url, "format": { "itag": 0 }, "formatId": "140-1700000000-" }),
+            json!({ "url": url, "formatId": "140" }),
+            json!({ "url": url, "formatId": "0-1700000000-" }),
+            json!({ "url": url, "formatId": "140-x-" }),
+            json!({ "url": url, "formatId": format!("140-1700000000-{}", "x".repeat(257)) }),
+        ] {
+            assert!(validate_sabr_ump_request(&bad).is_err(), "{bad}");
+        }
+        // The edges the host accepts still pass: u64-max
+        // lastModified as a string, 256-byte xtags, hyphens inside
+        // a formatId's xtags.
+        for good in [
+            json!({ "url": url, "format": {
+                "itag": 140, "lastModified": u64::MAX.to_string(), "xtags": "x".repeat(256),
+            } }),
+            json!({ "url": url, "formatId": "140-1700000000-a-b-c" }),
+        ] {
+            assert_eq!(validate_sabr_ump_request(&good), Ok(()), "{good}");
+        }
+        // Session fields mirror the host decode: base64 in either
+        // alphabet, padding optional, the nested sabrData copy as
+        // fallback; a non-string, non-base64, lone-sextet,
+        // padding-then-data, or over-64-KiB value is refused
+        // naming the field, never its value.
+        assert_eq!(
+            validate_sabr_ump_request(&json!({
+                "url": url, "format": { "itag": 140 },
+                "poToken": "ab-_", "ustreamerConfig": "QQ==",
+            })),
+            Ok(())
+        );
+        assert_eq!(
+            validate_sabr_ump_request(&json!({
+                "format": { "itag": 140 },
+                "sabrData": { "url": url, "poToken": "QQ" },
+            })),
+            Ok(())
+        );
+        for (name, bad) in [
+            (
+                "poToken",
+                json!({ "url": url, "format": { "itag": 140 }, "poToken": 7 }),
+            ),
+            (
+                "poToken",
+                json!({ "url": url, "format": { "itag": 140 }, "poToken": "not base64!" }),
+            ),
+            (
+                "poToken",
+                json!({ "url": url, "format": { "itag": 140 }, "poToken": "QQ==QQ" }),
+            ),
+            (
+                "ustreamerConfig",
+                json!({ "url": url, "format": { "itag": 140 }, "ustreamerConfig": "Q" }),
+            ),
+            (
+                "poToken",
+                json!({ "url": url, "format": { "itag": 140 }, "poToken": "QQ".repeat(50_000) }),
+            ),
+        ] {
+            let error = validate_sabr_ump_request(&bad).unwrap_err();
+            assert!(error.contains(name), "{error}");
+            assert!(!error.contains("not base64!"), "{error}");
+        }
     }
 
     #[test]

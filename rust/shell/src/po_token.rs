@@ -1226,7 +1226,13 @@ fn local_bgutils_urls(key: &str) -> [String; 2] {
 /// renderer does not pick code for that window: a missing or
 /// `null` key takes the shell's vendored app-local asset, and a
 /// supplied one is accepted only as exactly that asset (either
-/// canonical spelling) for the same module. Any remote URL, and
+/// canonical spelling) for the same module, then stored in this
+/// platform's spelling ([`default_bgutils_url`]): Tauri serves
+/// the asset as `http://tauri.localhost` on Windows/Android and
+/// `tauri://localhost` elsewhere, so forwarding the other
+/// spelling (the renderer injection hardcodes `tauri://`)
+/// would import from an origin this platform does not serve,
+/// on both mint pages. Any remote URL, and
 /// any other host, path, query, fragment, credential, or scheme
 /// (`data:`, `blob:`, `file:`, plain `http://` elsewhere), is
 /// refused, so a compromised renderer cannot run arbitrary,
@@ -1278,7 +1284,7 @@ fn validate_bgutils_urls(urls: &Value) -> Result<Value, String> {
                          {BGUTILS_VERSION} asset"
                     ));
                 }
-                canonical
+                default_bgutils_url(key)
             }
         };
         validated.insert(key.to_string(), Value::String(url));
@@ -2938,7 +2944,7 @@ mod tests {
         .expect("missing keys default to the vendored asset");
         assert_eq!(
             defaulted.bgutils_urls["botguard"],
-            "tauri://localhost/bgutils/botguard.js"
+            default_bgutils_url("botguard")
         );
         assert_eq!(
             defaulted.bgutils_urls["webpo"],
@@ -3128,17 +3134,28 @@ mod tests {
         };
         // The canonical app-local asset passes in either
         // spelling, trimmed, with extra keys dropped, not
-        // forwarded.
-        let ok = validate_bgutils_urls(&urls(" tauri://localhost/bgutils/botguard.js "))
-            .expect("vendored asset");
-        assert_eq!(ok["botguard"], "tauri://localhost/bgutils/botguard.js");
-        assert!(ok.get("extra").is_none());
-        assert!(validate_bgutils_urls(&urls("http://tauri.localhost/bgutils/botguard.js")).is_ok());
+        // forwarded, and is stored in this platform's spelling:
+        // the renderer injection hardcodes `tauri://`, which
+        // Windows/Android do not serve (their asset origin is
+        // `http://tauri.localhost`), so forwarding it verbatim
+        // would fail the import on both mint pages there.
+        for spelling in [
+            " tauri://localhost/bgutils/botguard.js ",
+            "http://tauri.localhost/bgutils/botguard.js",
+        ] {
+            let ok = validate_bgutils_urls(&urls(spelling)).expect(spelling);
+            assert_eq!(
+                ok["botguard"],
+                default_bgutils_url("botguard"),
+                "{spelling}"
+            );
+            assert!(ok.get("extra").is_none());
+        }
         // Spellings that canonicalize to exactly the app-local
         // asset (scheme/host case, the default port, dot
         // segments, backslashes on the special http scheme)
         // fetch that same asset, so they pass and are stored as
-        // the canonical asset itself, never as supplied.
+        // this platform's spelling of it, never as supplied.
         for spelling in [
             "HTTP://TAURI.LOCALHOST/bgutils/botguard.js",
             "http://tauri.localhost:80/bgutils/botguard.js",
@@ -3148,17 +3165,17 @@ mod tests {
         ] {
             let ok = validate_bgutils_urls(&urls(spelling)).expect(spelling);
             assert_eq!(
-                ok["botguard"], "http://tauri.localhost/bgutils/botguard.js",
+                ok["botguard"],
+                default_bgutils_url("botguard"),
                 "{spelling}"
             );
         }
         // Same canonicalization on the `tauri://` spelling:
         // scheme case and dot segments fetch the same asset and
-        // are stored as the canonical asset, which is also the
-        // exact spelling the bridge's `isLocalBgutilsUrl`
-        // accepts. (Host case is not canonicalized for this
-        // non-special scheme, so `tauri://LOCALHOST/...` is
-        // refused below.)
+        // are stored as this platform's spelling, which is also
+        // a spelling the bridge's `isLocalBgutilsUrl` accepts.
+        // (Host case is not canonicalized for this non-special
+        // scheme, so `tauri://LOCALHOST/...` is refused below.)
         for spelling in [
             "TAURI://localhost/bgutils/botguard.js",
             "tauri://localhost/bgutils/./botguard.js",
@@ -3166,7 +3183,8 @@ mod tests {
         ] {
             let ok = validate_bgutils_urls(&urls(spelling)).expect(spelling);
             assert_eq!(
-                ok["botguard"], "tauri://localhost/bgutils/botguard.js",
+                ok["botguard"],
+                default_bgutils_url("botguard"),
                 "{spelling}"
             );
         }

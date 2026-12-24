@@ -455,7 +455,11 @@ tablet/laptop screen is not a phone) with no horizontal
 overflow and zoom reset, the page is visible, the sampled
 position advances at roughly playback speed on both the player
 state and the page's actual `<video>` element at the same
-position, the attached player is the one `createPlayer`
+position, that element is rendered at a watchable size
+(connected, at least 96x54 CSS px, intersecting the viewport,
+not `display:none`/`visibility:hidden`/`opacity:0`; an advancing
+hidden, 1px, detached, or offscreen element is classified
+`video-element-not-rendered`), the attached player is the one `createPlayer`
 returned (any other attached or passed-in player is named in
 `overridesUsed` and caps the verdict at
 `live-playback-observed-with-overrides-manual-pending`), and the

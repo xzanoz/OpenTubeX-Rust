@@ -53,19 +53,60 @@
   // redactor as external-desktop-console.js: the account
   // session's free text gets no weaker treatment than the
   // anonymous one's.
-  const redact = value => value == null ? null : value.slice(0, 2000)
-    // Fullwidth spellings name the same label or scheme as
-    // their plain forms (a fullwidth token label, Bearer, or
-    // colon), and an HTML-entity separator hides the same
-    // assignment: normalize both before any pattern runs, as
-    // the recorder's claim scan already does. Format
-    // characters (zero-width, bidi marks and isolates) and
-    // variation selectors split a label or a credential past
-    // every pattern below; they carry no evidence.
-    .normalize('NFKC')
-    .replace(/&#(?:61|x3d);?|&equals;?/gi, '=')
-    .replace(/&#(?:58|x3a);?|&colon;?/gi, ':')
+  // An encoded spelling names the same label as its plain
+  // form: &#116;oken, %74oken, and tok\u0065n are the token
+  // label. Decode numeric entities, the separator entities,
+  // percent-encoded ASCII, and backslash escapes, a few
+  // rounds deep so a double encoding (%2574oken) unfolds too,
+  // as the recorder's claim scan already does.
+  const decodeEscapes = value => {
+    let out = value
+    for (let round = 0; round < 3; round++) {
+      const next = out
+        .replace(/&#(?:x([0-9a-f]+)|(\d+));?/gi, (match, hex, dec) => {
+          const code = parseInt(hex ?? dec, hex ? 16 : 10)
+          return code <= 0x10ffff &&
+            !(code >= 0xd800 && code <= 0xdfff)
+            ? String.fromCodePoint(code) : match
+        })
+        .replace(/&(?:equals|colon|tab|newline);?/gi, match =>
+          ({ equals: '=', colon: ':', tab: '\t', newline: '\n' })[
+            match.replace(/[&;]/g, '').toLowerCase()])
+        .replace(/%([0-9a-f]{2})/gi, (match, hex) => {
+          const code = parseInt(hex, 16)
+          return code >= 0x20 && code < 0x7f
+            ? String.fromCharCode(code) : match
+        })
+        .replace(/\\u\{([0-9a-f]+)\}|\\u([0-9a-f]{4})|\\x([0-9a-f]{2})/gi,
+          (match, braced, plain, hex) => {
+            const code = parseInt(braced ?? plain ?? hex, 16)
+            return code <= 0x10ffff &&
+              !(code >= 0xd800 && code <= 0xdfff)
+              ? String.fromCodePoint(code) : match
+          })
+      if (next === out) break
+      out = next
+    }
+    return out
+  }
+  const redact = value => value == null ? null : decodeEscapes(
+    value.slice(0, 2000)
+      // Fullwidth and accented spellings name the same label
+      // or scheme as their plain forms (a fullwidth token
+      // label, Bearer, or colon; tóken with a precomposed or
+      // combining accent): fold both before any pattern runs.
+      // Format characters (zero-width, bidi marks and
+      // isolates) and variation selectors split a label or a
+      // credential past every pattern below; they carry no
+      // evidence. NFC at the end recomposes what the accent
+      // folding left, Hangul included.
+      .normalize('NFKD')
+      .replace(/[\p{Cf}\u034f\u180e\u115f\u1160\u2800\u3164\ufe00-\ufe0f\u{e0100}-\u{e01ef}]/gu, '')
+      .replace(/\p{Mn}/gu, ''))
+    .normalize('NFKD')
     .replace(/[\p{Cf}\u034f\u180e\u115f\u1160\u2800\u3164\ufe00-\ufe0f\u{e0100}-\u{e01ef}]/gu, '')
+    .replace(/\p{Mn}/gu, '')
+    .normalize('NFC')
     .replace(/\b(Bearer|Basic)(?:\s*:\s*|\s+)[A-Za-z0-9._~+/=-]+/gi, '$1 [redacted]')
     .replace(/oauth:[A-Za-z0-9._~+/=-]+/gi, 'oauth:[redacted]')
     // The shapes the shell redactor in desktop-session.sh

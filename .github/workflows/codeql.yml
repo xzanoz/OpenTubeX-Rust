@@ -12,6 +12,10 @@ on:
 cache-mode: none
 permissions: {}
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   analyze:
     # As this action runs on a schedule, only run it in the OpenTubeX/OpenTubeX repository to avoid unnecessary GitHub Actions usage/billing in forks.

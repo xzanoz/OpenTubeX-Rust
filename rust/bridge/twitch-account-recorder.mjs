@@ -62,9 +62,11 @@
 //   target is the signed-in user themself, by id or by login.
 //   The CLI also refuses duplicate JSON keys: a second "chat"
 //   key would silently overwrite a failed first one. Claim
-//   names and values compare after NFKC and invisible-
-//   character stripping, so a zero-width or fullwidth
-//   spelling of error/failed/false vetoes like the plain one.
+//   names and values compare after accent folding, invisible-
+//   character stripping, and entity/percent/backslash escape
+//   decoding, so a zero-width, fullwidth, accented, or encoded
+//   spelling of error/failed/false vetoes like the plain one,
+//   and a failure status split by separators (fai-led) too.
 // - Input is bounded: the CLI reads the snapshot as a stream and
 //   refuses it over 2 MiB (a growing file or a device such as
 //   /dev/zero cannot slip past a size check), a section over
@@ -126,8 +128,50 @@ const SECRET_KEY_TAIL =
 // any of them can split a label or a failure spelling past
 // the patterns below, so all of them go, not a short list.
 const INVISIBLE = /[\p{Cf}\u034f\u180e\u115f\u1160\u2800\u3164\ufe00-\ufe0f\u{e0100}-\u{e01ef}]/gu
-const stripInvisible = (value) =>
-  value.normalize('NFKC').replace(INVISIBLE, '')
+// An encoded spelling names the same label or claim as its
+// plain form: &#116;oken, %74oken, and tok\u0065n are the
+// token label, &#102;ailed is the failure. Decode numeric
+// entities, the separator entities, percent-encoded ASCII,
+// and backslash escapes, a few rounds deep so a double
+// encoding (%2574oken) unfolds too.
+const decodeEscapes = (value) => {
+  let out = value
+  for (let round = 0; round < 3; round++) {
+    const next = out
+      .replace(/&#(?:x([0-9a-f]+)|(\d+));?/gi, (match, hex, dec) => {
+        const code = parseInt(hex ?? dec, hex ? 16 : 10)
+        return code <= 0x10ffff && !(code >= 0xd800 && code <= 0xdfff)
+          ? String.fromCodePoint(code) : match
+      })
+      .replace(/&(?:equals|colon|tab|newline);?/gi, (match) =>
+        ({ equals: '=', colon: ':', tab: '\t', newline: '\n' })[
+          match.replace(/[&;]/g, '').toLowerCase()])
+      .replace(/%([0-9a-f]{2})/gi, (match, hex) => {
+        const code = parseInt(hex, 16)
+        return code >= 0x20 && code < 0x7f
+          ? String.fromCharCode(code) : match
+      })
+      .replace(/\\u\{([0-9a-f]+)\}|\\u([0-9a-f]{4})|\\x([0-9a-f]{2})/gi,
+        (match, braced, plain, hex) => {
+          const code = parseInt(braced ?? plain ?? hex, 16)
+          return code <= 0x10ffff &&
+            !(code >= 0xd800 && code <= 0xdfff)
+            ? String.fromCodePoint(code) : match
+        })
+    if (next === out) break
+    out = next
+  }
+  return out
+}
+// Accents fold to their base letters (NFKD, then combining
+// marks go, then NFC recomposes what is left, Hangul
+// included): a combining or precomposed spelling of a label
+// or failure (tóken, f\u0301ailed) compares as the plain one.
+const stripInvisible = (value) => decodeEscapes(
+  value.normalize('NFKD').replace(INVISIBLE, '')
+    .replace(/\p{Mn}/gu, ''))
+  .normalize('NFKD').replace(INVISIBLE, '')
+  .replace(/\p{Mn}/gu, '').normalize('NFC')
 // Claim names compare normalized everywhere: casing,
 // separators, dots, spaces, zero-width characters, and
 // fullwidth spellings name the same claim (Chat, chat_send,
@@ -135,8 +179,11 @@ const stripInvisible = (value) =>
 // ignored one.
 const normalizeName = (name) =>
   stripInvisible(name).toLowerCase().replace(/[-_.\s]/g, '')
+// Separators inside a claim value are spelling, not meaning:
+// f a l s e, dry_run, and manual pending claim the same as
+// false, dryrun, and manualpending.
 const normClaim = (value) => typeof value === 'string'
-  ? stripInvisible(value).trim().toLowerCase()
+  ? stripInvisible(value).trim().toLowerCase().replace(/[-_.\s]/g, '')
   : value
 const isSecretKey = (key) => {
   // A dotted or spaced spelling (api.key, client id) names
@@ -386,8 +433,13 @@ const isFailureStatus = (value) => {
   if (typeof value !== 'string') return false
   const normalized = stripInvisible(value).toLowerCase()
     .replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '')
+  // Separators inside the status are spelling too: fai-led
+  // and signedout name failed and signed-out. Exact stripped
+  // equality only, so unblocked still is not blocked.
+  const stripped = normalized.replace(/-/g, '')
   return [...FAILURE_STATUSES].some((status) =>
     normalized === status ||
+    stripped === status.replace(/-/g, '') ||
     normalized.startsWith(`${status}-`) ||
     normalized.endsWith(`-${status}`) ||
     normalized.includes(`-${status}-`))
@@ -525,8 +577,8 @@ function deepError (section) {
             [entry].flat().some((value) =>
               typeof value === 'string' &&
               ['fixture', 'mock', 'simulated', 'replay', 'dryrun',
-                'dry-run', 'manual-pending', 'fetch',
-                'live-incomplete'].includes(normClaim(value)))) ||
+                'manualpending', 'fetch', 'liveincomplete']
+                .includes(normClaim(value)))) ||
           // A section (or the snapshot) labelling its own
           // evidence anything but live contradicts a live pass.
           ((name === 'evidencetier' || name === 'tier') &&
@@ -884,7 +936,8 @@ export function recordTwitchAccountEvidence (snapshot) {
     follow: verdict(sectionOf(input, followNames), {
       listKeys: ['follows', 'followed', 'items'],
       idKeys: ['id', 'channelId', 'userId', 'targetId'],
-      loginKeys: ['login', 'channelLogin', 'targetLogin'],
+      loginKeys: ['login', 'channelLogin', 'targetLogin',
+        'username', 'channelName', 'targetName'],
       successStatuses: ['following', 'followed', 'success', 'ok'],
       duplicate: duplicateSection(input, followNames)
     })
@@ -1033,7 +1086,7 @@ export function recordTwitchAccountEvidence (snapshot) {
     deepError(input) !== null || liveClaimVeto ||
     duplicateCapturedAt ||
     (typeof input.verdict === 'string' &&
-      !['account-half-passed', 'passed', 'ok', 'success']
+      !['accounthalfpassed', 'passed', 'ok', 'success']
         .includes(normClaim(input.verdict))) ||
     // A snapshot that labels its own evidence anything but
     // live (fixture, fetch, manual-pending) contradicts the
@@ -1068,7 +1121,7 @@ export function recordTwitchAccountEvidence (snapshot) {
       // skeleton in passed false and manual-pending.
       (name === 'evidencetier' && normClaim(value) !== 'live') ||
       (name === 'verdict' && typeof value === 'string' &&
-        normClaim(value) !== (top ? 'manual-pending' : 'passed')) ||
+        normClaim(value) !== (top ? 'manualpending' : 'passed')) ||
       ((name === 'result' || name === 'outcome') &&
         isFailureStatus(value)) ||
       (FAILURE_FIELDS.has(bare) &&
@@ -1095,8 +1148,8 @@ export function recordTwitchAccountEvidence (snapshot) {
         [value].flat().some((entry) =>
           typeof entry === 'string' &&
           ['fixture', 'mock', 'simulated', 'replay', 'dryrun',
-            'dry-run', 'manual-pending', 'fetch',
-            'live-incomplete'].includes(normClaim(entry)))) ||
+            'manualpending', 'fetch', 'liveincomplete']
+            .includes(normClaim(entry)))) ||
       ((CLAIM_FIELDS.has(bare) || name === 'live' ||
           name === 'islive') &&
         !(top && (name === 'passed' || name === 'verdict')) &&
@@ -1158,23 +1211,14 @@ export function recordTwitchAccountEvidence (snapshot) {
     }
     if (snapshot.clicks != null) {
       if (!Array.isArray(snapshot.clicks)) return true
+      // A click that itself claims failure (disabled, an
+      // error, failed true, ok false, a failure status) is
+      // not the enabled click the skeleton claims from: the
+      // same deep veto a section gets decides, not a shorter
+      // list a failed click can slip past.
       const clickedKind = (kind) => snapshot.clicks.some((click) =>
         isObject(click) && click.kind === kind &&
-        !Object.entries(click).some(([key, value]) => {
-          const name = normalizeName(key)
-          const present = Array.isArray(value)
-            ? value.length > 0 : Boolean(value)
-          return (name === 'disabled' &&
-              (value === true || value === 1 ||
-                (typeof value === 'string' &&
-                  ['true', 'yes', 'on', '1'].includes(
-                    normClaim(value))))) ||
-            (((name.startsWith('err') || name.endsWith('error') ||
-                name.endsWith('failure')) && name !== 'noerror') &&
-              present &&
-              !((name === 'errorcount' || name === 'errorscount') &&
-                Number(value) === 0))
-        }))
+        deepError(click) === null)
       if (!clickedKind('chat-send') || !clickedKind('redeem') ||
           !clickedKind('follow')) {
         return true

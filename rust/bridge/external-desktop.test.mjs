@@ -854,6 +854,9 @@ test('fullwidth, entity, and hash secrets never reach the report', () => {
       'token&#61;planted-entity hash: planted-hash ' +
       'token -> planted-arrow client.id=planted-dot ' +
       'token&#61planted-nosemi tok\u{e0100}en=planted-vs ' +
+      't\u0301oken=planted-combining t\u00f3ken=planted-accent ' +
+      '&#116;oken=planted-entity %74oken=planted-percent ' +
+      '%2574oken=planted-double tok\\u0065n=planted-backslash ' +
       'code：planted-code hashtag: keepme',
     type: 'error'
   })

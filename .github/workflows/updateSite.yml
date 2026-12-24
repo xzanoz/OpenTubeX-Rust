@@ -11,6 +11,11 @@ on:
 cache-mode: none
 permissions: {}
 
+concurrency:
+  group: update-site
+  queue: max
+  cancel-in-progress: false
+
 jobs:
   update-site:
     name: Update download site release

@@ -1788,6 +1788,25 @@ impl Job {
             .lock()
             .map(|d| d.clone())
             .unwrap_or_default();
+        let error = self.error.lock().ok().and_then(|e| e.clone());
+        // The renderer row (`Download::from_value`) reads
+        // `errorMessage`, `hasLog`, `mode`, `videoId`, and
+        // `playlistId`; without them a live snapshot merged into
+        // the carrier loses its error text and log action.
+        let (mode, video_id, playlist_id) = self
+            .request
+            .lock()
+            .ok()
+            .and_then(|request| {
+                request.as_ref().map(|request| {
+                    (
+                        request.mode.clone(),
+                        request.video_id.clone(),
+                        request.playlist_id.clone(),
+                    )
+                })
+            })
+            .unwrap_or_default();
         serde_json::json!({
             "id": self.id,
             "status": self.status.lock().map(|s| s.clone()).unwrap_or_default(),
@@ -1798,8 +1817,14 @@ impl Job {
             "speed": self.speed.lock().ok().and_then(|s| s.clone()),
             "eta": self.eta.lock().ok().and_then(|e| e.clone()),
             "destination": destinations.last(),
+            "destinationCount": destinations.len(),
             "destinations": destinations,
-            "error": self.error.lock().ok().and_then(|e| e.clone()),
+            "error": error,
+            "errorMessage": error,
+            "hasLog": self.log.lock().is_ok_and(|log| !log.is_empty()),
+            "mode": mode,
+            "videoId": video_id,
+            "playlistId": playlist_id,
         })
     }
 
@@ -4427,6 +4452,25 @@ mod tests {
             format: Some("mp4".to_string()),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn snapshot_carries_the_renderer_row_fields() {
+        let job = Job::new(7);
+        *job.request.lock().unwrap() = Some(video_request());
+        *job.error.lock().unwrap() = Some("boom".to_string());
+        job.push_log("line".to_string());
+        job.destinations
+            .lock()
+            .unwrap()
+            .push("/dl/a.mp4".to_string());
+        let snapshot = job.snapshot();
+        assert_eq!(snapshot["errorMessage"], "boom");
+        assert_eq!(snapshot["hasLog"], true);
+        assert_eq!(snapshot["mode"], "video");
+        assert_eq!(snapshot["videoId"], "dQw4w9WgXcQ");
+        assert_eq!(snapshot["playlistId"], Value::Null);
+        assert_eq!(snapshot["destinationCount"], 1);
     }
 
     #[test]

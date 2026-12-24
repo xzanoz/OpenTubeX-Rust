@@ -1532,8 +1532,19 @@ pub fn msearch_request() -> String {
 /// Extracts the description URL from an SSDP reply, mirroring
 /// `parseSsdpLocation`: plain http only, a numeric host must be the
 /// sender, and the host is rewritten to the sender address so the
-/// shell only ever talks to the device that answered.
+/// shell only ever talks to the device that answered. The sender
+/// itself must be a private or link-local LAN address, like the
+/// Google Cast/FCast sanitize in `cast_discovery`: the discovery
+/// socket is bound to all interfaces, so a spoofed reply from a
+/// loopback or public source would otherwise aim the description
+/// fetch (and later the SOAP control POST and media-proxy
+/// allowlist) at a local service or internet host at the port the
+/// reply named.
 pub fn parse_ssdp_location(message: &str, sender_ip: &str) -> Option<String> {
+    let sender: Ipv4Addr = sender_ip.parse().ok()?;
+    if !(sender.is_private() || sender.is_link_local()) {
+        return None;
+    }
     let location = message.lines().find_map(|line| {
         let (name, value) = line.split_once(':')?;
         name.trim()
@@ -6427,6 +6438,21 @@ mod tests {
         assert_eq!(
             parse_ssdp_location("HTTP/1.1 200 OK\r\n\r\n", "192.168.1.5"),
             None
+        );
+        // Only a LAN sender may aim the description fetch: a
+        // spoofed reply from loopback, a public host, the
+        // unspecified address, or CGNAT space is dropped even
+        // when its LOCATION names the sender itself, while a
+        // link-local receiver still answers.
+        for sender in ["127.0.0.1", "203.0.113.7", "0.0.0.0", "100.64.0.7"] {
+            let spoofed =
+                format!("HTTP/1.1 200 OK\r\nLOCATION: http://{sender}:8080/desc.xml\r\n\r\n");
+            assert_eq!(parse_ssdp_location(&spoofed, sender), None, "{sender}");
+        }
+        let link_local = "HTTP/1.1 200 OK\r\nLOCATION: http://169.254.1.5:8080/desc.xml\r\n\r\n";
+        assert_eq!(
+            parse_ssdp_location(link_local, "169.254.1.5").as_deref(),
+            Some("http://169.254.1.5:8080/desc.xml")
         );
         assert!(msearch_request().contains("MediaRenderer:1"));
     }

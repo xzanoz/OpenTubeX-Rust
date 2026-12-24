@@ -2272,8 +2272,10 @@ pub enum PairingAction {
     /// matches the approving device; the shell hands
     /// the verified transfer over.
     ConfirmReceiver { origin: String },
-    /// The user cancelled the receiver flow (waiting or
-    /// at the comparison confirm); the shell drops it.
+    /// The user cancelled the waiting flow (receiver, or
+    /// an invite whose device registered); the shell
+    /// drops it and deletes its server session
+    /// best-effort, so it cannot be approved later.
     CancelReceiver { origin: String },
     Use {
         code: String,
@@ -4891,7 +4893,7 @@ pub fn Settings(
                                     // as for a pasted QR code,
                                     // and the request code
                                     // itself never renders.
-                                    let PairingState::Confirm { code, .. } =
+                                    let PairingState::Confirm { code, origin, .. } =
                                         pairing_state.get()
                                     else {
                                         return None;
@@ -4960,10 +4962,36 @@ pub fn Settings(
                                             <button
                                                 type="button"
                                                 on:click=move |_| {
-                                                    pairing_state.set(PairingState::Idle);
-                                                    set_pairing_status.set(
-                                                        "Pairing approval cancelled.".to_owned(),
-                                                    );
+                                                    // Cancel in the shell
+                                                    // too: resetting
+                                                    // locally alone would
+                                                    // leave the invite
+                                                    // session approvable
+                                                    // on the server (the
+                                                    // source
+                                                    // `releaseInvite`
+                                                    // deletes it).
+                                                    if on_pairing.is_none()
+                                                        && on_action.is_none()
+                                                    {
+                                                        pairing_state.set(PairingState::Idle);
+                                                        set_pairing_status.set(
+                                                            "Pairing approval cancelled.".to_owned(),
+                                                        );
+                                                        return;
+                                                    }
+                                                    let request =
+                                                        PairingAction::CancelReceiver {
+                                                            origin: origin.clone(),
+                                                        };
+                                                    pairing_state
+                                                        .set(PairingState::pending(&request));
+                                                    set_pairing_status.set(String::new());
+                                                    if let Some(on_pairing) = on_pairing {
+                                                        on_pairing.run(request);
+                                                    } else if let Some(action) = on_action {
+                                                        action.run(request.action_payload());
+                                                    }
                                                 }
                                             >
                                                 {tr("Global.Cancel", "Cancel")}

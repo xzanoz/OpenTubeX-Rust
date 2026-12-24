@@ -60,10 +60,12 @@
 //! and retry-all restart a row through `ytdlp_download_start`
 //! from its `retryPayload` like Downloads.vue, pause-all and
 //! resume-all fan out to the per-row commands, and clearing or
-//! reordering a queued row edits the carrier list (the shell has
-//! no move command yet, so its drain order does not follow).
-//! Log, open, queue, and file removal have no shell command yet
-//! and say so instead of pretending. Watch
+//! reordering a queued row edits the carrier list while
+//! `ytdlp_download_move` swaps the shell queue the same way.
+//! Live progress merges in from the shell's `yt-dlp-download`
+//! events and an initial `ytdlp_download_list`, so a restored
+//! queue shows with current status instead of stale carrier
+//! rows. Watch
 //! fetches DeArrow branding and SponsorBlock segments from the
 //! app (see `sponsor_fetch`) and merges them into the watch info
 //! the player starts with. The watch screen shows the cast menu
@@ -3141,6 +3143,107 @@ fn apply_download_list_action(data: &mut AppData, id: i64, action: &str) -> bool
         },
         _ => false,
     }
+}
+
+/// Merges one shell download snapshot (`yt-dlp-download` event or
+/// `ytdlp_download_list` row) into the `ytDlpDownloads` carrier:
+/// live fields overwrite, carrier-only fields (title, files,
+/// retry payload) stay. A job the carrier does not know yet (a
+/// restored queue after relaunch) gets its own row, so it shows
+/// instead of running invisibly. Returns whether anything changed.
+fn apply_download_snapshot(data: &mut AppData, snapshot: &Value) -> bool {
+    let Some(id) = snapshot
+        .get("id")
+        .and_then(Value::as_i64)
+        .filter(|id| *id > 0)
+    else {
+        return false;
+    };
+    if snapshot.get("status").and_then(Value::as_str).is_none() {
+        return false;
+    }
+    const LIVE_FIELDS: &[&str] = &[
+        "status",
+        "started",
+        "queuePosition",
+        "percent",
+        "speed",
+        "eta",
+        "destination",
+        "destinationCount",
+        "destinations",
+        "errorMessage",
+        "hasLog",
+        "mode",
+        "videoId",
+        "playlistId",
+    ];
+    let carrier = data
+        .settings
+        .entry("ytDlpDownloads".to_owned())
+        .or_insert_with(|| json!({}));
+    if !matches!(carrier, Value::Object(_) | Value::Array(_)) {
+        *carrier = json!({});
+    }
+    let row_id = |key: &str, row: &Value| {
+        row.get("id")
+            .and_then(Value::as_i64)
+            .unwrap_or_else(|| key.parse().unwrap_or(0))
+    };
+    let row = match carrier {
+        Value::Object(map) => {
+            let key = map
+                .iter()
+                .find(|(key, row)| row_id(key, row) == id)
+                .map(|(key, _)| key.clone())
+                .unwrap_or_else(|| id.to_string());
+            map.entry(key).or_insert_with(|| json!({ "id": id }))
+        }
+        Value::Array(rows) => {
+            let at = rows
+                .iter()
+                .position(|row| row_id("", row) == id)
+                .unwrap_or_else(|| {
+                    rows.push(json!({ "id": id }));
+                    rows.len() - 1
+                });
+            &mut rows[at]
+        }
+        _ => return false,
+    };
+    let Value::Object(fields) = row else {
+        return false;
+    };
+    let mut changed = false;
+    for field in LIVE_FIELDS {
+        if let Some(value) = snapshot.get(field) {
+            // An empty shell value must not erase a carrier value
+            // (a job built before its request was stored).
+            // A null error/speed/eta/destination is the shell
+            // clearing it; a null mode/videoId is just absent.
+            if (matches!(value, Value::Null)
+                && !matches!(*field, "errorMessage" | "speed" | "eta" | "destination"))
+                || value.as_str() == Some("")
+                || (field == &"destinations"
+                    && value.as_array().is_some_and(|items| items.is_empty())
+                    && fields
+                        .get("destinations")
+                        .and_then(Value::as_array)
+                        .is_some_and(|items| !items.is_empty()))
+            {
+                continue;
+            }
+            if fields.get(*field) != Some(value) {
+                fields.insert((*field).to_owned(), value.clone());
+                changed = true;
+            }
+        }
+    }
+    if fields.get("id").and_then(Value::as_i64) != Some(id) {
+        fields.insert("id".to_owned(), json!(id));
+        changed = true;
+    }
+    changed
 }
 
 /// Swaps one queued row's `queuePosition` (falling back to its id,
@@ -11360,6 +11463,28 @@ pub fn AppShell(#[prop(optional)] data: Option<AppData>) -> impl IntoView {
                 open_tab_at.run((destination, incognito));
             }
         });
+        // Live yt-dlp progress: listen first, then take the
+        // shell's current list, so a restored queue shows and no
+        // snapshot between the two is lost. Both merge into the
+        // carrier the downloads screen reads.
+        listen_shell_event("yt-dlp-download", move |snapshot| {
+            data.update(|data| {
+                apply_download_snapshot(data, &snapshot);
+            });
+        });
+        invoke_shell(
+            "ytdlp_download_list",
+            json!({}),
+            Box::new(move |reply| {
+                if let Ok(Value::Array(snapshots)) = reply {
+                    data.update(|data| {
+                        for snapshot in &snapshots {
+                            apply_download_snapshot(data, snapshot);
+                        }
+                    });
+                }
+            }),
+        );
         // Closing this window asks first when the confirmation
         // settings say so, like Electron's close handler;
         // declining prevents the close and cancels any tray
@@ -14598,6 +14723,51 @@ mod tests {
         assert!(states
             .iter()
             .all(|state| !state.is_active() && !state.loading && state.options.is_empty()));
+    }
+
+    #[test]
+    fn download_snapshot_merges_live_fields_and_adds_restored_rows() {
+        let mut data = AppData::default();
+        data.settings.insert(
+            "ytDlpDownloads".to_owned(),
+            json!({
+                "1": {
+                    "title": "Kept", "status": "queued",
+                    "errorMessage": "stale",
+                    "retryPayload": { "videoId": "abc" }
+                }
+            }),
+        );
+        let snapshot = json!({
+            "id": 1, "status": "downloading", "started": true,
+            "queuePosition": 1, "percent": 42.0, "speed": "1MiB/s",
+            "eta": "00:10", "errorMessage": null, "hasLog": true,
+            "mode": "video", "videoId": "abc", "playlistId": null,
+            "destinations": []
+        });
+        assert!(apply_download_snapshot(&mut data, &snapshot));
+        assert!(!apply_download_snapshot(&mut data, &snapshot));
+        // A restored job the carrier never knew gets its own row.
+        assert!(apply_download_snapshot(
+            &mut data,
+            &json!({ "id": 2, "status": "paused", "started": false,
+                     "errorMessage": "interrupted", "hasLog": false })
+        ));
+        assert!(!apply_download_snapshot(
+            &mut data,
+            &json!({ "id": 0, "status": "downloading" })
+        ));
+        let downloads = downloads_from_data(&data);
+        let first = downloads.iter().find(|d| d.id == 1).unwrap();
+        assert_eq!(first.title, "Kept");
+        assert_eq!(first.status, "downloading");
+        assert_eq!(first.percent, 42.0);
+        assert_eq!(first.speed, "1MiB/s");
+        assert_eq!(first.error_message, "");
+        assert!(first.has_log && first.has_retry_payload);
+        let restored = downloads.iter().find(|d| d.id == 2).unwrap();
+        assert_eq!(restored.status, "paused");
+        assert_eq!(restored.error_message, "interrupted");
     }
 
     #[test]
