@@ -515,10 +515,21 @@ test('already signed in, second clicks, CSP, and parity redaction', () => {
       'live_123456_planted-live token%3Dplanted-pct'
   })
   csp.tick()
+  // Backup/invite codes, a bare or suffixed sid, and Bilibili's
+  // session cookies redact the same way; inside keeps its value.
+  csp.scene.chatError =
+    'backup_code=planted-backup backup_codes: planted-backups ' +
+    'invite_code=planted-invite sid=planted-sid my_sid=planted-mysid ' +
+    'connect.sid=planted-connect SESSDATA=planted-sess ' +
+    'bili_jct=planted-jct "backup_codes":"planted-bq" ' +
+    '"SESSDATA":"planted-sq" "sid":"planted-sidq" inside: keepme'
+  csp.tick()
   const done = csp.context.__twitchAccountDesktop.finish()
   assert.equal(done.errors.length, 1)
   assert.equal(done.recorderSnapshot.errorCount, 2)
   assert.ok(!JSON.stringify(done).includes('planted'),
+    JSON.stringify(done))
+  assert.ok(JSON.stringify(done).includes('inside: keepme'),
     JSON.stringify(done))
 })
 

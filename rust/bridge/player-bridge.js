@@ -187,7 +187,9 @@ function requireFunction(value, name, code) {
 // after loadSabr still wires playback up; an explicit per-load or
 // createPlayer sabrUmpRequest wins over the injected one, and
 // setSabrUmpRequest(null) clears it. With nothing injected and no
-// explicit callback, segment requests reject player/sabr-unsupported
+// explicit callback, setupSabr falls back to the plain-web UMP
+// transport (createWebSabrUmpRequest below) in a real browser page;
+// outside one, segment requests reject player/sabr-unsupported
 // naming the injection points instead of faking a segment.
 
 const sabrUnsupported = message => bridgeFail('player/sabr-unsupported', message)
@@ -2085,6 +2087,428 @@ export function parseSabrUmpResponse(input) {
 const sabrSegmentCacheKey = segment =>
   `${segment.formatId}|${segment.isInitialization ? 'init' : segment.sequenceNumber}`
 
+// --- Plain-web UMP transport ---
+//
+// The shell injects a host hook that POSTs the VideoPlaybackAbrRequest
+// from Rust; the plain web build has no shell, so setupSabr falls back
+// to this transport: the same protobuf request the net crate's
+// UmpHost builds (field numbers from the googlevideo protos, as in
+// the harness loop that fetched real segments), POSTed with the
+// page's fetch, raw UMP bytes back for the scheme plugin to extract
+// from. One POST per hook call: a segment-less redirect / policy /
+// context answer is retried by the scheme plugin, which re-calls the
+// hook after this transport applied the session state (redirect
+// target, playback cookie, SABR contexts) the answer carried.
+// Boundaries, stated plainly: whether googlevideo answers a
+// cross-origin POST from the app origin (CORS) is the browser's and
+// YouTube's answer, not proven here; a refused fetch rejects naming
+// that instead of faking a segment. SSAP cuepoints are not echoed
+// (the net host does), and buffered ranges are the harness shape
+// (the other kind reported fully buffered), not player-accurate.
+
+const SABR_WEB_MAX_SESSION_BYTES = 64 * 1024
+const SABR_WEB_MAX_CONTEXTS = 256
+const SABR_WEB_MAX_CONTEXT_BYTES = 256 * 1024
+
+// The net crate's validate_sabr_url rule: https on a
+// *.googlevideo.com host, no userinfo, no non-443 port. The body
+// carries the PO token, so neither the session URL nor a redirect
+// target is POSTed to until it passes; errors never echo the URL.
+function sabrWebUrlOk(text) {
+  if (typeof text !== 'string' || text.length > 8 * 1024 ||
+      /[\s\\]/.test(text)) return false
+  let url
+  try { url = new URL(text) } catch { return false }
+  if (url.protocol !== 'https:' || url.username || url.password ||
+      (url.port && url.port !== '443')) return false
+  const node = url.hostname.endsWith('.googlevideo.com')
+    ? url.hostname.slice(0, -'.googlevideo.com'.length) : ''
+  return !!node && node.split('.').every(label =>
+    label && label.length <= 63 && !label.startsWith('-') &&
+    !label.endsWith('-') && /^[a-z0-9-]+$/.test(label))
+}
+
+function sabrWebFormat(input) {
+  const format = typeof input === 'string' ? parseSabrFormatId(input) : input
+  if (!format || typeof format !== 'object') return null
+  const itag = Number(format.itag)
+  if (!Number.isInteger(itag) || itag <= 0 || itag > 0x7fffffff) return null
+  const lastModified = format.lastModified ?? '0'
+  if (!/^\d{1,20}$/.test(String(lastModified))) return null
+  const xtags = format.xtags ?? ''
+  if (typeof xtags !== 'string' || xtags.length > SABR_MAX_XTAGS_BYTES) {
+    return null
+  }
+  return { itag, lastModified: String(lastModified), xtags }
+}
+
+// base64ToU8 parity with the net decoder: standard and URL-safe
+// alphabets, padding optional, anything else refused, decoded size
+// capped before the decode.
+function sabrWebBase64Bytes(text, name) {
+  if (text == null) return new Uint8Array()
+  const fail = () => {
+    throw sabrInvalid(`SABR UMP request ${name} is not base64`)
+  }
+  if (typeof text !== 'string' ||
+      text.length > Math.ceil(SABR_WEB_MAX_SESSION_BYTES / 3) * 4) fail()
+  const body = text.replace(/=+$/, '')
+  if (body.includes('=') || body.length % 4 === 1 ||
+      !/^[A-Za-z0-9+/_-]*$/.test(body)) fail()
+  let binary
+  try {
+    binary = atob(body.replace(/-/g, '+').replace(/_/g, '/')
+      .padEnd(Math.ceil(body.length / 4) * 4, '='))
+  } catch { fail() }
+  if (binary.length > SABR_WEB_MAX_SESSION_BYTES) fail()
+  const bytes = new Uint8Array(binary.length)
+  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i)
+  return bytes
+}
+
+const sabrProtoVarint = (out, value) => {
+  let v = BigInt.asUintN(64, BigInt(value))
+  do {
+    let byte = Number(v & 0x7fn)
+    v >>= 7n
+    if (v) byte |= 0x80
+    out.push(byte)
+  } while (v)
+}
+const sabrProtoVarintField = (out, number, value) => {
+  sabrProtoVarint(out, number << 3)
+  sabrProtoVarint(out, value)
+}
+const sabrProtoBytesField = (out, number, bytes) => {
+  sabrProtoVarint(out, (number << 3) | 2)
+  sabrProtoVarint(out, bytes.length)
+  for (const byte of bytes) out.push(byte)
+}
+const sabrProtoStringField = (out, number, text) =>
+  sabrProtoBytesField(out, number, new TextEncoder().encode(text))
+
+const sabrWebFormatBytes = format => {
+  const out = []
+  sabrProtoVarintField(out, 1, format.itag)
+  if (format.lastModified !== '0') {
+    sabrProtoVarintField(out, 2, BigInt(format.lastModified))
+  }
+  if (format.xtags) sabrProtoStringField(out, 3, format.xtags)
+  return Uint8Array.from(out)
+}
+
+const SABR_WEB_CLIENT_NAME_IDS = {
+  WEB: 1, MWEB: 2, ANDROID: 3, IOS: 5, TVHTML5: 7,
+  WEB_EMBEDDED_PLAYER: 56
+}
+
+function sabrWebClientInfoBytes(request) {
+  const info = request.clientInfo && typeof request.clientInfo === 'object'
+    ? request.clientInfo : {}
+  const text = value => typeof value === 'string' && value &&
+    value.length <= 256 ? value : null
+  const out = []
+  for (const [number, value] of [
+    [1, text(info.hl)], [12, text(info.deviceMake)],
+    [13, text(info.deviceModel)],
+    [17, text(info.clientVersion) ?? text(request.innertubeClientVersion)],
+    [18, text(info.osName)], [19, text(info.osVersion)]
+  ]) {
+    if (value) sabrProtoStringField(out, number, value)
+  }
+  const clientName = typeof info.clientName === 'string'
+    ? SABR_WEB_CLIENT_NAME_IDS[info.clientName]
+    : Number.isInteger(info.clientName) && info.clientName > 0
+      ? info.clientName : null
+  if (clientName != null) sabrProtoVarintField(out, 16, clientName)
+  return out.length ? Uint8Array.from(out) : null
+}
+
+// Session answers in one UMP response, applied before the bytes go
+// back to the scheme plugin: redirect target (allowlist-checked),
+// playback cookie, context updates and sending policy. Malformed
+// session parts are ignored here; the plugin's parser judges the
+// answer as a whole.
+function applySabrWebSession(session, bytes) {
+  let offset = 0
+  let metadataParts = 0
+  while (offset < bytes.length) {
+    const type = readUmpVarint(bytes, offset)
+    if (!type) return
+    offset += type[1]
+    const size = readUmpVarint(bytes, offset)
+    if (!size || offset + size[1] + size[0] > bytes.length) return
+    offset += size[1]
+    const payload = bytes.subarray(offset, offset + size[0])
+    offset += size[0]
+    // Media payloads skip by size; session parts are bounded like
+    // the parser's metadata budget so a padded answer cannot loop
+    // this scan unbounded.
+    if (type[0] !== SABR_UMP_PART.MEDIA &&
+        ++metadataParts > SABR_MAX_METADATA_PARTS) return
+    try {
+      if (type[0] === SABR_UMP_PART.SABR_REDIRECT) {
+        for (const [number, value] of sabrProtoFields(payload)) {
+          if (number === 1 && value instanceof Uint8Array) {
+            const url = new TextDecoder().decode(value)
+            if (sabrWebUrlOk(url)) session.url = url
+          }
+        }
+      } else if (type[0] === SABR_UMP_PART.NEXT_REQUEST_POLICY) {
+        for (const [number, value] of sabrProtoFields(payload)) {
+          if (number === 7 && value instanceof Uint8Array &&
+              value.length && value.length <= SABR_WEB_MAX_SESSION_BYTES) {
+            session.playbackCookie = Uint8Array.from(value)
+          }
+        }
+      } else if (type[0] === SABR_UMP_PART.SABR_CONTEXT_UPDATE) {
+        let contextType = null
+        let value = new Uint8Array()
+        let sendByDefault = false
+        let keepExisting = false
+        for (const [number, field] of sabrProtoFields(payload)) {
+          if (number === 1) contextType = sabrInt32(field)
+          else if (number === 3 && field instanceof Uint8Array) value = field
+          else if (number === 4) sendByDefault = !!field
+          else if (number === 5) keepExisting = field === 2
+        }
+        if (contextType == null) continue
+        const known = session.contexts.get(contextType)
+        if (value.length && value.length <= SABR_WEB_MAX_CONTEXT_BYTES &&
+            !(keepExisting && known) &&
+            (known || session.contexts.size < SABR_WEB_MAX_CONTEXTS)) {
+          const total = [...session.contexts.values()]
+            .reduce((sum, held) => sum + held.length, 0) -
+            (known?.length ?? 0) + value.length
+          if (total <= SABR_WEB_MAX_CONTEXT_BYTES) {
+            session.contexts.set(contextType, Uint8Array.from(value))
+          }
+        }
+        if (sendByDefault) session.activeContextTypes.add(contextType)
+      } else if (type[0] === 59) { // SABR_CONTEXT_SENDING_POLICY
+        for (const [number, field] of sabrProtoFields(payload)) {
+          // Repeated int32: unpacked varints, or one packed run.
+          const types = typeof field === 'number' ? [field]
+            : field instanceof Uint8Array ? sabrWebPackedInts(field) : []
+          for (const contextType of types) {
+            if (sabrInt32(contextType) == null) continue
+            if (number === 1) session.activeContextTypes.add(contextType)
+            else if (number === 2) {
+              session.activeContextTypes.delete(contextType)
+            } else if (number === 3) session.contexts.delete(contextType)
+          }
+        }
+      }
+    } catch { /* malformed session part: the plugin parser judges it */ }
+  }
+}
+
+function sabrWebPackedInts(bytes) {
+  const out = []
+  let offset = 0
+  while (offset < bytes.length) {
+    let value = 0n
+    let shift = 0n
+    for (;;) {
+      if (offset >= bytes.length) return out
+      const byte = bytes[offset++]
+      value |= BigInt(byte & 0x7f) << shift
+      if (!(byte & 0x80)) break
+      shift += 7n
+      if (shift > 63n) return out
+    }
+    out.push(Number(BigInt.asIntN(64, value)))
+  }
+  return out
+}
+
+/**
+ * Plain-web `sabrUmpRequest` transport: builds the
+ * VideoPlaybackAbrRequest for one bridge segment request, POSTs it
+ * to the session URL with `fetch`, applies the session answers, and
+ * resolves to the raw UMP bytes. `formats` (the manifest formats)
+ * seeds the audio/video pair a segment request does not name; the
+ * pair is then learned from the requests themselves, as the shell
+ * host learns it. A video request with no known audio format
+ * rejects naming the missing pair instead of inventing one.
+ */
+export function createWebSabrUmpRequest({ fetch: fetchImpl, formats } = {}) {
+  const doFetch = fetchImpl ?? globalThis.fetch
+  requireFunction(doFetch, 'fetch', 'player/invalid-argument')
+  if (typeof doFetch !== 'function') {
+    throw sabrInvalid('plain-web SABR UMP transport needs a fetch function')
+  }
+  const seed = Array.isArray(formats) ? formats : []
+  const seedAudio = seed
+    .filter(format => format?.mimeType?.startsWith('audio/'))
+    .sort((a, b) =>
+      (b.isOriginal === true) - (a.isOriginal === true) ||
+      (Number(b.bitrate) || 0) - (Number(a.bitrate) || 0))[0]
+  const seedVideo = seed
+    .filter(format => format?.mimeType?.startsWith('video/'))
+    .sort((a, b) => (Number(a.bitrate) || 0) - (Number(b.bitrate) || 0))[0]
+  let session = null
+  const freshSession = url => ({
+    sourceUrl: url, url, requestNumber: 0, playbackCookie: null,
+    contexts: new Map(), activeContextTypes: new Set(),
+    audio: sabrWebFormat(seedAudio), video: sabrWebFormat(seedVideo),
+    caption: null
+  })
+  return async (request, { signal } = {}) => {
+    const field = name => request?.[name] ?? request?.sabrData?.[name] ?? null
+    const url = field('url')
+    if (!sabrWebUrlOk(url)) {
+      throw sabrInvalid('SABR UMP request url is not an https googlevideo URL')
+    }
+    const wanted = sabrWebFormat(request.format ?? request.formatId)
+    if (!wanted) throw sabrInvalid('SABR UMP request has no format')
+    if (!session || session.sourceUrl !== url) session = freshSession(url)
+    const kind = request.isLiveHead ? 'audio'
+      : ['audio', 'video', 'text'].includes(request.streamKind)
+        ? request.streamKind : 'video'
+    if (kind === 'audio') session.audio = wanted
+    else if (kind === 'video') session.video = wanted
+    else session.caption = wanted
+    const namedVideo = sabrWebFormat(request.videoFormatId)
+    if (namedVideo) session.video = namedVideo
+    const audio = session.audio
+    const video = session.video
+    const caption = kind === 'text' ? wanted : session.caption
+    if (!audio) {
+      throw bridgeFail('player/operation-failed',
+        'plain-web SABR UMP transport has no selected audio format ' +
+        'to pair with the video request')
+    }
+    const isInit = !!request.isInit
+    const resolution = sabrIntIn(request.resolution, 0, 16384)
+    const abrState = []
+    if (resolution != null) {
+      sabrProtoVarintField(abrState, 16, resolution)
+      sabrProtoVarintField(abrState, 21, resolution)
+      sabrProtoVarintField(abrState, 19, resolution)
+    }
+    sabrProtoVarintField(abrState, 22, 0)
+    sabrProtoVarintField(abrState, 23, 0)
+    const playerTimeMs = request.isLiveHead ? SABR_LIVE_HEAD_TIME_MS
+      : Math.min(Math.max(Math.trunc(request.startTimeMs) || 0, 0),
+        SABR_LIVE_HEAD_TIME_MS)
+    sabrProtoVarintField(abrState, 28, playerTimeMs)
+    const rate = new DataView(new ArrayBuffer(4))
+    rate.setFloat32(0, 1, true)
+    sabrProtoVarint(abrState, (35 << 3) | 5)
+    for (const byte of new Uint8Array(rate.buffer)) abrState.push(byte)
+    sabrProtoVarintField(abrState, 40, caption ? 7 : kind === 'audio' ? 1 : 0)
+    sabrProtoVarintField(abrState, 46,
+      typeof request.uri === 'string' && request.uri.includes('&drc') ? 1 : 0)
+    sabrProtoVarintField(abrState, 76,
+      typeof request.uri === 'string' && request.uri.includes('&vb') ? 1 : 0)
+    const streamerContext = []
+    const clientInfo = sabrWebClientInfoBytes(request)
+    if (clientInfo) sabrProtoBytesField(streamerContext, 1, clientInfo)
+    sabrProtoBytesField(streamerContext, 2,
+      sabrWebBase64Bytes(field('poToken'), 'poToken'))
+    if (session.playbackCookie) {
+      sabrProtoBytesField(streamerContext, 3, session.playbackCookie)
+    }
+    for (const [type, value] of session.contexts) {
+      if (!session.activeContextTypes.has(type)) {
+        sabrProtoVarintField(streamerContext, 6, type)
+        continue
+      }
+      const context = []
+      sabrProtoVarintField(context, 1, type)
+      sabrProtoBytesField(context, 2, value)
+      sabrProtoBytesField(streamerContext, 5, Uint8Array.from(context))
+    }
+    const out = []
+    sabrProtoBytesField(out, 1, Uint8Array.from(abrState))
+    if (!isInit) {
+      for (const format of [audio, video, caption]) {
+        if (format) {
+          sabrProtoBytesField(out, 2, sabrWebFormatBytes(format))
+        }
+      }
+      const full = format => {
+        const range = []
+        sabrProtoBytesField(range, 1, sabrWebFormatBytes(format))
+        sabrProtoVarintField(range, 2, 0)
+        sabrProtoVarintField(range, 3, 2147483647)
+        sabrProtoVarintField(range, 4, 2147483647)
+        sabrProtoVarintField(range, 5, 2147483647)
+        sabrProtoBytesField(out, 3, Uint8Array.from(range))
+      }
+      if (kind === 'text') {
+        full(audio)
+        if (video) full(video)
+      } else {
+        const other = kind === 'audio' ? video : audio
+        if (other) full(other)
+      }
+    }
+    sabrProtoBytesField(out, 5,
+      sabrWebBase64Bytes(field('ustreamerConfig'), 'ustreamerConfig'))
+    sabrProtoBytesField(out, 16, sabrWebFormatBytes(audio))
+    if (video) sabrProtoBytesField(out, 17, sabrWebFormatBytes(video))
+    if (caption) sabrProtoBytesField(out, 18, sabrWebFormatBytes(caption))
+    sabrProtoBytesField(out, 19, Uint8Array.from(streamerContext))
+    // rn is spent synchronously, before any await, so concurrent
+    // audio/video requests never share a request number.
+    const postUrl = new URL(session.url)
+    postUrl.searchParams.set('rn', String(session.requestNumber++))
+    let response
+    try {
+      response = await doFetch(postUrl.toString(), {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/x-protobuf',
+          'accept-encoding': 'identity',
+          accept: 'application/vnd.yt-ump'
+        },
+        body: Uint8Array.from(out),
+        credentials: 'omit',
+        signal
+      })
+    } catch (error) {
+      if (signal?.aborted || error?.name === 'AbortError') {
+        throw bridgeFail('player/operation-failed',
+          'SABR segment request aborted')
+      }
+      throw bridgeFail('player/operation-failed',
+        'plain-web SABR UMP POST failed (network or CORS); ' +
+        'no segment was received')
+    }
+    if (!response?.ok) {
+      throw bridgeFail('player/operation-failed',
+        `plain-web SABR UMP POST answered HTTP ${response?.status ?? '?'}`)
+    }
+    const declared = Number(response.headers?.get?.('content-length'))
+    if (declared > SABR_MAX_RESPONSE_BYTES) {
+      throw bridgeFail('player/operation-failed',
+        'SABR UMP response exceeds the 128 MiB budget')
+    }
+    const bytes = new Uint8Array(await response.arrayBuffer())
+    if (!bytes.length) {
+      throw bridgeFail('player/operation-failed',
+        'plain-web SABR UMP POST returned no data')
+    }
+    if (bytes.length > SABR_MAX_RESPONSE_BYTES) {
+      throw bridgeFail('player/operation-failed',
+        'SABR UMP response exceeds the 128 MiB budget')
+    }
+    applySabrWebSession(session, bytes)
+    return bytes
+  }
+}
+
+// The plain web is a real browser page (window is the global) with
+// fetch; a harness window or Node is not, so mock tests and the gate
+// keep the honest no-hook rejection there.
+const plainWebSabrTransport = formats =>
+  typeof window !== 'undefined' && window === globalThis &&
+  typeof globalThis.fetch === 'function'
+    ? createWebSabrUmpRequest({ formats })
+    : null
+
 /**
  * The bridge's Shaka scheme plugin for one SABR stream. Every segment
  * request Shaka makes on sabrData.scheme is forwarded as plain data
@@ -2607,7 +3031,8 @@ export function createSabrSchemePlugin(sabrData, {
  * build exposes the unregister calls) and is idempotent.
  * Options: segmentRequest, umpRequest (raw UMP host hook; without
  * one the host-injected hook from setSabrUmpRequest /
- * window.OpenTubeXHost.sabrUmpRequest is used),
+ * window.OpenTubeXHost.sabrUmpRequest is used, and with nothing
+ * injected the plain-web transport POSTs from the page),
  * parseManifest, sabrManifestParser (parser factory), sabrSchemePlugin
  * (ready scheme plugin), manifestData (the JSON manifest, so the
  * parser need not decode the data: URI), innertubeClientVersion,
@@ -2645,10 +3070,23 @@ export function setupSabr(shaka, sabrData, options = {}) {
     documents: initIndexDocuments ?? data.initIndexDocuments ?? null,
     initIndexRequest, manifestData, sabrData: data
   })
+  // No explicit hook: the host-injected one wins, resolved per
+  // segment request so late injection still counts; with nothing
+  // injected, the plain-web transport POSTs from the page itself
+  // (null outside a real browser page, where the honest no-hook
+  // rejection stands). A non-function injection is a broken host,
+  // named as such instead of silently using the web transport.
+  const webUmpRequest = !segmentRequest && !umpRequest
+    ? plainWebSabrTransport(manifestData?.formats) : null
+  const fallbackUmpRequest = (request, context) => {
+    if (hostSabrUmpHook() || openTubeXHost()?.sabrUmpRequest != null ||
+        !webUmpRequest) {
+      return injectedSabrUmpRequest(request, context)
+    }
+    return webUmpRequest(request, context)
+  }
   const schemePlugin = sabrSchemePlugin ?? createSabrSchemePlugin(data, {
-    // No explicit hook: fall back to the host-injected one, resolved
-    // per segment request so late injection still counts.
-    segmentRequest, umpRequest: umpRequest ?? injectedSabrUmpRequest,
+    segmentRequest, umpRequest: umpRequest ?? fallbackUmpRequest,
     shaka, manifestData, onSabrEvent,
     requestInitIndex: initIndex.resolve,
     hasInitIndexSource: initIndex.hasSource
@@ -2662,7 +3100,7 @@ export function setupSabr(shaka, sabrData, options = {}) {
   // injected after this setup is too late for the manifest parse and
   // does not count here; it still wires segment requests.
   const hookInitIndex = !initIndex.hasSource &&
-    !!(segmentRequest || umpRequest || hostSabrUmpHook())
+    !!(segmentRequest || umpRequest || hostSabrUmpHook() || webUmpRequest)
   const hookDocuments = new Map()
   const requestInitIndex = input => {
     if (!hookInitIndex) return initIndex.resolve(input)
@@ -6058,7 +6496,7 @@ export const OpenTubeXBridge = {
   BridgeError, SABR_MANIFEST_MIME_TYPE, SabrManifestParser,
   createSabrSchemePlugin, createSabrInitIndexResolver, parseSabrUmpResponse,
   parseSabrSegmentIndex, parseSabrLiveHead,
-  setupSabr, setSabrUmpRequest,
+  setupSabr, setSabrUmpRequest, createWebSabrUmpRequest,
   createPlayer, createExtractor,
   mintPoToken, mintFromAttestation, poTokenValidForSecs, discardAttestation,
   schedulePoTokenRemint, cancelPoTokenRemint,

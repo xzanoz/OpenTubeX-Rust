@@ -979,21 +979,31 @@ impl MobileRefusalCache {
     }
 
     /// Milliseconds until the next attempt is re-evaluated;
-    /// 0 when no window is running. Capped at the maximum
-    /// window, so a clock that moved backwards cannot report
-    /// (or enforce) a longer suppression than one window.
+    /// 0 when no window is running. A remainder past the
+    /// maximum window cannot come from a recorded refusal
+    /// (no window is longer), only from the clock moving
+    /// backwards after one: that window counts as expired,
+    /// so a rolled-back clock cannot report or enforce a
+    /// suppression longer than one maximum window while it
+    /// catches back up to the recorded expiry.
     fn retry_after_ms(&self, now_ms: i64) -> i64 {
-        self.blocked_until_ms
-            .saturating_sub(now_ms)
-            .clamp(0, MOBILE_REFUSAL_BACKOFF_MAX_MS)
+        let remaining = self.blocked_until_ms.saturating_sub(now_ms);
+        if remaining > MOBILE_REFUSAL_BACKOFF_MAX_MS {
+            0
+        } else {
+            remaining.max(0)
+        }
     }
 
     /// Records one refused attempt and returns the running
     /// window. Inside a window the call is suppressed: the
     /// window is returned unchanged, never extended, and the
     /// attempt does not count toward escalation. After a
-    /// window expires the next refusal doubles it (60s, 120s,
-    /// ...), capped at [`MOBILE_REFUSAL_BACKOFF_MAX_MS`].
+    /// window expires (including by the clock moving
+    /// backwards past it, see [`Self::retry_after_ms`]) the
+    /// next refusal doubles it (60s, 120s, ...), capped at
+    /// [`MOBILE_REFUSAL_BACKOFF_MAX_MS`], and re-arms from
+    /// the current time instead of the stale expiry.
     fn record(&mut self, now_ms: i64) -> i64 {
         let remaining = self.retry_after_ms(now_ms);
         if remaining > 0 {
@@ -2966,15 +2976,25 @@ mod tests {
             assert_eq!(cache.retry_after_ms(now), 0);
         }
         assert_eq!(cache.record(now), MOBILE_REFUSAL_BACKOFF_MAX_MS);
-        // A clock that moved backwards cannot stretch the
-        // suppression past one maximum window, and recording
-        // then does not move the expiry.
-        let blocked_until = cache.blocked_until_ms;
+        // A clock that moved backwards past the window cannot
+        // stretch the suppression while it catches back up to
+        // the recorded expiry: the window counts as expired,
+        // status reports no delay, and the next refusal
+        // re-arms from the rolled-back time, ending within
+        // one maximum window of it instead of at the stale
+        // expiry.
+        let rolled_back = now - 10 * MOBILE_REFUSAL_BACKOFF_MAX_MS;
+        assert_eq!(cache.retry_after_ms(rolled_back), 0);
+        assert_eq!(cache.record(rolled_back), MOBILE_REFUSAL_BACKOFF_MAX_MS);
         assert_eq!(
-            cache.record(now - 10 * MOBILE_REFUSAL_BACKOFF_MAX_MS),
+            cache.blocked_until_ms,
+            rolled_back + MOBILE_REFUSAL_BACKOFF_MAX_MS
+        );
+        assert_eq!(
+            cache.retry_after_ms(rolled_back),
             MOBILE_REFUSAL_BACKOFF_MAX_MS
         );
-        assert_eq!(cache.blocked_until_ms, blocked_until);
+        now = rolled_back + MOBILE_REFUSAL_BACKOFF_MAX_MS;
         // Discard's reset clears both the window and the
         // escalation, so the next attempt re-evaluates at the
         // base window.

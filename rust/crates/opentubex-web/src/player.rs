@@ -72,10 +72,11 @@
 //! `window.OpenTubeXBridge.onEvent`; the bridge object must exist
 //! before either is called. It also serves the plain-web side of
 //! the SABR UMP hook ([`SabrUmpHost`]): the shell injects
-//! `window.OpenTubeXHost.sabrUmpRequest`, the plain browser has no
-//! host and gets an honest unsupported error instead of a direct
-//! fetch that would only fail CORS, and request/response are
-//! validated before anything crosses.
+//! `window.OpenTubeXHost.sabrUmpRequest`, the plain browser falls
+//! back to the bridge's own web UMP transport
+//! (`createWebSabrUmpRequest`, a page fetch POST whose CORS answer
+//! is the browser's to give), and request/response are validated
+//! before anything crosses to a host hook.
 
 use serde_json::{json, Value};
 
@@ -906,12 +907,14 @@ pub const MAX_SABR_UMP_REQUEST_JSON_BYTES: usize = 1024 * 1024;
 /// duplicated first.
 pub const MAX_SABR_UMP_RESPONSE_BYTES: usize = 128 * 1024 * 1024;
 
-/// Whether this page carries the host's SABR UMP hook. The Tauri
-/// shell injects `window.OpenTubeXHost.sabrUmpRequest` (forwarding
-/// to its `sabr_ump_request` command, which owns the POST); the
-/// plain web build has no shell, so normally nothing is injected
-/// there. Detection is per call, like the bridge's own resolution:
-/// a hook injected after load still counts.
+/// How this page serves SABR UMP segment requests. The Tauri shell
+/// injects `window.OpenTubeXHost.sabrUmpRequest` (forwarding to its
+/// `sabr_ump_request` command, which owns the POST); the plain web
+/// build has no shell, so nothing is injected there and the
+/// bridge's web transport POSTs from the page instead
+/// ([`SabrUmpHost::Web`]). Detection is per call, like the bridge's
+/// own resolution: a hook injected after load still counts and
+/// wins over the web transport.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SabrUmpHost {
     /// `window.OpenTubeXHost.sabrUmpRequest` is a function.
@@ -920,8 +923,14 @@ pub enum SabrUmpHost {
     /// function: a broken host, reported as such instead of being
     /// mistaken for the plain web.
     NotAFunction,
-    /// No host hook on this page (the plain browser).
+    /// No host hook on this page, and no web transport either
+    /// (off-wasm, or a page the bridge does not run in).
     Absent,
+    /// No host hook, but the bridge's plain-web UMP transport
+    /// serves segment requests from the page. Whether googlevideo
+    /// answers the cross-origin POST is not decided here; a
+    /// refused fetch surfaces as the bridge's named failure.
+    Web,
 }
 
 impl SabrUmpHost {
@@ -938,16 +947,12 @@ impl SabrUmpHost {
     }
 
     /// The honest failure for a request this page cannot serve, or
-    /// `None` when the hook can. Without a host there is no direct
-    /// browser fallback to attempt: the UMP POST belongs to a host
-    /// (the shell command, an extension, a proxy the page was
-    /// served with), and firing it at the session URL from the
-    /// page would only manufacture a CORS failure that looks like
-    /// a network problem. So nothing is sent, and the error says
-    /// exactly that.
+    /// `None` when it can: a host hook, or the bridge's web
+    /// transport on the plain web. Only a broken injection and a
+    /// page with neither fail here, before anything is sent.
     pub fn error(self) -> Option<String> {
         match self {
-            Self::Present => None,
+            Self::Present | Self::Web => None,
             Self::NotAFunction => Some(
                 "window.OpenTubeXHost.sabrUmpRequest is injected but is not a function".to_owned(),
             ),
@@ -6473,20 +6478,26 @@ pub mod bridge {
         (host.is_object() || host.is_function()).then_some(host)
     }
 
-    /// Whether this page carries the host's SABR UMP hook, probed
-    /// fresh on every call: the shell injects
+    /// How this page serves SABR UMP requests, probed fresh on
+    /// every call: the shell injects
     /// `window.OpenTubeXHost.sabrUmpRequest`, a hook injected after
-    /// load still counts, and the plain web probes
-    /// [`SabrUmpHost::Absent`].
+    /// load still counts, and a browser page with nothing injected
+    /// probes [`SabrUmpHost::Web`] (the bridge's plain-web
+    /// transport). A broken injection stays
+    /// [`SabrUmpHost::NotAFunction`], never silently the web path.
     pub fn sabr_ump_host() -> SabrUmpHost {
         let Some(host) = open_tubex_host() else {
-            return SabrUmpHost::Absent;
+            return SabrUmpHost::Web;
         };
         match Reflect::get(&host, &JsValue::from_str("sabrUmpRequest")) {
-            Ok(hook) => {
-                SabrUmpHost::from_probe(!hook.is_null() && !hook.is_undefined(), hook.is_function())
-            }
-            Err(_) => SabrUmpHost::Absent,
+            Ok(hook) => match SabrUmpHost::from_probe(
+                !hook.is_null() && !hook.is_undefined(),
+                hook.is_function(),
+            ) {
+                SabrUmpHost::Absent => SabrUmpHost::Web,
+                probed => probed,
+            },
+            Err(_) => SabrUmpHost::Web,
         }
     }
 
@@ -7876,6 +7887,11 @@ mod tests {
         // host UMP hook): the error names the missing callback and
         // that nothing was sent, and a broken injection is told
         // apart from an absent one.
+        // The plain-web transport may attempt the SABR source.
+        assert!(matches!(
+            playback_source_from_innertube(&sabr_document(), SabrUmpHost::Web),
+            Ok(PlaybackSource::Sabr(_))
+        ));
         let error =
             playback_source_from_innertube(&sabr_document(), SabrUmpHost::Absent).unwrap_err();
         assert!(error.contains("no host callback"), "{error}");
@@ -8874,6 +8890,8 @@ mod tests {
         );
         assert_eq!(SabrUmpHost::from_probe(false, false), SabrUmpHost::Absent);
         assert_eq!(SabrUmpHost::Present.error(), None);
+        // The plain-web transport serves without a host hook.
+        assert_eq!(SabrUmpHost::Web.error(), None);
         // A broken injection is not the plain web, and neither
         // failure pretends a request was sent or blames CORS.
         let broken = SabrUmpHost::NotAFunction.error().unwrap();

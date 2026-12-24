@@ -328,12 +328,24 @@ test('secret-shaped text and hash queries never reach the report', () => {
   assert.equal(report.media[0].hash, '#/external-media')
 
   listeners.error({ message: 'boom oauth:planted-x', type: 'error' })
+  // Backup/invite codes, a bare or suffixed sid, and Bilibili's
+  // session cookies are credentials under their own names;
+  // inside is not a sid and keeps its value.
+  listeners.error({
+    message: 'backup_code=planted-backup backup_codes: planted-backups ' +
+      'invite_code=planted-invite sid=planted-sid my_sid=planted-mysid ' +
+      'connect.sid=planted-connect SESSDATA=planted-sess ' +
+      'bili_jct=planted-jct "backup_codes":"planted-bq" ' +
+      '"SESSDATA":"planted-sq" "sid":"planted-sidq" inside: keepme',
+    type: 'error'
+  })
   listeners.unhandledrejection(
     { reason: new Error('refresh_token=planted-y') })
 
   const done = report.finish()
   const json = JSON.stringify(done)
   assert.ok(!json.includes('planted'), json)
+  assert.ok(json.includes('inside: keepme'), json)
   assert.ok(!json.includes('ghp_'), json)
   assert.deepEqual([done.passed, done.verdict], [false, 'manual-pending'])
 })

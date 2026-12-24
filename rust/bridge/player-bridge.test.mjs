@@ -21,7 +21,7 @@ import {
   browserGate, externalGateVerdict, cancelPoTokenRemint, discardAttestation,
   emitEvent, mintFromAttestation,
   mintPoToken, onEvent, poTokenValidForSecs, schedulePoTokenRemint, send,
-  setSabrUmpRequest, setupSabr,
+  setSabrUmpRequest, setupSabr, createWebSabrUmpRequest,
   mountExternalMedia, unmountExternalMedia, getExternalMount
 } from './player-bridge.js'
 
@@ -1424,6 +1424,171 @@ test('loadSabr minimal parser + UMP hook: manifest, extraction, cache, honest er
   assert.throws(() => parseSabrUmpResponse(new Uint8Array([20, 5, 1])),
     error => error.code === 'player/operation-failed')
   assert.equal(OpenTubeXBridge.parseSabrUmpResponse, parseSabrUmpResponse)
+})
+
+// Plain-web UMP transport: the bridge builds the
+// VideoPlaybackAbrRequest itself and POSTs it with fetch, applying
+// redirect / playback-cookie / context answers to the next request.
+// Mock fetch only; whether googlevideo answers a cross-origin POST
+// from the app origin (CORS) is not proven here.
+test('createWebSabrUmpRequest: encode, session echo, allowlist, failures', async () => {
+  const audio = {
+    itag: 140, lastModified: '1700000000000', mimeType: 'audio/mp4',
+    bitrate: 128000, isOriginal: true
+  }
+  const video = {
+    itag: 248, lastModified: '1700000000000', mimeType: 'video/webm',
+    bitrate: 2500000, width: 1920, height: 1080
+  }
+  const url = 'https://rr1---sn-example.googlevideo.com/videoplayback?cpn=mock'
+  const redirectUrl =
+    'https://rr2---sn-example.googlevideo.com/videoplayback?cpn=mock'
+  const posts = []
+  const answers = [
+    // Redirect + policy cookie + context update, no segment yet:
+    // the scheme plugin retries, the transport echoes the state.
+    new Uint8Array([
+      ...umpPart(43, (() => {
+        const part = []
+        protoBytes(part, 1, [...new TextEncoder().encode(redirectUrl)])
+        return part
+      })()),
+      ...umpPart(35, (() => {
+        const part = []
+        protoField(part, 4, 0)
+        protoBytes(part, 7, [9, 8, 7])
+        return part
+      })()),
+      ...umpPart(57, (() => {
+        const part = []
+        protoField(part, 1, 3)
+        protoBytes(part, 3, [1, 2])
+        protoField(part, 4, 1)
+        return part
+      })())
+    ]),
+    new Uint8Array(umpSegment(1, video, { isInit: true, data: [10, 11] }))
+  ]
+  const fetchMock = async (postUrl, init) => {
+    posts.push({ url: postUrl, init })
+    const body = answers[posts.length - 1]
+    return {
+      ok: true, status: 200,
+      headers: { get: () => String(body.length) },
+      arrayBuffer: async () => body.buffer.slice(
+        body.byteOffset, body.byteOffset + body.byteLength)
+    }
+  }
+  const hook = createWebSabrUmpRequest({
+    fetch: fetchMock, formats: [audio, video]
+  })
+  const request = {
+    url, format: { itag: 248, lastModified: '1700000000000', xtags: '' },
+    formatId: '248-1700000000000-', isInit: true, streamKind: 'video',
+    sequenceNumber: null, startTimeMs: 0, resolution: 1080,
+    uri: 'sabr0:video?formatId=248-1700000000000-&init',
+    poToken: Buffer.from([5, 6]).toString('base64'),
+    ustreamerConfig: Buffer.from([7]).toString('base64'),
+    clientInfo: { clientName: 'WEB', clientVersion: '2.0' }
+  }
+  const first = await hook(request, {})
+  assert.ok(first.length > 0)
+  const second = await hook(request, {})
+  assert.deepEqual([...second],
+    umpSegment(1, video, { isInit: true, data: [10, 11] }))
+  assert.equal(posts.length, 2)
+  assert.ok(posts[0].url.startsWith(`${url}&rn=0`))
+  // The redirect target serves the retry, rn keeps counting.
+  assert.ok(posts[1].url.startsWith(`${redirectUrl}&rn=1`))
+  assert.equal(posts[0].init.method, 'POST')
+  assert.equal(posts[0].init.headers['content-type'],
+    'application/x-protobuf')
+  assert.equal(posts[0].init.headers.accept, 'application/vnd.yt-ump')
+  assert.equal(posts[0].init.credentials, 'omit')
+  // Selected pair rides the body: audio 140 seeded from the
+  // manifest formats, video 248 wanted; the retry also echoes the
+  // playback cookie and the active context.
+  const bodyText = body => [...body].join(',')
+  const formatBytes = itag => {
+    const out = []
+    protoField(out, 1, itag)
+    protoField(out, 2, 1700000000000)
+    return out.join(',')
+  }
+  assert.ok(bodyText(posts[0].init.body).includes(formatBytes(140)))
+  assert.ok(bodyText(posts[0].init.body).includes(formatBytes(248)))
+  assert.ok(!bodyText(posts[0].init.body).includes('9,8,7'))
+  assert.ok(bodyText(posts[1].init.body).includes('9,8,7'))
+  assert.ok(bodyText(posts[1].init.body).includes('1,2'))
+  assert.equal(OpenTubeXBridge.createWebSabrUmpRequest,
+    createWebSabrUmpRequest)
+
+  // The PO token never POSTs off the googlevideo allowlist, and a
+  // refused fetch (network/CORS) or HTTP error names itself without
+  // the session URL.
+  let fetched = 0
+  const counting = createWebSabrUmpRequest({
+    fetch: async () => { fetched++; throw new Error('no') },
+    formats: [audio, video]
+  })
+  await assert.rejects(
+    counting({ ...request, url: 'https://example.invalid/videoplayback' }, {}),
+    error => error.code === 'player/invalid-argument' &&
+      !error.message.includes('example.invalid'))
+  assert.equal(fetched, 0)
+  await assert.rejects(counting(request, {}),
+    error => error.code === 'player/operation-failed' &&
+      error.message.includes('CORS') &&
+      !error.message.includes('googlevideo'))
+  const httpFail = createWebSabrUmpRequest({
+    fetch: async () => ({
+      ok: false, status: 403, headers: { get: () => null },
+      arrayBuffer: async () => new ArrayBuffer(0)
+    }),
+    formats: [audio, video]
+  })
+  await assert.rejects(httpFail(request, {}),
+    error => error.code === 'player/operation-failed' &&
+      error.message.includes('HTTP 403'))
+  // Through the scheme plugin, a redirect-only answer retries
+  // inside the same Shaka operation and the segment lands.
+  const retryPosts = []
+  const retryHook = createWebSabrUmpRequest({
+    fetch: async postUrl => {
+      retryPosts.push(postUrl)
+      const body = retryPosts.length === 1
+        ? new Uint8Array(umpPart(43, (() => {
+            const part = []
+            protoBytes(part, 1, [...new TextEncoder().encode(redirectUrl)])
+            return part
+          })()))
+        : new Uint8Array(umpSegment(1, video,
+            { sequence: 1, data: [21] }))
+      return {
+        ok: true, status: 200, headers: { get: () => null },
+        arrayBuffer: async () => body.buffer.slice(
+          body.byteOffset, body.byteOffset + body.byteLength)
+      }
+    },
+    formats: [audio, video]
+  })
+  const plugin = createSabrSchemePlugin(
+    { scheme: 'sabr0', url, poToken: request.poToken,
+      ustreamerConfig: request.ustreamerConfig },
+    { umpRequest: retryHook })
+  const segment = await plugin(
+    'sabr0:video?formatId=248-1700000000000-&sq=1&startTimeMs=0&resolution=1080',
+    {}, 1).promise
+  assert.deepEqual([...new Uint8Array(segment.data)], [21])
+  assert.equal(retryPosts.length, 2)
+  assert.ok(retryPosts[1].startsWith(`${redirectUrl}&rn=1`))
+  plugin.cleanup()
+
+  // No audio format known anywhere: named, not invented.
+  const unpaired = createWebSabrUmpRequest({ fetch: fetchMock })
+  await assert.rejects(unpaired(request, {}),
+    error => error.code === 'player/operation-failed' &&
+      error.message.includes('no selected audio format'))
 })
 
 // Live SABR: the parser builds the app's live window from the head

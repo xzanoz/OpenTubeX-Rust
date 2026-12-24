@@ -26,7 +26,12 @@
 //! There is no audio muxer here yet: `plan_cast_mux` decides
 //! when one stream is enough, when split video/audio streams
 //! would need muxing, and when to refuse, so a video-only stream
-//! is never cast silent and called success. A device that
+//! is never cast silent and called success.
+//! `cast_mux_ffmpeg_args` turns a `Mux` plan into the exact
+//! stream-copy FFmpeg argument list the Electron shell spawns
+//! (`src/main/dlnaMux.js`), but nothing spawns it or relays the
+//! two inputs to loopback yet, so callers still pass
+//! `mux_available: false`. A device that
 //! was not discovered is an error, never a pretend success.
 //! Chromecast and FCast discovery, the FCast socket, the CASTv2
 //! codec, and the rustls Chromecast transport live at the end of
@@ -830,6 +835,89 @@ pub fn plan_cast_mux<'a>(
     }
 }
 
+/// Container demuxers only, as in `dlnaMux.js`: playlist and
+/// manifest demuxers would make FFmpeg fetch the addresses in
+/// them itself, past the relay's address checks.
+const CAST_MUX_DEMUXERS: &str = "mov,matroska,mp3,aac,ogg,flac,wav";
+
+/// The FFmpeg argument list (without the executable) that
+/// stream-copies a `Mux` plan's two tracks into one fragmented
+/// stream on stdout, mirroring `createMuxedMediaServer` in
+/// `src/main/dlnaMux.js`. Pure: nothing is spawned here.
+///
+/// The inputs are not the plan's upstream URLs. Like the
+/// Electron shell, FFmpeg must read through local relays so
+/// credentials and address checks stay scoped to each source,
+/// so both relay URLs must be plain HTTP on a loopback address;
+/// anything else is refused instead of letting FFmpeg fetch an
+/// upstream (or a manifest's addresses) directly. The output
+/// has no stable byte offsets, so the serving side must answer
+/// ranges with 416 / `Accept-Ranges: none`, as `dlnaMux.js`
+/// does. `start_seconds` seeks both inputs, so the output
+/// begins at that position.
+pub fn cast_mux_ffmpeg_args(
+    plan: &CastMuxPlan<'_>,
+    video_relay_url: &str,
+    audio_relay_url: &str,
+    start_seconds: f64,
+) -> Result<Vec<String>, &'static str> {
+    let CastMuxPlan::Mux { content_type, .. } = plan else {
+        return Err("cast plan does not need muxing");
+    };
+    let format = match *content_type {
+        "video/mp4" => "mp4",
+        "video/webm" => "webm",
+        _ => return Err("unsupported cast mux output type"),
+    };
+    if !start_seconds.is_finite() || start_seconds < 0.0 {
+        return Err("invalid cast mux start position");
+    }
+    if video_relay_url == audio_relay_url {
+        return Err("video and audio relays are the same URL");
+    }
+    for relay_url in [video_relay_url, audio_relay_url] {
+        let parsed = parse_http_url(relay_url).map_err(|_| "invalid cast mux relay URL")?;
+        // IP literals only: a name would let DNS decide where
+        // FFmpeg connects, which is what the relay exists to stop.
+        let loopback = parsed
+            .host
+            .parse::<IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback());
+        if parsed.is_https() || !loopback {
+            return Err("cast mux inputs must be loopback relays");
+        }
+    }
+    let mut args: Vec<String> = ["-nostdin", "-hide_banner", "-loglevel", "error"]
+        .iter()
+        .map(|arg| arg.to_string())
+        .collect();
+    for relay_url in [video_relay_url, audio_relay_url] {
+        if start_seconds > 0.0 {
+            args.push("-ss".to_string());
+            args.push(start_seconds.to_string());
+        }
+        args.push("-protocol_whitelist".to_string());
+        args.push("http,tcp".to_string());
+        args.push("-format_whitelist".to_string());
+        args.push(CAST_MUX_DEMUXERS.to_string());
+        args.push("-i".to_string());
+        args.push(relay_url.to_string());
+    }
+    for arg in ["-map", "0:v:0", "-map", "1:a:0", "-c", "copy"] {
+        args.push(arg.to_string());
+    }
+    if format == "mp4" {
+        // Fragmented MP4 streams before the sources finish and
+        // stays decodable if the cast stops mid-stream.
+        args.push("-movflags".to_string());
+        args.push("+frag_keyframe+empty_moov+default_base_moof".to_string());
+    }
+    args.push("-f".to_string());
+    args.push(format.to_string());
+    args.push("pipe:1".to_string());
+    Ok(args)
+}
+
 #[cfg(test)]
 mod cast_mux_tests {
     use super::*;
@@ -1031,6 +1119,143 @@ mod cast_mux_tests {
             ),
         ] {
             assert!(matches!(plan, CastMuxPlan::Reject(_)), "{plan:?}");
+        }
+    }
+
+    #[test]
+    fn mux_plan_becomes_the_electron_ffmpeg_arguments() {
+        let plan = plan_cast_mux(
+            Some(stream(
+                "https://example.com/v.mp4",
+                "video/mp4; codecs=\"avc1.640028\"",
+            )),
+            Some(stream(
+                "https://example.com/a.m4a",
+                "audio/mp4; codecs=\"mp4a.40.2\"",
+            )),
+            true,
+        );
+        // Same list `dlnaMux.js` spawns, seek on both inputs,
+        // upstream URLs nowhere in it: only the loopback relays.
+        let args = cast_mux_ffmpeg_args(
+            &plan,
+            "http://127.0.0.1:41001/token/video.mp4",
+            "http://127.0.0.1:41002/token/video.mp4",
+            12.5,
+        )
+        .unwrap();
+        assert_eq!(
+            args,
+            [
+                "-nostdin",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-ss",
+                "12.5",
+                "-protocol_whitelist",
+                "http,tcp",
+                "-format_whitelist",
+                "mov,matroska,mp3,aac,ogg,flac,wav",
+                "-i",
+                "http://127.0.0.1:41001/token/video.mp4",
+                "-ss",
+                "12.5",
+                "-protocol_whitelist",
+                "http,tcp",
+                "-format_whitelist",
+                "mov,matroska,mp3,aac,ogg,flac,wav",
+                "-i",
+                "http://127.0.0.1:41002/token/video.mp4",
+                "-map",
+                "0:v:0",
+                "-map",
+                "1:a:0",
+                "-c",
+                "copy",
+                "-movflags",
+                "+frag_keyframe+empty_moov+default_base_moof",
+                "-f",
+                "mp4",
+                "pipe:1",
+            ]
+        );
+        // No seek at the start; WebM out for a WebM pair, with
+        // no MP4 fragmentation flags.
+        let webm = plan_cast_mux(
+            Some(stream(
+                "https://example.com/v.webm",
+                "video/webm; codecs=\"vp09.00.10.08\"",
+            )),
+            Some(stream(
+                "https://example.com/a.webm",
+                "audio/webm; codecs=\"opus\"",
+            )),
+            true,
+        );
+        let args = cast_mux_ffmpeg_args(
+            &webm,
+            "http://[::1]:41001/token/video.mp4",
+            "http://127.0.0.1:41002/token/video.mp4",
+            0.0,
+        )
+        .unwrap();
+        assert!(!args.iter().any(|arg| arg == "-ss" || arg == "-movflags"));
+        assert_eq!(args[args.len() - 3..], ["-f", "webm", "pipe:1"]);
+    }
+
+    #[test]
+    fn mux_arguments_refuse_anything_but_loopback_relays() {
+        let plan = CastMuxPlan::Mux {
+            video_url: "https://example.com/v.mp4",
+            audio_url: "https://example.com/a.m4a",
+            content_type: "video/mp4",
+        };
+        let relay = "http://127.0.0.1:41001/token/video.mp4";
+        // FFmpeg must never fetch an upstream, a LAN address, or
+        // an https URL itself; that would bypass the relay.
+        for bad in [
+            "https://example.com/v.mp4",
+            "http://192.168.1.20:41001/token/video.mp4",
+            "https://127.0.0.1:41001/token/video.mp4",
+            "http://127.0.0.1.evil.example/token/video.mp4",
+            "http://localhost:41001/token/video.mp4",
+            "not a url",
+        ] {
+            assert!(
+                cast_mux_ffmpeg_args(&plan, bad, relay, 0.0).is_err(),
+                "{bad}"
+            );
+            assert!(
+                cast_mux_ffmpeg_args(&plan, relay, bad, 0.0).is_err(),
+                "{bad}"
+            );
+        }
+        assert!(cast_mux_ffmpeg_args(&plan, relay, relay, 0.0).is_err());
+        for start in [-1.0, f64::NAN, f64::INFINITY] {
+            assert!(cast_mux_ffmpeg_args(
+                &plan,
+                relay,
+                "http://127.0.0.1:41002/token/video.mp4",
+                start
+            )
+            .is_err());
+        }
+        // Single and Reject plans have nothing to mux.
+        for plan in [
+            CastMuxPlan::Single {
+                url: "https://example.com/v.mp4",
+                content_type: "video/mp4",
+            },
+            CastMuxPlan::Reject("no cast stream"),
+        ] {
+            assert!(cast_mux_ffmpeg_args(
+                &plan,
+                relay,
+                "http://127.0.0.1:41002/token/video.mp4",
+                0.0
+            )
+            .is_err());
         }
     }
 }

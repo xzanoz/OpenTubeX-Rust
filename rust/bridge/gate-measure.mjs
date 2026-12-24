@@ -353,8 +353,8 @@ export function externalAssetCount(html, pageUrl) {
 // total and the external count, and that build reads as the
 // lighter self-contained one with a clean verdict. Only load
 // syntax counts (import/from/importScripts/new URL/new Worker,
-// fetch of a code asset, CSS @import/url()); a bare string that
-// merely looks like a path is not a load. fetch() of data stays
+// fetch/XHR of a code asset, CSS @import/url()); a bare string that
+// merely looks like a path is not a load. fetch()/XHR of data stays
 // unflagged: calling an API is app behavior, not build weight.
 function codeRefs(text, isCss) {
   const refs = []
@@ -392,8 +392,11 @@ function codeRefs(text, isCss) {
     /\bsetAttribute\s*\(\s*["'`](?:src|href|srcset)["'`]\s*,\s*["'`]([^"'`]+)["'`]/g)) {
     refs.push(match[1].trim().split(/[\s,]+/)[0])
   }
+  // XMLHttpRequest.open(method, url) loads a code asset exactly
+  // like fetch(url): naming only fetch let an XHR-loaded CDN
+  // bundle vanish from both totals under the clean verdict.
   for (const match of text.matchAll(
-    /\bfetch\s*\(\s*["'`]([^"'`]+\.(?:m?js|css|wasm|json)(?:[?#][^"'`]*)?)["'`]/g)) {
+    /(?:\bfetch\s*\(|\.open\s*\(\s*["'`][A-Za-z]+["'`]\s*,)\s*["'`]([^"'`]+\.(?:m?js|css|wasm|json)(?:[?#][^"'`]*)?)["'`]/g)) {
     refs.push(match[1])
   }
   return refs

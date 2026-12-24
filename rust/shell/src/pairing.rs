@@ -37,7 +37,9 @@
 //! status, a redirect, a body past the cap, a record with
 //! missing, extra, or wrongly typed fields, and a deviant
 //! capability or encrypted-sync manifest shape are all
-//! refused by kind, with no server text in the error. It
+//! refused by kind, with no server text in the error, and
+//! an error status keeps its code whatever its body holds,
+//! as the source throws it. It
 //! is stricter than the source in
 //! one place: the origin must already be a normalized HTTPS
 //! pairing origin, where the source client also accepts an
@@ -583,6 +585,19 @@ impl PairingTransport for UreqPairingTransport {
         let status = response.status().as_u16();
         if (300..400).contains(&status) {
             return Err(PairingExchangeError::Transport);
+        }
+        if !(200..300).contains(&status) {
+            // The source throws the status whatever the
+            // error body holds, and the flow branches on
+            // 404/409, so an oversized or binary error body
+            // must not replace the status with
+            // `InvalidResponse` here. The body is dropped
+            // unread, as no error text may reach a log;
+            // the client maps the status by kind.
+            return Ok(PairingHttpResponse {
+                status,
+                body: String::new(),
+            });
         }
         let mut bytes = Vec::new();
         response
@@ -3734,6 +3749,67 @@ mod tests {
             .expect("client");
             assert_eq!(client.supports_pairing(), Err(expected));
         }
+    }
+
+    #[test]
+    fn ureq_transport_keeps_error_status_whatever_the_body() {
+        use std::io::{Read as _, Write as _};
+        // One raw loopback answer per call, as in
+        // `rss_refresh`'s transport test; no sync server.
+        let serve_once = |status_line: &str| {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+            let url = format!(
+                "http://{}/v1/pairing/x",
+                listener.local_addr().expect("addr")
+            );
+            let mut response = format!(
+                "HTTP/1.1 {status_line}\r\nContent-Length: 64\r\nConnection: close\r\n\r\n"
+            )
+            .into_bytes();
+            // Past the request's 16-byte cap and not UTF-8:
+            // a body no 2xx answer may carry.
+            response.resize(response.len() + 64, 0xff);
+            std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().expect("accept");
+                stream
+                    .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                    .expect("timeout");
+                let mut head = Vec::new();
+                let mut byte = [0u8; 1];
+                while !head.ends_with(b"\r\n\r\n") && stream.read(&mut byte).unwrap_or(0) == 1 {
+                    head.push(byte[0]);
+                }
+                let _ = stream.write_all(&response);
+            });
+            url
+        };
+        let request = |url: String| PairingHttpRequest {
+            method: "GET",
+            url,
+            headers: Vec::new(),
+            body: None,
+            max_response_bytes: 16,
+            timeout_secs: 5,
+        };
+        // The flow branches on 404/409, and the source
+        // throws the status whatever the error body holds,
+        // so the real transport must not let an oversized
+        // or binary error body replace it with
+        // `InvalidResponse`; the body itself is dropped.
+        for (status_line, status) in [("404 Not Found", 404), ("409 Conflict", 409)] {
+            let response = UreqPairingTransport
+                .send(&request(serve_once(status_line)))
+                .expect("error status kept");
+            assert_eq!(response.status, status);
+            assert!(response.body.is_empty());
+        }
+        // The same body on a 2xx is still refused.
+        assert_eq!(
+            UreqPairingTransport
+                .send(&request(serve_once("200 OK")))
+                .expect_err("oversized binary 2xx body"),
+            PairingExchangeError::InvalidResponse
+        );
     }
 
     #[test]

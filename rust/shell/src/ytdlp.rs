@@ -253,7 +253,10 @@ impl DownloadRequest {
 // files at a chosen path, and a username, password, two-factor
 // code, or video password in a custom argument would sit in the
 // process list and the persisted queue file. The configured
-// cookie source stays the only way in.
+// cookie source stays the only way in. `--rm-cache-dir` deletes
+// files outside the download folder, and `--mark-watched` changes
+// account state with those configured cookies; neither is a
+// download the request named.
 const DENIED_CUSTOM_ARGS: &[&str] = &[
     "--alias",
     "--ap-password",
@@ -280,6 +283,7 @@ const DENIED_CUSTOM_ARGS: &[&str] = &[
     "--js-runtimes",
     "--load-info-json",
     "--load-pages",
+    "--mark-watched",
     "--metadata-from-title",
     "--netrc-cmd",
     "--netrc-location",
@@ -294,6 +298,7 @@ const DENIED_CUSTOM_ARGS: &[&str] = &[
     "--print-to-file",
     "--remote-components",
     "--replace-in-metadata",
+    "--rm-cache-dir",
     "--trim-file-names",
     "--trim-filenames",
     "--twofactor",
@@ -358,6 +363,7 @@ pub fn is_denied_custom_argument(argument: &str) -> bool {
 /// positional and the request is refused.
 const VALUE_CUSTOM_ARGS: &[&str] = &[
     "--add-header",
+    "--add-headers",
     "--age-limit",
     "--ap-mso",
     "--audio-format",
@@ -380,6 +386,7 @@ const VALUE_CUSTOM_ARGS: &[&str] = &[
     "--extractor-args",
     "--extractor-retries",
     "--file-access-retries",
+    "--fixup",
     "--format",
     "--format-sort",
     "--fragment-retries",
@@ -4757,6 +4764,12 @@ mod tests {
             "--ap-username",
             "--ap-password",
             "--twofactor",
+            // Deleting the cache and marking the account's videos
+            // watched are not downloads either, prefixes included.
+            "--rm-cache-dir",
+            "--rm-cache",
+            "--mark-watched",
+            "--mark-w",
             "-u",
             "-phunter2",
             "-xpsecret",
@@ -4771,6 +4784,7 @@ mod tests {
             "--netrc",
             "-n",
             "--user-agent",
+            "--no-mark-watched",
             "--write-thumbnail",
             "-x",
         ] {
@@ -4826,6 +4840,8 @@ mod tests {
             vec!["--proxy", "https://127.0.0.1:8080"],
             vec!["--sponsorblock-remove", "sponsor"],
             vec!["--add-header", "X-Test: 1"],
+            vec!["--add-headers", "X-Test: 1"],
+            vec!["--fixup", "detect_or_warn"],
             vec!["-f", "best"],
             vec!["-xf", "best"],
             vec!["-fbest", "--write-thumbnail"],

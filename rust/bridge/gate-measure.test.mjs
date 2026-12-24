@@ -1097,3 +1097,40 @@ test('speculative loads are counted: prefetch, prerender, rules, Link', async ()
   assert.equal(counted.new.runs[0].assetCount, 3)
   assert.equal(counted.verdict, 'measured-manual-pending')
 })
+
+test('XHR-loaded code assets are flagged like fetch-loaded ones', async () => {
+  // codeRefs knew fetch('...js') but not the older spelling of
+  // the same load, XMLHttpRequest.open(method, url): a fetched
+  // loader pulling its bundle (or a lazy chunk) over XHR read
+  // as self-contained under the clean verdict. XHR to a data
+  // endpoint is app behavior, like fetch of data, and stays
+  // clean.
+  const base = {
+    newUrl: 'http://127.0.0.1:9/new/', oldUrl: 'http://127.0.0.1:9/old/',
+    runs: 5, head: 'abcdef0' }
+  const shell = js => async url => url.endsWith('.wasm')
+    ? new Response('\0asm' + 'x'.repeat(70000),
+        { headers: { 'content-type': 'application/wasm' } })
+    : url.includes('app.js')
+      ? new Response(url.includes('/old/') ? 'y' : js)
+      : htmlRes('<script src="app.js"></script>' +
+          "<script>init('./app_bg.wasm')</script>")
+  const xhr = await compareLoads({ ...base,
+    fetchImpl: shell(
+      "const a=new XMLHttpRequest();" +
+      "a.open('GET','https://cdn.example/bundle.js');a.send();" +
+      "const b=new XMLHttpRequest();" +
+      "b.open('GET','./lazy-chunk.js');b.send()") })
+  assert.equal(xhr.passed, false)
+  assert.equal(xhr.new.runs[0].externalAssetCount, 1)
+  assert.equal(xhr.new.runs[0].unmeasuredAssetCount, 1)
+  assert.match(xhr.externalWarning, /cross-origin assets/)
+  assert.equal(xhr.verdict, 'measured-with-warnings-manual-pending')
+  const data = await compareLoads({ ...base,
+    fetchImpl: shell(
+      "const a=new XMLHttpRequest();" +
+      "a.open('GET','https://api.example/search?q=lofi');a.send()") })
+  assert.equal(data.passed, false)
+  assert.equal(data.new.runs[0].externalAssetCount, 0)
+  assert.equal(data.verdict, 'measured-manual-pending')
+})

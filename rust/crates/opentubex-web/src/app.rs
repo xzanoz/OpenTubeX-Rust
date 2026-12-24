@@ -4556,7 +4556,7 @@ fn plain_web_ump_notice(
 ) -> Option<(&'static str, &'static str, &'static str)> {
     use crate::player::{playback_source_from_innertube, PlaybackSource, SabrUmpHost};
     let doc = playback_doc?;
-    if ump_host == SabrUmpHost::Present {
+    if matches!(ump_host, SabrUmpHost::Present | SabrUmpHost::Web) {
         return None;
     }
     let fallback = manifest_src.is_some_and(|src| !src.trim().is_empty())
