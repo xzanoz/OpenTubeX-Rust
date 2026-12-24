@@ -1425,3 +1425,47 @@ test('worklet addModule loads are counted, not clean', async () => {
   assert.equal(bare.new.runs[0].dynamicLoadCount, 0)
   assert.equal(bare.verdict, 'measured-manual-pending')
 })
+
+test('image-set string candidates are counted, not clean', async () => {
+  // image-set() names candidates as bare strings as well as
+  // url(): image-set("https://cdn.example/hero.png" 1x) loads
+  // the same file, but no url() token appears, so a hero image
+  // shipped only there (fetched CSS, <style> block, or inline
+  // style) vanished from both totals under the clean verdict.
+  // A type("...") descriptor string names no file and must
+  // not be fetched as an asset.
+  const page = 'http://127.0.0.1:9/app/'
+  assert.equal(externalAssetCount(
+    '<style>.h{background:' +
+    'image-set("https://cdn.example/hero.png" 1x)}</style>', page), 1)
+  assert.deepEqual(assetUrls(
+    '<div style=\'background:' +
+    'image-set("hero.png" 1x, "hero2x.png" 2x)\'></div>', page),
+    ['http://127.0.0.1:9/app/hero.png',
+     'http://127.0.0.1:9/app/hero2x.png'])
+  assert.deepEqual(assetUrls(
+    '<style>.h{background:' +
+    'image-set("hero.avif" type("image/avif"))}</style>', page),
+    ['http://127.0.0.1:9/app/hero.avif'])
+  const report = await compareLoads({
+    newUrl: 'http://127.0.0.1:9/new/', oldUrl: 'http://127.0.0.1:9/old/',
+    runs: 5, head: 'abcdef0',
+    fetchImpl: async url => url.endsWith('.wasm')
+      ? new Response('\0asm' + 'x'.repeat(70000),
+          { headers: { 'content-type': 'application/wasm' } })
+      : url.endsWith('style.css')
+        ? new Response(url.includes('/old/')
+            ? 'y'
+            : '.h{background:' +
+              'image-set("https://cdn.example/hero.png" 1x)}')
+        : url.includes('app.js')
+          ? new Response(url.includes('/old/') ? 'y' : 'x')
+          : htmlRes('<script src="app.js"></script>' +
+              '<link rel="stylesheet" href="style.css">' +
+              "<script>init('./app_bg.wasm')</script>") })
+  assert.equal(report.passed, false)
+  assert.equal(report.new.runs[0].externalAssetCount, 1)
+  assert.equal(report.old.runs[0].externalAssetCount, 0)
+  assert.match(report.externalWarning, /cross-origin assets/)
+  assert.equal(report.verdict, 'measured-with-warnings-manual-pending')
+})

@@ -1677,6 +1677,74 @@ mod cast_mux_tests {
         assert!(failed.load(Ordering::Relaxed));
     }
 
+    // Only GET and HEAD are answered, as in `dlnaMux.js` and
+    // `dlnaMediaServer.js`: any other method on the token path
+    // is a plain 404, never a spawned mux or a forwarded
+    // upstream request carrying the shell's credentials.
+    #[test]
+    fn cast_proxies_answer_only_get_and_head() {
+        fn respond<F: FnOnce(TcpStream) + Send + 'static>(handler: F, request: &[u8]) -> String {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let server = std::thread::spawn(move || {
+                let (stream, _) = listener.accept().unwrap();
+                handler(stream);
+            });
+            let mut client = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            client
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            client.write_all(request).unwrap();
+            let mut response = String::new();
+            client.read_to_string(&mut response).unwrap();
+            server.join().unwrap();
+            response
+        }
+
+        let loopback: IpAddr = "127.0.0.1".parse().unwrap();
+        let failed = Arc::new(AtomicBool::new(false));
+        let mux_failed = Arc::clone(&failed);
+        let response = respond(
+            move |stream| {
+                let config = MuxConfig {
+                    ffmpeg: PathBuf::from("/nonexistent/ffmpeg"),
+                    args: Vec::new(),
+                    content_type: "video/mp4",
+                    path: "/token/video.mp4".to_string(),
+                    device_ip: loopback,
+                    remaining_seconds: 0.0,
+                };
+                handle_mux_client(
+                    stream,
+                    loopback,
+                    &config,
+                    &AtomicBool::new(false),
+                    &mux_failed,
+                    &AtomicUsize::new(0),
+                );
+            },
+            b"POST /token/video.mp4 HTTP/1.1\r\nHost: x\r\n\r\n",
+        );
+        assert!(response.starts_with("HTTP/1.1 404"), "{response:?}");
+        assert!(!failed.load(Ordering::Relaxed));
+
+        let response = respond(
+            move |stream| {
+                handle_proxy_client(
+                    stream,
+                    loopback,
+                    loopback,
+                    "/token/video.mp4",
+                    "http://127.0.0.1:1/v.mp4",
+                    true,
+                    &AtomicBool::new(false),
+                );
+            },
+            b"DELETE /token/video.mp4 HTTP/1.1\r\nHost: x\r\n\r\n",
+        );
+        assert!(response.starts_with("HTTP/1.1 404"), "{response:?}");
+    }
+
     // A peer that is not the casting device is dropped at accept
     // time, before it can hold a bounded handler slot with a
     // slow or silent request head and starve the real device.
@@ -2144,7 +2212,10 @@ fn handle_mux_client(
     let Some((method, request_path, range)) = read_proxy_request(&stream) else {
         return;
     };
-    if normalize_ip(peer_ip) != normalize_ip(config.device_ip) || request_path != config.path {
+    if normalize_ip(peer_ip) != normalize_ip(config.device_ip)
+        || request_path != config.path
+        || (method != "GET" && method != "HEAD")
+    {
         write_status(&mut stream, 404);
         return;
     }
@@ -2694,7 +2765,10 @@ fn handle_proxy_client(
     let Some((method, request_path, range)) = read_proxy_request(&stream) else {
         return;
     };
-    if normalize_ip(peer_ip) != normalize_ip(device_ip) || request_path != path {
+    if normalize_ip(peer_ip) != normalize_ip(device_ip)
+        || request_path != path
+        || (method != "GET" && method != "HEAD")
+    {
         write_status(&mut stream, 404);
         return;
     }

@@ -2138,3 +2138,72 @@ test('negated claims veto like their positive form denied', () => {
       false, JSON.stringify(over))
   }
 })
+
+test('delivered and fulfilled false veto like sent and redeemed', () => {
+  // Delivered and fulfilled are success statuses this
+  // recorder accepts, so denying either beside a sent or
+  // redeemed status contradicts it, in plain, negated,
+  // status, and obfuscated spellings alike.
+  for (const extra of [
+    { chat: { status: 'sent', messages: [{ id: 'msg-1' }],
+      delivered: false } },
+    { chat: { status: 'delivered', messages: [{ id: 'msg-1' }],
+      delivered: 'false' } },
+    { chat: { status: 'sent', messages: [{ id: 'msg-1' }],
+      notDelivered: true } },
+    { redeem: { status: 'redeemed', redemptions: [{ id: 'red-1' }],
+      fulfilled: false } },
+    { redeem: { status: 'fulfilled', redemptions: [{ id: 'red-1' }],
+      unfulfilled: true } },
+    { redeem: { status: 'redeemed',
+      redemptions: [{ id: 'red-1', result: { status: 'unfulfilled' } }] } },
+    { redeem: { status: 'redeemed',
+      redemptions: [{ id: 'red-1', result: { status: 'not-fulfilled' } }] } },
+    { chat: { status: 'sent', messages: [{ id: 'msg-1' }],
+      d3l1v3r3d: false } },
+    { chat: { status: 'sent', messages: [{ id: 'msg-1' }],
+      dereviled: false } },
+    { chat: { status: 'sent', messages: [{ id: 'msg-1' }],
+      qryvirerq: false } },
+    { redeem: { status: 'redeemed', redemptions: [{ id: 'red-1' }],
+      gvmgjmmfe: false } },
+    { redeem: { status: 'redeemed', redemptions: [{ id: 'red-1' }],
+      ufouroovw: false } }
+  ]) {
+    assert.equal(
+      recordTwitchAccountEvidence(complete({ live: true, ...extra }))
+        .passed,
+      false, JSON.stringify(extra))
+  }
+  // The same claims affirmed, and their negations denied,
+  // are clean; the wrapper reads them the same way.
+  assert.equal(recordTwitchAccountEvidence(complete({
+    live: true,
+    chat: { status: 'delivered', messages: [{ id: 'msg-1' }],
+      delivered: true, undelivered: false },
+    redeem: { status: 'fulfilled', redemptions: [{ id: 'red-1' }],
+      fulfilled: true, notFulfilled: false }
+  })).passed, true)
+  const events = [
+    { signedOut: true, followPressed: false, chatError: null,
+      chatMessages: 1, redeemEnabled: 2 },
+    { signedIn: true, followPressed: true, chatError: null,
+      chatMessages: 2, redeemEnabled: 1 }
+  ]
+  const clicks = [{ kind: 'chat-send' }, { kind: 'redeem' },
+    { kind: 'follow' }]
+  const wrap = (over) => ({
+    passed: false, verdict: 'manual-pending', errors: [],
+    events, clicks, recorderSnapshot: complete({ live: true }),
+    ...over
+  })
+  assert.equal(recordTwitchAccountEvidence(wrap({})).passed, true)
+  for (const over of [
+    { delivered: false },
+    { clicks: [{ kind: 'chat-send', delivered: false },
+      ...clicks.slice(1)] }
+  ]) {
+    assert.equal(recordTwitchAccountEvidence(wrap(over)).passed,
+      false, JSON.stringify(over))
+  }
+})

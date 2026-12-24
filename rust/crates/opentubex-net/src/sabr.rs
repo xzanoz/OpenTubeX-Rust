@@ -1507,10 +1507,11 @@ fn stream_parameter(url: &str, name: &str) -> Option<String> {
             }
         }
     }
-    let path = without_fragment
-        .split_once("://")
-        .map(|(_, rest)| rest)
-        .unwrap_or(without_fragment);
+    // The query is not part of the path: left in, it rides the
+    // last segment's value (`fvip/2?expire=...` reads the fvip
+    // as `2?expire=...`) and the backup node is never named.
+    let path = without_fragment.split('?').next().unwrap_or_default();
+    let path = path.split_once("://").map(|(_, rest)| rest).unwrap_or(path);
     let segments: Vec<&str> = path.split('/').collect();
     segments
         .iter()
@@ -5006,6 +5007,17 @@ mod tests {
             )
             .as_deref(),
             Some("https://rr2---sn-def.googlevideo.com/videoplayback/mn/sn-abc%2Csn-def/fvip/2")
+        );
+        // Path-segment form with a query after it: the query must
+        // not ride the last segment's value and lose the backup.
+        assert_eq!(
+            googlevideo_fallback_url(
+                "https://rr1---sn-abc.googlevideo.com/videoplayback/mn/sn-abc,sn-def/fvip/2?expire=123"
+            )
+            .as_deref(),
+            Some(
+                "https://rr2---sn-def.googlevideo.com/videoplayback/mn/sn-abc,sn-def/fvip/2?expire=123"
+            )
         );
         // Already on the backup, or no usable backup named.
         assert_eq!(

@@ -212,8 +212,20 @@ pub fn is_path_inside_folders(path: &str, folders: &[&str]) -> bool {
 }
 
 /// Append a cleaned line to a download log, dropping the oldest
-/// lines past the cap. Cleaning itself is the caller's.
-pub fn append_download_log(log: &mut Vec<String>, cleaned_line: String) {
+/// lines past the cap. Cleaning itself is the caller's, but the
+/// length cap is enforced here as in the source: yt-dlp output is
+/// influenced by the remote site, and a count cap alone leaves
+/// the in-memory log bounded only by the longest line it was fed.
+pub fn append_download_log(log: &mut Vec<String>, mut cleaned_line: String) {
+    if cleaned_line.chars().count() > MAX_LOG_LINE_LENGTH {
+        let cut = cleaned_line
+            .char_indices()
+            .nth(MAX_LOG_LINE_LENGTH - 1)
+            .map(|(index, _)| index)
+            .unwrap_or(cleaned_line.len());
+        cleaned_line.truncate(cut);
+        cleaned_line.push('…');
+    }
     log.push(cleaned_line);
     if log.len() > MAX_LOG_LINES {
         log.drain(..log.len() - MAX_LOG_LINES);
@@ -378,6 +390,14 @@ mod tests {
         assert_eq!(log.len(), MAX_LOG_LINES);
         assert_eq!(log[0], "1");
         assert_eq!(log[MAX_LOG_LINES - 1], "new");
+        // A line past the length cap is cut to it, ellipsis
+        // included, without splitting a multi-byte character.
+        let mut log = Vec::new();
+        append_download_log(&mut log, "é".repeat(MAX_LOG_LINE_LENGTH + 500));
+        assert_eq!(log[0].chars().count(), MAX_LOG_LINE_LENGTH);
+        assert!(log[0].ends_with('…'));
+        append_download_log(&mut log, "x".repeat(MAX_LOG_LINE_LENGTH));
+        assert_eq!(log[1].len(), MAX_LOG_LINE_LENGTH);
         let ids: Vec<i64> = (0..52).collect();
         assert_eq!(log_evictions(&ids), vec![0, 1]);
         assert!(log_evictions(&ids[..50]).is_empty());

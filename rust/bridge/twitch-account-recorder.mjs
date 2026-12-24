@@ -72,7 +72,8 @@
 //   A homoglyph spelling (a Cyrillic lookalike inside token
 //   or failed), a label split by separators (t-o-k-e-n), a
 //   label glued to its value by punctuation (token/<value>),
-//   an enabled:false beside a success, and a nested result of
+//   an enabled, delivered, or fulfilled false beside a
+//   success, and a nested result of
 //   fail, exception, or false veto or scrub the same way, as
 //   do a short reversed label (yek, nip), a compound with one
 //   half reversed (nekotAccess, hasDeliaf), and a spaced
@@ -305,6 +306,7 @@ const LEET_WORDS = new Set(('token secret password passphrase passcode passwd ' 
   'notreachable notworking notoperational nothealthy notauthorized ' +
   'notcomplete notsuccessful failing fails crashed crash broken ' +
   'notavailable undelivered notdelivered unreachable halted stopped ' +
+  'delivered fulfilled unfulfilled notfulfilled ' +
   'interrupted missing empty none notconfirmed issimulated ' +
   'problem fetch seedcode clientkey').split(' '))
 const LEET_COMPOUND = new RegExp([...LEET_WORDS]
@@ -757,6 +759,7 @@ const FAILURE_STATUSES = new Set([
   'not-complete', 'not-valid', 'not-successful', 'not-active',
   'fail', 'failing', 'fails', 'exception', 'crashed', 'crash',
   'broken', 'not-available', 'undelivered', 'not-delivered',
+  'unfulfilled', 'not-fulfilled',
   'unreachable', 'not-reachable', 'halted', 'stopped',
   'interrupted', 'missing', 'empty', 'none', 'false'
 ])
@@ -819,6 +822,11 @@ const CLAIM_FIELDS = new Set([
   'available',
   'done', 'signedin', 'issignedin', 'loggedin', 'authenticated',
   'authorized', 'verified', 'confirmed', 'sent', 'redeemed',
+  // Delivered and fulfilled are success statuses below, so
+  // their false beside a sent/redeemed status contradicts
+  // it like sent/redeemed false does; the negated spellings
+  // (undelivered, notFulfilled) veto through isFailureField.
+  'delivered', 'fulfilled',
   'following', 'isfollowing', 'followed', 'hasfollowed',
   // A control or session named not-enabled, not-ready, or
   // not-connected is the disabled claim in its positive

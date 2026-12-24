@@ -50,8 +50,12 @@ on:
 
 permissions: {}
 
-# Pull request runs share one group per branch and cancel in
-# progress: a newer commit makes the old result worthless.
+# Pull request runs share one group per pull request and cancel
+# in progress: a newer commit makes the old result worthless.
+# The group names the pull request number, not the head branch:
+# two pull requests from different forks often share a branch
+# name (patch-1, fix, main), and a head_ref group would let
+# each cancel the other's run before either result arrives.
 # Push and manual runs get a unique group per run instead.
 # The previous shared group held at most one pending run
 # (queue: single is the default), so with batch pushes landing
@@ -71,7 +75,7 @@ permissions: {}
 # setting bounds queue time, so pending is reported as
 # pending, never as passed (see the status job).
 concurrency:
-  group: ${{ github.event_name == 'pull_request' && format('{0}-{1}', github.workflow, github.head_ref) || format('{0}-{1}', github.workflow, github.run_id) }}
+  group: ${{ github.event_name == 'pull_request' && format('{0}-pr-{1}', github.workflow, github.event.pull_request.number) || format('{0}-{1}', github.workflow, github.run_id) }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:

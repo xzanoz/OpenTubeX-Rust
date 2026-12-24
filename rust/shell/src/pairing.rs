@@ -73,7 +73,10 @@
 //! transfer is not handed over yet: the verified
 //! transfer waits shell-side (`confirmReceiverPairing` /
 //! `cancelReceiverPairing`) until the user confirms the
-//! comparison code matches the approving device, as the
+//! comparison code matches the approving device, but only
+//! until the session's own expiry: a confirm after it
+//! drops and wipes the held transfer instead of joining
+//! this device to an account on a stale approval, as the
 //! source's receiver confirm stage does, so whoever
 //! scanned the code cannot silently join this device to
 //! their account. Cancelling drops a waiting receiver
@@ -1521,11 +1524,20 @@ struct RecipientFlow {
 /// confirm. The transfer's secrets are wiped on drop
 /// and never `Debug`-printed (the flow enum has no
 /// `Debug`); they cross to the renderer only in the
-/// paired reply the confirm returns.
+/// paired reply the confirm returns. `expires_at_ms` is
+/// the consumed session's own expiry, the deadline the
+/// waiting stage showed: without it the verified token,
+/// key, and salt would wait in memory without bound and
+/// a confirm long after the approval (the user walked
+/// away from the verify stage, someone else picked the
+/// device up) would still join this device to that
+/// account. A confirm past it drops the flow instead;
+/// cancelling past it still just drops it.
 struct ReceiverConfirmFlow {
     origin: String,
     recipient_device_id: String,
     recipient_device_name: String,
+    expires_at_ms: i64,
     transfer: PairingPrivacyTransfer,
 }
 
@@ -2294,7 +2306,18 @@ fn pairing_action_with<T: PairingTransport>(
                         .filter(|origin| !origin.is_empty())
                         .is_none_or(|origin| origin == flow.origin) =>
                 {
-                    if action == "confirmReceiverPairing" {
+                    if action == "confirmReceiverPairing" && now_ms() >= flow.expires_at_ms {
+                        // Past the session's expiry the held
+                        // transfer is stale: drop it (wiped)
+                        // rather than hand it over, so the
+                        // user pairs again under a fresh
+                        // approval they are present for.
+                        state.finish(None);
+                        Err(
+                            "This pairing code expired before it was confirmed. Start pairing again."
+                                .to_owned(),
+                        )
+                    } else if action == "confirmReceiverPairing" {
                         let value = paired_reply(
                             &flow.origin,
                             &flow.recipient_device_id,
@@ -2829,14 +2852,14 @@ fn pairing_status_at<T: PairingTransport>(
         verification
             .verify_privacy_key(&transfer.key)
             .map_err(exchange_error)?;
-        Ok(Some(transfer))
+        Ok(Some((transfer, session.expires_at_ms)))
     })();
     match outcome {
         Ok(None) => {
             state.finish(Some(PairingFlow::Recipient(flow)));
             Ok(serde_json::json!({ "state": "waiting", "origin": origin }))
         }
-        Ok(Some(transfer)) if flow.receiver_qr => {
+        Ok(Some((transfer, expires_at_ms))) if flow.receiver_qr => {
             // Verified, but not saved: the transfer waits
             // shell-side until the user confirms the code
             // matches the approving device. Only the code
@@ -2847,6 +2870,7 @@ fn pairing_status_at<T: PairingTransport>(
                     origin: origin.clone(),
                     recipient_device_id: flow.recipient.recipient_device_id.clone(),
                     recipient_device_name: flow.recipient.recipient_device_name.clone(),
+                    expires_at_ms,
                     transfer,
                 },
             ))));
@@ -2856,7 +2880,7 @@ fn pairing_status_at<T: PairingTransport>(
                 "comparisonCode": comparison_code,
             }))
         }
-        Ok(Some(transfer)) => {
+        Ok(Some((transfer, _))) => {
             let value = paired_reply(
                 &origin,
                 &flow.recipient.recipient_device_id,
@@ -5683,6 +5707,70 @@ mod tests {
             None,
         )
         .is_err());
+    }
+
+    #[test]
+    fn receiver_confirm_after_session_expiry_drops_the_transfer() {
+        // The verified transfer waits only until the
+        // consumed session's expiry: a confirm after it
+        // hands nothing over, names no secret, and clears
+        // the flow, so a stale approval cannot join this
+        // device to the account. Cancelling after expiry
+        // still just drops the held transfer.
+        let held = |expires_at_ms: i64| {
+            let state = PairingFlowState::default();
+            state.finish(Some(PairingFlow::ReceiverConfirm(Box::new(
+                ReceiverConfirmFlow {
+                    origin: ORIGIN.to_owned(),
+                    recipient_device_id: "MDEyMzQ1Njc4OTo7PD0-Pw".to_owned(),
+                    recipient_device_name: "Phone".to_owned(),
+                    expires_at_ms,
+                    transfer: transfer(),
+                },
+            ))));
+            state
+        };
+        let fake = FlowTransport::default();
+        let state = held(now_ms() - 1);
+        let refused = flow_action(
+            &state,
+            &fake,
+            "confirmReceiverPairing",
+            None,
+            Some(ORIGIN),
+            None,
+            None,
+        )
+        .expect_err("expired confirm");
+        assert!(refused.contains("expired"), "{refused}");
+        assert!(!refused.contains(&transfer().key));
+        assert!(!refused.contains(&transfer().token));
+        assert!(fake.requests().is_empty());
+        // Cleared, not kept for a later confirm.
+        assert!(flow_action(
+            &state,
+            &fake,
+            "confirmReceiverPairing",
+            None,
+            Some(ORIGIN),
+            None,
+            None,
+        )
+        .is_err());
+        let state = held(now_ms() - 1);
+        assert_eq!(
+            flow_action(
+                &state,
+                &fake,
+                "cancelReceiverPairing",
+                None,
+                Some(ORIGIN),
+                None,
+                None,
+            )
+            .expect("cancelled")["state"],
+            "cancelled"
+        );
     }
 
     #[test]

@@ -422,6 +422,29 @@ function codeRefs(text, isCss) {
       /@import\s+(?:url\(\s*)?["']?([^"')\s]+)/gi)) refs.push(match[1])
     for (const match of text.matchAll(
       /url\(\s*["']?([^"')]+)["']?\s*\)/gi)) refs.push(match[1].trim())
+    // image-set() also names candidates as bare strings:
+    // image-set("https://cdn.example/hero.png" 1x) loads the
+    // same file as the url() spelling, but no url() token
+    // appears, so a hero image shipped only there vanished
+    // from both totals under the clean verdict. Only quoted
+    // strings at the top level are candidates; a type("...")
+    // or format("...") descriptor string names no file.
+    for (const match of text.matchAll(/\bimage-set\(/gi)) {
+      let depth = 1
+      let i = match.index + match[0].length
+      while (i < text.length && depth > 0) {
+        const ch = text[i]
+        if (ch === '(') depth++
+        else if (ch === ')') depth--
+        else if (depth === 1 && (ch === '"' || ch === "'")) {
+          const end = text.indexOf(ch, i + 1)
+          if (end === -1) break
+          refs.push(text.slice(i + 1, end))
+          i = end
+        }
+        i++
+      }
+    }
     return refs
   }
   for (const match of text.matchAll(new RegExp(

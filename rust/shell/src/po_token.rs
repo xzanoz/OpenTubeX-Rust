@@ -728,9 +728,9 @@ const MAX_ERROR_CHARS: usize = 300;
 /// control character is redacted whole (no forged log lines
 /// or terminal escapes), and the result is capped. URL-shaped
 /// includes the spellings without a scheme (protocol-relative,
-/// a bare host carrying a query, or a dotted host carrying a
-/// path, whose segments can be session values even with no
-/// query to mark them), and an assignment-shaped
+/// a bare host carrying a query or a fragment, or a dotted host
+/// carrying a path, whose segments can be session values even
+/// with no query to mark them), and an assignment-shaped
 /// word (`name=value`, or `name:value` with the colon not
 /// merely trailing prose punctuation) is redacted at any
 /// length, since a short session value rides one as easily as
@@ -762,6 +762,7 @@ fn sanitize_mint_error(message: &str) -> String {
             if word.contains("://")
                 || word.starts_with("//")
                 || word.contains('?')
+                || word.contains('#')
                 || word
                     .split_once('/')
                     .is_some_and(|(host, _)| host.contains('.'))
@@ -3932,6 +3933,13 @@ mod tests {
         // and stays prose.
         assert_eq!(
             sanitize_mint_error("failed www.youtube.com/s/player/abc123"),
+            "failed <url>"
+        );
+        // A fragment carries session values the same way a query
+        // does, so the bare-host spelling with one is a URL too,
+        // even with no scheme, path, or query to mark it.
+        assert_eq!(
+            sanitize_mint_error("failed www.youtube.com#session"),
             "failed <url>"
         );
         // A token under the length cap is still a token:
