@@ -1048,8 +1048,16 @@ document.getElementById('dist').addEventListener('click', async (event) => {
     }).filter(r => r && !/^([a-z][a-z0-9+.-]*:|\/\/|#)/i.test(r)))]
     for (const ref of local) {
       const rel = ref.replace(/^\.\//, '').replace(/^\//, '')
+      // Percent-encoded dot segments (%2e%2e%2f) resolve outside
+      // dist/ in the browser URL parser and on static servers,
+      // while the plain ../ test above never sees them; judge the
+      // decoded spelling too, fetch keeps the original.
+      let decoded = rel
+      try { decoded = decodeURIComponent(rel) } catch { /* keep raw */ }
       if (rel === '..' || rel.startsWith('../') || rel.includes('/../') ||
-          rel.includes('\\')) {
+          rel.includes('\\') ||
+          decoded === '..' || decoded.startsWith('../') ||
+          decoded.includes('/../') || decoded.includes('\\')) {
         assetsOk = false
         log(`dist index references outside dist/: ${ref}`)
       } else if (!assets.includes(rel)) {
@@ -1182,7 +1190,13 @@ document.getElementById('dist').addEventListener('click', async (event) => {
         text.match(/^Locale Name:\s*(.+)$/m)?.[1]?.trim() ?? null)
       log(`locale ${locale}: HTTP ${res.status}, ${text.length} chars, ` +
         `has "Locale Name:": ${named}, first line: ${text.split('\n')[0]}`)
-      if (!res.ok || !named || text.length < 1000) localesOk = false
+      // An SPA fallback shell at 200 text/html is not a locale
+      // file, however long it is; YAML arrives as yaml/text/plain/
+      // octet-stream depending on the static server, never html.
+      if (!res.ok || !named || text.length < 1000 ||
+          /text\/html/i.test(res.headers.get('content-type') ?? '')) {
+        localesOk = false
+      }
     } catch (error) {
       localesOk = false
       logError(`locale ${locale}`, error)
@@ -1250,19 +1264,29 @@ document.getElementById('fetch').addEventListener('click', async (event) => {
     const res = await fetchWithTimeout(url)
     const body = await res.text()
     let count = null
+    let videos = 0
     try {
       const parsed = JSON.parse(body)
-      if (Array.isArray(parsed)) count = parsed.length
+      if (Array.isArray(parsed)) {
+        count = parsed.length
+        // A non-empty array alone is not a search result: an
+        // instance answering junk (or an error list) at 200 would
+        // pass on length. type=video items carry type 'video'
+        // and a videoId.
+        videos = parsed.filter(item => item?.type === 'video' &&
+          typeof item?.videoId === 'string' && item.videoId).length
+      }
     } catch { /* count stays null; the excerpt below is the evidence */ }
     log(`real fetch: HTTP ${res.status}, ${body.length} chars, ` +
       `JSON array length: ${count ?? 'not an array'}, ` +
-      `excerpt: ${body.slice(0, 300)}`)
-    const ok = res.ok && count !== null && count > 0
+      `video items: ${videos}, excerpt: ${body.slice(0, 300)}`)
+    const ok = res.ok && videos > 0
     setCheck('fetch', ok,
-      ok ? `pass: HTTP ${res.status}, ${count} results from ${urls[0]}`
-         : `FAIL: HTTP ${res.status}, results=${count ?? 'none'} (see log)`)
+      ok ? `pass: HTTP ${res.status}, ${videos} video results from ${urls[0]}`
+         : `FAIL: HTTP ${res.status}, results=${count ?? 'none'}, ` +
+           `video items=${videos} (see log)`)
     verdict.textContent = ok
-      ? `real fetch: ${count} search results from ${urls[0]}.`
+      ? `real fetch: ${videos} video search results from ${urls[0]}.`
       : 'real fetch: no usable search results. Instance down, CORS, or ' +
         'rate limit are all possible; the log has the exact answer.'
     verdict.className = ok ? 'pass' : 'fail'
@@ -1345,16 +1369,25 @@ document.getElementById('public-player').addEventListener('click', async (event)
       showPlayerStatus('waiting-for-playback', { currentTime: video.currentTime })
       await new Promise(resolve => setTimeout(resolve, 250))
     }
-    showPlayerStatus('gate-verdict', { currentTime: video.currentTime })
+    // currentTime > 0.5 alone can be a seeked or stalled frame
+    // left from an earlier run (the player is reused): playback
+    // must still be advancing when sampled a second later.
+    const sampledAt = video.currentTime
+    await new Promise(resolve => setTimeout(resolve, 1000))
+    const advanced = video.currentTime - sampledAt
+    showPlayerStatus('gate-verdict',
+      { currentTime: video.currentTime, advanced })
     const state = publicPlayer.getState()
     const variants = publicPlayer.getVariantTracks()
     log(`public player state: currentTime=${state.currentTime} ` +
       `duration=${state.duration} paused=${state.paused} ` +
       `readyState=${state.readyState} video=${state.videoWidth}x${state.videoHeight} ` +
       `manifestType=${state.manifestType} variantTracks=${variants.length}`)
-    const ok = video.currentTime > 0.5 && !video.paused && variants.length > 0
+    const ok = video.currentTime > 0.5 && !video.paused &&
+      advanced >= 0.25 && variants.length > 0
     setCheck('shaka', ok,
       ok ? `pass: playing, currentTime=${video.currentTime.toFixed(2)}s, ` +
+           `advanced=${advanced.toFixed(2)}s in 1s, ` +
            `${variants.length} variant tracks`
          : 'FAIL: playback time did not advance within 30s (see log)')
     verdict.textContent = ok
@@ -1521,16 +1554,25 @@ document.getElementById('run').addEventListener('click', async (event) => {
 
     log(`search(${JSON.stringify(query)}) via the bridge handle ...`)
     const page = await extractor.search(query)
-    if (!page || typeof page !== 'object' || !Object.keys(page).length) {
-      throw new Error('search returned an empty payload; not a pass')
+    // Any non-empty object is not a search result: an error-shaped
+    // payload has keys too. youtubei.js Search carries its items
+    // in results/contents; at least one must actually be there.
+    const resultCount = Math.max(page?.results?.length ?? 0,
+      page?.contents?.length ?? 0, page?.videos?.length ?? 0)
+    if (!resultCount) {
+      throw new Error('search returned no result items; not a pass')
     }
+    log(`search result items: ${resultCount}`)
     log('search OK, raw page payload summary:')
     log(summarize(page))
     verdictEl.textContent = 'extractor check pass: real youtubei.js loaded, ' +
       'one real Innertube search returned a payload. The gate itself ' +
       'is still manual-pending (passed: false). See log/console.'
     verdictEl.className = 'pass'
-    setCheck('extractor', true)
+    // Bind the check to the exact youtubei.js build that ran; a
+    // bare pass cannot tell the esm.sh build from the jsDelivr one.
+    setCheck('extractor', true,
+      `pass: real search via ${youtubeiUrl} (see log)`)
     console.log('[bridge-gate] search raw page payload:', page)
   } catch (error) {
     logError('extractor/search', error)

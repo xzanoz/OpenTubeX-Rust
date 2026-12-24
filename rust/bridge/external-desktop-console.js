@@ -87,7 +87,7 @@
       '$1[redacted]')
     .replace(/([?&](?:code|otp|sig|signature|auth|key)=)[^&\s"]+/gi,
       '$1[redacted]')
-    .replace(/\b([\w-]*(?:api[-_ ]?key|client[-_ ]?id|user[-_ ]code|device[-_ ]code|secret[-_ ]key|private[-_ ]key|token|password|authorization|cookie|secret|session|credential|nonce))(["' :=]+(?:(?:is|was)["' :=]+)?)[^\s"',}]+/gi,
+    .replace(/\b([\w-]*(?:api[-_ ]?key|client[-_ ]?id|(?:user|device|verification|auth|confirmation|security|recovery|login)[-_ ]?code|secret[-_ ]?key|private[-_ ]?key|token|pass(?:word|wd|phrase|code)|pwd|pin(?:code)?|otp|totp|mfa|authorization|cookie|secret|session|credential|nonce|bearer|jwt|oauth|csrf|xsrf|signature)[\w-]*)(["' :=]+(?:(?:is|was)["' :=]+)?)[^\s"',}]+/gi,
       '$1$2[redacted]').slice(0, 500)
   // Errors are capped like every other kept list: a page error
   // loop must not grow the evidence without bound.
@@ -97,7 +97,8 @@
   }
   // Recorded hash is the path only; the full hash stays internal
   // for step matching, where the platform query matters.
-  const recordedHash = hash => hash.split('?')[0]
+  const recordedHash = hash =>
+    redact(hash.split('?')[0].slice(0, 200))
 
   addEventListener('error', e => pushError(String(e.message || e.type)))
   addEventListener('unhandledrejection', e =>

@@ -61,7 +61,10 @@
 //! password), and the token-bearing types have no `Debug` that
 //! prints their contents. A panicking job is caught, answered
 //! with an error, and the worker keeps serving the queue
-//! instead of leaving every caller waiting forever.
+//! instead of leaving every caller waiting forever; a worker
+//! that dies outside that guard is replaced once on the next
+//! enqueue, with the attested flag reset, instead of failing
+//! every later command for the life of the process.
 //!
 //! Isolation, mirroring the Electron partition: a hidden,
 //! unfocusable window on the core data URL, `incognito(true)`, a
@@ -263,14 +266,18 @@ impl PoTokenState {
             .queue
             .lock()
             .map_err(|_| "PO token queue is unavailable".to_string())?;
-        if queue.is_none() {
+        enqueue_recovering(&mut queue, job, || {
+            // A fresh worker holds no attestation (its startup
+            // clears any stale mint session), so the shared
+            // flag must not keep claiming one a dead worker
+            // left behind.
+            self.attested.store(false, Ordering::Relaxed);
             let (sender, receiver) = std::sync::mpsc::sync_channel(QUEUE_CAPACITY);
             let app = app.clone();
             let attested = Arc::clone(&self.attested);
             std::thread::spawn(move || worker(app, receiver, attested));
-            *queue = Some(sender);
-        }
-        try_enqueue(queue.as_ref().expect("just spawned"), job)
+            sender
+        })
     }
 }
 
@@ -280,11 +287,35 @@ impl Default for PoTokenState {
     }
 }
 
-fn try_enqueue(queue: &SyncSender<Job>, job: Job) -> Result<(), String> {
-    queue.try_send(job).map_err(|error| match error {
-        TrySendError::Full(_) => "PO token queue is full".to_string(),
-        TrySendError::Disconnected(_) => "PO token worker is gone".to_string(),
-    })
+/// Enqueues `job`, spawning the worker on first use. A
+/// disconnected queue means the worker thread died outside its
+/// per-job panic guard (its startup clear, or the discard in
+/// panic recovery); that must not fail every later command for
+/// the life of the process, so spawn one replacement worker
+/// and retry the same job on it exactly once. A full queue is
+/// backpressure, not death, and never respawns.
+fn enqueue_recovering(
+    queue: &mut Option<SyncSender<Job>>,
+    job: Job,
+    mut spawn: impl FnMut() -> SyncSender<Job>,
+) -> Result<(), String> {
+    if queue.is_none() {
+        *queue = Some(spawn());
+    }
+    let job = match queue.as_ref().expect("just spawned").try_send(job) {
+        Ok(()) => return Ok(()),
+        Err(TrySendError::Full(_)) => return Err("PO token queue is full".to_string()),
+        Err(TrySendError::Disconnected(job)) => job,
+    };
+    *queue = Some(spawn());
+    queue
+        .as_ref()
+        .expect("just spawned")
+        .try_send(job)
+        .map_err(|error| match error {
+            TrySendError::Full(_) => "PO token queue is full".to_string(),
+            TrySendError::Disconnected(_) => "PO token worker is gone".to_string(),
+        })
 }
 
 /// Whether an `eval_with_callback` reply for
@@ -3424,57 +3455,91 @@ mod tests {
 
     #[test]
     fn queue_is_bounded_and_serial() {
+        fn no_spawn() -> SyncSender<Job> {
+            panic!("a live queue must not respawn its worker")
+        }
         let (sender, receiver) = std::sync::mpsc::sync_channel::<Job>(1);
+        let mut queue = Some(sender);
         let job = || {
             let (reply, _receiver) = std::sync::mpsc::channel();
             Job::Discard { reply }
         };
-        assert!(try_enqueue(&sender, job()).is_ok());
+        assert!(enqueue_recovering(&mut queue, job(), no_spawn).is_ok());
+        // A full queue is backpressure: refused, and the worker
+        // is not respawned for it.
         assert_eq!(
-            try_enqueue(&sender, job()),
+            enqueue_recovering(&mut queue, job(), no_spawn),
             Err("PO token queue is full".to_string())
         );
         // A refused job neither displaces the queued one nor
         // wedges the queue: once the worker takes the queued
         // job, the next enqueue succeeds.
         assert!(matches!(receiver.recv(), Ok(Job::Discard { .. })));
-        assert!(try_enqueue(&sender, job()).is_ok());
+        assert!(enqueue_recovering(&mut queue, job(), no_spawn).is_ok());
         assert!(matches!(receiver.recv(), Ok(Job::Discard { .. })));
-        // A gone worker is its own error, not a full queue.
+        // A dead worker (its receiver dropped outside the
+        // per-job panic guard) does not fail every later
+        // command: one replacement is spawned and the same job
+        // is delivered to it.
         drop(receiver);
+        let replacement = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let spawns = std::rc::Rc::new(std::cell::Cell::new(0));
+        let (slot, count) = (replacement.clone(), spawns.clone());
+        assert!(enqueue_recovering(&mut queue, job(), move || {
+            count.set(count.get() + 1);
+            let (sender, receiver) = std::sync::mpsc::sync_channel::<Job>(1);
+            *slot.borrow_mut() = Some(receiver);
+            sender
+        })
+        .is_ok());
+        assert_eq!(spawns.get(), 1);
+        let receiver = replacement.borrow_mut().take().expect("replacement queue");
+        assert!(matches!(receiver.recv(), Ok(Job::Discard { .. })));
+        // A replacement that is already gone too is the old
+        // error after exactly one respawn, never a spawn loop.
+        drop(receiver);
+        let spawns = std::rc::Rc::new(std::cell::Cell::new(0));
+        let count = spawns.clone();
         assert_eq!(
-            try_enqueue(&sender, job()),
+            enqueue_recovering(&mut queue, job(), move || {
+                count.set(count.get() + 1);
+                std::sync::mpsc::sync_channel::<Job>(1).0
+            }),
             Err("PO token worker is gone".to_string())
         );
+        assert_eq!(spawns.get(), 1);
 
         // Jobs reach the one worker in enqueue order, whatever
         // their kind, so a discard queued after a generate can
         // never overtake it and a mint never runs ahead of the
         // attestation it depends on.
         let (sender, receiver) = std::sync::mpsc::sync_channel::<Job>(QUEUE_CAPACITY);
+        let mut queue = Some(sender);
         let (reply, _receiver) = std::sync::mpsc::channel();
         let mut args = valid_args();
         args.video_id = "first".to_string();
-        assert!(try_enqueue(
-            &sender,
+        assert!(enqueue_recovering(
+            &mut queue,
             Job::Generate {
                 args: Box::new(args),
                 reply,
-            }
+            },
+            no_spawn
         )
         .is_ok());
         let (reply, _receiver) = std::sync::mpsc::channel();
-        assert!(try_enqueue(
-            &sender,
+        assert!(enqueue_recovering(
+            &mut queue,
             Job::MintFromAttestation {
                 video_id: "second".to_string(),
                 proxy_url: None,
                 reply,
-            }
+            },
+            no_spawn
         )
         .is_ok());
         let (reply, _receiver) = std::sync::mpsc::channel();
-        assert!(try_enqueue(&sender, Job::Discard { reply }).is_ok());
+        assert!(enqueue_recovering(&mut queue, Job::Discard { reply }, no_spawn).is_ok());
         match receiver.recv() {
             Ok(Job::Generate { args, .. }) => assert_eq!(args.video_id, "first"),
             _ => panic!("generate must come first"),

@@ -283,9 +283,12 @@
 //! magic in every dex entry, and stale-install
 //! removal in the smoke scripts; no live or
 //! desktop run recorded and no P0 status
-//! rose). Latest test counts: bridge 171/171
-//! in total; web 472 and net 183; in the latest
-//! reported CI Conflicts, rust, web, and tvos
+//! rose), and `1df54ca` (documentation-label
+//! refresh only here: HEAD label, test counts,
+//! and CI state; no item was re-audited and no
+//! P0 status rose). Latest test counts: bridge
+//! 173/173 in total; web 472 and net 184; in the
+//! latest reported CI Conflicts, rust, web, and tvos
 //! succeeded and the rest were still running
 //! or queued when reported; running or queued
 //! is not a pass, and none of that closes a
@@ -344,7 +347,7 @@
 //! proof (deep-link delivery, PO mint, SABR/UMP playback
 //! in a packaged shell, presentation transitions) is
 //! missing. The five live-proof P0 gates in
-//! `RUST-MIGRATION.md` all stay open at `b9d836b`:
+//! `RUST-MIGRATION.md` all stay open at `1df54ca`:
 //! (1) a PO-token mint inside the packaged app, now
 //! blocked only by live proof, not by missing wiring;
 //! (2) YouTube/SABR playback end to end, sustained and
@@ -362,7 +365,7 @@
 //! home/search routes (`f16d4bc`, Twitch at `9ac8078`), not yet proven
 //! live, so it closes none of the five
 //! P0 gates. Latest counts: web 472 tests
-//! (net 183; bridge 171/171) and the latest
+//! (net 184; bridge 173/173) and the latest
 //! reported CI (Conflicts, rust, web, and tvos
 //! succeeded, the rest still running or queued
 //! when reported) close none of them.
@@ -1230,7 +1233,7 @@ pub const PARITY_AUDIT: &[ParityItem] = &[
     },
 ];
 
-/// The remaining gaps at HEAD `b9d836b`, ranked P0 (SABR
+/// The remaining gaps at HEAD `1df54ca`, ranked P0 (SABR
 /// playback cannot start in a shipped build) through P3
 /// (polish and dedupe). Each entry is (priority, area in
 /// `PARITY_AUDIT`, file evidence), in priority order. The
@@ -1329,9 +1332,12 @@ pub const PARITY_AUDIT: &[ParityItem] = &[
 /// recorder verdicts, pairing key type,
 /// downloads FIFO guard, and CI asset checks,
 /// documentation alignment only with no live
-/// or desktop run and no P0 status rose;
+/// or desktop run and no P0 status rose, and
+/// at `1df54ca` for documentation labels only
+/// (HEAD, test counts, and CI state), with no
+/// item re-audited and no P0 status rose;
 /// latest test counts web 472,
-/// net 183, bridge 171/171,
+/// net 184, bridge 173/173,
 /// bridge Twitch account tests 14/14; the
 /// SoundCloud/PeerTube/Rumble trending endpoint fixes
 /// from `96dd1a3` replace the endpoints that failed the

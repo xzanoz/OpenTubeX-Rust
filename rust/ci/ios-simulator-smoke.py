@@ -140,6 +140,17 @@ def check_app_identity(app):
     if info.get("DTPlatformName") != "iphonesimulator":
         sys.exit("DTPlatformName is not iphonesimulator: "
                  f"{info.get('DTPlatformName')!r}")
+    # The deep-link check below only proves this process
+    # stayed alive after openurl; if this bundle did not
+    # claim the scheme, openurl could have been handled by
+    # another installed app and still pass. Require the
+    # exact scheme entry in this bundle, as the workflow
+    # verify step does, so delivery is to this app.
+    schemes = [s for t in info.get("CFBundleURLTypes", [])
+               if isinstance(t, dict)
+               for s in t.get("CFBundleURLSchemes", [])]
+    if "opentubex" not in schemes:
+        sys.exit("no exact opentubex CFBundleURLSchemes entry")
 
 
 def main():

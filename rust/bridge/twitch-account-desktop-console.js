@@ -68,7 +68,7 @@
       '$1[redacted]')
     .replace(/([?&](?:code|otp|sig|signature|auth|key)=)[^&\s"]+/gi,
       '$1[redacted]')
-    .replace(/\b([\w-]*(?:api[-_ ]?key|client[-_ ]?id|user[-_ ]code|device[-_ ]code|secret[-_ ]key|private[-_ ]key|token|password|authorization|cookie|secret|session|credential|nonce))(["' :=]+(?:(?:is|was)["' :=]+)?)[^\s"',}]+/gi,
+    .replace(/\b([\w-]*(?:api[-_ ]?key|client[-_ ]?id|(?:user|device|verification|auth|confirmation|security|recovery|login)[-_ ]?code|secret[-_ ]?key|private[-_ ]?key|token|pass(?:word|wd|phrase|code)|pwd|pin(?:code)?|otp|totp|mfa|authorization|cookie|secret|session|credential|nonce|bearer|jwt|oauth|csrf|xsrf|signature)[\w-]*)(["' :=]+(?:(?:is|was)["' :=]+)?)[^\s"',}]+/gi,
       '$1$2[redacted]').slice(0, 500)
   const pushError = message => {
     if (report.errors.length >= 100) { report.truncated = true; return }
@@ -88,7 +88,7 @@
     return {
       // Path only: the query can name the channel, and nothing
       // in it is needed to prove the account state.
-      hash: location.hash.split('?')[0],
+      hash: redact(location.hash.split('?')[0].slice(0, 200)),
       signedIn: present('.twitchAccountName'),
       signedOut: present('.twitchAccountSignedOut'),
       signInCodePending: present('.twitchAccountPending'),
@@ -134,7 +134,7 @@
       report.clicks.push({ t: at(), kind, disabled: Boolean(button.disabled) })
       clickBaselines.push(
         { events: report.events.length, state: snapshot() })
-    }
+    } else report.truncated = true
   }, true)
 
   addEventListener('error', e => pushError(String(e.message || e.type)))
@@ -179,6 +179,12 @@
   const skeleton = () => ({
     live: true,
     capturedAt: new Date().toISOString(),
+    // The skeleton carries the session's own blemishes, so
+    // saving it alone cannot launder an errored or truncated
+    // session into a clean pass once ids are filled.
+    ...(report.errors.length
+      ? { errorCount: report.errors.length } : {}),
+    ...(report.truncated ? { truncated: true } : {}),
     note: 'Fill each empty id from the screen only if it is ' +
       'shown; leave it empty otherwise. Never add a credential, ' +
       'sign-in code, account name, or chat text.',

@@ -256,3 +256,27 @@ test('no false pass: head metas, worker-src, external refs, stamp assets', () =>
   // A touchscreen laptop in a narrow window is not a phone.
   assert.match(html, /matchMedia\('\(pointer: coarse\)'\)\.matches/)
 })
+
+test('no false pass: encoded traversal, junk payloads, stalled player', () => {
+  // %2e%2e%2f resolves outside dist/ in the URL parser while the
+  // plain ../ test never sees it; the decoded spelling is judged.
+  assert.match(html, /decoded = decodeURIComponent\(rel\)/)
+  assert.match(html, /decoded\.startsWith\('\.\.\/'\)/)
+  // A locale answered by an SPA fallback shell is not a locale.
+  assert.match(html,
+    /text\\\/html\/i\.test\(res\.headers\.get\('content-type'\)/)
+  // Fetch pass needs real video items, not any non-empty array;
+  // extractor pass needs result items, not any non-empty object,
+  // and binds the exact youtubei.js build that ran.
+  assert.match(html, /item\?\.type === 'video'/)
+  assert.match(html, /typeof item\?\.videoId === 'string'/)
+  assert.match(html, /const ok = res\.ok && videos > 0/)
+  assert.match(html, /page\?\.results\?\.length/)
+  assert.match(html, /page\?\.contents\?\.length/)
+  assert.match(html, /search returned no result items; not a pass/)
+  assert.match(html, /real search via \$\{youtubeiUrl\}/)
+  // A seeked/stalled frame past 0.5s is not playback: time must
+  // still advance when sampled a second later.
+  assert.match(html, /const advanced = video\.currentTime - sampledAt/)
+  assert.match(html, /advanced >= 0\.25/)
+})

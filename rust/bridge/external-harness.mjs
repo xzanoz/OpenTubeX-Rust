@@ -56,9 +56,14 @@ const MAX_SET_COOKIES_PER_RESPONSE = 64
 // Bounded body read: the text, or null past the cap (the stream is
 // cancelled, not drained). Throws only on a transport read error.
 async function readBounded (response, cap = MAX_BODY_BYTES) {
+  const declared = Number(response.headers?.get?.('content-length'))
+  if (declared > cap) {
+    await response.body?.cancel?.().catch(() => {})
+    return null
+  }
   if (!response.body?.getReader) {
     const text = await response.text()
-    return text.length > cap ? null : text
+    return Buffer.byteLength(text) > cap ? null : text
   }
   const reader = response.body.getReader()
   const chunks = []
@@ -89,13 +94,19 @@ function usage () {
 
 export function parseArgs (argv) {
   const config = { ...DEFAULTS, json: false, dryRun: false, help: false }
+  const seen = new Set()
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i]
     const take = (name) => {
+      // A repeated option must not silently replace the
+      // earlier target or query with a later one.
+      if (seen.has(name)) throw new Error(`${name} given twice`)
+      seen.add(name)
       const value = argv[++i]
       if (value === undefined || value.startsWith('--') || !value.trim()) {
         throw new Error(`${name} needs a value`)
       }
+      if (value.length > 254) throw new Error(`${name} value too long`)
       return value
     }
     if (arg === '--json') config.json = true
@@ -128,9 +139,15 @@ export function isBrowserCheck (status, headers, body) {
 
 function errorText (error) {
   // Never echo a URL or body: a search URL holds the query, and a
-  // transport error can carry either. Name and cause code only.
+  // transport error can carry either. Name and cause code only,
+  // and only in the shape a transport error actually uses: a
+  // planted cause code must not ride out as a credential.
+  const name = /^[A-Za-z][A-Za-z0-9]{0,63}$/.test(error?.name ?? '')
+    ? error.name : 'Error'
   const cause = error?.cause?.code ?? error?.cause?.name
-  return cause ? `${error.name} (${cause})` : String(error?.name ?? 'Error')
+  return typeof cause === 'string' &&
+    /^[A-Za-z][A-Za-z0-9_-]{0,63}$/.test(cause)
+    ? `${name} (${cause})` : name
 }
 
 // Server free text kept for diagnosis (titles, header values)
@@ -155,7 +172,7 @@ const redact = (value) => String(value)
     '$1[redacted]')
   .replace(/([?&](?:code|otp|sig|signature|auth|key)=)[^&\s"]+/gi,
     '$1[redacted]')
-  .replace(/\b([\w-]*(?:api[-_ ]?key|client[-_ ]?id|user[-_ ]code|device[-_ ]code|secret[-_ ]key|private[-_ ]key|token|password|authorization|cookie|secret|session|credential|nonce))(["' :=]+(?:(?:is|was)["' :=]+)?)[^\s"',}]+/gi,
+  .replace(/\b([\w-]*(?:api[-_ ]?key|client[-_ ]?id|(?:user|device|verification|auth|confirmation|security|recovery|login)[-_ ]?code|secret[-_ ]?key|private[-_ ]?key|token|pass(?:word|wd|phrase|code)|pwd|pin(?:code)?|otp|totp|mfa|authorization|cookie|secret|session|credential|nonce|bearer|jwt|oauth|csrf|xsrf|signature)[\w-]*)(["' :=]+(?:(?:is|was)["' :=]+)?)[^\s"',}]+/gi,
     '$1$2[redacted]')
 const headerText = (value) =>
   value == null ? null : redact(value).slice(0, 80)
@@ -216,7 +233,7 @@ class RumbleSession {
       // backslash, as in rumble_text.rs: it goes back out verbatim.
       if (!/^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/.test(name) ||
           !/^[\x21-\x7e]*$/.test(value) || /["\\]/.test(value) ||
-          name.length + value.length > MAX_COOKIE_BYTES) {
+          name.length > 128 || name.length + value.length > MAX_COOKIE_BYTES) {
         continue
       }
       let domain = null
@@ -262,9 +279,11 @@ class RumbleSession {
   async getPage (url) {
     let current = url
     for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
-      const host = new URL(current).hostname
-      if (!RUMBLE_HOSTS.includes(host)) {
-        return { ok: false, error: 'redirect left Rumble hosts', hops: this.hops }
+      const parsed = new URL(current)
+      const host = parsed.hostname
+      if (parsed.protocol !== 'https:' ||
+          !RUMBLE_HOSTS.includes(host)) {
+        return { ok: false, error: 'redirect left Rumble hosts', hops: [...this.hops] }
       }
       const headers = { Accept: 'text/html' }
       const cookie = this.cookieHeader(new URL(current))
@@ -277,7 +296,7 @@ class RumbleSession {
           signal: AbortSignal.timeout(TIMEOUT_MS)
         })
       } catch (error) {
-        return { ok: false, error: errorText(error), hops: this.hops }
+        return { ok: false, error: errorText(error), hops: [...this.hops] }
       }
       this.storeCookies(response.headers.getSetCookie?.() ?? [], host)
       this.hops.push(response.status)
@@ -285,7 +304,15 @@ class RumbleSession {
       if (response.status >= 300 && response.status < 400 && location) {
         // The redirect body is not evidence; cancel, never drain it.
         await response.body?.cancel().catch(() => {})
-        current = new URL(location, current).href
+        try {
+          current = new URL(location, current).href
+        } catch {
+          return {
+            ok: false, status: response.status,
+            error: 'redirect location was not a URL',
+            hops: [...this.hops]
+          }
+        }
         continue
       }
       let body
@@ -299,7 +326,7 @@ class RumbleSession {
           cfMitigated: headerText(response.headers.get('cf-mitigated')),
           server: headerText(response.headers.get('server')),
           error: `body read failed: ${errorText(error)}`,
-          hops: this.hops
+          hops: [...this.hops]
         }
       }
       if (body === null) {
@@ -310,7 +337,7 @@ class RumbleSession {
           cfMitigated: headerText(response.headers.get('cf-mitigated')),
           server: headerText(response.headers.get('server')),
           error: 'response too large',
-          hops: this.hops
+          hops: [...this.hops]
         }
       }
       return {
@@ -321,10 +348,10 @@ class RumbleSession {
         server: headerText(response.headers.get('server')),
         bytes: body.length,
         body,
-        hops: this.hops
+        hops: [...this.hops]
       }
     }
-    return { ok: false, error: `more than ${MAX_REDIRECTS} redirects`, hops: this.hops }
+    return { ok: false, error: `more than ${MAX_REDIRECTS} redirects`, hops: [...this.hops] }
   }
 }
 
@@ -332,6 +359,11 @@ class RumbleSession {
 // enough to say the page carried readable results, not a full parse.
 export function countRumbleSearchResults (html) {
   const blocks = html.split(/<article\b[^>]*class="[^"]*\bvideo-item\b/).slice(1)
+  // A flood of result-shaped blocks is not a search page:
+  // fail closed instead of counting it as evidence.
+  if (blocks.length > 10_000) {
+    return { results: 0, firstTitle: null, firstChannelId: null }
+  }
   const seen = new Set()
   let firstTitle = null
   let firstChannelId = null
@@ -349,8 +381,10 @@ export function countRumbleSearchResults (html) {
           ?.[1]?.replace(/<[^>]+>/g, ' '))
     }
     if (!firstChannelId) {
-      const channel = block.match(/href="\/(c|user)\/([A-Za-z0-9_.-]+)/)
-      firstChannelId = channel ? `${channel[1]}/${channel[2]}` : null
+      const channel = block.match(
+        /href="\/(c|user)\/([A-Za-z0-9_][A-Za-z0-9_.-]{0,99})/)
+      firstChannelId = channel && !channel[2].includes('..')
+        ? `${channel[1]}/${channel[2]}` : null
     }
   }
   return { results: seen.size, firstTitle, firstChannelId }
@@ -363,7 +397,7 @@ export function countRumbleChannelVideos (html) {
     grids++
     try {
       const items = JSON.parse(match[1]).items
-      if (Array.isArray(items)) {
+      if (Array.isArray(items) && items.length <= 10_000) {
         // parse_listed_video also needs a Rumble video link:
         // an entry with no url, or one off Rumble, is no video.
         // The same video listed twice counts once, by its id.
@@ -407,7 +441,7 @@ async function rumbleSteps (config, fetchImpl) {
     step.firstTitle = counted.firstTitle
     channelId = counted.firstChannelId
     step.firstChannelId = channelId
-    step.ok = search.ok && counted.results > 0
+    step.ok = search.status === 200 && counted.results > 0
   }
   steps.push(step)
 
@@ -429,7 +463,7 @@ async function rumbleSteps (config, fetchImpl) {
       const counted = countRumbleChannelVideos(page.body)
       channelStep.grids = counted.grids
       channelStep.videos = counted.videos
-      channelStep.ok = page.ok && counted.videos > 0
+      channelStep.ok = page.status === 200 && counted.videos > 0
     }
     steps.push(channelStep)
   }
@@ -460,7 +494,10 @@ const isClaimId = (value) =>
 function rpcError (doc) {
   // Fixed text, never the server's message: an error body can
   // echo request data, and the verdict only needs the veto.
-  return doc?.error ? 'RPC error' : null
+  return doc?.error ||
+    (Array.isArray(doc?.errors) ? doc.errors.length > 0 : doc?.errors) ||
+    doc?.result?.error
+    ? 'RPC error' : null
 }
 
 async function odyseeSteps (config, fetchImpl) {
@@ -490,10 +527,11 @@ async function odyseeSteps (config, fetchImpl) {
     } else if (Array.isArray(hits)) {
       // odysee_search_ids keeps only hits with a valid claimId,
       // deduped; a hit list of anything else loads no results.
-      const ids = [...new Set(
-        hits.map(hit => hit?.claimId).filter(isClaimId))]
+      const ids = hits.length > 10_000 ? [] : [...new Set(
+        hits.filter(hit => !hit?.error && !hit?.errors)
+          .map(hit => hit?.claimId).filter(isClaimId))]
       searchStep.hits = ids.length
-      searchStep.ok = response.ok && ids.length > 0
+      searchStep.ok = response.status === 200 && ids.length > 0
     } else {
       searchStep.error = 'search answer was not a hit list'
     }
@@ -564,8 +602,9 @@ async function odyseeSteps (config, fetchImpl) {
         // Only this channel's own claims count (signing_channel,
         // as odysee_author reads it): another channel's page
         // riding in the answer is not this channel's proof.
-        const valid = [...new Map(
+        const valid = items.length > 10_000 ? [] : [...new Map(
           items.filter(item => isClaimId(item?.claim_id) &&
+            !item?.error && !item?.errors &&
             item?.signing_channel?.claim_id === claimId)
             .map(item => [item.claim_id, item])).values()]
         pageStep.items = valid.length
@@ -626,7 +665,12 @@ if (import.meta.url === `file://${process.argv[1]}`) {
   if (config.help) {
     console.log(usage())
   } else if (config.dryRun) {
-    console.log(JSON.stringify({ ...config, network: false }))
+    // Queries are free text a credential could be pasted
+    // into; the plan names the channel, never the queries.
+    console.log(JSON.stringify({
+      ...config, rumbleQuery: '[redacted]',
+      odyseeQuery: '[redacted]', network: false
+    }))
   } else {
     const report = await run(config)
     console.log(config.json ? JSON.stringify(report) : JSON.stringify(report, null, 2))

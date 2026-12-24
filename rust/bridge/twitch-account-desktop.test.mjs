@@ -253,7 +253,8 @@ test('recorder tracks sign-in/chat/redeem/follow state, no secrets', () => {
     'Cookie: a=x; b=planted-cookie nonce=planted-nonce ' +
     'https://user:planted-pass@example.invalid/?code=planted-code' +
     '&key=planted-key&sig=planted-sig ' +
-    'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.planted-jwt'
+    'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.planted-jwt' +
+    ' session_id=planted-session deviceCode=planted-device verification_code=planted-verification passwd=planted-passwd'
   tick()
 
   const done = report.finish()
@@ -388,5 +389,19 @@ test('error flood and long error text are bounded', () => {
   tick()
   assert.equal(report.events.at(-1).chatError.length, 500)
   assert.equal(report.passed, false)
-  report.finish()
+  const done = report.finish()
+  // The skeleton carries the flood with it: filling its ids
+  // cannot launder a truncated, errored session into a pass.
+  assert.equal(done.recorderSnapshot.errorCount, 100)
+  assert.equal(done.recorderSnapshot.truncated, true)
+  const filled = structuredClone(done.recorderSnapshot)
+  filled.signIn.status = 'signed-in'
+  filled.signIn.user.id = '123'
+  filled.chat.status = 'sent'
+  filled.chat.messages[0].id = 'msg-1'
+  filled.redeem.status = 'redeemed'
+  filled.redeem.redemptions[0].id = 'red-1'
+  filled.follow.status = 'following'
+  filled.follow.follows[0].id = '456'
+  assert.equal(recordTwitchAccountEvidence(filled).passed, false)
 })

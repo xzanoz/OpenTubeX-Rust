@@ -124,13 +124,17 @@ function scanSecrets (value) {
   let budget = 100_000
   let complete = true
   const collect = (entry) => {
-    if ((typeof entry === 'string' && entry.length <= 64) ||
-        typeof entry === 'number' || typeof entry === 'boolean') {
-      // Trimmed and case-folded too: a secret recorded with
-      // padding or in another case is still that secret when
-      // it poses as an id or login.
+    // Trimmed and case-folded too: a secret recorded with
+    // padding or in another case is still that secret when
+    // it poses as an id or login, however long the padding
+    // makes the recorded value.
+    if (typeof entry === 'string' && entry.trim().length <= 64) {
+      if (entry.length <= 64) values.add(entry)
+      values.add(entry.trim().toLowerCase())
+    } else if (typeof entry === 'number' ||
+        typeof entry === 'boolean') {
       values.add(String(entry))
-      values.add(String(entry).trim().toLowerCase())
+      values.add(String(entry).toLowerCase())
     }
   }
   while (stack.length > 0 && complete) {
@@ -181,10 +185,26 @@ const FAILURE_STATUSES = new Set([
   // beside a success claim contradicts it, wherever it sits.
   'signed-out', 'not-signed-in', 'code-pending', 'not-wired',
   'send-not-confirmed', 'not-attempted', 'already-following',
-  'not-following'
+  'not-following', 'inactive', 'not-active',
+  'manual-pending', 'fixture', 'fetch', 'live-incomplete',
+  'not-success', 'non-success'
 ])
 // Boolean claim fields: false (or the string 'false') under any
 // of these names contradicts a success status in the section.
+// Boolean failure flags: true (or 'true'/'yes'/1) under any of
+// these names contradicts a success status just as a failure
+// status does; a truncated record is incomplete evidence.
+const FAILURE_FIELDS = new Set([
+  'truncated', 'incomplete', 'partial', 'cancelled', 'canceled',
+  'expired', 'denied', 'rejected', 'revoked', 'blocked',
+  'skipped', 'aborted', 'declined', 'banned', 'suspended',
+  'disabled', 'deleted', 'errored', 'unsuccessful',
+  'unconfirmed', 'notconfirmed', 'pending', 'loading',
+  'awaiting', 'queued', 'processing', 'inprogress',
+  'disconnected', 'offline', 'ratelimited', 'notsent',
+  'unsent', 'unfollowed', 'signedout', 'notsignedin',
+  'notfollowing', 'alreadyfollowing', 'inactive'
+])
 const CLAIM_FIELDS = new Set([
   'ok', 'success', 'succeeded', 'passed', 'verdict', 'complete', 'completed',
   'done', 'signedin', 'issignedin', 'loggedin', 'authenticated',
@@ -225,15 +245,25 @@ function deepError (section) {
             !['0', 'ok', 'success', 'none'].includes(
               String(entry).toLowerCase())) ||
           (CLAIM_FIELDS.has(name) &&
-            (entry === false || entry === 'false' ||
-              entry === 0 || entry === '0' || entry === 'no')) ||
+            (entry === false || entry === 0 ||
+              (typeof entry === 'string' &&
+                ['false', 'no', 'off', '0'].includes(
+                  entry.trim().toLowerCase())))) ||
+          (FAILURE_FIELDS.has(name) &&
+            (entry === true || entry === 1 ||
+              (typeof entry === 'string' &&
+                ['true', 'yes', 'on', '1'].includes(
+                  entry.trim().toLowerCase())))) ||
           (['failed', 'hasfailed', 'isfailed', 'wasfailed',
             'failedat'].includes(name) && present &&
-            entry !== 'false') ||
+            !(typeof entry === 'string' &&
+              ['false', 'no', 'off', '0'].includes(
+                entry.trim().toLowerCase()))) ||
           ((name === 'status' || name === 'state') &&
             typeof entry === 'string' &&
-            FAILURE_STATUSES.has(
-              entry.toLowerCase().replace(/[\s_]+/g, '-')))) {
+            FAILURE_STATUSES.has(entry.toLowerCase()
+              .replace(/[^a-z0-9]+/g, '-')
+              .replace(/^-|-$/g, '')))) {
         return 'error'
       }
       if (entry && typeof entry === 'object') stack.push(entry)
@@ -714,10 +744,28 @@ export function recordTwitchAccountEvidence (snapshot) {
           present && name !== 'errorfree' &&
           !((name === 'errorcount' || name === 'errorscount') &&
             Number(value) === 0)) ||
+        // A wrapper labelling its own evidence fixture/fetch,
+        // truncated, or not-ok contradicts the live skeleton
+        // inside it. passed/verdict are exempt: the console
+        // legitimately wraps the skeleton in passed false and
+        // manual-pending.
+        (name === 'evidencetier' && value !== 'live') ||
+        (FAILURE_FIELDS.has(name) &&
+          (value === true || value === 1 ||
+            (typeof value === 'string' &&
+              ['true', 'yes', 'on', '1'].includes(
+                value.trim().toLowerCase())))) ||
+        (CLAIM_FIELDS.has(name) && name !== 'passed' &&
+          name !== 'verdict' &&
+          (value === false || value === 0 ||
+            (typeof value === 'string' &&
+              ['false', 'no', 'off', '0'].includes(
+                value.trim().toLowerCase())))) ||
         ((name === 'status' || name === 'state') &&
           typeof value === 'string' &&
-          FAILURE_STATUSES.has(
-            value.toLowerCase().replace(/[\s_]+/g, '-')))
+          FAILURE_STATUSES.has(value.toLowerCase()
+            .replace(/[^a-z0-9]+/g, '-')
+            .replace(/^-|-$/g, '')))
     })
   // Complete live evidence is the only pass: a fixture snapshot,
   // a live snapshot missing its capture time, any section not

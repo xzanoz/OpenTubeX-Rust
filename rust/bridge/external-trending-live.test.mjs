@@ -174,3 +174,32 @@ test('oversized trending answer is an error, never a pass', async () => {
     [report.results[0].ok, report.results[0].error],
     [false, 'response too large']);
 });
+
+test('duplicates, floods, generic errors, and empty selection fail', async () => {
+  assert.throws(
+    () => parseArgs(['--only', 'rumble', '--only', 'peertube']),
+    /given twice/);
+  await assert.rejects(runTrending([], async () => {
+    throw new Error('must not fetch');
+  }), /no platforms/);
+
+  const dupes = async () => Response.json({
+    list: [{ id: 'a' }, { id: 'a' }, { id: 'b', error: 'gone' }],
+  });
+  const report = await runTrending(['dailymotion'], dupes);
+  assert.deepEqual(
+    [report.results[0].ok, report.results[0].items], [true, 1]);
+
+  const errored = async () => Response.json({
+    ok: false, list: [{ id: 'a' }],
+  });
+  const vetoed = await runTrending(['dailymotion'], errored);
+  assert.equal(vetoed.results[0].ok, false);
+
+  const flood = async () => Response.json({
+    list: Array.from({ length: 10_001 }, (_, i) => ({ id: String(i) })),
+  });
+  const flooded = await runTrending(['dailymotion'], flood);
+  assert.deepEqual(
+    [flooded.results[0].ok, flooded.results[0].items], [false, 0]);
+});

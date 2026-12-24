@@ -1652,8 +1652,8 @@ impl NextRequestPolicy {
     /// whether a backoff field was present, so merging parts can
     /// tell an absent backoff from an explicit zero. An empty
     /// cookie is the proto default and reads as absent; a backoff
-    /// past i32 malforms the part instead of reading as zero
-    /// (a retry with no wait).
+    /// past i32 or below zero malforms the part instead of
+    /// reading as zero or a negative wait.
     fn decode(bytes: &[u8]) -> Option<(Self, bool)> {
         let mut policy = Self {
             backoff_time_ms: 0,
@@ -1663,7 +1663,7 @@ impl NextRequestPolicy {
         for field in ProtoFields::new(bytes) {
             match field.ok()? {
                 (4, ProtoValue::Varint(value)) => {
-                    policy.backoff_time_ms = proto_i32(value)?;
+                    policy.backoff_time_ms = proto_i32(value).filter(|ms| *ms >= 0)?;
                     backoff_present = true;
                 }
                 (7, ProtoValue::Bytes(value)) => {
@@ -1694,21 +1694,23 @@ impl SabrContextSendingPolicy {
             // Store at most one past the metadata entry cap: a
             // packed run of one-byte varints must not expand into
             // an unbounded list before the caller can reject it.
-            let capped = |list: &mut Vec<i32>, value: u64| {
+            // A value past i32 malforms the part whole instead of
+            // dropping out while its neighbours apply.
+            let capped = |list: &mut Vec<i32>, value: u64| -> Option<()> {
+                let value = proto_i32(value)?;
                 if list.len() <= MAX_UMP_METADATA_ENTRIES {
-                    if let Some(value) = proto_i32(value) {
-                        list.push(value);
-                    }
+                    list.push(value);
                 }
+                Some(())
             };
             match value {
                 // proto2 repeated int32: unpacked varints, but a
                 // packed length-delimited run means the same list.
-                ProtoValue::Varint(v) => capped(list, v),
+                ProtoValue::Varint(v) => capped(list, v)?,
                 ProtoValue::Bytes(packed) => {
                     let mut rest = ProtoFields { rest: packed };
                     while !rest.rest.is_empty() {
-                        capped(list, rest.take_varint()?);
+                        capped(list, rest.take_varint()?)?;
                     }
                 }
                 // A fixed-width field 1/2/3 malforms the part.
@@ -1843,7 +1845,10 @@ impl SabrFormat {
             if self.segments.len() > MAX_SEGMENT_REFERENCES {
                 return None;
             }
-            let valid = self.segments.iter().all(ManifestSegment::is_valid)
+            let valid = self
+                .segments
+                .iter()
+                .all(|segment| segment.is_valid() && segment.end_ms <= MAX_SAFE_INTEGER as u64)
                 && self.segments.windows(2).all(|pair| {
                     pair[1].start_ms >= pair[0].end_ms
                         && pair[0].sequence_number.checked_add(1) == Some(pair[1].sequence_number)
@@ -1879,7 +1884,7 @@ impl SabrFormat {
 
     fn nominal_segment_duration_ms(&self) -> Option<u64> {
         let ms = (self.segment_duration_sec? * 1000.0).round();
-        (ms.is_finite() && ms >= 1.0).then_some(ms as u64)
+        (ms.is_finite() && (1.0..=MAX_SAFE_INTEGER as f64).contains(&ms)).then_some(ms as u64)
     }
 
     pub fn is_audio(&self) -> bool {
@@ -2256,6 +2261,13 @@ fn parse_sidx(box_bytes: &[u8], sidx_offset: u64) -> Result<Sidx, Error> {
         if end_ms <= start_ms {
             return Err(Error::Protocol(
                 "sidx reference duration rounds to zero milliseconds".into(),
+            ));
+        }
+        // Past the safe-integer timeline the bridge cannot name
+        // the position exactly, as with a media header start.
+        if end_ms > MAX_SAFE_INTEGER as u64 {
+            return Err(Error::Protocol(
+                "sidx reference time exceeds the safe integer range".into(),
             ));
         }
         references.push(SidxReference {
@@ -2645,6 +2657,11 @@ fn parse_webm_cues(
         // segment; refuse them like backwards cluster positions.
         if end_ms <= start_ms {
             return Err(Error::Protocol("WebM cue times do not increase".into()));
+        }
+        if end_ms > MAX_SAFE_INTEGER as u64 {
+            return Err(Error::Protocol(
+                "WebM cue time exceeds the safe integer range".into(),
+            ));
         }
         references.push(SidxReference {
             sequence_number: index as u32 + 1,
@@ -5652,5 +5669,81 @@ mod tests {
             ..ParsedResponse::default()
         });
         assert_eq!(session.active_context_types, vec![6, 7, 8, 9, 10, 3]);
+    }
+
+    #[test]
+    fn negative_backoff_overflowing_context_type_and_unsafe_index_times_are_refused() {
+        // A negative backoff malforms its policy part whole, like
+        // a backoff past i32: the earlier policy stands, cookie
+        // included, instead of the retry wait going negative.
+        let mut policy = Vec::new();
+        put_varint_field(&mut policy, 4, 250);
+        put_bytes_field(&mut policy, 7, b"cookie-bytes");
+        let mut body = part(part_id::NEXT_REQUEST_POLICY, &policy);
+        let mut negative = Vec::new();
+        put_varint_field(&mut negative, 4, (-1i64) as u64);
+        put_bytes_field(&mut negative, 7, b"junk");
+        body.extend(part(part_id::NEXT_REQUEST_POLICY, &negative));
+        let parsed = parse_ump_response(&body, &wanted()).unwrap();
+        let policy = parsed.next_request_policy.unwrap();
+        assert_eq!(policy.backoff_time_ms, 250);
+        assert_eq!(
+            policy.playback_cookie.as_deref(),
+            Some(&b"cookie-bytes"[..])
+        );
+
+        // A context type past i32 malforms its sending-policy
+        // part whole, packed or unpacked: the valid types beside
+        // it must not start or discard anything.
+        let mut packed = Vec::new();
+        put_proto_varint(&mut packed, 5);
+        put_proto_varint(&mut packed, (1u64 << 32) + 6);
+        let mut payload = Vec::new();
+        put_bytes_field(&mut payload, 1, &packed);
+        let mut body = part(part_id::SABR_CONTEXT_SENDING_POLICY, &payload);
+        let mut payload = Vec::new();
+        put_varint_field(&mut payload, 3, 7);
+        put_varint_field(&mut payload, 3, (1u64 << 32) + 8);
+        body.extend(part(part_id::SABR_CONTEXT_SENDING_POLICY, &payload));
+        let parsed = parse_ump_response(&body, &wanted()).unwrap();
+        assert!(parsed.context_events.is_empty());
+
+        // Index references past the safe-integer timeline lose
+        // integer precision in the bridge, like a media header
+        // start past it: sidx and WebM cues both refuse them,
+        // and measured references naming one pace nothing.
+        let moov = mp4_box(b"moov", &[0u8; 8]);
+        let mut raw = moov;
+        raw.extend(sidx_box(1, 1000, MAX_SAFE_INTEGER as u64, 0, &[(10, 5000)]));
+        assert!(matches!(
+            parse_init_index(&raw),
+            Err(Error::Protocol(message)) if message.contains("safe integer")
+        ));
+        let info = ebml(
+            &[0x44, 0x89],
+            &((MAX_SAFE_INTEGER + 5000) as f64).to_be_bytes(),
+        );
+        let (raw, _, _) = webm_raw(&info, &cue_point(0, Some(100)));
+        assert!(matches!(
+            parse_init_index(&raw),
+            Err(Error::Protocol(message)) if message.contains("safe integer")
+        ));
+        let mut format = timeline_format(Some(5.0));
+        format.segments = vec![measured(1, 0, MAX_SAFE_INTEGER as u64 + 1)];
+        assert_eq!(format.segment_references(10_000), None);
+
+        // A nominal segment duration past the same range falls
+        // back to the caller's pacing instead of naming a
+        // template duration the bridge cannot represent.
+        let manifest = dash_manifest(
+            &[timeline_format(Some(1e16))],
+            "https://rr1---sn-abc.googlevideo.com/x",
+            &ManifestOptions {
+                duration_ms: 10_000,
+                ..ManifestOptions::default()
+            },
+        )
+        .unwrap();
+        assert!(manifest.mpd.contains("duration=\"5000\""));
     }
 }

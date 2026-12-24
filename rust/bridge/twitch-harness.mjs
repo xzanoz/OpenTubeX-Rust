@@ -101,7 +101,7 @@ const category = (slug) =>
   )
 const search = (query) =>
   gqlRequest(
-    `search:${query}`,
+    'search',
     `query($query: String!) { searchFor(userQuery: $query, platform: "web", target: { index: VOD, limit: 20 }) { videos { items { ${VIDEO_FIELDS} owner { ${BROADCASTER_FIELDS} } } } } }`,
     { query },
     true
@@ -141,13 +141,23 @@ export function channelLoadMore (login, cursor, clips = false) {
 // Only nodes carrying their identity count as items: a page of
 // empty nodes is schema drift, not a rendered list. Streams and
 // videos carry id, games and clips carry slug.
-const edges = (node) =>
-  Array.isArray(node?.edges)
-    ? node.edges.map((e) => e?.node).filter(
-        (n) => typeof (n?.id ?? n?.slug) === 'string' &&
-          (n.id ?? n.slug).trim() !== ''
-      )
-    : []
+const MAX_ITEMS = 10_000
+const isNodeId = (value) =>
+  typeof value === 'string' && /^[A-Za-z0-9][\w-]{0,127}$/.test(value)
+const edges = (node) => {
+  if (!Array.isArray(node?.edges) || node.edges.length > MAX_ITEMS) {
+    return []
+  }
+  // The same node listed twice is one item of evidence, and
+  // a flood of edges is schema drift, not a rendered list.
+  const seen = new Set()
+  return node.edges.map((e) => e?.node).filter((n) => {
+    const id = n?.id ?? n?.slug
+    if (!isNodeId(id) || seen.has(id)) return false
+    seen.add(id)
+    return true
+  })
+}
 // Server free text (GraphQL messages, a non-JSON body head,
 // sample titles and names) is kept for diagnosis, but anything
 // secret-shaped in it is redacted first, as in the desktop
@@ -171,7 +181,7 @@ const redact = (value) => String(value)
     '$1[redacted]')
   .replace(/([?&](?:code|otp|sig|signature|auth|key)=)[^&\s"]+/gi,
     '$1[redacted]')
-  .replace(/\b([\w-]*(?:api[-_ ]?key|client[-_ ]?id|user[-_ ]code|device[-_ ]code|secret[-_ ]key|private[-_ ]key|token|password|authorization|cookie|secret|session|credential|nonce))(["' :=]+(?:(?:is|was)["' :=]+)?)[^\s"',}]+/gi,
+  .replace(/\b([\w-]*(?:api[-_ ]?key|client[-_ ]?id|(?:user|device|verification|auth|confirmation|security|recovery|login)[-_ ]?code|secret[-_ ]?key|private[-_ ]?key|token|pass(?:word|wd|phrase|code)|pwd|pin(?:code)?|otp|totp|mfa|authorization|cookie|secret|session|credential|nonce|bearer|jwt|oauth|csrf|xsrf|signature)[\w-]*)(["' :=]+(?:(?:is|was)["' :=]+)?)[^\s"',}]+/gi,
     '$1$2[redacted]')
 // Sample fields are scalars: a string is redacted, a finite
 // number kept, and anything else (an object or list a broken
@@ -188,9 +198,14 @@ const redactText = (value) =>
 // at most 10 messages.
 const MAX_BODY_BYTES = 8 * 1024 * 1024
 async function readBounded (response) {
+  const declared = Number(response.headers?.get?.('content-length'))
+  if (declared > MAX_BODY_BYTES) {
+    await response.body?.cancel?.().catch(() => {})
+    return null
+  }
   if (!response.body?.getReader) {
     const text = await response.text()
-    return text.length > MAX_BODY_BYTES ? null : text
+    return Buffer.byteLength(text) > MAX_BODY_BYTES ? null : text
   }
   const reader = response.body.getReader()
   const chunks = []
@@ -268,10 +283,16 @@ function summarize(name, data) {
       sample: game && { slug: game.slug, displayName: game.displayName }
     }
   }
-  if (name.startsWith('search:')) {
-    const items = (data.searchFor?.videos?.items ?? []).filter(
-      (item) => typeof item?.id === 'string' && item.id.trim() !== ''
-    )
+  if (name === 'search') {
+    const raw = data.searchFor?.videos?.items
+    const seen = new Set()
+    const items = Array.isArray(raw) && raw.length <= MAX_ITEMS
+      ? raw.filter((item) => {
+          if (!isNodeId(item?.id) || seen.has(item.id)) return false
+          seen.add(item.id)
+          return true
+        })
+      : []
     return {
       items: items.length,
       fields: present(items[0], ['id', 'title', 'viewCount']),
@@ -345,9 +366,14 @@ async function run(request, fetchImpl = fetch) {
       items: 0,
       // Name and cause code only: a transport message can
       // carry the request URL and its query.
-      error: error?.cause?.code
-        ? `${error?.name ?? 'Error'} (${error.cause.code})`
-        : String(error?.name ?? 'Error')
+      error: (() => {
+        const name = /^[A-Za-z][A-Za-z0-9]{0,63}$/.test(error?.name ?? '')
+          ? error.name : 'Error'
+        const code = error?.cause?.code
+        return typeof code === 'string' &&
+          /^[A-Za-z][A-Za-z0-9_-]{0,63}$/.test(code)
+          ? `${name} (${code})` : name
+      })()
     }
   }
 }
@@ -361,13 +387,20 @@ export { run as runRequest }
 // the network. passed stays false even on a clean page: this is
 // fetch-tier evidence only, not a render/playback pass.
 export async function checkChannelLoadMore (login, cursor, fetchImpl = fetch, clips = false) {
+  const validLogin = typeof login === 'string' &&
+    /^[A-Za-z0-9_]{1,25}$/.test(login)
   const base = {
-    name: `channel-load-more:${login}`,
+    // An invalid login is never echoed: it could be a pasted
+    // credential, and it never reaches the network either.
+    name: `channel-load-more:${validLogin ? login : '[redacted]'}`,
     tier: 'fetch',
     passed: false,
     anonymous: true,
     accountTokenSent: false,
     cookiesSent: false
+  }
+  if (!validLogin) {
+    return { ...base, ok: false, httpStatus: null, items: 0, nextCursor: null, error: 'invalid login' }
   }
   if (!isValidCursor(cursor)) {
     return { ...base, ok: false, httpStatus: null, items: 0, nextCursor: null, error: 'invalid cursor' }
@@ -451,6 +484,15 @@ async function main () {
     console.error(`--login must be a Twitch login\n${usage}`)
     process.exit(2)
   }
+  if (values['--category'] &&
+      !/^[A-Za-z0-9][A-Za-z0-9_-]{0,99}$/.test(values['--category'])) {
+    console.error(`--category must be a category slug\n${usage}`)
+    process.exit(2)
+  }
+  if (values['--search'] && values['--search'].length > 100) {
+    console.error(`--search value too long\n${usage}`)
+    process.exit(2)
+  }
 
   const planned = [homeStreams(), homeGames()]
   if (values['--category']) planned.push(category(values['--category']))
@@ -482,9 +524,11 @@ async function main () {
 
   // Channel plan: --login, else the first home stream's broadcaster,
   // so the default run also proves the channel path on a live login.
-  const login =
-    values['--login'] ??
+  const derived =
     results[0]?.data?.streams?.edges?.[0]?.node?.broadcaster?.login
+  const login = values['--login'] ??
+    (typeof derived === 'string' &&
+      /^[A-Za-z0-9_]{1,25}$/.test(derived) ? derived : null)
   if (login) results.push(await run(channel(login, args.includes('--clips'))))
 
   const ok = harnessOk(results)

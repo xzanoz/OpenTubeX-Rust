@@ -46,6 +46,13 @@ on:
       - '.github/workflows/stale.yml'
       - '.github/workflows/updateSite.yml'
       - '.github/workflows/updateSiteScreenshots.yml'
+      # The Rust port has its own workflow; nothing in this
+      # Electron/Android/iOS build reads rust/**, so a
+      # Rust-only push must not rebuild every desktop leg.
+      # A push touching anything else still runs, and manual
+      # dispatch (nightly publish) ignores paths entirely.
+      - 'rust/**'
+      - '.github/workflows/rust.yml'
 
   workflow_dispatch:
     inputs:
@@ -999,7 +1006,22 @@ jobs:
     - name: Package the Local API extension
       timeout-minutes: 10
       working-directory: browser-extension
-      run: zip -q -r -X ../release-assets/opentubex-local-api-extension.zip . -x README.md
+      run: |
+        zip -q -r -X ../release-assets/opentubex-local-api-extension.zip . -x README.md
+        # The exact-count check above ran before this zip
+        # existed, so nothing else proves it is a loadable
+        # extension: require a root manifest.json and no
+        # corrupt entry before it is attested and published.
+        python3 - <<'PY'
+        import zipfile
+        with zipfile.ZipFile(
+                "../release-assets/opentubex-local-api-extension.zip") as z:
+            bad = z.testzip()
+            if bad or "manifest.json" not in z.namelist():
+                raise SystemExit(
+                    "Local API extension zip is corrupt or has no "
+                    f"root manifest.json (bad entry: {bad})")
+        PY
 
     - name: Attest build provenance
       timeout-minutes: 15
@@ -1053,9 +1075,14 @@ jobs:
           echo "version=$version"
         } >> "$GITHUB_OUTPUT"
 
+    # No if: always(): pruning old nightlies after a failed
+    # publish would delete the last good releases without a
+    # replacement. The default success() condition still runs
+    # this after a successful create above, and a pruning
+    # failure does not block the docker/notify jobs, which
+    # key off the create step's outputs.
     - name: Remove expired nightly releases
       timeout-minutes: 30
-      if: always()
       env:
         GH_TOKEN: ${{ github.token }}
       shell: bash

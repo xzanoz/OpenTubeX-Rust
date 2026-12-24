@@ -37,6 +37,20 @@ test -s "$apk"
 echo "installing $apk"
 
 adb_t 120 wait-for-device
+# Prove the target is an emulator, not a physical device
+# adb happened to be pointed at: the workflow summary
+# reports this step as emulator evidence, and the script
+# also runs standalone. ro.boot.qemu is the current
+# property, ro.kernel.qemu the legacy one; either must
+# read 1.
+qemu="$(adb_t 30 shell getprop ro.boot.qemu | tr -d '\r')"
+if [ "$qemu" != 1 ]; then
+  qemu="$(adb_t 30 shell getprop ro.kernel.qemu | tr -d '\r')"
+fi
+if [ "$qemu" != 1 ]; then
+  echo "adb target is not an emulator (qemu property: '$qemu')" >&2
+  exit 1
+fi
 # Remove any earlier install first: on a reused emulator an
 # old copy of the package would otherwise satisfy the pm path
 # and launch checks below even if this APK carried a

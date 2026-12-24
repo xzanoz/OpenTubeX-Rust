@@ -56,6 +56,11 @@ const redact = (value) => String(value)
     '$1$2[redacted]')
 
 function assetRefs(html) {
+  // Commented-out references load nothing: counting them inflates
+  // that build's bytes (or invents a cross-origin load) exactly
+  // like a live reference, so strip comments first, as the
+  // harness dist check already does.
+  html = html.replace(/<!--[\s\S]*?-->/g, '')
   // src/href on load tags, plus quoted relative .js/.css/.wasm/.json
   // paths: the dist index boots via an inline module
   // (import './opentubex-web.js'; init('./opentubex-web_bg.wasm')),
@@ -159,6 +164,19 @@ async function fetchBytes(url, fetchImpl, keepBody = false) {
     } else {
       const whole = new Uint8Array(await response.arrayBuffer())
       total = whole.byteLength
+      // The no-reader fallback gets the same cap verdict as the
+      // streamed path: an oversized body is a recorded failure,
+      // never a measured asset, however it arrived.
+      if (total > MAX_BODY_BYTES) {
+        return {
+          url, status: response.status, bytes: total, sha256: null,
+          contentType: response.headers?.get?.('content-type') ?? null,
+          finalUrl: response.url || url,
+          error: `body exceeds the ${MAX_BODY_BYTES}-byte cap`,
+          headersMs: Math.round(headersMs),
+          totalMs: Math.round(performance.now() - start)
+        }
+      }
       chunks.push(whole)
     }
     const body = new Uint8Array(total)
@@ -274,10 +292,13 @@ export async function measureOnce(pageUrl, fetchImpl = fetch) {
     ].join('\n'))),
     externalAssetCount: externalAssets,
     baseHref,
-    // Assets that redirected to another origin were counted at
-    // their target's bytes under a same-origin name.
+    // Assets that redirected (another origin, or another path on
+    // this origin) were counted at their target's bytes under the
+    // requested name; a same-origin hop to a different file is
+    // the same mislabel as a cross-origin one.
     redirectedAssetCount: assets.filter(asset =>
-      new URL(asset.finalUrl).origin !== new URL(page.finalUrl).origin).length,
+      new URL(asset.finalUrl).origin !== new URL(page.finalUrl).origin ||
+      new URL(asset.finalUrl).pathname !== new URL(asset.url).pathname).length,
     totalMs: Math.round(performance.now() - start),
     html: { status: page.status, bytes: page.bytes, headersMs: page.headersMs },
     assetCount: assets.length,
@@ -365,12 +386,14 @@ export async function compareLoads(
   // content stamp makes that visible instead of silent.
   const contentChanged = ['new', 'old'].some(label =>
     new Set(summary[label].runs.map(run => run.contentSha256)).size > 1)
-  // A redirect to another origin means the numbers describe the
-  // redirect target, not the requested build; sameOrigin above is
-  // computed from the requested URLs and would hide that.
+  // A redirect to another origin, or to another path on the same
+  // origin, means the numbers describe the redirect target, not
+  // the requested build; sameOrigin above is computed from the
+  // requested URLs and would hide both. identity() normalizes
+  // trailing slash and index.html, so /dist -> /dist/ stays clean.
   const redirected = [['new', newUrl], ['old', oldUrl]].some(
     ([label, url]) => summary[label].runs.some(run =>
-      new URL(run.finalUrl).origin !== new URL(url).origin ||
+      identity(run.finalUrl) !== identity(url) ||
       run.redirectedAssetCount > 0))
   const externalAssets = ['new', 'old'].some(label =>
     summary[label].runs.some(run => run.externalAssetCount > 0))
@@ -378,6 +401,18 @@ export async function compareLoads(
     summary[label].runs.some(run => run.baseHref))
   const anyFailures = summary.new.failures.length > 0 ||
     summary.old.failures.length > 0
+  const assetIssue = ['new', 'old'].some(label =>
+    summary[label].runs.some(
+      run => run.assetCount === 0 || run.assetsTruncated))
+  // The verdict string itself must carry the warnings: a reader
+  // (or script) that checks only verdict/passed must not see the
+  // clean measured-manual-pending beside a same-build comparison,
+  // a redirect, uncounted external assets, a mid-run content
+  // change, an understated asset set, or no commit stamp. The
+  // different-origin pair is the normal runbook shape and stays
+  // in its warning field without renaming the verdict.
+  const hasWarnings = sameBuild || contentChanged || redirected ||
+    externalAssets || baseHref || assetIssue || !head
   return {
     schemaVersion: 1,
     kind: 'opentubex-gate-load-comparison',
@@ -386,7 +421,9 @@ export async function compareLoads(
     passed: false,
     verdict: anyFailures
       ? 'measured-with-failures-manual-pending'
-      : 'measured-manual-pending',
+      : hasWarnings
+        ? 'measured-with-warnings-manual-pending'
+        : 'measured-manual-pending',
     caveat: 'Node fetch from this machine: HTML + same-origin assets ' +
       'named in the initial HTML only (lazy chunks, fonts, and CSS ' +
       'url() assets are not counted), decoded bytes (fetch ' +
@@ -407,7 +444,7 @@ export async function compareLoads(
     } : {}),
     ...(redirected ? {
       redirectWarning: 'a build (or one of its assets) redirected ' +
-        'to a different origin than requested: the numbers ' +
+        'to a different origin or path than requested: the numbers ' +
         'describe the redirect target, not the requested URL'
     } : {}),
     ...(externalAssets ? {
@@ -432,8 +469,7 @@ export async function compareLoads(
     // A run that found no assets (JS-bootstrapped shell) or hit the
     // asset cap understates that build; flag it instead of letting
     // a small totalBytes read as a fast, light build.
-    ...(['new', 'old'].some(label => summary[label].runs.some(
-      run => run.assetCount === 0 || run.assetsTruncated)) ? {
+    ...(assetIssue ? {
       assetWarning: 'at least one run found zero assets or hit the ' +
         `${MAX_ASSETS}-asset cap: its byte total understates that build`
     } : {}),

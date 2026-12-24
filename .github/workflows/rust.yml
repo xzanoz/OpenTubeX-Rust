@@ -1364,6 +1364,10 @@ jobs:
     if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    # No checkout and no API call: this job only reads needs
+    # results from the env below, so it gets no token scope
+    # at all instead of inheriting contents: read.
+    permissions: {}
     env:
       RUST_RESULT: ${{ needs.rust.result }}
       WEB_RESULT: ${{ needs.web.result }}

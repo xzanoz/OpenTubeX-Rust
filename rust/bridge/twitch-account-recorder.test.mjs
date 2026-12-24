@@ -900,3 +900,40 @@ test('wrapper errors and alias variants beside the skeleton veto', () => {
     [report.passed, report.sections.chat.ok, report.sections.chat.reason],
     [false, false, 'duplicate section'])
 })
+
+test('claim spellings, failure flags, and wrapper labels veto', () => {
+  for (const mutate of [
+    (s) => { s.chat.success = 'False' },
+    (s) => { s.chat.ok = ' no ' },
+    (s) => { s.truncated = true },
+    (s) => { s.chat.incomplete = true },
+    (s) => { s.chat.cancelled = 'yes' },
+    (s) => { s.chat.messages[0].result = { status: 'failed.' } },
+    (s) => { s.chat.status = 'sent'; s.evidenceTier = 'fixture' },
+    // A secret padded past the id length still scrubs the id
+    // it equals once trimmed.
+    (s) => { s.token = `${' '.repeat(10)}msg-1${' '.repeat(70)}` }
+  ]) {
+    const snapshot = complete({ live: true })
+    mutate(snapshot)
+    const report = recordTwitchAccountEvidence(snapshot)
+    assert.equal(report.passed, false)
+  }
+  const padded = complete({ live: true })
+  padded.token = `${' '.repeat(10)}msg-1${' '.repeat(70)}`
+  assert.ok(!JSON.stringify(
+    recordTwitchAccountEvidence(padded)).includes('msg-1'))
+  for (const wrapper of [
+    { evidenceTier: 'fixture' },
+    { truncated: true },
+    { ok: false },
+    { signedIn: false }
+  ]) {
+    const report = recordTwitchAccountEvidence({
+      passed: false, verdict: 'manual-pending', errors: [],
+      ...wrapper,
+      recorderSnapshot: complete({ live: true })
+    })
+    assert.equal(report.passed, false, JSON.stringify(wrapper))
+  }
+})

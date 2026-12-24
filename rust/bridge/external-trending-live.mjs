@@ -64,9 +64,14 @@ const HEADERS = { 'User-Agent': 'OpenTubeX', Accept: 'application/json' };
 const MAX_BODY_BYTES = 8 * 1024 * 1024;
 const MAX_HOME_BYTES = 2 * 1024 * 1024;
 async function readBounded(response, cap = MAX_BODY_BYTES) {
+  const declared = Number(response.headers?.get?.('content-length'));
+  if (declared > cap) {
+    try { await response.body?.cancel?.(); } catch { /* already gone */ }
+    return null;
+  }
   if (!response.body?.getReader) {
     const text = await response.text();
-    return text.length > cap ? null : text;
+    return Buffer.byteLength(text) > cap ? null : text;
   }
   const reader = response.body.getReader();
   const chunks = [];
@@ -95,12 +100,78 @@ const DM_VIDEO_FIELDS =
 // list of empty objects (schema drift, a swallowed error) is no
 // list at all. An error payload vetoes ok even beside items.
 const isId = (value) =>
-  (typeof value === 'string' && value.trim() !== '') ||
-  (typeof value === 'number' && Number.isFinite(value) && value > 0);
-const countWith = (list, key) =>
-  Array.isArray(list)
-    ? list.filter((item) => isId(item?.[key])).length
+  (typeof value === 'string' && /^[\w.:-]{1,128}$/.test(value)) ||
+  (typeof value === 'number' && Number.isSafeInteger(value) && value > 0);
+// A flood past any page these APIs serve is schema drift, not
+// evidence: it counts as zero, never truncated into a page.
+// The same identity listed twice is one item.
+const MAX_ITEMS = 10_000;
+const FAILURE_STATUSES = new Set([
+  'error', 'errored', 'failed', 'failure', 'unsuccessful',
+  'denied', 'rejected', 'cancelled', 'canceled', 'expired',
+  'timeout', 'timed-out', 'unauthorized', 'forbidden',
+  'not-found', 'not-ok', 'pending', 'blocked', 'revoked',
+  'invalid', 'declined', 'aborted', 'skipped', 'partial',
+  'incomplete', 'unconfirmed', 'not-confirmed', 'unknown',
+  'disconnected', 'offline', 'rate-limited', 'banned',
+  'suspended', 'deleted', 'disabled', 'inactive', 'not-active',
+]);
+// An error payload vetoes beside items in any shape the APIs
+// use, not only the one field each plan names: error/errors/
+// detail, a non-success code, a failure status/state, a
+// failed/truncated flag, or an ok/success/passed false.
+function hasErrorPayload(json) {
+  if (!json || typeof json !== 'object' || Array.isArray(json)) {
+    return false;
+  }
+  if (json.detail) return true;
+  if (json.code != null &&
+      !['0', '200', 'ok', 'success'].includes(
+        String(json.code).toLowerCase())) {
+    return true;
+  }
+  for (const [key, value] of Object.entries(json)) {
+    const name = key.toLowerCase().replace(/[-_]/g, '');
+    const present = Array.isArray(value) ? value.length > 0 : Boolean(value);
+    const falseClaim = value === false || value === 0 ||
+      (typeof value === 'string' &&
+        ['false', 'no', 'off', '0'].includes(value.trim().toLowerCase()));
+    const trueFlag = value === true || value === 1 ||
+      (typeof value === 'string' &&
+        ['true', 'yes', 'on', '1'].includes(value.trim().toLowerCase()));
+    if ((name.startsWith('error') || name.startsWith('failure') ||
+          name.startsWith('exception') || name === 'err') &&
+        present && name !== 'errorfree' &&
+        !((name === 'errorcount' || name === 'errorscount') &&
+          Number(value) === 0) &&
+        !(name === 'errorcode' &&
+          ['0', 'ok', 'success', 'none'].includes(
+            String(value).toLowerCase()))) {
+      return true;
+    }
+    if (['ok', 'success', 'passed', 'complete', 'completed']
+        .includes(name) && falseClaim) return true;
+    if (['failed', 'truncated', 'incomplete', 'partial',
+      'cancelled', 'canceled', 'expired', 'denied', 'rejected',
+      'revoked', 'blocked', 'skipped', 'aborted', 'declined',
+      'pending', 'loading', 'inactive'].includes(name) &&
+        trueFlag) return true;
+    if ((name === 'status' || name === 'state') &&
+        typeof value === 'string' &&
+        FAILURE_STATUSES.has(value.toLowerCase()
+          .replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, ''))) {
+      return true;
+    }
+  }
+  return false;
+}
+const countDistinct = (list, idOf) =>
+  Array.isArray(list) && list.length <= MAX_ITEMS
+    ? new Set(list.filter((item) => !hasErrorPayload(item))
+        .map(idOf).filter((id) => id != null).map(String)).size
     : 0;
+const countWith = (list, key) =>
+  countDistinct(list, (item) => (isId(item?.[key]) ? item[key] : null));
 const isClaimId = (value) =>
   typeof value === 'string' && /^[0-9a-f]{40}$/.test(value);
 
@@ -111,18 +182,17 @@ export const plans = [
     url:
       'https://api-v2.soundcloud.com/mixed-selections?limit=20&linked_partitioning=1',
     needsClientId: true,
-    items: (json) =>
-      Array.isArray(json?.collection)
-        ? json.collection.filter(
-            (row) =>
-              isId(row?.track?.id) || isId(row?.playlist?.id) ||
-              (Array.isArray(row?.items?.collection) &&
-                row.items.collection.some(
-                  (item) => isId(item?.id) &&
-                    (item.kind === 'track' || item.kind === 'playlist'),
-                )),
-          ).length
-        : 0,
+    items: (json) => countDistinct(json?.collection, (row) => {
+      if (isId(row?.track?.id)) return `track:${row.track.id}`;
+      if (isId(row?.playlist?.id)) return `playlist:${row.playlist.id}`;
+      const item = Array.isArray(row?.items?.collection) &&
+        row.items.collection.length <= MAX_ITEMS
+        ? row.items.collection.find(
+            (entry) => isId(entry?.id) && !hasErrorPayload(entry) &&
+              (entry.kind === 'track' || entry.kind === 'playlist'))
+        : null;
+      return item ? `${item.kind}:${item.id}` : null;
+    }),
     error: (json) => (Array.isArray(json?.errors) ? json.errors.length > 0 : Boolean(json?.errors)) ? 'api-v2 errors' : null,
   },
   {
@@ -142,10 +212,8 @@ export const plans = [
         page_size: 20,
       },
     },
-    items: (json) =>
-      Array.isArray(json?.result?.items)
-        ? json.result.items.filter((item) => isClaimId(item?.claim_id)).length
-        : 0,
+    items: (json) => countDistinct(json?.result?.items,
+      (item) => (isClaimId(item?.claim_id) ? item.claim_id : null)),
     error: (json) => (json?.error ? 'RPC error' : null),
   },
   {
@@ -162,14 +230,9 @@ export const plans = [
       'https://api.dailymotion.com/videos' +
       `?fields=${encodeURIComponent(DM_VIDEO_FIELDS)}` +
       '&sort=trending&limit=20&page=1',
-    items: (json) =>
-      Array.isArray(json?.list)
-        ? json.list.filter(
-            (item) =>
-              isId(item?.id) && item.private !== true &&
-              item.published !== false,
-          ).length
-        : 0,
+    items: (json) => countDistinct(json?.list, (item) =>
+      isId(item?.id) && item.private !== true &&
+        item.published !== false ? item.id : null),
     error: (json) => (json?.error ? 'API error' : null),
   },
   {
@@ -196,12 +259,12 @@ export const plans = [
     url:
       'https://tilvids.com/api/v1/videos' +
       '?start=0&count=20&sort=-trending&nsfw=false',
-    items: (json) =>
-      Array.isArray(json?.data)
-        ? json.data.filter(
-            (item) => isId(item?.uuid) || isId(item?.shortUUID) || isId(item?.id),
-          ).length
-        : 0,
+    items: (json) => countDistinct(json?.data, (item) => {
+      for (const key of ['uuid', 'shortUUID', 'id']) {
+        if (isId(item?.[key])) return `${key}:${item[key]}`;
+      }
+      return null;
+    }),
     error: (json) => (json?.detail || json?.error ? 'API error' : null),
   },
 ];
@@ -231,6 +294,7 @@ async function scrapeSoundCloudClientId(fetchImpl) {
   for (const match of html.matchAll(/<script[^>]*\ssrc="([^"]+)"/g)) {
     const url = match[1];
     if (
+      url.length <= 2048 &&
       url.startsWith('https://a-v2.sndcdn.com/assets/') &&
       url.endsWith('.js') &&
       !scripts.includes(url)
@@ -238,8 +302,11 @@ async function scrapeSoundCloudClientId(fetchImpl) {
       scripts.push(url);
     }
   }
-  // Latest scripts first, as the shell scrape does.
+  // Latest scripts first, as the shell scrape does. The
+  // whole scrape is capped too, not only each script.
+  let downloaded = 0;
   for (const url of scripts.reverse().slice(0, 32)) {
+    if (downloaded >= 32 * 1024 * 1024) break;
     try {
       const script = await fetchImpl(url, {
         headers: HEADERS,
@@ -249,6 +316,7 @@ async function scrapeSoundCloudClientId(fetchImpl) {
       if (!script.ok) continue;
       const body = await readBounded(script);
       if (body === null) continue;
+      downloaded += body.length;
       const found = body.match(/client_id\s*:\s*"([A-Za-z0-9]{32})"/);
       if (found) return found[1];
     } catch {
@@ -286,7 +354,10 @@ export async function checkTrending(plan, fetchImpl = fetch) {
   const browserCheck =
     plan.platform === 'rumble' &&
     isBrowserCheck(response.status, response.headers, text);
-  const payloadError = json ? plan.error?.(json) ?? null : null;
+  const payloadError = json
+    ? plan.error?.(json) ??
+      (hasErrorPayload(json) ? 'API error' : null)
+    : null;
   const ok =
     !browserCheck && !payloadError && response.status === 200 && items > 0;
   return {
@@ -309,12 +380,16 @@ export async function checkTrending(plan, fetchImpl = fetch) {
 }
 
 export function parseArgs(argv) {
-  const opts = { json: false, dryRun: false, only: null };
+  const opts = { json: false, dryRun: false, only: null, help: false };
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (arg === '--json') opts.json = true;
     else if (arg === '--dry-run') opts.dryRun = true;
+    else if (arg === '--help' || arg === '-h') opts.help = true;
     else if (arg === '--only') {
+      // A repeated --only must not silently drop the
+      // platforms the first one asked to check.
+      if (opts.only) throw new Error('--only given twice');
       const value = argv[++i];
       if (!value || value.startsWith('--')) {
         throw new Error('--only needs a comma-separated platform list');
@@ -340,6 +415,8 @@ export async function runTrending(only = null, fetchImpl = fetch) {
   const selected = only
     ? plans.filter((plan) => only.includes(plan.platform))
     : plans;
+  // Checking nothing is not a clean run.
+  if (selected.length === 0) throw new Error('no platforms selected');
   const results = [];
   for (const plan of selected) {
     try {
@@ -359,9 +436,14 @@ export async function runTrending(only = null, fetchImpl = fetch) {
         error: error.message === 'response too large' ||
             error.message === 'home page response too large'
           ? error.message
-          : error.cause?.code || error.cause?.name
-            ? `${error.name} (${error.cause.code ?? error.cause.name})`
-            : error.name || 'Error',
+          : (() => {
+              const name = /^[A-Za-z][A-Za-z0-9]{0,63}$/
+                .test(error.name ?? '') ? error.name : 'Error';
+              const code = error.cause?.code ?? error.cause?.name;
+              return typeof code === 'string' &&
+                /^[A-Za-z][A-Za-z0-9_-]{0,63}$/.test(code)
+                ? `${name} (${code})` : name;
+            })(),
       });
     }
   }
@@ -379,6 +461,12 @@ export async function runTrending(only = null, fetchImpl = fetch) {
 
 async function main() {
   const opts = parseArgs(process.argv.slice(2));
+  if (opts.help) {
+    console.log(
+      'usage: node external-trending-live.mjs [--json] [--dry-run] ' +
+        '[--only soundcloud,peertube,rumble]');
+    return;
+  }
   const selected = opts.only
     ? plans.filter((plan) => opts.only.includes(plan.platform))
     : plans;
@@ -423,5 +511,12 @@ async function main() {
 }
 
 if (import.meta.url === `file://${process.argv[1]}`) {
-  await main();
+  try {
+    await main();
+  } catch (error) {
+    // Argument errors only; their messages never echo the
+    // argument, and a stack trace would add nothing.
+    console.error(error.message);
+    process.exitCode = 2;
+  }
 }

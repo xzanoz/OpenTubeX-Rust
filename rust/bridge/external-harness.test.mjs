@@ -283,3 +283,18 @@ test('cookie jar is capped and scoped; oversized body fails closed', async () =>
   assert.equal(big.steps[0].error, 'response too large')
   assert.equal(big.passed, false)
 })
+
+test('duplicate options, floods, and dot-dot channels fail closed', () => {
+  assert.throws(
+    () => parseArgs(['--rumble-query', 'a', '--rumble-query', 'b']),
+    /given twice/)
+  assert.throws(
+    () => parseArgs(['--rumble-query', 'x'.repeat(255)]),
+    /too long/)
+  const flood = '<article class="video-item "><a href="/v1abc-x.html"></a></article>'
+    .repeat(10_001)
+  assert.equal(countRumbleSearchResults(flood).results, 0)
+  const dotdot = '<article class="video-item "><a href="/v1abc-x.html"></a>' +
+    '<a href="/c/..">x</a></article>'
+  assert.equal(countRumbleSearchResults(dotdot).firstChannelId, null)
+})

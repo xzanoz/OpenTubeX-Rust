@@ -33,7 +33,7 @@ function mockFetch (connection, init, extra = {}) {
 
 const page = (hasNextPage, cursors) => ({
   pageInfo: { hasNextPage },
-  edges: cursors.map((cursor) => ({ cursor, node: { id: cursor } }))
+  edges: cursors.map((cursor, i) => ({ cursor, node: { id: `id-${i}` } }))
 })
 
 test('clean load-more page is fetch tier only, passed stays false', async () => {
@@ -226,4 +226,40 @@ test('non-scalar sample fields are dropped, never echoed', async () => {
   const { data: _channelData, ...channelReport } = channel
   assert.equal(channelReport.followers, null)
   assert.ok(!JSON.stringify(channelReport).includes('planted'))
+})
+
+test('duplicate nodes, invalid login, and secret shapes fail closed', async () => {
+  const dupes = {
+    pageInfo: { hasNextPage: false },
+    edges: [
+      { cursor: 'a', node: { id: '1' } },
+      { cursor: 'b', node: { id: '1' } },
+      { cursor: 'c', node: { id: 'has space' } }
+    ]
+  }
+  const { fetchImpl } = mockFetch(dupes)
+  const result = await checkChannelLoadMore('somechannel', 'prev', fetchImpl)
+  assert.deepEqual([result.ok, result.items], [true, 1])
+
+  let fetched = false
+  const invalid = await checkChannelLoadMore(
+    'planted-secret', 'prev', async () => { fetched = true })
+  assert.deepEqual([invalid.ok, fetched], [false, false])
+  assert.ok(!JSON.stringify(invalid).includes('planted'))
+
+  const home = await runRequest(
+    { name: 'home-streams', client: 'tv', url: 'https://gql.twitch.tv/gql', headers: {}, body: {} },
+    async () => Response.json({ data: { streams: { edges: [{ node: {
+      id: '1',
+      title: 'session_id=planted-session deviceCode=planted-device ' +
+        'verification_code=planted-code passwd=planted-passwd',
+      broadcaster: { login: 'somechannel' }
+    } }] } } }))
+  assert.ok(!JSON.stringify(home.sample).includes('planted'))
+
+  const dry = spawnSync(process.execPath,
+    [harness, '--dry-run', '--search', 'planted-query'],
+    { encoding: 'utf8' })
+  assert.equal(dry.status, 0, dry.stderr)
+  assert.ok(!dry.stdout.includes('planted'))
 })

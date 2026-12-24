@@ -448,3 +448,72 @@ test('oversized body is a recorded failure, not an OOM', async () => {
   assert.match(report.new.failures[0].error, /byte cap/)
   assert.equal(report.new.runs[0].pageSha256, null)
 })
+
+test('commented-out references are not measured or counted external', async () => {
+  const html = '<!-- <script src="ghost.js"></script>' +
+    '<script src="https://cdn.example/ghost.js"></script> -->' +
+    '<script src="app.js"></script>'
+  assert.deepEqual(assetUrls(html, 'http://127.0.0.1:9/app/'),
+    ['http://127.0.0.1:9/app/app.js'])
+  assert.equal(externalAssetCount(html, 'http://127.0.0.1:9/app/'), 0)
+})
+
+test('verdict carries warnings; clean only with stamp and no warnings', async () => {
+  const clean = await compareLoads({
+    newUrl: 'http://127.0.0.1:9/new/', oldUrl: 'http://127.0.0.1:9/old/',
+    runs: 1, head: 'abcdef0', fetchImpl: okPage })
+  assert.equal(clean.passed, false)
+  assert.equal(clean.verdict, 'measured-manual-pending')
+  const unstamped = await compareLoads({
+    newUrl: 'http://127.0.0.1:9/new/', oldUrl: 'http://127.0.0.1:9/old/',
+    runs: 1, fetchImpl: okPage })
+  assert.equal(unstamped.passed, false)
+  assert.equal(unstamped.verdict, 'measured-with-warnings-manual-pending')
+  const same = await compareLoads({
+    newUrl: 'http://127.0.0.1:9/dist/', oldUrl: 'http://127.0.0.1:9/dist/',
+    runs: 1, head: 'abcdef0', fetchImpl: okPage })
+  assert.equal(same.verdict, 'measured-with-warnings-manual-pending')
+})
+
+test('same-origin redirect to another path is flagged', async () => {
+  const server = createServer((req, res) => {
+    if (req.url === '/new/') {
+      res.statusCode = 302
+      res.setHeader('location', '/elsewhere/')
+      res.end()
+    } else if (req.url.endsWith('/')) {
+      res.setHeader('content-type', 'text/html')
+      res.end('<script src="app.js"></script>')
+    } else if (req.url === '/old/app.js') {
+      res.statusCode = 302
+      res.setHeader('location', '/old/other.js')
+      res.end()
+    } else res.end('x')
+  })
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+  try {
+    const base = `http://127.0.0.1:${server.address().port}`
+    const report = await compareLoads({
+      newUrl: `${base}/new/`, oldUrl: `${base}/old/`,
+      runs: 1, head: 'abcdef0' })
+    assert.equal(report.passed, false)
+    assert.match(report.redirectWarning, /different origin or path/)
+    assert.equal(report.verdict, 'measured-with-warnings-manual-pending')
+    // The old build's asset hop to another same-origin path counts too.
+    assert.equal(report.old.runs[0].redirectedAssetCount, 1)
+  } finally { server.close() }
+})
+
+test('oversized body without a reader is a recorded failure', async () => {
+  const fetchImpl = async url => ({
+    status: 200, url, body: null,
+    headers: { get: () => 'text/html' },
+    arrayBuffer: async () => new ArrayBuffer(64 * 1024 * 1024 + 1)
+  })
+  const report = await compareLoads({
+    newUrl: 'http://127.0.0.1:9/new/', oldUrl: 'http://127.0.0.1:9/old/',
+    runs: 1, head: 'abcdef0', fetchImpl })
+  assert.equal(report.passed, false)
+  assert.match(report.new.failures[0].error, /byte cap/)
+  assert.equal(report.new.runs[0].pageSha256, null)
+})

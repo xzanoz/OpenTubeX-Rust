@@ -32,7 +32,11 @@
 //! exposed: an invite code carries the pairing secret, so it
 //! must not reach the renderer before that registration
 //! exists, and the exchange actions must not look wired while
-//! they refuse.
+//! they refuse. Next step, in order: register the session
+//! with the sync server from the shell, wire the relay
+//! exchange through [`ShellHpke`], and only then expose a
+//! Tauri command; the HPKE adapter itself needs no further
+//! step, it is proven against the vector above.
 //!
 //! Caller boundary: `lib.rs` registers `mod pairing;` (the
 //! coordinator's file, not edited here).
@@ -41,7 +45,7 @@ use hpke::rand_core::{Infallible, TryCryptoRng, TryRng};
 use hpke::{Deserializable, Kem as _, OpModeR, OpModeS, PskBundle, Serializable};
 use opentubex_core::sync_pairing_payload::{create_pairing_invite_payload, PairingInvite};
 use opentubex_core::sync_pairing_transfer::{create_pairing_invite, EntropySource, PairingHpke};
-use opentubex_core::sync_server_pairing::X25519_PUBLIC_KEY_BYTES;
+use opentubex_core::sync_server_pairing::{PAIRING_SECRET_BYTES, X25519_PUBLIC_KEY_BYTES};
 
 /// The one suite this adapter runs, named once so seal and
 /// open cannot drift apart: DHKEM(X25519, HKDF-SHA256),
@@ -71,6 +75,21 @@ impl EntropySource for OsEntropy {
     }
 }
 
+/// Overwrites a secret buffer so the store is not optimized
+/// away as dead; no zeroize crate is in the shell tree for
+/// these few buffers.
+fn wipe(bytes: &mut [u8]) {
+    for byte in bytes {
+        // SAFETY: `byte` is a live, aligned `u8`.
+        unsafe { std::ptr::write_volatile(byte, 0) };
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+
+fn is_all_zero(bytes: &[u8]) -> bool {
+    bytes.iter().all(|byte| *byte == 0)
+}
+
 /// The recipient private key the adapter derives: the
 /// serialized 32-byte DHKEM(X25519) scalar, kept opaque. It
 /// is deliberately not `Clone`/`Copy`, its `Debug` is
@@ -98,14 +117,7 @@ impl std::fmt::Debug for PairingPrivateKey {
 
 impl Drop for PairingPrivateKey {
     fn drop(&mut self) {
-        // Volatile writes plus a fence so the overwrite is not
-        // optimized away as a dead store; no zeroize crate is
-        // in the shell tree for this one buffer.
-        for byte in &mut self.0 {
-            // SAFETY: `byte` is a live, aligned `u8` in `self`.
-            unsafe { std::ptr::write_volatile(byte, 0) };
-        }
-        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+        wipe(&mut self.0);
     }
 }
 
@@ -114,10 +126,16 @@ impl Drop for PairingPrivateKey {
 /// core source can fail, so a failed fill is recorded and the
 /// buffer zeroed; the caller checks `failed` and discards
 /// whatever the crate produced, so nothing is ever sealed or
-/// minted from a fill that did not happen.
+/// minted from a fill that did not happen. A source that
+/// reports success while writing only zeros (a no-op fill
+/// over a zeroed buffer is the realistic shape of that bug)
+/// is caught the same way through `saw_nonzero`; a constant
+/// nonzero source cannot be told from real entropy here and
+/// is not claimed to be.
 struct EntropyRng<'a> {
     entropy: &'a mut dyn EntropySource,
     failed: bool,
+    saw_nonzero: bool,
 }
 
 impl TryRng for EntropyRng<'_> {
@@ -136,7 +154,9 @@ impl TryRng for EntropyRng<'_> {
     }
 
     fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), Infallible> {
-        if !self.entropy.fill(dest) {
+        if self.entropy.fill(dest) {
+            self.saw_nonzero |= !is_all_zero(dest);
+        } else {
             self.failed = true;
             dest.fill(0);
         }
@@ -152,10 +172,26 @@ fn to_array32(bytes: &[u8]) -> [u8; X25519_PUBLIC_KEY_BYTES] {
     out
 }
 
+/// The protocol's PSK bundle, or `None`. The crate accepts a
+/// bundle whose PSK and id are both empty and then runs PSK
+/// mode as unauthenticated base mode, so the seam pins the
+/// wire shape itself: exactly the 32-byte pairing secret and
+/// a nonempty id (the session id string). Anything else
+/// fails closed before any entropy is drawn.
+fn psk_bundle<'a>(psk_id: &'a [u8], psk: &'a [u8]) -> Option<PskBundle<'a>> {
+    if psk.len() != PAIRING_SECRET_BYTES || psk_id.is_empty() {
+        return None;
+    }
+    PskBundle::new(psk, psk_id).ok()
+}
+
 /// The shell's HPKE adapter: PSK mode only, every operation
 /// failing closed (`None`) on a bad key, a bad PSK bundle, an
 /// entropy failure, or a ciphertext that does not
-/// authenticate, exactly as the core trait expects.
+/// authenticate, exactly as the core trait expects. Inputs
+/// are validated to the protocol's wire shape before any
+/// entropy is drawn, so a malformed call never spends (or
+/// appears to spend) randomness.
 pub struct ShellHpke;
 
 impl PairingHpke for ShellHpke {
@@ -166,11 +202,16 @@ impl PairingHpke for ShellHpke {
         entropy: &mut dyn EntropySource,
     ) -> Option<([u8; X25519_PUBLIC_KEY_BYTES], Self::RecipientPrivateKey)> {
         let mut ikm = [0u8; X25519_PUBLIC_KEY_BYTES];
-        if !entropy.fill(&mut ikm) {
+        // A failed fill can leave partial secret bytes behind,
+        // and an all-zero fill is a no-op source claiming
+        // success: either way nothing is minted and the
+        // buffer is wiped.
+        if !entropy.fill(&mut ikm) || is_all_zero(&ikm) {
+            wipe(&mut ikm);
             return None;
         }
         let (private_key, public_key) = PairingKem::derive_keypair(&ikm);
-        ikm.fill(0);
+        wipe(&mut ikm);
         Some((
             to_array32(&public_key.to_bytes()),
             PairingPrivateKey::from_bytes(to_array32(&private_key.to_bytes())),
@@ -187,12 +228,26 @@ impl PairingHpke for ShellHpke {
         additional_data: &[u8],
         plaintext: &[u8],
     ) -> Option<([u8; X25519_PUBLIC_KEY_BYTES], Vec<u8>)> {
+        // Every check that can refuse runs before entropy is
+        // drawn: the protocol always seals a nonempty payload
+        // under a fixed nonempty info and a context-bearing
+        // additional data, and an all-zero recipient key is a
+        // low-order point the crate would only reject after
+        // minting an ephemeral key pair.
+        if is_all_zero(recipient_public_key)
+            || info.is_empty()
+            || additional_data.is_empty()
+            || plaintext.is_empty()
+        {
+            return None;
+        }
         let public_key =
             <PairingKem as hpke::Kem>::PublicKey::from_bytes(recipient_public_key).ok()?;
-        let mode = OpModeS::Psk(PskBundle::new(psk, psk_id).ok()?);
+        let mode = OpModeS::Psk(psk_bundle(psk_id, psk)?);
         let mut rng = EntropyRng {
             entropy,
             failed: false,
+            saw_nonzero: false,
         };
         let sealed = hpke::single_shot_seal_with_rng::<PairingAead, PairingKdf, PairingKem>(
             &mode,
@@ -203,7 +258,7 @@ impl PairingHpke for ShellHpke {
             &mut rng,
         )
         .ok()?;
-        if rng.failed {
+        if rng.failed || !rng.saw_nonzero {
             return None;
         }
         let (encapsulated_key, ciphertext) = sealed;
@@ -220,11 +275,25 @@ impl PairingHpke for ShellHpke {
         additional_data: &[u8],
         ciphertext: &[u8],
     ) -> Option<Vec<u8>> {
+        // The same wire-shape pins as `seal`, plus the
+        // ciphertext must hold more than the AES-256-GCM tag
+        // (16 bytes) around a nonempty plaintext. An all-zero
+        // private key would clamp to a known scalar and an
+        // all-zero encapsulated key is a low-order point; both
+        // refuse here instead of relying on the DH check.
+        if is_all_zero(recipient_key.as_bytes())
+            || is_all_zero(encapsulated_key)
+            || info.is_empty()
+            || additional_data.is_empty()
+            || ciphertext.len() <= 16
+        {
+            return None;
+        }
         let private_key =
             <PairingKem as hpke::Kem>::PrivateKey::from_bytes(recipient_key.as_bytes()).ok()?;
         let encapsulated_key =
             <PairingKem as hpke::Kem>::EncappedKey::from_bytes(encapsulated_key).ok()?;
-        let mode = OpModeR::Psk(PskBundle::new(psk, psk_id).ok()?);
+        let mode = OpModeR::Psk(psk_bundle(psk_id, psk)?);
         hpke::single_shot_open::<PairingAead, PairingKdf, PairingKem>(
             &mode,
             &private_key,
@@ -245,7 +314,8 @@ impl PairingHpke for ShellHpke {
 /// account id, or this returns `None`. The caller must
 /// register the session with the sync server before showing
 /// the code; until that exchange exists this stays
-/// shell-internal and is not a Tauri command.
+/// shell-internal and is not a Tauri command. Both return
+/// values carry the pairing secret: neither may be logged.
 pub fn create_invite(origin: &str, account_id: &str) -> Option<(PairingInvite, String)> {
     let invite = create_pairing_invite(&mut OsEntropy, origin, account_id)?;
     let code = create_pairing_invite_payload(&invite)?;
@@ -278,7 +348,7 @@ mod tests {
         create_pairing_recipient, decrypt_pairing_key, encrypt_pairing_key, PairingPrivacyTransfer,
         PairingTransferError,
     };
-    use opentubex_core::sync_server_pairing::bytes_to_base64_url;
+    use opentubex_core::sync_server_pairing::{bytes_to_base64_url, HPKE_INFO};
 
     const ORIGIN: &str = "https://sync.example.com";
     const ACCOUNT_ID: &str = "0198e2d4-8ad2-7f73-8d6e-4f076707ce25";
@@ -313,6 +383,32 @@ mod tests {
     impl EntropySource for FailingEntropy {
         fn fill(&mut self, _dest: &mut [u8]) -> bool {
             false
+        }
+    }
+
+    /// Counts fills, so a test can prove a refused call drew
+    /// no entropy at all.
+    #[derive(Default)]
+    struct CountingEntropy {
+        fills: usize,
+    }
+
+    impl EntropySource for CountingEntropy {
+        fn fill(&mut self, dest: &mut [u8]) -> bool {
+            self.fills += 1;
+            dest.fill(7);
+            true
+        }
+    }
+
+    /// Reports success while writing only zeros: the no-op
+    /// fill over a zeroed buffer.
+    struct ZeroEntropy;
+
+    impl EntropySource for ZeroEntropy {
+        fn fill(&mut self, dest: &mut [u8]) -> bool {
+            dest.fill(0);
+            true
         }
     }
 
@@ -456,6 +552,236 @@ mod tests {
             ),
             Err(PairingTransferError::Failed)
         );
+    }
+
+    #[test]
+    fn seal_validates_before_drawing_entropy() {
+        let mut hpke = ShellHpke;
+        let (public_key, _) = hpke
+            .generate_recipient_key_pair(&mut VectorEntropy)
+            .expect("key pair");
+        let psk = [9u8; PAIRING_SECRET_BYTES];
+        // Each malformed call refuses with zero fills: an
+        // empty PSK bundle must not degrade PSK mode to base
+        // mode, a short PSK is not the pairing secret, and
+        // the zero key / empty fields are not wire shape.
+        type SealCase<'a> = (
+            &'a [u8; 32],
+            &'a [u8],
+            &'a [u8],
+            &'a [u8],
+            &'a [u8],
+            &'a [u8],
+        );
+        let cases: [SealCase<'_>; 7] = [
+            (
+                &public_key,
+                b"session",
+                &[],
+                HPKE_INFO,
+                b"context",
+                b"payload",
+            ),
+            (&public_key, b"", &[], HPKE_INFO, b"context", b"payload"),
+            (
+                &public_key,
+                b"session",
+                &psk[..16],
+                HPKE_INFO,
+                b"context",
+                b"payload",
+            ),
+            (&public_key, b"", &psk, HPKE_INFO, b"context", b"payload"),
+            (
+                &[0u8; 32], b"session", &psk, HPKE_INFO, b"context", b"payload",
+            ),
+            (&public_key, b"session", &psk, b"", b"context", b"payload"),
+            (&public_key, b"session", &psk, HPKE_INFO, b"", b"payload"),
+        ];
+        for (key, psk_id, psk, info, additional_data, plaintext) in cases {
+            let mut entropy = CountingEntropy::default();
+            assert!(hpke
+                .seal(
+                    &mut entropy,
+                    key,
+                    psk_id,
+                    psk,
+                    info,
+                    additional_data,
+                    plaintext,
+                )
+                .is_none());
+            assert_eq!(entropy.fills, 0);
+        }
+        let mut entropy = CountingEntropy::default();
+        assert!(hpke
+            .seal(
+                &mut entropy,
+                &public_key,
+                b"session",
+                &psk,
+                HPKE_INFO,
+                b"context",
+                b"",
+            )
+            .is_none());
+        assert_eq!(entropy.fills, 0);
+        // The well-formed call does draw, and seals.
+        let mut entropy = CountingEntropy::default();
+        assert!(hpke
+            .seal(
+                &mut entropy,
+                &public_key,
+                b"session",
+                &psk,
+                HPKE_INFO,
+                b"context",
+                b"payload",
+            )
+            .is_some());
+        assert!(entropy.fills > 0);
+    }
+
+    #[test]
+    fn zero_entropy_fails_closed() {
+        let mut hpke = ShellHpke;
+        assert!(hpke.generate_recipient_key_pair(&mut ZeroEntropy).is_none());
+        let (public_key, _) = hpke
+            .generate_recipient_key_pair(&mut VectorEntropy)
+            .expect("key pair");
+        assert!(hpke
+            .seal(
+                &mut ZeroEntropy,
+                &public_key,
+                b"session",
+                &[9u8; PAIRING_SECRET_BYTES],
+                HPKE_INFO,
+                b"context",
+                b"payload",
+            )
+            .is_none());
+    }
+
+    #[test]
+    fn open_refuses_malformed_inputs() {
+        let mut hpke = ShellHpke;
+        let (public_key, recipient_key) = hpke
+            .generate_recipient_key_pair(&mut VectorEntropy)
+            .expect("key pair");
+        let psk = [9u8; PAIRING_SECRET_BYTES];
+        let (encapsulated_key, ciphertext) = hpke
+            .seal(
+                &mut FixedEntropy(7),
+                &public_key,
+                b"session",
+                &psk,
+                HPKE_INFO,
+                b"context",
+                b"payload",
+            )
+            .expect("sealed");
+        let open = |hpke: &mut ShellHpke,
+                    key: &PairingPrivateKey,
+                    enc: &[u8; 32],
+                    psk_id: &[u8],
+                    psk: &[u8],
+                    info: &[u8],
+                    additional_data: &[u8],
+                    ciphertext: &[u8]| {
+            hpke.open(key, enc, psk_id, psk, info, additional_data, ciphertext)
+        };
+        // The well-formed open works; each mutation refuses,
+        // including the empty bundle that would run as base
+        // mode and the zero keys that clamp or sit at a
+        // low-order point.
+        assert_eq!(
+            open(
+                &mut hpke,
+                &recipient_key,
+                &encapsulated_key,
+                b"session",
+                &psk,
+                HPKE_INFO,
+                b"context",
+                &ciphertext,
+            ),
+            Some(b"payload".to_vec())
+        );
+        let zero_key = PairingPrivateKey::from_bytes([0u8; 32]);
+        for refused in [
+            open(
+                &mut hpke,
+                &recipient_key,
+                &encapsulated_key,
+                b"",
+                &[],
+                HPKE_INFO,
+                b"context",
+                &ciphertext,
+            ),
+            open(
+                &mut hpke,
+                &recipient_key,
+                &encapsulated_key,
+                b"session",
+                &psk[..16],
+                HPKE_INFO,
+                b"context",
+                &ciphertext,
+            ),
+            open(
+                &mut hpke,
+                &zero_key,
+                &encapsulated_key,
+                b"session",
+                &psk,
+                HPKE_INFO,
+                b"context",
+                &ciphertext,
+            ),
+            open(
+                &mut hpke,
+                &recipient_key,
+                &[0u8; 32],
+                b"session",
+                &psk,
+                HPKE_INFO,
+                b"context",
+                &ciphertext,
+            ),
+            open(
+                &mut hpke,
+                &recipient_key,
+                &encapsulated_key,
+                b"session",
+                &psk,
+                b"",
+                b"context",
+                &ciphertext,
+            ),
+            open(
+                &mut hpke,
+                &recipient_key,
+                &encapsulated_key,
+                b"session",
+                &psk,
+                HPKE_INFO,
+                b"",
+                &ciphertext,
+            ),
+            open(
+                &mut hpke,
+                &recipient_key,
+                &encapsulated_key,
+                b"session",
+                &psk,
+                HPKE_INFO,
+                b"context",
+                &ciphertext[..16],
+            ),
+        ] {
+            assert_eq!(refused, None);
+        }
     }
 
     #[test]

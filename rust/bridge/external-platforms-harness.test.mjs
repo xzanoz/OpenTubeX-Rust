@@ -168,3 +168,19 @@ test('a clean answer for another target is not this target proof', async () => {
     { acronym: '38C3', events: [{ guid: 'g1' }] }]]);
   assert.equal((await run.mediaccc('38c3')).ok, true);
 });
+
+test('duplicate targets and claim-shaped errors veto', async () => {
+  assert.throws(
+    () => parseArgs(['--bilibili', '1', '--bilibili', '2']),
+    /given twice/);
+  for (const payload of [
+    { acronym: '38c3', ok: 'False', events: [{ guid: 'g1' }] },
+    { acronym: '38c3', truncated: true, events: [{ guid: 'g1' }] },
+    { acronym: '38c3', status: 'failed.', events: [{ guid: 'g1' }] },
+    { acronym: '38c3', events: [{ guid: 'a/b' }] },
+  ]) {
+    mockFetch([['api.media.ccc.de', payload]]);
+    const result = await run.mediaccc('38c3');
+    assert.equal(result.ok, false, JSON.stringify(payload));
+  }
+});

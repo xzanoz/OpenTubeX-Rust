@@ -1289,7 +1289,12 @@ pub struct Job {
     /// Queue order among waiting downloads, as `queuePosition` in
     /// the source; a new job queues behind every earlier one.
     queue_position: Mutex<u64>,
-    /// Whether the worker has picked the job up. A paused job that
+    /// Whether a worker has claimed the job, set when the claim
+    /// is made rather than when the first process spawns: between
+    /// the two the queue persists and the temporary folder is
+    /// prepared, and a pause in that window must not make the
+    /// job look still waiting, or a resume would launch it a
+    /// second time beside the first worker. A paused job that
     /// never started is still waiting in the queue; one that
     /// started is not, as in the source's move action.
     started: AtomicBool,
@@ -1618,12 +1623,14 @@ fn create_temporary_folder(parent: &Path, prefix: &str) -> Option<PathBuf> {
 
 /// Marks a temporary folder with this process, so another
 /// instance leaves it alone. Best effort, like the source: without
-/// the mark the folder is only removed once it is a day old. A
-/// symbolic link in the mark's place is removed first, so the
-/// write cannot be steered onto another file.
+/// the mark the folder is only removed once it is a day old.
+/// Anything but a regular file in the mark's place is removed
+/// first: a symbolic link would steer the write onto another
+/// file, and a FIFO would block it until a reader appears,
+/// hanging the worker that claimed the download.
 fn mark_temporary_folder_owner(folder: &Path) {
     let owner = folder.join(TEMPORARY_FOLDER_OWNER_FILE);
-    if std::fs::symlink_metadata(&owner).is_ok_and(|metadata| metadata.file_type().is_symlink()) {
+    if std::fs::symlink_metadata(&owner).is_ok_and(|metadata| !metadata.is_file()) {
         let _ = std::fs::remove_file(&owner);
     }
     let _ = std::fs::write(&owner, std::process::id().to_string());
@@ -2676,6 +2683,7 @@ fn run_part(
 /// Runs a claimed job on a worker thread; when it finishes, fails,
 /// or is cancelled, the freed slot drains the queue.
 fn spawn_launch(registry: &Arc<Registry>, job: &Arc<Job>, launch: Launch) {
+    job.started.store(true, Ordering::Relaxed);
     (launch.notify)(job.snapshot());
     let registry = Arc::clone(registry);
     let job = Arc::clone(job);
@@ -2762,6 +2770,11 @@ fn drain_queue(registry: &Arc<Registry>) {
                     continue;
                 }
                 *status = "downloading".to_string();
+                // Claimed now, before the persist below and the
+                // worker's temporary-folder prepare: a pause in
+                // that window pauses a started job, so a resume
+                // signals it instead of queueing a second launch.
+                job.started.store(true, Ordering::Relaxed);
             }
             // A restarted interrupted job no longer carries its
             // interrupted error once it is running again.
@@ -2854,6 +2867,10 @@ fn start_in(
         }
         if queued {
             job.set_status("queued");
+        } else {
+            // Claimed by this call, as in the drain: the persist
+            // below runs before the worker spawns anything.
+            job.started.store(true, Ordering::Relaxed);
         }
         jobs.insert(job.id, Arc::clone(&job));
         let mut order = registry.order.lock().map_err(|e| e.to_string())?;
@@ -4808,6 +4825,43 @@ mod tests {
         fixture.finish(&videos, &jobs);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn claimed_download_paused_before_spawn_is_not_launched_twice() {
+        let fixture = QueueFixture::new("claimed-pause");
+        let (id, snapshot) = fixture.start("claimed0001");
+        // Claimed by the start call itself, before the worker
+        // persists, prepares the temporary folder, or spawns:
+        // the snapshot already says so.
+        assert_eq!(snapshot["started"], true, "{snapshot}");
+        assert!(pause_in(&fixture.registry, id));
+        // Resuming signals the claimed job (or, with no process
+        // part yet, honestly stays paused for a later resume);
+        // it never queues a second launch beside the worker.
+        if !resume_in(&fixture.registry, id) {
+            fixture.wait_until("paused part exists", |fixture| {
+                find_job(&fixture.registry, id)
+                    .is_some_and(|job| job.pids.lock().is_ok_and(|pids| !pids.is_empty()))
+            });
+            assert!(resume_in(&fixture.registry, id));
+        }
+        assert_ne!(fixture.status(id), "queued");
+        fixture.release("claimed0001");
+        fixture.wait_until("claimed download finishes", |fixture| {
+            find_job(&fixture.registry, id).is_some_and(|job| job.is_finished())
+        });
+        assert_eq!(fixture.status(id), "completed");
+        assert_eq!(
+            fixture
+                .started_log()
+                .iter()
+                .filter(|started| *started == "claimed0001")
+                .count(),
+            1
+        );
+        let _ = std::fs::remove_dir_all(&fixture.dir);
+    }
+
     #[test]
     fn resume_continue_only_when_custom_args_do_not_decide() {
         let request = video_request();
@@ -5812,6 +5866,13 @@ mod tests {
         assert_eq!(temporary_folder_owner(&folder), None);
         remove_stale_temporary_folders(std::slice::from_ref(&downloads), &temp, &[]);
         assert!(folder.exists());
+        // Marking a reused folder whose owner mark is that FIFO
+        // replaces it instead of blocking on the write.
+        mark_temporary_folder_owner(&folder);
+        assert_eq!(
+            temporary_folder_owner(&folder),
+            Some(Some(std::process::id()))
+        );
         // The same plant in the queue file's place is unusable,
         // not a startup hang.
         let queue = root.join(QUEUE_FILE);

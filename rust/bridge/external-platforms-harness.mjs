@@ -73,12 +73,17 @@ const defaults = {
 
 export function parseArgs(argv) {
   const opts = { ...defaults, json: false, dryRun: false };
+  const seen = new Set();
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (arg === '--json') opts.json = true;
     else if (arg === '--dry-run') opts.dryRun = true;
     else if (arg === '--help') opts.help = true;
     else if (arg.startsWith('--') && arg.slice(2) in defaults) {
+      // A repeated target must not silently replace the
+      // earlier one the run was asked to check.
+      if (seen.has(arg)) throw new Error(`${arg} given twice`);
+      seen.add(arg);
       const value = argv[++i];
       if (!value || value.startsWith('--')) {
         throw new Error(`${arg} needs a value`);
@@ -99,7 +104,7 @@ export function parseArgs(argv) {
 // whitespace-free string or a positive safe integer; 0, false,
 // 1.5, and an object in the id slot are schema drift, not an item.
 const isId = (value) =>
-  (typeof value === 'string' && value !== '' && !/\s/.test(value)) ||
+  (typeof value === 'string' && /^[\w.:-]{1,128}$/.test(value)) ||
   (typeof value === 'number' && Number.isSafeInteger(value) && value > 0);
 // An error payload vetoes in any shape and spelling the APIs
 // use: error/errorMessage/error_code beside items, an errors
@@ -120,7 +125,8 @@ const FAILURE_STATUSES = new Set([
   'invalid', 'declined', 'aborted', 'skipped', 'partial',
   'incomplete', 'unconfirmed', 'not-confirmed', 'unknown',
   'disconnected', 'offline', 'rate-limited', 'banned',
-  'suspended', 'deleted', 'disabled',
+  'suspended', 'deleted', 'disabled', 'inactive',
+  'not-active', 'manual-pending', 'fixture', 'fetch',
 ]);
 function errorFields(json, top) {
   if (!json || typeof json !== 'object') return false;
@@ -147,15 +153,32 @@ function errorFields(json, top) {
         name.startsWith('fault') || name === 'err' ||
         name === 'haserror' || name === 'iserror') && present &&
         name !== 'errorfree') ||
-        (['ok', 'success', 'passed'].includes(name) &&
+        (['ok', 'success', 'passed', 'complete', 'completed',
+          'done', 'verified', 'confirmed'].includes(name) &&
           (value === false || value === 0 ||
-            value === 'false' || value === '0')) ||
+            (typeof value === 'string' &&
+              ['false', 'no', 'off', '0'].includes(
+                value.trim().toLowerCase())))) ||
+        (['truncated', 'incomplete', 'partial', 'cancelled',
+          'canceled', 'expired', 'denied', 'rejected', 'revoked',
+          'blocked', 'skipped', 'aborted', 'declined', 'banned',
+          'suspended', 'disabled', 'deleted', 'errored',
+          'unsuccessful', 'unconfirmed', 'notconfirmed',
+          'pending', 'loading', 'inactive'].includes(name) &&
+          (value === true || value === 1 ||
+            (typeof value === 'string' &&
+              ['true', 'yes', 'on', '1'].includes(
+                value.trim().toLowerCase())))) ||
         (['failed', 'hasfailed', 'isfailed', 'failedat'].includes(name) &&
-          present && value !== 'false') ||
+          present &&
+          !(typeof value === 'string' &&
+            ['false', 'no', 'off', '0'].includes(
+              value.trim().toLowerCase()))) ||
         ((name === 'status' || name === 'state') &&
           typeof value === 'string' &&
-          FAILURE_STATUSES.has(
-            value.toLowerCase().replace(/[\s_]+/g, '-')))) {
+          FAILURE_STATUSES.has(value.toLowerCase()
+            .replace(/[^a-z0-9]+/g, '-')
+            .replace(/^-|-$/g, '')))) {
       return true;
     }
   }
@@ -262,7 +285,9 @@ async function getJson(url, label) {
   } catch (error) {
     // Never the message: it can carry the request URL, and with
     // it the SoundCloud client_id or the Bilibili signature.
-    throw new Error(`${label}: ${error.cause?.code || error.name || 'fetch failed'}`);
+    const code = error.cause?.code;
+    throw new Error(`${label}: ${typeof code === 'string' &&
+      /^[A-Z][A-Z0-9_]{1,63}$/.test(code) ? code : 'fetch failed'}`);
   }
   const text = await readBounded(response);
   if (text === null) throw new Error(`${label}: response too large`);
@@ -295,7 +320,9 @@ async function scrapeSoundCloudClientId() {
       signal: AbortSignal.timeout(TIMEOUT_MS),
     });
   } catch (error) {
-    throw new Error(`home page: ${error.cause?.code || error.name || 'fetch failed'}`);
+    const code = error.cause?.code;
+    throw new Error(`home page: ${typeof code === 'string' &&
+      /^[A-Z][A-Z0-9_]{1,63}$/.test(code) ? code : 'fetch failed'}`);
   }
   if (!home.ok) throw new Error(`home page HTTP ${home.status}`);
   const html = await readBounded(home, MAX_HOME_BYTES);
@@ -318,7 +345,7 @@ async function scrapeSoundCloudClientId() {
   // hunting one client_id.
   let downloaded = 0;
   for (const url of scripts.reverse().slice(0, 32)) {
-    if (downloaded > 32 * 1024 * 1024) break;
+    if (downloaded >= 32 * 1024 * 1024) break;
     try {
       const script = await fetch(url, {
         headers: HEADERS,
