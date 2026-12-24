@@ -2354,6 +2354,7 @@ mod tests {
             serde_json::json!(123),
         ] {
             let error = bad("v", serde_json::json!({}), challenge(url), urls.clone())
+                .map(|_| ())
                 .expect_err("bad interpreter refused");
             assert!(!error.contains("secret"), "{error}");
         }
