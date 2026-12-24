@@ -272,3 +272,5 @@ grep -iE 'cors|mint|sabr|attestation|po-token|botguard|external|twitch|platform|
   fi
 } | tee -a "$log_dir/summary.txt"
 echo "logs: $log_dir"
+# A crashed app must not exit 0 behind a manual-pending summary.
+exit "$app_status"

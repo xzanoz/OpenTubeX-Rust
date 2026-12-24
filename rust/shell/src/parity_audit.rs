@@ -55,13 +55,20 @@
 //! browser-check detection with challenge/fetch
 //! user-agent alignment, and the harness manual
 //! items split by surface; no item was re-audited
-//! and no P0 status rose). Test counts at
-//! `de4e891`: web 456, net 162, bridge 64/64; CI last
-//! recorded at `e6e67a4` had Conflicts, web, rust,
-//! tvos, android, and shell on Ubuntu and Windows
-//! succeeded, with iOS and macOS still pending;
-//! pending is not a pass, and none of that closes a
-//! P0 below.
+//! and no P0 status rose), `908110d`
+//! (documentation alignment only here: mint
+//! validation, the SABR 60-second harness, the phone
+//! gate, emulator CI, and the external desktop
+//! recorder, all code/harness, not live evidence; no
+//! item was re-audited and no P0 status rose), and
+//! `c8870cf` (shell test compile fix only:
+//! `GenerateArgs` has no `Debug`). Test counts at
+//! `c8870cf`: web 460, bridge 89/89, net 164 last
+//! known earlier; in CI run 51520150687 Conflicts,
+//! rust, web, and tvos succeeded, android and shell
+//! on Ubuntu and Windows still running, and iOS and
+//! macOS still pending; running or pending is not a
+//! pass, and none of that closes a P0 below.
 //!
 //! This module is documentation plus the pure decisions the wiring
 //! uses (`menu_spec`, `menu_item_visible`, `tauri_accelerator`,
@@ -116,12 +123,13 @@
 //! proof (deep-link delivery, PO mint, SABR/UMP playback
 //! in a packaged shell, presentation transitions) is
 //! missing. The five live-proof P0 gates in
-//! `RUST-MIGRATION.md` all stay open at `de4e891`:
+//! `RUST-MIGRATION.md` all stay open at `c8870cf`:
 //! (1) a PO-token mint inside the packaged app, now
 //! blocked only by live proof, not by missing wiring;
 //! (2) YouTube/SABR playback end to end, sustained and
 //! fully attested; (3) the real-phone browser gate and
-//! the yt.nazuaf.com switch-over it unlocks; (4) mobile
+//! the yt.nazuaf.com switch-over it unlocks (not yet
+//! redirected); (4) mobile
 //! and tvOS installs on a device or emulator/simulator;
 //! (5) external platforms and Twitch rendered and
 //! played live; the SoundCloud/PeerTube/Rumble
@@ -132,9 +140,11 @@
 //! load-more is wired in code for the non-Twitch and Twitch
 //! home/search routes (`f16d4bc`, Twitch at `9ac8078`), not yet proven
 //! live, so it closes none of the five
-//! P0 gates. Web 456 tests (net 162, bridge 64/64)
-//! and the CI successes last recorded at
-//! `e6e67a4` (iOS/macOS pending) close none of them.
+//! P0 gates. Web 460 tests (bridge 89/89, net 164
+//! last known earlier) and CI run 51520150687
+//! (Conflicts, rust, web, tvos succeeded; android
+//! and shell Ubuntu/Windows running; iOS/macOS
+//! pending) close none of them.
 //! A headless-Chromium harness run did decode
 //! real SABR segments (`currentTime` 2.398 s,
 //! `playbackProven: true`), but `STREAM_PROTECTION_STATUS`
@@ -913,7 +923,7 @@ pub const PARITY_AUDIT: &[ParityItem] = &[
     },
 ];
 
-/// The remaining gaps at HEAD `de4e891`, ranked P0 (SABR
+/// The remaining gaps at HEAD `c8870cf`, ranked P0 (SABR
 /// playback cannot start in a shipped build) through P3
 /// (polish and dedupe). Each entry is (priority, area in
 /// `PARITY_AUDIT`, file evidence), in priority order. The
@@ -933,18 +943,24 @@ pub const PARITY_AUDIT: &[ParityItem] = &[
 /// `9ac8078` for the Twitch load-more wording, and
 /// at `de4e891` for the attestation failure surface,
 /// `po_token_status` caller, SABR live-head decode,
-/// Rumble browser-check/user-agent alignment, and
-/// test counts (web 456, net 162, bridge 64/64; the
+/// and Rumble browser-check/user-agent alignment, at
+/// `908110d` for the P0 proof-path hardening wording
+/// (mint validation, SABR 60-second harness, phone
+/// gate, emulator CI, external desktop recorder;
+/// code/harness only, not live evidence), and at
+/// `c8870cf` for the shell test compile fix and
+/// test counts (web 460, bridge 89/89, net 164 last
+/// known earlier; the
 /// SoundCloud/PeerTube/Rumble trending endpoint fixes
 /// from `96dd1a3` replace the endpoints that failed the
 /// earlier live check, with no new live or desktop
 /// proof claimed, and continuation load-more is
 /// wired in code for the non-Twitch home/search
 /// route and Twitch live/search, not yet proven live;
-/// Conflicts, web,
-/// rust, tvos, android, and
-/// shell on Ubuntu and Windows succeeded, iOS and
-/// macOS pending, which is not a pass); the rest stand
+/// in CI run 51520150687 Conflicts, rust, web, and
+/// tvos succeeded, android and shell on Ubuntu and
+/// Windows were still running, and iOS and macOS
+/// were pending, which is not a pass); the rest stand
 /// as last audited. Closed and therefore absent: the
 /// renderer PO-mint dispatch (opentubex-web
 /// screens/misc.rs, player.rs), the tray_cancel_closing

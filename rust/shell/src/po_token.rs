@@ -169,6 +169,23 @@ const REMINT_MAX_FAILURES: u32 = 3;
 /// day is far beyond a real integrity token, and expiring early
 /// only costs one more BotGuard run.
 const MAX_VALID_FOR_SECS: f64 = 86_400.0;
+/// Longest video id accepted, matching `attestation_command`.
+/// Real YouTube ids are 11 characters; anything longer, or
+/// carrying characters no id has, is not a video id and must
+/// not ride into the mint script or the bridge.
+const MAX_VIDEO_ID_BYTES: usize = 64;
+/// Cap on the serialized generate payload (context, attestation
+/// data, yt config) crossing into the queue. The attestation
+/// producer caps its result at 4 MiB (`attestation_command`);
+/// a renderer handing over more is not carrying a watch
+/// document, and the payload is cloned for the timer re-mint
+/// and re-serialized into the mint script, so it is refused
+/// before enqueueing instead of amplified.
+const MAX_GENERATE_PAYLOAD_BYTES: usize = 4 * 1024 * 1024;
+/// Longest token accepted from the result slot. A websafe PO
+/// token is a few hundred characters; a slot carrying more is
+/// not a token and must not cross IPC to the renderer.
+const MAX_TOKEN_BYTES: usize = 16 * 1024;
 /// How long a fresh minting window gets to load the bridge
 /// initialization script before the mint script is evaluated.
 /// Evaluating first would throw on the missing `__poBridge`
@@ -761,6 +778,24 @@ fn validate_proxy(proxy_url: Option<String>) -> Result<Option<String>, String> {
     Ok(Some(parsed.to_string()))
 }
 
+/// The video id shape both mint commands accept: the
+/// `attestation_command` rule, so an id the producer would
+/// refuse cannot enter through generate either. Errors never
+/// echo the input.
+fn validate_video_id(video_id: &str) -> Result<(), String> {
+    if video_id.trim().is_empty() {
+        return Err("videoId must be a non-empty string".to_string());
+    }
+    if video_id.len() > MAX_VIDEO_ID_BYTES
+        || !video_id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+    {
+        return Err("videoId is not a valid video id".to_string());
+    }
+    Ok(())
+}
+
 fn require_object(value: &Value, name: &str) -> Result<(), String> {
     if value.is_object() {
         Ok(())
@@ -850,11 +885,16 @@ fn validate_generate(
     bgutils_urls: Value,
     proxy_url: Option<String>,
 ) -> Result<GenerateArgs, String> {
-    if video_id.trim().is_empty() {
-        return Err("videoId must be a non-empty string".to_string());
-    }
+    validate_video_id(&video_id)?;
     require_object(&context, "context")?;
     require_object(&yt_config, "ytConfig")?;
+    let payload_bytes = [&context, &initial_attestation_data, &yt_config]
+        .iter()
+        .map(|value| value.to_string().len())
+        .sum::<usize>();
+    if payload_bytes > MAX_GENERATE_PAYLOAD_BYTES {
+        return Err("PO token generate payload exceeds the size limit".to_string());
+    }
     if !initial_attestation_data
         .get("R")
         .is_some_and(Value::is_object)
@@ -1103,8 +1143,9 @@ impl std::fmt::Debug for MintPoll {
 /// parsed again; a direct object is accepted as-is. A result
 /// whose generation id is not `expected_id` is a stale slot
 /// from another mint and reads as pending, never as this
-/// mint's token. An empty token is no token, and the lifetime
-/// is capped at [`MAX_VALID_FOR_SECS`].
+/// mint's token. An empty token is no token, an oversized one
+/// is a failure (never forwarded), and the lifetime is capped
+/// at [`MAX_VALID_FOR_SECS`].
 fn parse_mint_result(raw: &str, expected_id: u64) -> MintPoll {
     let outer: Value = match serde_json::from_str(raw) {
         Ok(value) => value,
@@ -1121,6 +1162,14 @@ fn parse_mint_result(raw: &str, expected_id: u64) -> MintPoll {
         return MintPoll::Pending;
     }
     match value.get("status").and_then(Value::as_str) {
+        Some("ok")
+            if value
+                .get("token")
+                .and_then(Value::as_str)
+                .is_some_and(|token| token.len() > MAX_TOKEN_BYTES) =>
+        {
+            MintPoll::Failed("PO token minting returned an oversized token".to_string())
+        }
         Some("ok") => MintPoll::Done {
             token: value
                 .get("token")
@@ -1806,9 +1855,7 @@ pub async fn po_token_mint_from_attestation(
     proxy_url: Option<String>,
 ) -> Result<Option<String>, String> {
     require_renderer_window(&window)?;
-    if video_id.trim().is_empty() {
-        return Err("videoId must be a non-empty string".to_string());
-    }
+    validate_video_id(&video_id)?;
     let proxy_url = validate_proxy(proxy_url)?;
     if !state.attested.load(Ordering::Relaxed) {
         return Ok(None);
@@ -2306,6 +2353,31 @@ mod tests {
             }
         }}});
         assert!(bad("", serde_json::json!({}), initial.clone(), urls.clone()).is_err());
+        // The attestation producer's video id shape applies here
+        // too: no overlong id, no characters no id carries, and
+        // the refusal never echoes the input.
+        for video_id in ["a b", "a/b", "a?x=1", &"a".repeat(65)] {
+            let error = bad(
+                video_id,
+                serde_json::json!({}),
+                initial.clone(),
+                urls.clone(),
+            )
+            .map(|_| ())
+            .expect_err("bad video id refused");
+            assert_eq!(error, "videoId is not a valid video id");
+            assert!(!error.contains(video_id));
+        }
+        // A payload past the producer's own result cap is not a
+        // watch document; it is refused before it can be queued,
+        // cloned for the timer, or serialized into the script.
+        let oversized = serde_json::json!({"pad": "x".repeat(MAX_GENERATE_PAYLOAD_BYTES)});
+        assert_eq!(
+            bad("v", oversized, initial.clone(), urls.clone())
+                .map(|_| ())
+                .expect_err("oversized payload refused"),
+            "PO token generate payload exceeds the size limit"
+        );
         assert!(bad("v", serde_json::json!([]), initial.clone(), urls.clone()).is_err());
         assert!(bad(
             "v",
@@ -2749,6 +2821,16 @@ mod tests {
                 token: Some("t".to_string()),
                 valid_for_secs: MAX_VALID_FOR_SECS,
             }
+        );
+        // An oversized slot value is a failure, never a token
+        // forwarded to the renderer.
+        let oversized = format!(
+            "{{\"status\":\"ok\",\"id\":1,\"token\":\"{}\"}}",
+            "t".repeat(MAX_TOKEN_BYTES + 1)
+        );
+        assert_eq!(
+            parse_mint_result(&oversized, 1),
+            MintPoll::Failed("PO token minting returned an oversized token".to_string())
         );
         // Debug output never carries the token.
         let done = MintPoll::Done {

@@ -1,0 +1,83 @@
+// Offline tests for external-platforms-harness.mjs against a
+// mock global fetch: argument handling and the verdict rules
+// that keep a swallowed error or an identity-less list from
+// reading as a clean anonymous page. No network, no account.
+
+import assert from 'node:assert/strict';
+import test from 'node:test';
+
+import { parseArgs, platforms } from './external-platforms-harness.mjs';
+
+const run = Object.fromEntries(platforms);
+const CLIENT_ID = 'a'.repeat(32);
+
+function mockFetch(routes) {
+  const seen = [];
+  globalThis.fetch = async (url) => {
+    seen.push(String(url));
+    for (const [match, answer] of routes) {
+      if (String(url).includes(match)) {
+        return typeof answer === 'string'
+          ? new Response(answer)
+          : Response.json(answer);
+      }
+    }
+    throw new Error(`unexpected request: ${new URL(url).host}`);
+  };
+  return seen;
+}
+
+test('parseArgs rejects a value-less option', () => {
+  assert.equal(parseArgs([]).bilibili, '2');
+  assert.throws(() => parseArgs(['--bilibili']), /needs a value/);
+  assert.throws(() => parseArgs(['--bilibili', '--json']), /needs a value/);
+  assert.throws(() => parseArgs(['--nope']), /unknown argument/);
+});
+
+test('SoundCloud track permalink and Bilibili empty live data fail', async () => {
+  mockFetch([
+    ['soundcloud.com/', '<script src="https://a-v2.sndcdn.com/assets/app.js"></script>'],
+    ['a-v2.sndcdn.com', `client_id:"${CLIENT_ID}"`],
+    ['api-v2.soundcloud.com/resolve', { id: 42, kind: 'track' }],
+  ]);
+  const track = await run.soundcloud('some-track');
+  assert.deepEqual([track.ok, track.items], [false, 0]);
+
+  mockFetch([
+    ['app.bilibili.com', {
+      code: 0,
+      data: { archive: { item: [{ bvid: 'BV1xx411cAAA' }, {}] } },
+    }],
+    ['api.live.bilibili.com', { code: 0, data: {} }],
+  ]);
+  const bilibili = await run.bilibili('123456');
+  assert.deepEqual([bilibili.ok, bilibili.items], [false, 1]);
+});
+
+test('private Dailymotion videos and error payloads do not count', async () => {
+  mockFetch([
+    ['api.dailymotion.com/user/example/videos', {
+      list: [
+        { id: 'x1', private: true },
+        { id: 'x2', published: false },
+        { title: 'no id' },
+      ],
+    }],
+    ['api.dailymotion.com/user/example', { id: 'u1', username: 'example' }],
+  ]);
+  const dm = await run.dailymotion('example');
+  assert.deepEqual([dm.ok, dm.items], [false, 0]);
+
+  mockFetch([
+    ['api.media.ccc.de', {
+      error: 'gone',
+      events: [{ guid: 'g1' }],
+    }],
+  ]);
+  const ccc = await run.mediaccc('38c3');
+  assert.deepEqual([ccc.ok, ccc.items], [false, 1]);
+
+  const badTarget = await run.peertube('no-host');
+  assert.equal(badTarget.ok, false);
+  assert.match(badTarget.note, /name@host/);
+});

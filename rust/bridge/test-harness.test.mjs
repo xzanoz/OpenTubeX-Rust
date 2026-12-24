@@ -22,6 +22,7 @@ test('initial gate JSON: passed false, manual items owed, surfaces split', () =>
   const gate = JSON.parse(match[1])
   assert.equal(gate.passed, false)
   assert.deepEqual(gate.page, { origin: null, path: null })
+  assert.equal(gate.dist, null)
 
   const manualIds = idList('MANUAL_IDS')
   const checkIds = idList('CHECK_IDS')
@@ -55,4 +56,25 @@ test('runbook reaches a real phone honestly', () => {
   // passed cannot be flipped from the console.
   assert.match(html,
     /Object\.defineProperty\(gate, 'passed', \{ value: false/)
+})
+
+test('no false pass: secure context, clean downgrade, dist stamp', () => {
+  // LAN http cannot earn the viewport pass.
+  assert.match(html, /zoomReset &&\s*isSecureContext/)
+  // Evidence binds to the browser and the dist actually checked.
+  assert.match(html, /gate\.environment = \{/)
+  assert.match(html, /secureContext: isSecureContext/)
+  assert.match(html, /gate\.dist = stamp/)
+  assert.match(html, /dist\.wasm\.bytes/)
+  // A load problem after clean-load passed downgrades it, and an
+  // unavailable resource observer cannot earn the clean pass.
+  assert.match(html,
+    /gate\.loadProblems\.length && gate\.checks\.clean\.status === 'pass'/)
+  assert.match(html, /resourceObserverOk && gate\.loadProblems\.length === 0/)
+  // Same locale file served for both names fails; a paused player
+  // at currentTime > 0.5 is not playing.
+  assert.match(html, /locale names not distinct/)
+  assert.match(html, /video\.currentTime > 0\.5 && !video\.paused/)
+  // Screenshots must be unzoomed and full width.
+  assert.match(html, /zoomed or cropped snapshot/)
 })

@@ -2090,7 +2090,10 @@ fn status_view(
                         {session.map(|label| view! { <p>{label}</p> })}
                         <p>{message}</p>
                         {on_retry.map(|retry| view! {
-                            <button on:click=move |_| retry.run(())>
+                            <button type="button" on:click=move |_| retry.run(())>
+                                <svg aria-hidden="true" focusable="false" width="16" height="16" viewBox="0 0 16 16">
+                                    <path d="M13.5 8a5.5 5.5 0 1 1-1.6-3.9M13.7 1.8v3h-3" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" />
+                                </svg>
                                 {tr("User Playlists.SinglePlaylistView.Retry", "Retry")}
                             </button>
                         })}
@@ -2104,22 +2107,43 @@ fn status_view(
 }
 
 /// Whether the Load more button renders under a list: only when
-/// another page exists, the shell can load it, and entries are
-/// already shown, so there is never a dead button and never a
-/// pager under an empty, loading, or error body, where the
-/// status or the empty state speaks instead. Same rule as
+/// the shell can load another page, entries are already shown,
+/// and either another page exists or the last page load failed,
+/// so there is never a dead button, never a pager under an
+/// empty, loading, or error body, and a failed page load always
+/// keeps its error and retry even if the shell dropped
+/// `has_more` while recording the error. Same rule as
 /// `external_home_load_more_visible` on the home/search screen.
-pub fn external_load_more_visible(has_more: bool, has_callback: bool, shown: usize) -> bool {
-    has_more && has_callback && shown > 0
+pub fn external_load_more_visible(
+    has_more: bool,
+    has_load_error: bool,
+    has_callback: bool,
+    shown: usize,
+) -> bool {
+    (has_more || has_load_error) && has_callback && shown > 0
+}
+
+/// The Load more button's label: Loading while a page loads and
+/// the button is disabled, Retry after a failed page load so
+/// the same button plainly retries it, and Load more otherwise.
+/// Same rule as `external_home_load_more_label`.
+pub fn external_load_more_label(loading_more: bool, load_error: &str) -> String {
+    if loading_more {
+        tr("Global.Loading", "Loading…")
+    } else if !load_error.trim().is_empty() {
+        tr("User Playlists.SinglePlaylistView.Retry", "Retry")
+    } else {
+        tr("Theme Discovery.Load More", "Load more")
+    }
 }
 
 /// The Load more button under a list whose next page the shell
 /// loads (a Twitch live, channel-tab, or category continuation,
 /// say): disabled and named Loading while that page loads, so
 /// pagination cannot double-fire, and a failed page load shows
-/// its error above the button with the loaded entries kept. The
-/// shell keeps `has_more` after such a failure, as the Vue pages
-/// keep their continuation, so the button is the retry.
+/// its error above the button with the loaded entries kept, and
+/// the button becomes its Retry even if the shell dropped
+/// `has_more` while recording the failure.
 fn load_more_view(
     has_more: bool,
     loading_more: bool,
@@ -2127,15 +2151,16 @@ fn load_more_view(
     on_load_more: Option<Callback<()>>,
     shown: usize,
 ) -> Option<impl IntoView> {
-    let load_more = external_load_more_visible(has_more, on_load_more.is_some(), shown)
-        .then_some(on_load_more)
-        .flatten()?;
     let load_error = load_error.trim().to_owned();
-    let label = if loading_more {
-        tr("Global.Loading", "Loading…")
-    } else {
-        tr("Theme Discovery.Load More", "Load more")
-    };
+    let load_more = external_load_more_visible(
+        has_more,
+        !load_error.is_empty(),
+        on_load_more.is_some(),
+        shown,
+    )
+    .then_some(on_load_more)
+    .flatten()?;
+    let label = external_load_more_label(loading_more, &load_error);
     Some(view! {
         {(!load_error.is_empty()).then(|| view! {
             <p class="externalLoadMoreError" role="alert">{load_error}</p>
@@ -2144,6 +2169,7 @@ fn load_more_view(
             type="button"
             class="externalLoadMore"
             disabled=loading_more
+            aria-busy=loading_more.then_some("true")
             on:click=move |_| load_more.run(())
         >
             <svg aria-hidden="true" focusable="false" width="16" height="16" viewBox="0 0 16 16">
@@ -3602,7 +3628,11 @@ pub fn TwitchScreen(
                             }
                         }
                     />
-                    <button on:click=move |_| submit_search(())>
+                    <button type="button" on:click=move |_| submit_search(())>
+                        <svg aria-hidden="true" focusable="false" width="16" height="16" viewBox="0 0 16 16">
+                            <circle cx="7" cy="7" r="4.5" fill="none" stroke="currentColor" stroke-width="1.6" />
+                            <path d="M10.5 10.5 14 14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" />
+                        </svg>
                         {tr("Twitch Page.Search", "Search")}
                     </button>
                 </div>
@@ -5563,15 +5593,33 @@ mod tests {
 
     #[test]
     fn load_more_needs_another_page_a_callback_and_entries() {
-        assert!(external_load_more_visible(true, true, 1));
-        assert!(external_load_more_visible(true, true, 24));
-        // The last page, an unwired shell, and an empty list
-        // (where the status or the empty state speaks) all hide
-        // the button instead of leaving a dead one.
-        assert!(!external_load_more_visible(false, true, 24));
-        assert!(!external_load_more_visible(true, false, 24));
-        assert!(!external_load_more_visible(true, true, 0));
-        assert!(!external_load_more_visible(false, false, 0));
+        assert!(external_load_more_visible(true, false, true, 1));
+        assert!(external_load_more_visible(true, false, true, 24));
+        // A failed page load keeps its error and retry button
+        // even when the shell no longer reports another page,
+        // like the home/search screen.
+        assert!(external_load_more_visible(false, true, true, 24));
+        // No next page and no error, no callback, or nothing
+        // shown yet (where the status or the empty state
+        // speaks) all hide the button instead of leaving a
+        // dead one.
+        assert!(!external_load_more_visible(false, false, true, 24));
+        assert!(!external_load_more_visible(true, false, false, 24));
+        assert!(!external_load_more_visible(false, true, false, 24));
+        assert!(!external_load_more_visible(true, false, true, 0));
+        assert!(!external_load_more_visible(false, true, true, 0));
+        assert!(!external_load_more_visible(false, false, false, 0));
+    }
+
+    #[test]
+    fn load_more_label_is_loading_then_retry_then_load_more() {
+        assert_eq!(external_load_more_label(true, ""), "Loading…");
+        // Loading wins over a stale error: the button is
+        // disabled, so it must not invite a retry click.
+        assert_eq!(external_load_more_label(true, "down"), "Loading…");
+        assert_eq!(external_load_more_label(false, "down"), "Retry");
+        assert_eq!(external_load_more_label(false, ""), "Load more");
+        assert_eq!(external_load_more_label(false, "  "), "Load more");
     }
 
     #[test]

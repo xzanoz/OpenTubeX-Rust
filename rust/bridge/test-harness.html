@@ -103,7 +103,11 @@
     <code>copy(JSON.stringify(window.__bridgeGate, null, 2))</code>.
     Check <code>passed</code> is <code>false</code> and read
     <code>manualPending</code>; a full automated count is not a
-    gate pass.</li>
+    gate pass. Compare the JSON <code>dist.wasm.bytes</code> and
+    <code>dist.wasm.lastModified</code> against the fresh
+    <code>--verify</code> output for the recorded HEAD: a mismatch
+    means the evidence came from a stale dist and proves nothing
+    about HEAD, however green the checks look.</li>
   <li>In the dist app at the same phone viewport, open a watch page,
     let the player load, tap play, then in the remote DevTools
     console attached to that phone page (previous step) run
@@ -116,7 +120,10 @@
     the checklist below by hand (dist-app screenshot, external
     route, <code>loadExternal</code>, and the five player items on
     a non-SABR source), screenshot Home and Watch (and the external
-    route), and record each outcome with the two JSON blocks. The
+    route) at the same viewport with zoom reset, full width
+    visible (a zoomed or cropped snapshot hides the overflow and
+    tap-target problems it is meant to prove absent), and record
+    each outcome with the two JSON blocks. The
     shell/desktop items (60-second real SABR watch, load
     comparison) are recorded separately from their own surface;
     they neither block nor pass the phone run. Only that recorded
@@ -266,7 +273,7 @@
 </p>
 <button id="run-all" type="button">Run automated gate checks</button>
 <p id="run-all-verdict" aria-live="polite">Not run yet.</p>
-<pre id="gate-json">{"schemaVersion":1,"passed":false,"page":{"origin":null,"path":null},"verdict":"manual-pending","manualPending":["load-external","external-route","manual-dist-app","browser-gate-console","manual:tap-play","manual:seek","manual:quality-caption","manual:fullscreen-rotate","manual:background-foreground","manual:real-sabr-video","screenshot-home","screenshot-watch","load-comparison"],"surfaces":{"plainWebPhone":{"manualPending":["load-external","external-route","manual-dist-app","browser-gate-console","manual:tap-play","manual:seek","manual:quality-caption","manual:fullscreen-rotate","manual:background-foreground","screenshot-home","screenshot-watch"],"note":"provable in a phone browser on the plain-web dist, player items on a playable non-SABR source"},"shellOrDesktop":{"manualPending":["manual:real-sabr-video","load-comparison"],"note":"real SABR watch needs an injected sabrUmpRequest (shell/host); plain web rejects SABR segments with player/sabr-unsupported, the expected outcome there, not that item passed or failed; load comparison is a desktop script"}},"checks":{"viewport":{"status":"not-run"},"dist":{"status":"not-run"},"locale":{"status":"not-run"},"instance":{"status":"not-run"},"clean":{"status":"not-run"},"fetch":{"status":"not-run"},"shaka":{"status":"not-run"},"sabr":{"status":"not-run"},"load-external":{"status":"manual-pending"},"external-route":{"status":"manual-pending"},"extractor":{"status":"not-run"},"player-error":{"status":"not-run"},"bgutils":{"status":"not-run"},"manual-dist-app":{"status":"manual-pending"},"browser-gate-console":{"status":"manual-pending"},"manual:tap-play":{"status":"manual-pending"},"manual:seek":{"status":"manual-pending"},"manual:quality-caption":{"status":"manual-pending"},"manual:fullscreen-rotate":{"status":"manual-pending"},"manual:background-foreground":{"status":"manual-pending"},"manual:real-sabr-video":{"status":"manual-pending"},"screenshot-home":{"status":"manual-pending"},"screenshot-watch":{"status":"manual-pending"},"load-comparison":{"status":"manual-pending"}},"player":null,"sabr":null}</pre>
+<pre id="gate-json">{"schemaVersion":1,"passed":false,"page":{"origin":null,"path":null},"verdict":"manual-pending","manualPending":["load-external","external-route","manual-dist-app","browser-gate-console","manual:tap-play","manual:seek","manual:quality-caption","manual:fullscreen-rotate","manual:background-foreground","manual:real-sabr-video","screenshot-home","screenshot-watch","load-comparison"],"surfaces":{"plainWebPhone":{"manualPending":["load-external","external-route","manual-dist-app","browser-gate-console","manual:tap-play","manual:seek","manual:quality-caption","manual:fullscreen-rotate","manual:background-foreground","screenshot-home","screenshot-watch"],"note":"provable in a phone browser on the plain-web dist, player items on a playable non-SABR source"},"shellOrDesktop":{"manualPending":["manual:real-sabr-video","load-comparison"],"note":"real SABR watch needs an injected sabrUmpRequest (shell/host); plain web rejects SABR segments with player/sabr-unsupported, the expected outcome there, not that item passed or failed; load comparison is a desktop script"}},"checks":{"viewport":{"status":"not-run"},"dist":{"status":"not-run"},"locale":{"status":"not-run"},"instance":{"status":"not-run"},"clean":{"status":"not-run"},"fetch":{"status":"not-run"},"shaka":{"status":"not-run"},"sabr":{"status":"not-run"},"load-external":{"status":"manual-pending"},"external-route":{"status":"manual-pending"},"extractor":{"status":"not-run"},"player-error":{"status":"not-run"},"bgutils":{"status":"not-run"},"manual-dist-app":{"status":"manual-pending"},"browser-gate-console":{"status":"manual-pending"},"manual:tap-play":{"status":"manual-pending"},"manual:seek":{"status":"manual-pending"},"manual:quality-caption":{"status":"manual-pending"},"manual:fullscreen-rotate":{"status":"manual-pending"},"manual:background-foreground":{"status":"manual-pending"},"manual:real-sabr-video":{"status":"manual-pending"},"screenshot-home":{"status":"manual-pending"},"screenshot-watch":{"status":"manual-pending"},"load-comparison":{"status":"manual-pending"}},"player":null,"sabr":null,"dist":null}</pre>
 
 <h2>Environment</h2>
 <pre id="env">reading...</pre>
@@ -520,6 +527,29 @@ function publishGate () {
     : automated.every(id => gate.checks[id].status === 'pass')
       ? 'automated-observed-manual-pending'
       : 'manual-pending'
+  // Bind the evidence to the browser that produced it: without the
+  // user agent and secure-context flag a copied JSON from an
+  // emulated desktop viewport or an insecure LAN origin reads the
+  // same as a real-phone run.
+  gate.environment = {
+    userAgent: navigator.userAgent,
+    secureContext: isSecureContext,
+    language: navigator.language
+  }
+  // A load problem observed after clean-load passed (a late 404 or
+  // CSP violation) invalidates that pass; the JSON must never show
+  // clean: pass beside a non-empty loadProblems list.
+  if (gate.loadProblems.length && gate.checks.clean.status === 'pass') {
+    gate.checks.clean = {
+      status: 'fail', ok: false,
+      detail: 'FAIL: load problem(s) observed after clean-load ' +
+        'passed; rerun the automated gate',
+      at: new Date().toISOString()
+    }
+    const el = document.getElementById('check-clean')
+    el.textContent = gate.checks.clean.detail
+    el.className = 'fail'
+  }
   gate.updatedAt = new Date().toISOString()
   gate.viewport = {
     innerWidth, innerHeight, devicePixelRatio,
@@ -578,6 +608,7 @@ addEventListener('error', event => {
       `${target.tagName} ${target.src ?? target.href ?? '(no url)'}`)
   }
 }, true)
+let resourceObserverOk = false
 try {
   new PerformanceObserver(list => {
     for (const entry of list.getEntries()) {
@@ -587,6 +618,7 @@ try {
       }
     }
   }).observe({ type: 'resource', buffered: true })
+  resourceObserverOk = true
 } catch (error) {
   log(`resource status observer unavailable: ${error.message}; ` +
     'the clean check then rests on CSP + resource errors only')
@@ -601,10 +633,15 @@ function evaluateClean () {
       'FAIL: clean-load not evaluated; run the automated gate first')
     return false
   }
-  const ok = gate.loadProblems.length === 0
+  // Without the resource observer, same-origin 4xx/5xx were never
+  // watched, so an empty problem list cannot earn the pass.
+  const ok = resourceObserverOk && gate.loadProblems.length === 0
   setCheck('clean', ok,
     ok ? 'pass: no CSP violations, no same-origin 4xx/5xx observed'
-       : `FAIL: ${gate.loadProblems.length} load problem(s), see gate JSON`)
+       : !resourceObserverOk
+         ? 'FAIL: resource status observer unavailable; same-origin ' +
+           '4xx/5xx were not watched'
+         : `FAIL: ${gate.loadProblems.length} load problem(s), see gate JSON`)
   return ok
 }
 publishGate()
@@ -676,17 +713,23 @@ document.getElementById('env-check').addEventListener('click', () => {
   // gets, so require the zoom reset.
   const zoomScale = visualViewport?.scale ?? 1
   const zoomReset = zoomScale >= 0.99 && zoomScale <= 1.01
-  const ok = phoneWidth && noOverflow && metaOk && touch && zoomReset
+  // Plain http on a LAN address is a layout-only look (runbook):
+  // it must not earn the viewport pass gate evidence rests on.
+  const ok = phoneWidth && noOverflow && metaOk && touch && zoomReset &&
+    isSecureContext
   log(`viewport check: phoneWidth(<=480)=${phoneWidth} noOverflow=${noOverflow} ` +
     `viewportMetaOk=${metaOk} (${metas.length} meta) touch=${touch} ` +
-    `visualScale=${visualViewport?.scale ?? 'n/a'}`)
+    `visualScale=${visualViewport?.scale ?? 'n/a'} ` +
+    `secureContext=${isSecureContext}`)
   setCheck('viewport', ok,
     ok ? `pass at ${innerWidth}x${innerHeight}, no horizontal overflow, ` +
          `maxTouchPoints=${navigator.maxTouchPoints}`
        : `FAIL: width=${innerWidth} scrollWidth=${scrollWidth} ` +
          `viewportMetaOk=${metaOk} maxTouchPoints=${navigator.maxTouchPoints} ` +
-         `visualScale=${visualViewport?.scale ?? 'n/a'}` +
-         ' (run at a touch phone viewport, e.g. 360x740, zoom reset)')
+         `visualScale=${visualViewport?.scale ?? 'n/a'} ` +
+         `secureContext=${isSecureContext}` +
+         ' (run at a touch phone viewport, e.g. 360x740, zoom reset, ' +
+         'secure context: loopback or trusted HTTPS, not LAN http)')
 })
 
 async function fetchWithTimeout (url, options = {}, ms = 15000) {
@@ -711,6 +754,7 @@ document.getElementById('dist').addEventListener('click', async (event) => {
   // here: HEAD 200s alone would pass an index that references
   // nothing or ships a wildcard script-src.
   let assetsOk = true
+  const stamp = { indexBytes: null, wasm: null, at: new Date().toISOString() }
   const assets = ['player-bridge.js', 'shaka-player.js',
     'static/invidious-instances.json']
   try {
@@ -777,6 +821,7 @@ document.getElementById('dist').addEventListener('click', async (event) => {
         log(`dist index references no ${ext} file`)
       }
     }
+    stamp.indexBytes = html.length
     log(`dist index local references: ${local.join(', ') || '(none)'}`)
   } catch (error) {
     assetsOk = false
@@ -785,6 +830,17 @@ document.getElementById('dist').addEventListener('click', async (event) => {
   for (const asset of assets) {
     try {
       const res = await fetchWithTimeout(DIST + asset, { method: 'HEAD' })
+      if (asset.endsWith('.wasm')) {
+        // Bind the JSON to the dist it actually checked: the parent
+        // compares wasm bytes/lastModified against the fresh
+        // build-dist.sh --verify output for HEAD; a mismatch means
+        // this evidence came from a stale dist.
+        stamp.wasm = {
+          path: asset,
+          bytes: Number(res.headers.get('content-length')) || null,
+          lastModified: res.headers.get('last-modified')
+        }
+      }
       log(`dist HEAD ${asset}: HTTP ${res.status}` +
         ` content-length=${res.headers.get('content-length') ?? '?'}`)
       if (!res.ok || res.headers.get('content-length') === '0') assetsOk = false
@@ -793,13 +849,19 @@ document.getElementById('dist').addEventListener('click', async (event) => {
       logError(`dist HEAD ${asset}`, error)
     }
   }
+  gate.dist = stamp
+  log(`dist stamp: indexBytes=${stamp.indexBytes} ` +
+    `wasm=${JSON.stringify(stamp.wasm)} (compare with --verify for HEAD)`)
   setCheck('dist', assetsOk)
   let localesOk = true
+  const localeNames = []
   for (const locale of ['en-US', 'id']) {
     try {
       const res = await fetchWithTimeout(`${DIST}static/locales/${locale}.yaml`)
       const text = await res.text()
       const named = text.includes('Locale Name:')
+      localeNames.push(
+        text.match(/^Locale Name:\s*(.+)$/m)?.[1]?.trim() ?? null)
       log(`locale ${locale}: HTTP ${res.status}, ${text.length} chars, ` +
         `has "Locale Name:": ${named}, first line: ${text.split('\n')[0]}`)
       if (!res.ok || !named || text.length < 1000) localesOk = false
@@ -807,6 +869,13 @@ document.getElementById('dist').addEventListener('click', async (event) => {
       localesOk = false
       logError(`locale ${locale}`, error)
     }
+  }
+  // A fallback that serves the same locale file for both names
+  // would pass each fetch above; the two Locale Name values must
+  // differ (English (US) vs Bahasa Indonesia in the bundle).
+  if (!localeNames[0] || localeNames[0] === localeNames[1]) {
+    localesOk = false
+    log(`locale names not distinct: ${JSON.stringify(localeNames)}`)
   }
   setCheck('locale', localesOk)
   let instanceOk = false
@@ -965,7 +1034,7 @@ document.getElementById('public-player').addEventListener('click', async (event)
       `duration=${state.duration} paused=${state.paused} ` +
       `readyState=${state.readyState} video=${state.videoWidth}x${state.videoHeight} ` +
       `manifestType=${state.manifestType} variantTracks=${variants.length}`)
-    const ok = video.currentTime > 0.5 && variants.length > 0
+    const ok = video.currentTime > 0.5 && !video.paused && variants.length > 0
     setCheck('shaka', ok,
       ok ? `pass: playing, currentTime=${video.currentTime.toFixed(2)}s, ` +
            `${variants.length} variant tracks`

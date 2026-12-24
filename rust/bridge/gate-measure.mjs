@@ -49,14 +49,30 @@ export function median(values) {
 
 async function fetchBytes(url, fetchImpl, keepBody = false) {
   const start = performance.now()
-  const response = await fetchImpl(url, { cache: 'no-store' })
-  const headersMs = performance.now() - start
-  const body = await response.arrayBuffer()
-  return {
-    url, status: response.status, bytes: body.byteLength,
-    ...(keepBody ? { body } : {}),
-    headersMs: Math.round(headersMs),
-    totalMs: Math.round(performance.now() - start)
+  try {
+    const response = await fetchImpl(url, { cache: 'no-store' })
+    const headersMs = performance.now() - start
+    const body = await response.arrayBuffer()
+    return {
+      url, status: response.status, bytes: body.byteLength,
+      // After a redirect the assets belong to the final URL, not
+      // the requested one; record it so the pair is auditable.
+      ...(keepBody ? { body, finalUrl: response.url || url } : {}),
+      headersMs: Math.round(headersMs),
+      totalMs: Math.round(performance.now() - start)
+    }
+  } catch (error) {
+    // A dead build or asset is a recorded failure (status 0), not
+    // an aborted report: the JSON must still exist, carry the
+    // failure, and exit nonzero, instead of vanishing and inviting
+    // a rerun until it happens to look clean.
+    return {
+      url, status: 0, bytes: 0,
+      error: String(error?.message ?? error),
+      ...(keepBody ? { body: new ArrayBuffer(0), finalUrl: url } : {}),
+      headersMs: Math.round(performance.now() - start),
+      totalMs: Math.round(performance.now() - start)
+    }
   }
 }
 
@@ -65,9 +81,14 @@ export async function measureOnce(pageUrl, fetchImpl = fetch) {
   const page = await fetchBytes(pageUrl, fetchImpl, true)
   const failures = page.status === 200 ? [] : [page]
   let assets = []
+  let assetsTruncated = false
   if (page.status === 200) {
     const html = new TextDecoder().decode(page.body)
-    const queue = assetUrls(html, pageUrl).filter(url => url !== pageUrl)
+    const found = assetUrls(html, page.finalUrl)
+    // assetUrls caps the list; hitting the cap means the byte total
+    // is a floor, not the build size, and must say so.
+    assetsTruncated = found.length >= MAX_ASSETS
+    const queue = found.filter(url => url !== page.finalUrl)
     const results = []
     let next = 0
     await Promise.all(Array.from(
@@ -79,12 +100,15 @@ export async function measureOnce(pageUrl, fetchImpl = fetch) {
   }
   return {
     pageUrl,
+    finalUrl: page.finalUrl,
     totalMs: Math.round(performance.now() - start),
     html: { status: page.status, bytes: page.bytes, headersMs: page.headersMs },
     assetCount: assets.length,
+    assetsTruncated,
     assetBytes: assets.reduce((sum, asset) => sum + asset.bytes, 0),
     totalBytes: page.bytes + assets.reduce((sum, asset) => sum + asset.bytes, 0),
-    failures: failures.map(({ url, status }) => ({ url, status }))
+    failures: failures.map(({ url, status, error }) =>
+      ({ url, status, ...(error ? { error } : {}) }))
   }
 }
 
@@ -117,14 +141,27 @@ export async function compareLoads({ newUrl, oldUrl, runs = 5, fetchImpl = fetch
     passed: false,
     verdict: 'measured-manual-pending',
     caveat: 'Node fetch from this machine: HTML + same-origin assets ' +
-      'only, no rendering/WASM compile/phone radio. Compare medians ' +
-      'only when both builds were served the same way; the phone ' +
-      'session still decides.',
+      'named in the initial HTML only (lazy chunks, fonts, and CSS ' +
+      'url() assets are not counted), decoded bytes (fetch ' +
+      'decompresses, so this is not wire size), no rendering/WASM ' +
+      'compile/phone radio. Compare medians only when both builds ' +
+      'were served the same way; the phone session still decides.',
     sameOrigin,
-    ...(sameOrigin ? {} : {
+    ...(!sameOrigin ? {
       warning: 'new and old are different origins: network/host ' +
         'differences are inside these numbers'
-    }),
+    } : newUrl === oldUrl ? {
+      warning: 'new and old are the same URL: this compares a build ' +
+        'against itself and proves nothing'
+    } : {}),
+    // A run that found no assets (JS-bootstrapped shell) or hit the
+    // asset cap understates that build; flag it instead of letting
+    // a small totalBytes read as a fast, light build.
+    ...(['new', 'old'].some(label => summary[label].runs.some(
+      run => run.assetCount === 0 || run.assetsTruncated)) ? {
+      assetWarning: 'at least one run found zero assets or hit the ' +
+        `${MAX_ASSETS}-asset cap: its byte total understates that build`
+    } : {}),
     newUrl, oldUrl, runs,
     ...summary,
     deltaMedianTotalMs: summary.new.medianTotalMs - summary.old.medianTotalMs,
@@ -132,11 +169,17 @@ export async function compareLoads({ newUrl, oldUrl, runs = 5, fetchImpl = fetch
   }
 }
 
-function parseArgs(argv) {
+export function parseArgs(argv) {
   const args = {}
   for (let i = 0; i < argv.length; i += 2) {
     if (!argv[i]?.startsWith('--') || argv[i + 1] === undefined) {
       throw new Error('usage: gate-measure.mjs --new <url> --old <url> [--runs 5] [--out file.json]')
+    }
+    // A mistyped flag (--run, --outt) must fail loudly, not silently
+    // fall back to defaults and produce evidence for other settings.
+    if (!['new', 'old', 'runs', 'out'].includes(argv[i].slice(2))) {
+      throw new Error(`unknown flag ${argv[i]}; usage: gate-measure.mjs ` +
+        '--new <url> --old <url> [--runs 5] [--out file.json]')
     }
     args[argv[i].slice(2)] = argv[i + 1]
   }

@@ -51,6 +51,7 @@
     passed: false,
     verdict: 'manual-pending',
     menu: 'not-observed (human checklist: open "Platform lain" by hand)',
+    walkComplete: false,
     steps: [],
     media: [],
     errors: []
@@ -94,12 +95,19 @@
         home?.dataset.state === 'loading'
     }
   }
-  // Settled means the screen stopped claiming to load and shows
-  // one of its end states. Cards under a load-more error still
-  // count as rendered, with the alert kept beside them.
-  const settled = snap => !snap.loading &&
-    (snap.cards > 0 || snap.empty || snap.alert ||
-      snap.noAccountNote !== null)
+  // Settled is page-specific, so the previous screen's DOM cannot
+  // settle the next step before it renders: a landing settles on
+  // its no-account note, a home/Twitch page on cards, empty, or
+  // an alert (the landing note still on screen settles neither).
+  // An empty list settles but is not rendered: a challenge or
+  // error swallowed into an empty list must not read as a list.
+  const settled = (page, snap) => !snap.loading && (page === 'landing'
+    ? Boolean(snap.alert || snap.noAccountNote)
+    : Boolean(snap.cards > 0 || snap.empty || snap.alert ||
+        (page === 'manual' && snap.noAccountNote)))
+  const rendered = (page, snap) => !snap.alert && (page === 'landing'
+    ? Boolean(snap.noAccountNote)
+    : snap.cards > 0 || (page === 'manual' && Boolean(snap.noAccountNote)))
 
   let stepIndex = -1
   let stepStarted = 0
@@ -110,11 +118,12 @@
   const advance = snap => {
     stepIndex += 1
     if (stepIndex >= steps.length) {
+      report.walkComplete = true
       // Baseline for manual snapshots: the last walked screen
       // itself is not recorded twice, but a load-more on it is.
       if (snap) {
         lastHash = snap.hash
-        lastSignature = [snap.hash, snap.cards, snap.alert].join('|')
+        lastSignature = [snap.hash, snap.cards, snap.alert, snap.empty].join('|')
       }
       console.log('[external-desktop] list walk done; open one card ' +
         'per platform, press play, then __externalDesktop.finish()')
@@ -167,10 +176,10 @@
       const step = steps[stepIndex]
       if (snap.hash !== step.hash) return
       const timedOut = Date.now() - stepStarted > 30000
-      if (!settled(snap) && !timedOut) return
+      if (!settled(step.page, snap) && !timedOut) return
       report.steps.push({
         t: at(), ...step, timedOut, ...snap,
-        rendered: !timedOut && settled(snap) && !snap.alert
+        rendered: !timedOut && rendered(step.page, snap)
       })
       console.log('[external-desktop] recorded', step.platform,
         step.page, 'cards', snap.cards,
@@ -180,15 +189,15 @@
     }
     // After the walk, snapshot settled screens the human reaches
     // by hand (a submitted search, a channel page) once each.
-    if (stepIndex >= steps.length && settled(snap) &&
+    if (stepIndex >= steps.length && settled('manual', snap) &&
         !document.querySelector('.externalMediaPage')) {
-      const signature = [snap.hash, snap.cards, snap.alert].join('|')
+      const signature = [snap.hash, snap.cards, snap.alert, snap.empty].join('|')
       if (signature !== lastSignature) {
         lastSignature = signature
         lastHash = snap.hash
         report.steps.push({
           t: at(), platform: null, page: 'manual', timedOut: false,
-          ...snap, rendered: !snap.alert
+          ...snap, rendered: rendered('manual', snap)
         })
       }
     }

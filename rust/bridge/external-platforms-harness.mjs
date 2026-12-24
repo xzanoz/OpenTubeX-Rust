@@ -23,6 +23,7 @@
 // without touching the network. A live run exits 0 when every
 // platform answered as the app expects, 1 otherwise; a platform
 // that blocks or errors is reported as-is, that is the point.
+// Fetch tier only: passed stays false however clean the run is.
 
 const PAGE_SIZE = 20; // soundcloud_path / bilibili / dailymotion PAGE_SIZE
 const TIMEOUT_MS = 30_000;
@@ -36,7 +37,7 @@ const defaults = {
   mediaccc: '38c3',
 };
 
-function parseArgs(argv) {
+export function parseArgs(argv) {
   const opts = { ...defaults, json: false, dryRun: false };
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
@@ -44,11 +45,23 @@ function parseArgs(argv) {
     else if (arg === '--dry-run') opts.dryRun = true;
     else if (arg === '--help') opts.help = true;
     else if (arg.startsWith('--') && arg.slice(2) in defaults) {
-      opts[arg.slice(2)] = argv[++i];
+      const value = argv[++i];
+      if (!value || value.startsWith('--')) {
+        throw new Error(`${arg} needs a value`);
+      }
+      opts[arg.slice(2)] = value;
     } else throw new Error(`unknown argument: ${arg}`);
   }
   return opts;
 }
+
+// Items count only with the identity their parser keys on, and an
+// error payload vetoes ok even beside items.
+const countWith = (list, keys) =>
+  Array.isArray(list)
+    ? list.filter((item) => keys.some((k) => item?.[k] != null && item[k] !== ''))
+        .length
+    : 0;
 
 // One anonymous GET. Returns { status, json } or throws with a
 // message that carries no URL query (signatures stay unprinted).
@@ -128,7 +141,11 @@ async function soundcloud(permalink) {
   const resolved = await getJson(resolveUrl, 'resolve');
   const steps = [{ request: pathOf(resolveUrl), status: resolved.status }];
   const userId = resolved.json?.id;
-  if (resolved.status !== 200 || userId == null) {
+  // A track or playlist permalink resolves too; only a user may
+  // drive the /users/<id>/tracks page, or its id could name an
+  // unrelated user whose tracks would read as this permalink's.
+  if (resolved.status !== 200 || userId == null ||
+      resolved.json?.kind !== 'user' || resolved.json?.errors?.length) {
     return { ok: false, steps, items: 0, note: 'resolve gave no user' };
   }
   const tracksUrl =
@@ -136,11 +153,9 @@ async function soundcloud(permalink) {
     `?limit=${PAGE_SIZE}&linked_partitioning=1&client_id=${clientId}`;
   const tracks = await getJson(tracksUrl, 'tracks');
   steps.push({ request: pathOf(tracksUrl), status: tracks.status });
-  const items = Array.isArray(tracks.json?.collection)
-    ? tracks.json.collection.length
-    : 0;
+  const items = countWith(tracks.json?.collection, ['id']);
   return {
-    ok: tracks.status === 200 && items > 0,
+    ok: tracks.status === 200 && items > 0 && !tracks.json?.errors?.length,
     steps,
     items,
     note: `user id resolved, ${items} tracks on first page`,
@@ -169,15 +184,18 @@ async function bilibili(mid) {
   const spaceUrl = bilibiliSpaceUrl(mid);
   const space = await getJson(spaceUrl, 'space');
   const steps = [{ request: pathOf(spaceUrl), status: space.status }];
-  const uploads = space.json?.data?.archive?.item;
-  const items = Array.isArray(uploads) ? uploads.length : 0;
+  const items = countWith(space.json?.data?.archive?.item, ['bvid', 'aid']);
   const liveUrl =
     `https://api.live.bilibili.com/room/v1/Room/` +
     `get_status_info_by_uids?uids%5B%5D=${mid}`;
   const live = await getJson(liveUrl, 'live status');
   steps.push({ request: pathOf(liveUrl), status: live.status });
+  // The live answer must name this uid: an empty data object is
+  // an unknown uid, not a known offline room.
   const liveKnown =
-    live.json?.data != null && typeof live.json.data === 'object';
+    live.json?.code === 0 &&
+    live.json?.data?.[mid] != null &&
+    typeof live.json.data[mid] === 'object';
   return {
     ok:
       space.status === 200 &&
@@ -214,9 +232,19 @@ async function dailymotion(user) {
     `&limit=${PAGE_SIZE}&page=1`;
   const page = await getJson(pageUrl, 'videos page');
   steps.push({ request: pathOf(pageUrl), status: page.status });
-  const items = Array.isArray(page.json?.list) ? page.json.list.length : 0;
+  // parse_video drops private and unpublished videos; count the
+  // same list the app would render, not the raw page.
+  const items = Array.isArray(page.json?.list)
+    ? page.json.list.filter(
+        (item) => item?.id != null && item.private !== true &&
+          item.published !== false,
+      ).length
+    : 0;
   return {
-    ok: channel.status === 200 && channel.json?.id != null && page.status === 200 && items > 0,
+    ok:
+      channel.status === 200 && channel.json?.id != null &&
+      !channel.json?.error && page.status === 200 && items > 0 &&
+      !page.json?.error,
     steps,
     items,
     note: `channel resolved, ${items} videos on first page`,
@@ -231,15 +259,21 @@ async function peertube(id) {
   const at = id.lastIndexOf('@');
   const name = id.slice(0, at);
   const host = id.slice(at + 1);
+  if (!name || !/^[A-Za-z0-9.-]+$/.test(host) || !host.includes('.')) {
+    return { ok: false, steps: [], items: 0, note: 'target must be name@host' };
+  }
   const base = `https://${host}/api/v1/video-channels/${encodeURIComponent(name)}`;
   const channel = await getJson(base, 'channel');
   const steps = [{ request: pathOf(base), status: channel.status }];
   const pageUrl = `${base}/videos?start=0&count=20&sort=-publishedAt`;
   const page = await getJson(pageUrl, 'videos page');
   steps.push({ request: pathOf(pageUrl), status: page.status });
-  const items = Array.isArray(page.json?.data) ? page.json.data.length : 0;
+  const items = countWith(page.json?.data, ['uuid', 'shortUUID', 'id']);
   return {
-    ok: channel.status === 200 && channel.json?.id != null && page.status === 200 && items > 0,
+    ok:
+      channel.status === 200 && channel.json?.id != null &&
+      !channel.json?.detail && page.status === 200 && items > 0 &&
+      !page.json?.detail,
     steps,
     items,
     note:
@@ -257,18 +291,16 @@ async function mediaccc(acronym) {
   const url = `https://api.media.ccc.de/public/conferences/${encodeURIComponent(acronym)}`;
   const conference = await getJson(url, 'conference');
   const steps = [{ request: pathOf(url), status: conference.status }];
-  const items = Array.isArray(conference.json?.events)
-    ? conference.json.events.length
-    : 0;
+  const items = countWith(conference.json?.events, ['guid']);
   return {
-    ok: conference.status === 200 && items > 0,
+    ok: conference.status === 200 && items > 0 && !conference.json?.error,
     steps,
     items,
     note: `${items} talks in the conference document`,
   };
 }
 
-const platforms = [
+export const platforms = [
   ['soundcloud', soundcloud],
   ['bilibili', bilibili],
   ['dailymotion', dailymotion],
@@ -325,7 +357,13 @@ async function main() {
   if (opts.json) {
     console.log(
       JSON.stringify(
-        { harness: 'opentubex-external-platforms-harness', anonymous: true, results },
+        {
+          harness: 'opentubex-external-platforms-harness',
+          tier: 'fetch',
+          passed: false,
+          anonymous: true,
+          results,
+        },
         null,
         2,
       ),
@@ -337,11 +375,14 @@ async function main() {
         .join('; ');
       console.log(
         `${result.platform} (${result.target}): ${result.ok ? 'OK' : 'FAILED'}` +
-          `${steps ? ` [${steps}]` : ''} items=${result.items} ${result.note}`,
+          `${steps ? ` [${steps}]` : ''} items=${result.items} ${result.note}` +
+          ' (tier=fetch passed=false)',
       );
     }
   }
   process.exitCode = results.every((result) => result.ok) ? 0 : 1;
 }
 
-await main();
+if (import.meta.url === `file://${process.argv[1]}`) {
+  await main();
+}

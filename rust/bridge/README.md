@@ -480,7 +480,14 @@ flips `passed` (it is a non-writable `false` on the gate object),
 the page refuses to mark a manual item itself, and publishing the
 JSON forces any console-mutated manual status back to
 `manual-pending`. The JSON also names its `page` (origin +
-pathname, no query/hash), as does the dist-app `browserGate`
+pathname, no query/hash), its `environment` (user agent,
+secure-context flag, language, so an emulated desktop viewport or
+an insecure LAN origin cannot read as a real-phone run), and,
+once the dist check ran, a `dist` stamp (index size, wasm path /
+bytes / last-modified) to compare against the fresh
+`build-dist.sh --verify` output for the recorded HEAD; a mismatch
+means the evidence came from a stale dist. As does the dist-app
+`browserGate`
 report, so harness evidence and app evidence cannot be confused
 in a copied block. `test-harness.test.mjs` guards this shape
 offline (initial JSON, manual list, checklist, and runbook agree);
@@ -585,8 +592,9 @@ that check settles.
    scrolls sideways. Passes only at a phone width (<= 480 CSS px)
    with the single expected viewport meta, touch points, pinch zoom
    reset (`visualViewport.scale` ~1, neither zoomed in nor out),
-   and no horizontal overflow, so a narrow desktop window cannot
-   earn it. Resizing past phone width or pinch-zooming afterwards
+   no horizontal overflow, and a secure context (plain LAN http is
+   a layout-only look and cannot earn it), so a narrow desktop
+   window cannot earn it. Resizing past phone width or pinch-zooming afterwards
    invalidates the pass as stale until rerun. It checks
    this page, not the app.
 2. **Check dist assets + locales.** Fetches `dist/index.html`,
@@ -598,7 +606,9 @@ that check settles.
    those plus `player-bridge.js`, `shaka-player.js`, and
    `static/invidious-instances.json`, and fetches
    `static/locales/en-US.yaml` and `static/locales/id.yaml`
-   (each must carry a `Locale Name:` and real content). Reachable
+   (each must carry a `Locale Name:` and real content, and the two
+   names must differ, so a fallback serving one file for both
+   fails). Reachable
    files only; it does not prove the app boots or renders.
 3. **Bundled instance list.** The same button fetches
    `static/invidious-instances.json`, requires it to parse as a
@@ -666,7 +676,9 @@ that check settles.
    problem list before anything loaded is a FAIL, not a pass): no
    CSP violations and no same-origin resource answering 4xx/5xx
    while the gate ran, the deliberate missing-Shaka import excluded
-   by name.
+   by name. If the resource-status observer is unavailable the item
+   fails (4xx/5xx were never watched), and a load problem observed
+   after it passed downgrades it back to FAIL in the JSON.
 10. **Manual: dist app + console `browserGate`.** Open the dist app
     at the same phone viewport, screenshot Home and the Watch page
     (`screenshot-home` / `screenshot-watch` in the JSON), and check

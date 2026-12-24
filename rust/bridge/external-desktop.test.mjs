@@ -187,6 +187,7 @@ test('recorder walks landing and home per platform, then media', () => {
   assert.equal(report.passed, false)
   assert.equal(report.verdict, 'manual-pending')
   assert.equal(report.anonymous, true)
+  assert.equal(report.walkComplete, true)
 
   // A card the human opens and plays is appended with its clock.
   context.location.hash = '#/external-media?url=https%3A%2F%2Fexample.invalid%2Fv'
@@ -228,5 +229,37 @@ test('alert and timeout steps are recorded, never rendered', () => {
   assert.match(twitch.alert, /could not be loaded/)
   assert.equal(timeout.timedOut, true)
   assert.equal(timeout.rendered, false)
+  assert.equal(context.__externalDesktop.walkComplete, false)
+  context.__externalDesktop.finish()
+})
+
+test('stale DOM cannot settle the next step; empty is not rendered', () => {
+  const { context, scene, tick } = runSnippet()
+  // Twitch landing renders its note.
+  Object.assign(scene, { heading: 'Twitch', note: true, cards: 0 })
+  tick()
+  // Hash moved to #/twitch but the landing DOM is still on
+  // screen: the note must not settle the Twitch page.
+  tick()
+  assert.equal(context.__externalDesktop.steps.length, 1)
+  // Twitch answers with an empty list: settled, never rendered.
+  Object.assign(scene, {
+    note: false, cards: 0, empty: 'No live streams.', homeState: 'empty'
+  })
+  tick()
+  const twitch = context.__externalDesktop.steps[1]
+  assert.equal(twitch.page, 'twitch')
+  assert.equal(twitch.rendered, false)
+  assert.equal(twitch.empty, 'No live streams.')
+  // Next landing: stale cards from a home page cannot settle it;
+  // only its own no-account note can.
+  Object.assign(scene, { empty: null, homeState: null, cards: 7 })
+  tick()
+  assert.equal(context.__externalDesktop.steps.length, 2)
+  Object.assign(scene, { cards: 0, note: true, heading: 'SoundCloud' })
+  tick()
+  const landing = context.__externalDesktop.steps[2]
+  assert.deepEqual([landing.platform, landing.page, landing.rendered],
+    ['soundcloud', 'landing', true])
   context.__externalDesktop.finish()
 })

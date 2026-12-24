@@ -25,15 +25,21 @@ function mockFetch(overrides = {}) {
     if (url.startsWith('https://api-v2.soundcloud.com/mixed-selections')) {
       assert.ok(url.includes(`client_id=${CLIENT_ID}`));
       return overrides.soundcloud ??
-        Response.json({ collection: [{ track: {} }, { track: {} }] });
+        Response.json({ collection: [
+          { kind: 'selection', items: { collection: [{ kind: 'track', id: 1 }] } },
+          { kind: 'selection', items: { collection: [{ kind: 'playlist', id: 2 }] } },
+          { kind: 'selection', items: { collection: [] } },
+        ] });
     }
     if (url.startsWith('https://tilvids.com/api/v1/videos')) {
       assert.ok(url.includes('sort=-trending'));
-      return overrides.peertube ?? Response.json({ data: [{ id: 1 }] });
+      return overrides.peertube ?? Response.json({ data: [{ uuid: 'u-1' }, { name: 'no id' }] });
     }
     if (url === 'https://rumble.com/') {
       return overrides.rumble ??
-        new Response('<div class="video-item"></div>', {
+        new Response(
+        '<article class="video-item "><a href="/v1abc-x.html"></a></article>',
+        {
           headers: { 'content-type': 'text/html' },
         });
     }
@@ -78,7 +84,8 @@ test('clean fetches are fetch tier only, passed stays false', async () => {
 test('Rumble challenge and PeerTube 400 are honest errors, not passes', async () => {
   const { fetchImpl } = mockFetch({
     rumble: new Response(
-      '<title>Just a moment...</title><div class="video-item"></div>',
+      '<title>Just a moment...</title>' +
+        '<article class="video-item "><a href="/v1abc-x.html"></a></article>',
       {
         status: 403,
         headers: {
@@ -106,4 +113,25 @@ test('Rumble challenge and PeerTube 400 are honest errors, not passes', async ()
   assert.equal(byPlatform.soundcloud.ok, false);
   assert.equal(byPlatform.soundcloud.error, 'HTTP 404');
   assert.ok(report.results.every((r) => r.passed === false));
+});
+
+test('error payload beside items is an error, not a pass', async () => {
+  const { fetchImpl } = mockFetch({
+    soundcloud: Response.json({
+      errors: [{ error_message: 'unauthorized' }],
+      collection: [
+        { kind: 'selection', items: { collection: [{ kind: 'track', id: 1 }] } },
+      ],
+    }),
+    peertube: Response.json({ detail: 'instance unavailable', data: [{ uuid: 'u' }] }),
+  });
+  const report = await runTrending(['soundcloud', 'peertube'], fetchImpl);
+  assert.equal(report.passed, false);
+  assert.deepEqual(
+    report.results.map((r) => [r.platform, r.ok, r.items, r.error]),
+    [
+      ['soundcloud', false, 1, 'api-v2 errors'],
+      ['peertube', false, 1, 'API error'],
+    ],
+  );
 });

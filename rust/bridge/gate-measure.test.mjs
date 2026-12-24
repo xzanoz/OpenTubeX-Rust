@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict'
 import { createServer } from 'node:http'
 import test from 'node:test'
-import { assetUrls, compareLoads, median } from './gate-measure.mjs'
+import { assetUrls, compareLoads, median, parseArgs } from './gate-measure.mjs'
 
 test('assetUrls keeps same-origin refs, drops external/data/hash', () => {
   const html = '<script src="/a.js"></script><link href="b.css">' +
@@ -42,4 +42,44 @@ test('compareLoads measures both, passed stays false, failures surface', async (
     assert.equal(report.old.failures.length, 2)
     assert.equal(report.old.failures[0].status, 404)
   } finally { server.close() }
+})
+
+test('dead asset is a recorded failure, report still produced', async () => {
+  const fetchImpl = async url => {
+    if (url.endsWith('/')) {
+      return new Response('<script src="app.js"></script>', { status: 200 })
+    }
+    throw new Error('connection refused')
+  }
+  const report = await compareLoads({
+    newUrl: 'http://127.0.0.1:9/new/', oldUrl: 'http://127.0.0.1:9/old/',
+    runs: 1, fetchImpl })
+  assert.equal(report.passed, false)
+  assert.equal(report.new.failures.length, 1)
+  assert.equal(report.new.failures[0].status, 0)
+  assert.match(report.new.failures[0].error, /connection refused/)
+})
+
+test('zero assets, truncation, and same URL are flagged', async () => {
+  const many = Array.from({ length: 250 },
+    (_, i) => `<script src="a${i}.js"></script>`).join('')
+  const fetchImpl = async url => new Response(
+    url.includes('/many/') ? many : '<p>shell</p>', { status: 200 })
+  const report = await compareLoads({
+    newUrl: 'http://127.0.0.1:9/many/', oldUrl: 'http://127.0.0.1:9/many/',
+    runs: 1, fetchImpl })
+  assert.match(report.warning, /same URL/)
+  assert.match(report.assetWarning, /asset cap/)
+  assert.equal(report.new.runs[0].assetsTruncated, true)
+  const shell = await compareLoads({
+    newUrl: 'http://127.0.0.1:9/shell/', oldUrl: 'http://127.0.0.1:9/other/',
+    runs: 1, fetchImpl })
+  assert.match(shell.assetWarning, /zero assets/)
+})
+
+test('parseArgs rejects mistyped flags', () => {
+  assert.throws(() => parseArgs(['--new', 'a', '--old', 'b', '--run', '3']),
+    /unknown flag --run/)
+  assert.deepEqual(parseArgs(['--new', 'a', '--old', 'b']),
+    { new: 'a', old: 'b' })
 })

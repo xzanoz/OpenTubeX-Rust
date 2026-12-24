@@ -4,16 +4,26 @@
 // Authorization, no cookies. Fetch tier only, passed always false.
 
 import assert from 'node:assert/strict'
+import { spawnSync } from 'node:child_process'
+import { dirname, join } from 'node:path'
 import test from 'node:test'
+import { fileURLToPath } from 'node:url'
 
-import { checkChannelLoadMore, isValidCursor, nextCursor } from './twitch-harness.mjs'
+import {
+  checkChannelLoadMore,
+  harnessOk,
+  isValidCursor,
+  nextCursor
+} from './twitch-harness.mjs'
 
-function mockFetch (connection, init) {
+const harness = join(dirname(fileURLToPath(import.meta.url)), 'twitch-harness.mjs')
+
+function mockFetch (connection, init, extra = {}) {
   const seen = []
   const fetchImpl = async (url, options = {}) => {
     seen.push({ url, options })
     return Response.json(
-      { data: { user: { videos: connection, clips: connection } } },
+      { data: { user: { videos: connection, clips: connection } }, ...extra },
       init
     )
   }
@@ -75,5 +85,53 @@ test('invalid cursor never reaches the network; errors are not passes', async ()
 
   const { fetchImpl } = mockFetch(page(true, ['x']), { status: 500 })
   const failed = await checkChannelLoadMore('somechannel', 'prev', fetchImpl)
-  assert.deepEqual([failed.ok, failed.passed, failed.httpStatus], [false, false, 500])
+  assert.deepEqual(
+    [failed.ok, failed.passed, failed.httpStatus, failed.nextCursor],
+    [false, false, 500, null]
+  )
+})
+
+test('empty nodes and GraphQL errors are not a clean page', async () => {
+  const empty = {
+    pageInfo: { hasNextPage: true },
+    edges: [{ cursor: 'x', node: {} }, { cursor: 'y', node: null }]
+  }
+  const { fetchImpl } = mockFetch(empty)
+  const result = await checkChannelLoadMore('somechannel', 'prev', fetchImpl)
+  assert.deepEqual([result.ok, result.items, result.nextCursor], [false, 0, null])
+
+  const errored = mockFetch(page(true, ['x']), undefined, {
+    errors: [{ message: 'integrity check failed' }]
+  })
+  const failed = await checkChannelLoadMore(
+    'somechannel', 'prev', errored.fetchImpl)
+  assert.deepEqual([failed.ok, failed.nextCursor], [false, null])
+  assert.match(failed.graphqlErrors[0], /integrity/)
+})
+
+test('verdict requires the channel route; bad arguments exit 2 offline', () => {
+  const home = [
+    { name: 'home-streams', httpStatus: 200, items: 30, graphqlErrors: [] },
+    { name: 'home-games', httpStatus: 200, items: 100, graphqlErrors: [] }
+  ]
+  // Home lists alone never pass: the channel route was skipped.
+  assert.equal(harnessOk(home), false)
+  assert.equal(harnessOk([...home, {
+    name: 'channel:somechannel', httpStatus: 200, items: 0,
+    found: true, graphqlErrors: []
+  }]), true)
+  assert.equal(harnessOk([...home, {
+    name: 'channel:somechannel', httpStatus: 200, items: 3,
+    found: false, graphqlErrors: []
+  }]), false)
+
+  for (const argv of [['--bogus'], ['--login'], ['--login', 'has space']]) {
+    const run = spawnSync(process.execPath, [harness, ...argv],
+      { encoding: 'utf8' })
+    assert.equal(run.status, 2, argv.join(' '))
+  }
+  const dry = spawnSync(process.execPath,
+    [harness, '--dry-run', '--login', 'somechannel'], { encoding: 'utf8' })
+  assert.equal(dry.status, 0, dry.stderr)
+  assert.match(dry.stdout, /channel:somechannel/)
 })

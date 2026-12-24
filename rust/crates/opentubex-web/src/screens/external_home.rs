@@ -295,6 +295,7 @@ pub fn ExternalHomeScreen(
                 type="button"
                 class="externalLoadMore"
                 disabled=loading
+                aria-busy=loading.then_some("true")
                 on:click=move |_| load_more.run(())
             >
                 <svg aria-hidden="true" focusable="false" width="16" height="16" viewBox="0 0 16 16">
@@ -333,7 +334,13 @@ pub fn ExternalHomeScreen(
                         prop:value=move || input.get()
                         on:input=move |event| set_input.set(event_target_value(&event))
                     />
-                    <button type="submit">{tr("Search", "Search")}</button>
+                    <button type="submit">
+                        <svg aria-hidden="true" focusable="false" width="16" height="16" viewBox="0 0 16 16">
+                            <circle cx="7" cy="7" r="4.5" fill="none" stroke="currentColor" stroke-width="1.6" />
+                            <path d="M10.5 10.5 14 14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" />
+                        </svg>
+                        {tr("Search", "Search")}
+                    </button>
                 </form>
             })}
             {list}

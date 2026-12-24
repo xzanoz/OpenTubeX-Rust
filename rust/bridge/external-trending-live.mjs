@@ -50,7 +50,10 @@
 // as-is, that is the point. The exit code judges the fetch
 // only; passed stays false either way.
 
-import { isBrowserCheck } from './external-harness.mjs';
+import {
+  countRumbleSearchResults,
+  isBrowserCheck,
+} from './external-harness.mjs';
 
 const TIMEOUT_MS = 15_000;
 const HEADERS = { 'User-Agent': 'OpenTubeX', Accept: 'application/json' };
@@ -61,6 +64,16 @@ const HEADERS = { 'User-Agent': 'OpenTubeX', Accept: 'application/json' };
 const DM_VIDEO_FIELDS =
   'id,title,owner,owner.screenname,owner.username,owner.avatar_80_url,thumbnail_360_url,created_time,start_time,duration,views_total,mode,onair,private,published';
 
+// Items count only with the identity their parser keys on, so a
+// list of empty objects (schema drift, a swallowed error) is no
+// list at all. An error payload vetoes ok even beside items.
+const countWith = (list, key) =>
+  Array.isArray(list)
+    ? list.filter((item) => item?.[key] != null && item[key] !== '').length
+    : 0;
+const isClaimId = (value) =>
+  typeof value === 'string' && /^[0-9a-f]{40}$/.test(value);
+
 export const plans = [
   {
     platform: 'soundcloud',
@@ -68,7 +81,19 @@ export const plans = [
     url:
       'https://api-v2.soundcloud.com/mixed-selections?limit=20&linked_partitioning=1',
     needsClientId: true,
-    items: (json) => json?.collection?.length,
+    items: (json) =>
+      Array.isArray(json?.collection)
+        ? json.collection.filter(
+            (row) =>
+              row?.track?.id != null || row?.playlist?.id != null ||
+              (Array.isArray(row?.items?.collection) &&
+                row.items.collection.some(
+                  (item) => item?.id != null &&
+                    (item.kind === 'track' || item.kind === 'playlist'),
+                )),
+          ).length
+        : 0,
+    error: (json) => (json?.errors?.length ? 'api-v2 errors' : null),
   },
   {
     platform: 'odysee',
@@ -87,15 +112,18 @@ export const plans = [
         page_size: 20,
       },
     },
-    items: (json) => json?.result?.items?.length,
+    items: (json) =>
+      Array.isArray(json?.result?.items)
+        ? json.result.items.filter((item) => isClaimId(item?.claim_id)).length
+        : 0,
+    error: (json) => (json?.error ? 'RPC error' : null),
   },
   {
     platform: 'rumble',
     // rumble_home_plan: the front page HTML, video-item blocks.
     url: 'https://rumble.com/',
     accept: 'text/html',
-    items: (_json, text) =>
-      text.match(/class="[^"]*\bvideo-item\b(?!-)[^"]*"/g)?.length ?? 0,
+    items: (_json, text) => countRumbleSearchResults(text).results,
   },
   {
     platform: 'dailymotion',
@@ -104,19 +132,30 @@ export const plans = [
       'https://api.dailymotion.com/videos' +
       `?fields=${encodeURIComponent(DM_VIDEO_FIELDS)}` +
       '&sort=trending&limit=20&page=1',
-    items: (json) => json?.list?.length,
+    items: (json) =>
+      Array.isArray(json?.list)
+        ? json.list.filter(
+            (item) =>
+              item?.id != null && item.private !== true &&
+              item.published !== false,
+          ).length
+        : 0,
+    error: (json) => (json?.error ? 'API error' : null),
   },
   {
     platform: 'bilibili',
     // bilibili_home_request(Popular): web API popular list.
     url: 'https://api.bilibili.com/x/web-interface/popular?pn=1&ps=20',
-    items: (json) => json?.data?.list?.length,
+    items: (json) => countWith(json?.data?.list, 'bvid'),
+    error: (json) =>
+      json && json.code !== 0 ? `API code ${json.code}` : null,
   },
   {
     platform: 'mediaccc',
     // ccc_home_request: the full conference list.
     url: 'https://api.media.ccc.de/public/conferences',
-    items: (json) => json?.conferences?.length,
+    items: (json) => countWith(json?.conferences, 'acronym'),
+    error: (json) => (json?.error ? 'API error' : null),
   },
   {
     platform: 'peertube',
@@ -125,7 +164,13 @@ export const plans = [
     url:
       'https://tilvids.com/api/v1/videos' +
       '?start=0&count=20&sort=-trending&nsfw=false',
-    items: (json) => json?.data?.length,
+    items: (json) =>
+      Array.isArray(json?.data)
+        ? json.data.filter(
+            (item) => item?.uuid || item?.shortUUID || item?.id != null,
+          ).length
+        : 0,
+    error: (json) => (json?.detail || json?.error ? 'API error' : null),
   },
 ];
 
@@ -200,7 +245,9 @@ export async function checkTrending(plan, fetchImpl = fetch) {
   const browserCheck =
     plan.platform === 'rumble' &&
     isBrowserCheck(response.status, response.headers, text);
-  const ok = !browserCheck && response.status === 200 && items > 0;
+  const payloadError = json ? plan.error?.(json) ?? null : null;
+  const ok =
+    !browserCheck && !payloadError && response.status === 200 && items > 0;
   return {
     platform: plan.platform,
     request: pathOf(plan.url),
@@ -216,7 +263,7 @@ export async function checkTrending(plan, fetchImpl = fetch) {
         ? 'browser-check (Cloudflare challenge)'
         : response.status !== 200
           ? `HTTP ${response.status}`
-          : 'no items in answer',
+          : payloadError ?? 'no items in answer',
   };
 }
 

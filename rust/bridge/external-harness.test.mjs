@@ -18,6 +18,7 @@ test('parseArgs defaults and rejects bad input', () => {
   assert.equal(parseArgs(['--json']).json, true)
   assert.throws(() => parseArgs(['--nope']), /unknown option/)
   assert.throws(() => parseArgs(['--odysee-channel', 'Odysee']), /@Name/)
+  assert.throws(() => parseArgs(['--rumble-query', '  ']), /needs a value/)
 })
 
 test('isBrowserCheck mirrors rumble_text.rs', () => {
@@ -38,8 +39,24 @@ test('marker counting reads search and channel pages', () => {
   assert.deepEqual(countRumbleSearchResults(search),
     { results: 1, firstTitle: 'Example', firstChannelId: 'c/ExampleChannel' })
   const channel = '<rum-videos-grid><script type="application/json">' +
-    '{"items":[{"object_type":"video"},{"object_type":"ad"}]}</script></rum-videos-grid>'
+    '{"items":[{"object_type":"video","url":"https://rumble.com/v1abc-x.html"},' +
+    '{"object_type":"ad","url":"https://rumble.com/v2abc-y.html"},' +
+    '{"object_type":"video"},' +
+    '{"object_type":"video","url":"https://evil.example.test/v3abc-z.html"}]}' +
+    '</script></rum-videos-grid>'
   assert.deepEqual(countRumbleChannelVideos(channel), { grids: 1, videos: 1 })
+
+  // Duplicates count once, footer links settle nothing, and the
+  // channel link may come from a later result than the first.
+  const dupes =
+    '<article class="video-item "><a href="/v1abc-x.html">' +
+    '<h3 class="video-item--title">X</h3></a></article>' +
+    '<article class="video-item "><a href="/v1abc-x.html"></a></article>' +
+    '<article class="video-item "><a href="/v2def-y.html"></a>' +
+    '<a href="/c/Later">L</a></article>' +
+    '<article class="video-item "></article><a href="/v9zzz-footer.html">F</a>'
+  assert.deepEqual(countRumbleSearchResults(dupes),
+    { results: 2, firstTitle: 'X', firstChannelId: 'c/Later' })
 })
 
 test('run keeps the Rumble cookie across the redirect and never prints it', async () => {
@@ -59,18 +76,22 @@ test('run keeps the Rumble cookie across the redirect and never prints it', asyn
     }
     if (url.endsWith('/c/Example')) {
       return new Response('<rum-videos-grid><script>{"items":' +
-        '[{"object_type":"video"}]}</script></rum-videos-grid>',
+        '[{"object_type":"video","relative_url":"/v1abc-x.html"}]}' +
+        '</script></rum-videos-grid>',
       { headers: { 'content-type': 'text/html' } })
     }
     if (url.includes('lighthouse')) {
-      return Response.json([{ name: 'hit' }])
+      return Response.json([{ claimId: 'b'.repeat(40) }, { name: 'no id' }])
     }
     if (url.includes('m=resolve')) {
-      return Response.json({ result: { 'lbry://@Odysee': { claim_id: 'a'.repeat(40), value_type: 'channel' } } })
+      return Response.json({ result: { 'lbry://@Odysee': { claim_id: 'a'.repeat(40), value_type: 'channel', name: '@Odysee' } } })
     }
-    return Response.json({ result: { items: [{ name: 'one', value: { title: 'One' } }] } })
+    return Response.json({ result: { items: [{ claim_id: 'c'.repeat(40), name: 'one', value: { title: 'One' } }] } })
   }
   const report = await run(parseArgs([]), fetchImpl)
+  assert.equal(report.tier, 'fetch')
+  assert.equal(report.passed, false)
+  assert.equal(report.verdict.passed, false)
   assert.equal(report.verdict.rumble.searchOk, true)
   assert.equal(report.verdict.rumble.channelVideos, 1)
   assert.equal(report.verdict.odysee.channelItems, 1)
@@ -78,4 +99,60 @@ test('run keeps the Rumble cookie across the redirect and never prints it', asyn
   assert.ok(!JSON.stringify(report).includes('secret-value'))
   const rpc = seen.filter(call => call.body).map(call => JSON.parse(call.body).method)
   assert.deepEqual(rpc, ['resolve', 'claim_search'])
+})
+
+test('challenge, stream claim, and RPC error never read as ok', async () => {
+  const seen = []
+  const fetchImpl = async (url, options = {}) => {
+    seen.push(url)
+    if (url.includes('rumble.com')) {
+      return new Response(
+        '<title>Just a moment...</title>' +
+        '<article class="video-item "><a href="/v1abc-x.html"></a></article>',
+        {
+          status: 403,
+          headers: { 'content-type': 'text/html', 'cf-mitigated': 'challenge' }
+        })
+    }
+    if (url.includes('lighthouse')) return Response.json([{}, { claimId: 'nope' }])
+    if (url.includes('m=resolve')) {
+      // A stream claim is not the channel, however valid its id.
+      return Response.json({ result: { 'lbry://@Odysee': {
+        claim_id: 'a'.repeat(40), value_type: 'stream', name: 'some-video'
+      } } })
+    }
+    throw new Error('channel page must not run without a channel claim')
+  }
+  const report = await run(parseArgs([]), fetchImpl)
+  assert.equal(report.passed, false)
+  assert.equal(report.verdict.rumble.searchOk, false)
+  assert.equal(report.verdict.rumble.browserCheck, true)
+  assert.equal(report.verdict.rumble.channelOk, null)
+  assert.equal(report.verdict.odysee.searchOk, false)
+  assert.equal(report.verdict.odysee.resolveOk, false)
+  assert.equal(report.verdict.odysee.channelPageOk, null)
+  assert.ok(!seen.some(url => url.includes('claim_search')))
+
+  // An RPC error vetoes even a valid channel claim riding along.
+  const errored = async (url) => {
+    if (url.includes('rumble.com')) {
+      return new Response('', { status: 403 })
+    }
+    if (url.includes('lighthouse')) {
+      return Response.json([{ claimId: 'b'.repeat(40) }])
+    }
+    if (url.includes('m=resolve')) {
+      return Response.json({
+        error: { message: 'proxy unavailable' },
+        result: { 'lbry://@Odysee': {
+          claim_id: 'a'.repeat(40), value_type: 'channel', name: '@Odysee'
+        } }
+      })
+    }
+    throw new Error('channel page must not run after an RPC error')
+  }
+  const second = await run(parseArgs([]), errored)
+  assert.equal(second.verdict.odysee.searchOk, true)
+  assert.equal(second.verdict.odysee.resolveOk, false)
+  assert.equal(second.verdict.odysee.channelPageOk, null)
 })

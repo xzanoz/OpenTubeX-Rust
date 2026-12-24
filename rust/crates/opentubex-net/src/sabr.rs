@@ -743,9 +743,20 @@ impl SabrSession {
                     // A long session must not accumulate unbounded
                     // distinct context types across responses; the
                     // per-response cap alone does not bound that.
-                    let known = self.contexts.contains_key(&update.context_type);
-                    if !(update.keep_existing && known)
-                        && (known || self.contexts.len() < MAX_UMP_METADATA_ENTRIES)
+                    // The stored values share one byte budget too:
+                    // each value may ride the per-response cap, so
+                    // distinct types alone could otherwise retain
+                    // entries-times-cap bytes and clone them into
+                    // every later request.
+                    let known = self.contexts.get(&update.context_type);
+                    let stored_bytes: usize = self.contexts.values().map(Vec::len).sum();
+                    let replaced_bytes = known.map_or(0, Vec::len);
+                    if !(update.keep_existing && known.is_some())
+                        && (known.is_some() || self.contexts.len() < MAX_UMP_METADATA_ENTRIES)
+                        && stored_bytes
+                            .saturating_sub(replaced_bytes)
+                            .saturating_add(update.value.len())
+                            <= MAX_UMP_METADATA_BYTES
                     {
                         self.contexts
                             .insert(update.context_type, update.value.clone());
@@ -1812,7 +1823,11 @@ fn parse_sidx(box_bytes: &[u8], sidx_offset: u64) -> Result<Sidx, Error> {
             end_ms,
         });
         unscaled_start = unscaled_end;
-        start_byte = end_byte + 1;
+        // A reference ending at u64::MAX has no next start byte;
+        // wrapping (or panicking in debug) would invent one.
+        start_byte = end_byte
+            .checked_add(1)
+            .ok_or_else(|| Error::Protocol("sidx reference range overflow".into()))?;
     }
     Ok(Sidx {
         timescale,
@@ -2484,7 +2499,12 @@ impl<'a> Iterator for ProtoFields<'a> {
         if self.rest.is_empty() {
             return None;
         }
-        let tag = self.take_varint()?;
+        // A truncated or overflowing varint is corruption, not a
+        // clean end: returning `None` here let a media header cut
+        // mid-field decode as if it were whole.
+        let Some(tag) = self.take_varint() else {
+            return Some(Err(()));
+        };
         // Field numbers are 29 bits; a wider tag must not truncate
         // into aliasing a real field (e.g. the redirect URL).
         let number = u32::try_from(tag >> 3)
@@ -2494,9 +2514,17 @@ impl<'a> Iterator for ProtoFields<'a> {
             return Some(Err(()));
         };
         let value = match tag & 7 {
-            0 => ProtoValue::Varint(self.take_varint()?),
+            0 => match self.take_varint() {
+                Some(value) => ProtoValue::Varint(value),
+                None => return Some(Err(())),
+            },
             2 => {
-                let length = usize::try_from(self.take_varint()?).ok()?;
+                let Some(length) = self
+                    .take_varint()
+                    .and_then(|length| usize::try_from(length).ok())
+                else {
+                    return Some(Err(()));
+                };
                 if self.rest.len() < length {
                     return Some(Err(()));
                 }
@@ -3195,6 +3223,53 @@ mod tests {
     }
 
     #[test]
+    fn truncated_protobuf_in_media_header_is_not_a_clean_end() {
+        // A header cut mid-varint (tag or value) must not decode
+        // as the whole header it prefixes: no segment is kept,
+        // and nothing panics.
+        for tail in [&[0x80][..], &[0x70, 0x80][..]] {
+            let mut payload = Vec::new();
+            put_varint_field(&mut payload, 1, 1);
+            put_varint_field(&mut payload, 9, 2);
+            put_bytes_field(&mut payload, 13, &wanted().format_id.encode());
+            put_varint_field(&mut payload, 14, 5);
+            payload.extend_from_slice(tail);
+            let mut body = part(part_id::MEDIA_HEADER, &payload);
+            body.extend(media_part(part_id::MEDIA, 1, b"audio"));
+            body.extend(media_part(part_id::MEDIA_END, 1, b""));
+            let parsed = parse_ump_response(&body, &wanted()).unwrap();
+            assert_eq!(parsed.media, None, "tail {tail:02x?}");
+        }
+    }
+
+    #[test]
+    fn session_context_values_share_one_byte_budget() {
+        // Each update may ride the per-response cap; distinct
+        // types across responses must not multiply what the
+        // session retains and echoes.
+        let update = |context_type: i32, bytes: usize| ParsedResponse {
+            context_events: vec![SabrContextEvent::Update(SabrContextUpdate {
+                context_type,
+                value: vec![1; bytes],
+                send_by_default: true,
+                keep_existing: false,
+            })],
+            ..ParsedResponse::default()
+        };
+        let mut session =
+            SabrSession::new("https://rr1---sn-abc.googlevideo.com/videoplayback?sabr=1");
+        session.apply(&update(1, MAX_UMP_METADATA_BYTES - 10));
+        session.apply(&update(2, 100));
+        assert_eq!(session.contexts.len(), 1);
+        assert!(!session.contexts.contains_key(&2));
+        // Replacing a stored value frees its bytes first.
+        session.apply(&update(1, 10));
+        session.apply(&update(2, 100));
+        assert_eq!(session.contexts[&1].len(), 10);
+        assert_eq!(session.contexts[&2].len(), 100);
+    }
+
+    #[test]
     fn redirect_is_stored_only_when_allowlisted() {
         let redirect_part = |url: &str| {
             let mut payload = Vec::new();
@@ -3812,6 +3887,15 @@ mod tests {
         assert!(matches!(
             parse_init_index(&raw),
             Err(Error::Protocol(message)) if message.contains("hierarchical")
+        ));
+
+        // A reference ending at u64::MAX: the next start byte
+        // must error, not wrap or panic.
+        let mut raw = moov.clone();
+        raw.extend(sidx_box(1, 1000, 0, u64::MAX - 69, &[(2, 5000)]));
+        assert!(matches!(
+            parse_init_index(&raw),
+            Err(Error::Protocol(message)) if message.contains("overflow")
         ));
 
         // Known ranges that do not slice the buffer, or whose index

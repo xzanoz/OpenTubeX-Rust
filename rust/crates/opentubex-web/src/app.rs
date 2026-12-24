@@ -87,8 +87,9 @@
 //! only, never the token) with rewards and the
 //! send/redeem/sign-in/out callbacks as explicit `None`s until
 //! the shell wires them, so signed-out and not-wired states
-//! render honestly. A SABR watch document on
-//! the plain web, where no shell injects the UMP hook, shows a
+//! render honestly; following is a local setting, so its toggle
+//! works on the plain web too and persists with the settings. A
+//! SABR watch document on the plain web, where no shell injects the UMP hook, shows a
 //! plain-language notice above the player: a fallback stream is
 //! playing, or none can and the desktop app is the way to watch.
 //! Watch autoplay-next settings reach the host
@@ -4684,24 +4685,63 @@ fn twitch_account_from_data(data: &AppData) -> Option<TwitchAccount> {
     })
 }
 
+/// Whether one `followedChannels` entry names this Twitch
+/// login, as `findFollowedChannel` matches it (by id, or by the
+/// login its URL names).
+fn twitch_follow_entry_matches(channel: &Value, login: &str) -> bool {
+    channel.get("platform").and_then(Value::as_str) == Some("twitch")
+        && (channel
+            .get("id")
+            .and_then(Value::as_str)
+            .is_some_and(|id| id.eq_ignore_ascii_case(login))
+            || channel
+                .get("url")
+                .and_then(Value::as_str)
+                .and_then(twitch_channel_login)
+                .is_some_and(|url_login| url_login.eq_ignore_ascii_case(login)))
+}
+
 /// Whether the carrier's `followedChannels` list holds this
-/// Twitch login, as `findFollowedChannel` matches it (by id, or
-/// by the login its URL names). No list in the carrier is
-/// unknown, never guessed as not following.
+/// Twitch login. No list in the carrier is unknown, never
+/// guessed as not following.
 fn twitch_following_from_data(data: &AppData, login: &str) -> Option<bool> {
     let followed = data.setting("followedChannels")?.as_array()?;
-    Some(followed.iter().any(|channel| {
-        channel.get("platform").and_then(Value::as_str) == Some("twitch")
-            && (channel
-                .get("id")
-                .and_then(Value::as_str)
-                .is_some_and(|id| id.eq_ignore_ascii_case(login))
-                || channel
-                    .get("url")
-                    .and_then(Value::as_str)
-                    .and_then(twitch_channel_login)
-                    .is_some_and(|url_login| url_login == login))
-    }))
+    Some(
+        followed
+            .iter()
+            .any(|channel| twitch_follow_entry_matches(channel, login)),
+    )
+}
+
+/// Plain-web follow toggle: the followed list is a local setting
+/// (`followedChannels`, default empty), so following needs no
+/// account or shell here; the save effect persists it like every
+/// other setting. A follow adds the `toFollowedChannel` shape
+/// once; an unfollow drops every entry naming the login, by id
+/// or by URL, and leaves other platforms alone.
+fn set_twitch_followed(data: &mut AppData, login: &str, follow: bool) {
+    let mut followed = data
+        .setting("followedChannels")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    if follow {
+        if !followed
+            .iter()
+            .any(|channel| twitch_follow_entry_matches(channel, login))
+        {
+            followed.push(json!({
+                "platform": "twitch",
+                "id": login,
+                "name": login,
+                "url": format!("https://www.twitch.tv/{login}"),
+            }));
+        }
+    } else {
+        followed.retain(|channel| !twitch_follow_entry_matches(channel, login));
+    }
+    data.settings
+        .insert("followedChannels".into(), Value::Array(followed));
 }
 
 /// The account identity a shell answer carries (`account` in
@@ -4884,6 +4924,19 @@ fn twitch_shell_state(data: RwSignal<AppData>, login: Option<&str>) -> TwitchShe
     let following =
         RwSignal::new(login.and_then(|login| twitch_following_from_data(&snapshot, login)));
     if !in_tauri_shell() {
+        // Plain web: send/redeem/sign-in need the shell's account,
+        // but following is a local setting, so the toggle works
+        // here and persists through the save effect. No carrier
+        // list is a known empty list on this build, not unknown.
+        if login.is_some() && following.get_untracked().is_none() {
+            following.set(Some(false));
+        }
+        let on_follow = login.map(|_| {
+            Callback::new(move |(login, follow): (String, bool)| {
+                data.update(|data| set_twitch_followed(data, &login, follow));
+                following.set(Some(follow));
+            })
+        });
         return TwitchShellState {
             account,
             pending,
@@ -4893,7 +4946,7 @@ fn twitch_shell_state(data: RwSignal<AppData>, login: Option<&str>) -> TwitchShe
             on_sign_in: None,
             on_sign_out: None,
             following,
-            on_follow: None,
+            on_follow,
         };
     }
     let login_owned = login.map(str::to_owned);
@@ -9399,17 +9452,31 @@ mod tests {
     #[test]
     fn twitch_shell_state_reads_carrier_account_without_token() {
         // Signed out by default, and off the shell (this host
-        // build, like the plain web) every acting callback stays
-        // `None`: the screens show their not-wired states. The
-        // follow state is unknown without a carrier list.
-        let state = twitch_shell_state(RwSignal::new(AppData::default()), Some("someone"));
+        // build, like the plain web) the account callbacks stay
+        // `None`: the screens show their not-wired states.
+        // Following is a local setting, so its toggle is wired
+        // and no carrier list is a known not-following.
+        let data = RwSignal::new(AppData::default());
+        let state = twitch_shell_state(data, Some("someone"));
         assert!(state.account.get_untracked().is_none());
         assert!(state.pending.get_untracked().is_none());
         assert!(state.rewards.get_untracked().is_none());
         assert!(state.on_send.is_none() && state.on_redeem.is_none());
         assert!(state.on_sign_in.is_none() && state.on_sign_out.is_none());
-        assert!(state.on_follow.is_none());
-        assert_eq!(state.following.get_untracked(), None);
+        assert_eq!(state.following.get_untracked(), Some(false));
+        let on_follow = state.on_follow.expect("plain-web follow toggle");
+        on_follow.run(("someone".to_owned(), true));
+        assert_eq!(state.following.get_untracked(), Some(true));
+        assert_eq!(
+            twitch_following_from_data(&data.get_untracked(), "someone"),
+            Some(true)
+        );
+        on_follow.run(("someone".to_owned(), false));
+        assert_eq!(state.following.get_untracked(), Some(false));
+        assert_eq!(
+            twitch_following_from_data(&data.get_untracked(), "someone"),
+            Some(false)
+        );
 
         // The Vue store shape: a JSON string. Identity crosses,
         // the token does not (the account type has no field for
@@ -9520,6 +9587,47 @@ mod tests {
         assert_eq!(twitch_following_from_data(&data, "nobody"), Some(false));
         data.settings.insert("followedChannels".into(), json!([]));
         assert_eq!(twitch_following_from_data(&data, "someone"), Some(false));
+
+        // The plain-web toggle adds the followed shape once and
+        // removes by id or URL login, other platforms untouched.
+        set_twitch_followed(&mut data, "someone", true);
+        set_twitch_followed(&mut data, "someone", true);
+        assert_eq!(
+            data.setting("followedChannels"),
+            Some(&json!([{
+                "platform": "twitch",
+                "id": "someone",
+                "name": "someone",
+                "url": "https://www.twitch.tv/someone",
+            }]))
+        );
+        data.settings.insert(
+            "followedChannels".into(),
+            json!([
+                {
+                    "platform": "rumble",
+                    "id": "someone",
+                    "name": "Someone",
+                    "url": "https://rumble.com/c/someone",
+                },
+                {
+                    "platform": "twitch",
+                    "id": "999",
+                    "name": "Someone",
+                    "url": "https://www.twitch.tv/SomeOne",
+                },
+            ]),
+        );
+        set_twitch_followed(&mut data, "someone", false);
+        assert_eq!(
+            data.setting("followedChannels"),
+            Some(&json!([{
+                "platform": "rumble",
+                "id": "someone",
+                "name": "Someone",
+                "url": "https://rumble.com/c/someone",
+            }]))
+        );
     }
 
     #[test]

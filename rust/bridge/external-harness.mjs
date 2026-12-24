@@ -28,7 +28,8 @@
 //
 // --help prints usage; --dry-run prints the resolved plan as JSON.
 // Neither touches the network. Exit 0 means the harness ran (steps
-// may have failed and say so); exit 2 means bad arguments.
+// may have failed and say so); exit 2 means bad arguments. Fetch
+// tier only: the report's passed stays false however clean it is.
 
 const RUMBLE_ORIGIN = 'https://rumble.com'
 const RUMBLE_HOSTS = ['rumble.com', 'www.rumble.com']
@@ -56,7 +57,7 @@ export function parseArgs (argv) {
     const arg = argv[i]
     const take = (name) => {
       const value = argv[++i]
-      if (value === undefined || value.startsWith('--')) {
+      if (value === undefined || value.startsWith('--') || !value.trim()) {
         throw new Error(`${name} needs a value`)
       }
       return value
@@ -179,21 +180,28 @@ class RumbleSession {
 // enough to say the page carried readable results, not a full parse.
 export function countRumbleSearchResults (html) {
   const blocks = html.split(/<article\b[^>]*class="[^"]*\bvideo-item\b/).slice(1)
-  let results = 0
+  const seen = new Set()
   let firstTitle = null
   let firstChannelId = null
-  for (const block of blocks) {
-    if (!/\/v[0-9a-zA-Z]{1,20}[-.]/.test(block)) continue
-    results++
+  for (const raw of blocks) {
+    // One article only: links after </article> (footer, related
+    // rails) are not this result, and a repeated video counts
+    // once, as parse_video_results dedupes by id.
+    const block = raw.split(/<\/article\b/i)[0]
+    const id = block.match(/\/v([0-9a-zA-Z]{1,20})[-.]/)?.[1]
+    if (!id || seen.has(id)) continue
+    seen.add(id)
     if (!firstTitle) {
       firstTitle = shortTitle(
         block.match(/<h3\b[^>]*class="[^"]*\bvideo-item--title\b[^"]*"[^>]*>([\s\S]*?)<\/h3>/)
           ?.[1]?.replace(/<[^>]+>/g, ' '))
+    }
+    if (!firstChannelId) {
       const channel = block.match(/href="\/(c|user)\/([A-Za-z0-9_.-]+)/)
       firstChannelId = channel ? `${channel[1]}/${channel[2]}` : null
     }
   }
-  return { results, firstTitle, firstChannelId }
+  return { results: seen.size, firstTitle, firstChannelId }
 }
 
 export function countRumbleChannelVideos (html) {
@@ -204,8 +212,13 @@ export function countRumbleChannelVideos (html) {
     try {
       const items = JSON.parse(match[1]).items
       if (Array.isArray(items)) {
+        // parse_listed_video also needs a Rumble video link:
+        // an entry with no url, or one off Rumble, is no video.
         videos += items.filter(item =>
-          item?.object_type === 'video' || item?.object_type === undefined).length
+          (item?.object_type === 'video' || item?.object_type === undefined) &&
+          [item?.url, item?.relative_url].some(link =>
+            typeof link === 'string' &&
+            /^(?:https:\/\/(?:www\.)?rumble\.com)?\/v[0-9a-zA-Z]{1,20}[-.]/.test(link))).length
       }
     } catch { /* an unreadable grid counts as no videos, as in Rust */ }
   }
@@ -278,6 +291,10 @@ async function odyseeRpc (fetchImpl, method, params) {
   return { status: response.status, doc }
 }
 
+// is_claim_id / is_channel_claim in odysee.rs.
+const isClaimId = (value) =>
+  typeof value === 'string' && /^[0-9a-f]{40}$/.test(value)
+
 function rpcError (doc) {
   const message = doc?.error?.message
   return typeof message === 'string' && message ? shortTitle(message) : null
@@ -303,9 +320,12 @@ async function odyseeSteps (config, fetchImpl) {
     searchStep.status = response.status
     const hits = await response.json().catch(() => null)
     if (Array.isArray(hits)) {
-      searchStep.hits = hits.length
-      searchStep.firstName = shortTitle(hits[0]?.name ?? hits[0]?.title)
-      searchStep.ok = response.ok && hits.length > 0
+      // odysee_search_ids keeps only hits with a valid claimId,
+      // deduped; a hit list of anything else loads no results.
+      const ids = [...new Set(
+        hits.map(hit => hit?.claimId).filter(isClaimId))]
+      searchStep.hits = ids.length
+      searchStep.ok = response.ok && ids.length > 0
     } else {
       searchStep.error = 'search answer was not a hit list'
     }
@@ -326,12 +346,21 @@ async function odyseeSteps (config, fetchImpl) {
     const { status, doc } = await odyseeRpc(fetchImpl, 'resolve', { urls: [resolveUrl] })
     resolveStep.status = status
     const claim = doc?.result?.[resolveUrl]
-    claimId = typeof claim?.claim_id === 'string' ? claim.claim_id : null
-    resolveStep.claimFound = Boolean(claim && !claim.error)
+    // Only a channel claim (is_channel_claim) may drive the
+    // channel page; a stream claim or a malformed id is not a
+    // resolved channel, and an RPC error vetoes the step even
+    // when a claim rode along with it.
+    const isChannel = claim?.value_type === 'channel' &&
+      isClaimId(claim?.claim_id) &&
+      typeof claim?.name === 'string' && claim.name.startsWith('@') &&
+      !claim.error
+    claimId = isChannel && !rpcError(doc) ? claim.claim_id : null
+    resolveStep.claimFound = Boolean(isChannel)
     resolveStep.claimType = claim?.value_type ?? null
     resolveStep.error = rpcError(doc) ??
       (claim?.error ? shortTitle(claim.error.name ?? 'resolve error') : null)
-    resolveStep.ok = status === 200 && resolveStep.claimFound && Boolean(claimId)
+    resolveStep.ok = status === 200 && resolveStep.claimFound &&
+      Boolean(claimId)
   } catch (error) {
     resolveStep.error = errorText(error)
   }
@@ -352,12 +381,14 @@ async function odyseeSteps (config, fetchImpl) {
       })
       pageStep.status = status
       const items = doc?.result?.items
-      if (Array.isArray(items)) {
-        pageStep.items = items.length
-        pageStep.firstTitle = shortTitle(items[0]?.value?.title ?? items[0]?.name)
-        pageStep.ok = status === 200 && items.length > 0
-      }
       pageStep.error = rpcError(doc)
+      if (Array.isArray(items)) {
+        const valid = items.filter(item => isClaimId(item?.claim_id))
+        pageStep.items = valid.length
+        pageStep.firstTitle = shortTitle(
+          valid[0]?.value?.title ?? valid[0]?.name)
+        pageStep.ok = status === 200 && valid.length > 0 && !pageStep.error
+      }
     } catch (error) {
       pageStep.error = errorText(error)
     }
@@ -375,9 +406,12 @@ export async function run (config, fetchImpl = fetch) {
   return {
     schemaVersion: 1,
     kind: 'opentubex-external-harness',
+    tier: 'fetch',
+    passed: false,
     anonymous: true,
     steps,
     verdict: {
+      passed: false,
       rumble: {
         searchOk: byName['rumble-search']?.ok ?? false,
         results: byName['rumble-search']?.results ?? null,

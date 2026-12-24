@@ -3822,9 +3822,24 @@ export async function createExtractor(options = {}) {
 // Electron main process did; this module cannot isolate itself.
 let poMinter = null
 let poValidForSecs = 0
+// Mint/discard generations: a discard (proxy/IP change) during an
+// in-flight mint must not be undone by that mint storing its
+// minter afterwards, and of two overlapping mints only the later
+// one may store, so an older attestation cannot overwrite a newer.
+let poMintSeq = 0
+let poDiscardSeq = 0
 
 const PO_REQUEST_TIMEOUT_MS = 10_000
 const PO_RUN_BUDGET_MS = 25_000
+// Longest attestation lifetime trusted from GenerateIT, matching
+// the shell host's cap: a bogus lifetime must not keep one
+// attestation alive effectively forever, and the re-mint delay
+// derived from it must stay inside setTimeout's 32-bit range
+// (a larger delay is reset to 1ms, which would spin the timer).
+const PO_MAX_VALID_FOR_SECS = 86_400
+// The interpreter answer is evaluated; cap it before eval. Real
+// BotGuard interpreters are far below this.
+const PO_MAX_INTERPRETER_CHARS = 4 * 1024 * 1024
 
 async function poRequest(deadline, url, init, read) {
   const controller = new AbortController()
@@ -3915,6 +3930,8 @@ async function mintPoTokenInner(options = {}) {
     throw bridgeFail('po-token/mint-failed',
       'PO-token minting needs a window in an isolated webview/session')
   }
+  const mintSeq = ++poMintSeq
+  const discardSeq = poDiscardSeq
   let botguardMod, utilsMod, webpoMod
   try {
     [botguardMod, utilsMod, webpoMod] = await Promise.all([
@@ -4012,7 +4029,10 @@ async function mintPoTokenInner(options = {}) {
   } catch (error) {
     throw bridgeFail('po-token/challenge-failed', 'Could not load BotGuard interpreter', error)
   }
-  if (!interpreterJavascript) throw bridgeFail('po-token/challenge-failed', 'Could not load BotGuard interpreter')
+  if (!interpreterJavascript ||
+      interpreterJavascript.length > PO_MAX_INTERPRETER_CHARS) {
+    throw bridgeFail('po-token/challenge-failed', 'Could not load BotGuard interpreter')
+  }
   window.yt = { config_: ytConfig }
   // eslint-disable-next-line no-new-func
   new Function(interpreterJavascript)()
@@ -4045,15 +4065,27 @@ async function mintPoTokenInner(options = {}) {
     throw bridgeFail('po-token/mint-failed', 'Could not get integrity token')
   }
 
-  poMinter = await WebPoMinter.create({ integrityToken: response[0] }, webPoSignalOutput)
-  poValidForSecs = Math.max(0, Number(response[1]) - (Number(response[2]) || 0)) || 0
-  const token = await poMinter.mintAsWebsafeString(videoId)
+  const minter = await WebPoMinter.create({ integrityToken: response[0] }, webPoSignalOutput)
+  const validForSecs = Math.min(PO_MAX_VALID_FOR_SECS,
+    Math.max(0, Number(response[1]) - (Number(response[2]) || 0)) || 0)
+  const token = await minter.mintAsWebsafeString(videoId)
   if (typeof token !== 'string' || !token) {
     // A minter that yields nothing is not a live attestation; drop it
-    // so mintFromAttestation does not reuse it. The token itself is
-    // never named in the error.
-    discardAttestation()
+    // so mintFromAttestation does not reuse it (unless a newer mint
+    // has already superseded this one). The token itself is never
+    // named in the error.
+    if (mintSeq === poMintSeq) discardAttestation()
     throw bridgeFail('po-token/mint-failed', 'PO-token minting returned no token')
+  }
+  if (discardSeq !== poDiscardSeq) {
+    // Discarded while minting (proxy/IP change): the token attests
+    // the old route, so neither it nor its minter may live on.
+    throw bridgeFail('po-token/mint-failed',
+      'PO-token attestation was discarded during minting')
+  }
+  if (mintSeq === poMintSeq) {
+    poMinter = minter
+    poValidForSecs = validForSecs
   }
   return token
 }
@@ -4093,6 +4125,7 @@ export const poTokenValidForSecs = () => poValidForSecs
 
 /** Drops the attestation (e.g. after a proxy/IP change). */
 export function discardAttestation() {
+  poDiscardSeq++
   poMinter = null
   poValidForSecs = 0
 }
@@ -4170,7 +4203,9 @@ export function schedulePoTokenRemint(options = {}) {
     if (poRemintCancel === cancel) poRemintCancel = null
   }
   const arm = ms => {
-    timer = setTimeout(fire, ms)
+    // setTimeout resets a delay past 2^31-1 to 1ms; clamp instead
+    // of letting a huge interval/lifetime spin the re-mint.
+    timer = setTimeout(fire, Math.min(ms, 2_147_483_647))
     timer?.unref?.() // Node: never hold the process open for a re-mint
   }
   const fail = error => {

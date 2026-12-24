@@ -2767,6 +2767,83 @@ test('po-token: att/get challenge fetch, attestation reuse, remaining failures',
   }
 })
 
+// Mint hardening: a bogus GenerateIT lifetime is capped (an
+// uncapped one would overflow setTimeout's 32-bit delay in the
+// re-mint timer and reset it to 1ms), an oversized interpreter
+// answer is refused before eval, and a discard during an
+// in-flight mint is not undone by that mint storing its minter.
+test('po-token: lifetime cap, oversized interpreter, discard during mint', async () => {
+  const bgutilsUrls = mockBgutilsUrls({
+    botguard: `
+      export const BotGuardClient = {
+        async create() {
+          return { async snapshot() {
+            globalThis.__poSnapshotEntered?.()
+            await globalThis.__poSnapshotGate
+            return 'botguard-response'
+          } }
+        }
+      }`,
+    utils: `
+      export const GOOG_API_KEY = 'mock-key'
+      export const buildURL = () => 'https://example.invalid/GenerateIT'`,
+    webpo: `
+      export const WebPoMinter = {
+        async create() {
+          return { mintAsWebsafeString: async videoId => \`token-for-\${videoId}\` }
+        }
+      }`
+  })
+  const base = {
+    bgutilsUrls, videoId: 'vid1',
+    context: { client: { visitorData: 'visitor-1', clientVersion: 'mock' } },
+    ytConfig: {},
+    initialAttestationData: { R: { bgChallenge: {
+      program: 'p', globalName: 'MockBgVm',
+      interpreterUrl: { privateDoNotAccessOrElseTrustedResourceUrlWrappedValue:
+        'https://example.invalid/interpreter.js' }
+    } } }
+  }
+  const realFetch = globalThis.fetch
+  globalThis.window = {}
+  try {
+    globalThis.fetch = async url => url.includes('interpreter')
+      ? { ok: true, status: 200, text: async () => 'window.MockBgVm = {}' }
+      : { ok: true, status: 200, json: async () => ['integrity-token', 1e12, 0] }
+    assert.equal(await mintPoToken(base), 'token-for-vid1')
+    assert.equal(poTokenValidForSecs(), 86_400)
+    discardAttestation()
+
+    let fetches = 0
+    globalThis.fetch = async () => {
+      fetches++
+      return { ok: true, status: 200, text: async () => 'x'.repeat(4 * 1024 * 1024 + 1) }
+    }
+    await rejectsWithCode(mintPoToken(base), 'po-token/challenge-failed')
+    assert.equal(fetches, 1, 'oversized interpreter never reaches GenerateIT')
+
+    globalThis.fetch = async url => url.includes('interpreter')
+      ? { ok: true, status: 200, text: async () => 'window.MockBgVm = {}' }
+      : { ok: true, status: 200, json: async () => ['integrity-token', 3700, 100] }
+    let release
+    globalThis.__poSnapshotGate = new Promise(resolve => { release = resolve })
+    const entered = new Promise(resolve => { globalThis.__poSnapshotEntered = resolve })
+    const minting = mintPoToken(base)
+    await entered
+    discardAttestation()
+    release()
+    await rejectsWithCode(minting, 'po-token/mint-failed')
+    assert.equal(await mintFromAttestation('vid1'), null)
+    assert.equal(poTokenValidForSecs(), 0)
+  } finally {
+    globalThis.fetch = realFetch
+    delete globalThis.window
+    delete globalThis.__poSnapshotGate
+    delete globalThis.__poSnapshotEntered
+    discardAttestation()
+  }
+})
+
 // youtubei-harness.mjs --json is the structured mode a Rust consumer
 // parses: one line, versioned, with a derived verdict. Exercised here
 // against a mock library in the pinned dist layout (no network, no

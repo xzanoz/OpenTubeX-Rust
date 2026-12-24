@@ -21,8 +21,10 @@
 // browser/shell transport for that.
 //
 // Exit code 0 only when every request answers HTTP 200 with no
-// GraphQL errors and the home lists are non-empty. Failures (blocked
-// network, integrity wall, schema drift) are reported as-is.
+// GraphQL errors, the home lists are non-empty, and the channel
+// plan ran and found its channel. Failures (blocked network,
+// integrity wall, schema drift) are reported as-is. The report
+// is fetch-tier evidence: passed stays false however clean it is.
 //
 // checkChannelLoadMore below is the channel videos/clips load-more
 // page (cursor from the previous page), exported for the offline
@@ -136,8 +138,15 @@ export function channelLoadMore (login, cursor, clips = false) {
   )
 }
 
+// Only nodes carrying their identity count as items: a page of
+// empty nodes is schema drift, not a rendered list. Streams and
+// videos carry id, games and clips carry slug.
 const edges = (node) =>
-  Array.isArray(node?.edges) ? node.edges.map((e) => e?.node).filter(Boolean) : []
+  Array.isArray(node?.edges)
+    ? node.edges.map((e) => e?.node).filter(
+        (n) => typeof (n?.id ?? n?.slug) === 'string' && (n.id ?? n.slug) !== ''
+      )
+    : []
 const present = (obj, keys) => keys.filter((k) => obj?.[k] != null && obj[k] !== '')
 
 function summarize(name, data) {
@@ -176,8 +185,11 @@ function summarize(name, data) {
     return {
       items: videos.length,
       // A channel with no VODs is a valid answer, not a failure:
-      // the gate checks the channel was found, items stays honest.
-      found: Boolean(user?.login),
+      // the gate checks the requested channel was found (logins
+      // compare case-insensitively), items stays honest.
+      found:
+        typeof user?.login === 'string' &&
+        user.login.toLowerCase() === name.slice('channel:'.length).toLowerCase(),
       fields: present(user, ['id', 'login', 'displayName', 'profileImageURL', 'description']),
       followers: user?.followers?.totalCount ?? null,
       live: user?.stream != null,
@@ -189,12 +201,15 @@ function summarize(name, data) {
     const game = data.game
     return {
       items: edges(game?.streams).length,
+      found: game?.slug === name.slice('category:'.length),
       fields: present(game, ['slug', 'displayName', 'viewersCount', 'boxArtURL', 'followersCount']),
       sample: game && { slug: game.slug, displayName: game.displayName }
     }
   }
   if (name.startsWith('search:')) {
-    const items = data.searchFor?.videos?.items ?? []
+    const items = (data.searchFor?.videos?.items ?? []).filter(
+      (item) => typeof item?.id === 'string' && item.id !== ''
+    )
     return {
       items: items.length,
       fields: present(items[0], ['id', 'title', 'viewCount']),
@@ -274,32 +289,79 @@ export async function checkChannelLoadMore (login, cursor, fetchImpl = fetch, cl
     ok,
     httpStatus: result.httpStatus,
     items,
-    nextCursor: nextCursor(connection),
+    // A failed page hands out no cursor to continue from.
+    nextCursor: ok ? nextCursor(connection) : null,
     graphqlErrors: result.graphqlErrors ?? [],
     error: ok ? null : result.error ?? 'load-more page not clean'
   }
 }
 
+// The CLI verdict: every request clean, and the channel plan
+// actually ran and found its channel. A home page whose first
+// stream carries no broadcaster login must not skip the channel
+// route and still pass on the home lists alone.
+export function harnessOk (results) {
+  return (
+    results.some((r) => r.name.startsWith('channel:')) &&
+    results.every(
+      (r) =>
+        r.httpStatus === 200 &&
+        !(r.graphqlErrors?.length > 0) &&
+        r.found !== false &&
+        (r.name.startsWith('channel:') ? r.found === true : r.items > 0)
+    )
+  )
+}
+
 async function main () {
   const args = process.argv.slice(2)
-  const opt = (flag) => {
-    const i = args.indexOf(flag)
-    return i >= 0 ? args[i + 1] : undefined
-  }
-  if (args.includes('--help')) {
-    console.log(
-      'Usage: node rust/bridge/twitch-harness.mjs [--login <login>] [--category <slug>] [--search <query>] [--clips] [--dry-run]'
-    )
+  const usage =
+    'Usage: node rust/bridge/twitch-harness.mjs [--login <login>] [--category <slug>] [--search <query>] [--clips] [--dry-run]'
+  if (args.includes('--help') || args.includes('-h')) {
+    console.log(usage)
     process.exit(0)
+  }
+  // Strict arguments: an unknown flag or a value-less option is
+  // a usage error, never a silent fall back to another plan.
+  const values = {}
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i]
+    if (arg === '--clips' || arg === '--dry-run') continue
+    if (['--login', '--category', '--search'].includes(arg)) {
+      const value = args[++i]
+      if (!value || value.startsWith('--') || values[arg] !== undefined) {
+        console.error(`${arg} needs one value\n${usage}`)
+        process.exit(2)
+      }
+      values[arg] = value
+    } else {
+      console.error(`unknown option: ${arg}\n${usage}`)
+      process.exit(2)
+    }
+  }
+  if (values['--login'] && !/^[A-Za-z0-9_]{1,25}$/.test(values['--login'])) {
+    console.error(`--login must be a Twitch login\n${usage}`)
+    process.exit(2)
   }
 
   const planned = [homeStreams(), homeGames()]
-  if (opt('--category')) planned.push(category(opt('--category')))
-  if (opt('--search')) planned.push(search(opt('--search')))
+  if (values['--category']) planned.push(category(values['--category']))
+  if (values['--search']) planned.push(search(values['--search']))
   if (args.includes('--dry-run')) {
+    const channelPlan = values['--login']
+      ? channel(values['--login'], args.includes('--clips'))
+      : {
+          name: 'channel:<first-stream-broadcaster>',
+          client: 'tv',
+          url: GQL_URL
+        }
     console.log(
       JSON.stringify(
-        planned.map(({ name, client, url }) => ({ name, client, url })),
+        [...planned, channelPlan].map(({ name, client, url }) => ({
+          name,
+          client,
+          url
+        })),
         null,
         2
       )
@@ -313,17 +375,15 @@ async function main () {
   // Channel plan: --login, else the first home stream's broadcaster,
   // so the default run also proves the channel path on a live login.
   const login =
-    opt('--login') ?? results[0]?.data?.streams?.edges?.[0]?.node?.broadcaster?.login
+    values['--login'] ??
+    results[0]?.data?.streams?.edges?.[0]?.node?.broadcaster?.login
   if (login) results.push(await run(channel(login, args.includes('--clips'))))
 
-  const ok = results.every(
-    (r) =>
-      r.httpStatus === 200 &&
-      !(r.graphqlErrors?.length > 0) &&
-      (r.found ?? r.items > 0)
-  )
+  const ok = harnessOk(results)
   const report = {
     harness: 'twitch-harness',
+    tier: 'fetch',
+    passed: false,
     anonymous: true,
     accountTokenSent: false,
     cookiesSent: false,

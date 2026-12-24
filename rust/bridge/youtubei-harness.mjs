@@ -265,6 +265,41 @@ const summary = {
   steps: {}
 }
 
+// Played time from timestamped currentTime samples, measured
+// against the wall clock and playbackRate (the desktop-session
+// console's accounting): a seek, forward, backward, or while
+// paused, is recorded and never counted as watched time, and a
+// stall counts only the media time that actually advanced. The
+// 60 s verdict reads this, never end minus start, which a single
+// seek past 60 s would satisfy. Pure and self-contained: the
+// --browser page gets this same function injected to decide when
+// to stop sampling, and the host re-derives the verdict from the
+// raw samples the page returns.
+function playedFromSamples(samples) {
+  let playedSeconds = 0
+  let seeksDetected = 0
+  for (let i = 1; i < samples.length; i++) {
+    const prev = samples[i - 1]
+    const cur = samples[i]
+    if (![prev, cur].every(s => s &&
+        Number.isFinite(s.currentTime) && Number.isFinite(s.wallMs))) {
+      continue
+    }
+    const elapsed = Math.max(0, (cur.wallMs - prev.wallMs) / 1000)
+    const rate = Number.isFinite(prev.playbackRate) && prev.playbackRate > 0
+      ? prev.playbackRate : 1
+    const expected = prev.paused ? 0 : elapsed * rate
+    const delta = cur.currentTime - prev.currentTime
+    if (delta > expected + 0.35 || delta < -0.35) {
+      seeksDetected++
+      playedSeconds += Math.max(0, Math.min(delta, expected))
+    } else if (delta > 0) {
+      playedSeconds += Math.min(delta, expected + 0.35)
+    }
+  }
+  return { playedSeconds, seeksDetected }
+}
+
 // The verdict is derived only from what the steps measured; a failed
 // or unattempted step stays unknown/null instead of reading as a
 // negative result. In particular `sabr-only` needs all three measured
@@ -411,6 +446,10 @@ function buildVerdict(steps) {
             videoWidth: browser.videoWidth ?? null,
             videoHeight: browser.videoHeight ?? null,
             playbackProven: browser.playbackProven ?? null,
+            // Seek-proof played time behind the sustained tier;
+            // currentTimeEnd - currentTimeStart is not it.
+            playedSeconds: browser.playedSeconds ?? null,
+            seeksDetected: browser.seeksDetected ?? null,
             // Sustained playback is its own tier: decode proof
             // past 0.5 s must never be read as the 60 s session.
             sustained60sProven: browser.sustained60sProven ?? null,
@@ -1062,6 +1101,9 @@ function parseMp4(bytes) {
   const containers = new Set(['moov', 'trak', 'mdia', 'minf', 'stbl', 'mvex', 'moof',
     'traf', 'edts', 'dinf', 'udta', 'mfra'])
   const walk = (start, end, depth) => {
+    // Corrupt nesting is 8 bytes a level: without a cap it
+    // overflows the stack instead of reporting a parse error.
+    if (depth > 16) { info.errors.push('box nesting deeper than 16'); return }
     let offset = start
     while (offset < end) {
       if (offset + 8 > end) { info.errors.push(`truncated box header at ${offset}`); return }
@@ -1154,6 +1196,7 @@ function parseWebm(bytes) {
     return { value, length, unknown }
   }
   const walk = (start, end, depth) => {
+    if (depth > 16) { info.errors.push('element nesting deeper than 16'); return }
     let offset = start
     while (offset < end) {
       const id = vint(offset, true)
@@ -2058,6 +2101,9 @@ if (flags.has('--browser')) {
       currentTimeEnd: null,
       currentTimeSamples: [],
       currentTimeAdvanced: false,
+      playedSeconds: null,
+      seeksDetected: null,
+      manifestDuration: null,
       decodedFrames: null,
       droppedFrames: null,
       videoWidth: null,
@@ -2294,22 +2340,33 @@ try {
     ? Math.min(65, Math.max(0,
         manifestDuration - 1.5 - result.currentTimeStart))
     : 65
+  // Same accounting the host verdict re-derives from these raw
+  // samples: a seek must neither stop sampling early nor count
+  // toward the 60 s, so the stop condition reads played time,
+  // not currentTime minus start.
+  const playedFromSamples = ${playedFromSamples.toString()}
   const deadline = Date.now() + 180000
   while (Date.now() < deadline) {
-    result.currentTimeSamples.push(video.currentTime)
+    result.currentTimeSamples.push({
+      currentTime: video.currentTime,
+      wallMs: Date.now(),
+      playbackRate: video.playbackRate,
+      paused: video.paused
+    })
     const quality = video.getVideoPlaybackQuality?.()
     result.decodedFrames = quality?.totalVideoFrames ?? null
     result.droppedFrames = quality?.droppedVideoFrames ?? null
-    const advanced = video.currentTime - result.currentTimeStart
-    if (advanced > 2 && (result.decodedFrames ?? 0) > 0 &&
-        (video.ended || advanced >= result.sustainedTargetSeconds)) break
+    const played = playedFromSamples(result.currentTimeSamples)
+    result.playedSeconds = played.playedSeconds
+    result.seeksDetected = played.seeksDetected
+    if (video.ended ||
+        (played.playedSeconds > 2 && (result.decodedFrames ?? 0) > 0 &&
+          played.playedSeconds >= result.sustainedTargetSeconds)) break
     if (!result.loadOk && result.currentTimeSamples.length >= 4) break
     await new Promise(resolve => setTimeout(resolve, 500))
   }
-  result.playedSeconds =
-    Math.max(0, video.currentTime - result.currentTimeStart)
   result.sustained60sProven = !!result.loadOk &&
-    result.playedSeconds >= 60 && (result.decodedFrames ?? 0) > 0
+    (result.playedSeconds ?? 0) >= 60 && (result.decodedFrames ?? 0) > 0
   result.ended = video.ended
   result.duration = video.duration
   result.currentTimeEnd = video.currentTime
@@ -2514,6 +2571,7 @@ await finish()
         ended: page.ended ?? null,
         duration: page.duration ?? null,
         buffered: page.buffered ?? null,
+        manifestDuration: page.manifestDuration ?? null,
         sustainedTargetSeconds: page.sustainedTargetSeconds ?? null
       })
     } catch (error) {
@@ -2535,19 +2593,25 @@ await finish()
 
     if (!detail.mediaSource) detail.blockers.push('no-mediasource-in-browser')
     if (!detail.loadOk) detail.blockers.push('load-failed')
-    detail.currentTimeAdvanced =
-      detail.currentTimeStart != null && detail.currentTimeEnd != null &&
-      detail.currentTimeEnd - detail.currentTimeStart > 0.5
+    // Derived host-side from the raw timestamped samples, not
+    // the page's own claim and not end minus start: a seek past
+    // 60 s, or a paused seek, advances currentTime without any
+    // of it being watched.
+    const played = playedFromSamples(
+      Array.isArray(detail.currentTimeSamples)
+        ? detail.currentTimeSamples : [])
+    detail.playedSeconds = played.playedSeconds
+    detail.seeksDetected = played.seeksDetected
+    detail.currentTimeAdvanced = detail.playedSeconds > 0.5
     if (!detail.currentTimeAdvanced) detail.blockers.push('currenttime-not-advanced')
     if (!(detail.decodedFrames > 0)) detail.blockers.push('no-decoded-frames')
     detail.playbackProven = detail.loadOk && detail.currentTimeAdvanced &&
       detail.decodedFrames > 0 && !detail.mseStub
-    // Derived host-side from the raw numbers, not the page's own
-    // claim: a 60 s session needs 60 s of media time advanced
-    // with decoded frames in the real browser. A video shorter
-    // than that can never prove it, however clean the decode.
+    // A 60 s session needs 60 s actually played with decoded
+    // frames in the real browser. A video shorter than that can
+    // never prove it, however clean the decode.
     detail.sustained60sProven = !!detail.playbackProven &&
-      detail.currentTimeEnd - detail.currentTimeStart >= 60
+      detail.playedSeconds >= 60
     if (detail.manifestDuration > 0 && detail.manifestDuration < 61.5) {
       detail.blockers.push('video-too-short-for-60s')
     } else if (detail.playbackProven && !detail.sustained60sProven) {
