@@ -488,11 +488,20 @@ impl AppData {
 /// live in their own setting), trailing slashes removed, and any
 /// query/fragment dropped like `normalizeYatteeServerUrl`, since
 /// either would corrupt every `{instance}/api/v1/...` URL built
-/// from it. `None` when unset or not an http(s) URL with a host
-/// and a valid port, which the shell shows as a configuration
-/// error instead of guessing an instance.
+/// from it. Unset falls back to the bundled CORS instance, like
+/// the JavaScript store picking a random current instance when
+/// no default is configured (`setRandomCurrentInvidiousInstance`
+/// in `src/renderer/App.vue`); the bundled list
+/// (`static/invidious-instances.json`) currently holds this one
+/// CORS-enabled entry. An explicitly set but invalid value is
+/// `None`, a configuration error instead of a guess.
+pub const BUNDLED_INVIDIOUS_INSTANCE: &str = "https://yt.chocolatemoo53.com";
+
 pub fn invidious_instance(data: &AppData) -> Option<String> {
     let raw = data.setting_str("defaultInvidiousInstance", "").trim();
+    if raw.is_empty() {
+        return Some(BUNDLED_INVIDIOUS_INSTANCE.to_owned());
+    }
     if raw.chars().any(|c| c.is_whitespace() || c == '\\') {
         return None;
     }
@@ -9320,7 +9329,12 @@ mod tests {
     #[test]
     fn invidious_instance_normalizes_and_rejects() {
         let mut data = AppData::default();
-        assert_eq!(invidious_instance(&data), None);
+        // Unset picks the bundled instance, like the JS store's
+        // random current instance.
+        assert_eq!(
+            invidious_instance(&data).as_deref(),
+            Some(BUNDLED_INVIDIOUS_INSTANCE)
+        );
         data.settings.insert(
             "defaultInvidiousInstance".into(),
             json!("https://user:secret@inv.example///"),
@@ -9338,7 +9352,6 @@ mod tests {
             Some("http://localhost:3000/invidious")
         );
         for bad in [
-            "",
             "inv.example",
             "ftp://inv.example",
             "https://",
