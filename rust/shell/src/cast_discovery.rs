@@ -57,8 +57,10 @@
 //! The LAN answers are untrusted input, so this boundary caps
 //! and cleans them before they are remembered or returned:
 //! at most [`MAX_DEVICES`] receivers, deduplicated by id, with
-//! bounded control-character-free id/name fields and a usable
-//! unicast address and port. One browse per protocol may run
+//! bounded control-character-free id/name fields and a private
+//! or link-local LAN address and usable port: a spoofed mDNS
+//! source must not aim a later start at a loopback service or
+//! an internet host. One browse per protocol may run
 //! at a time, the caller waits at most [`DISCOVERY_DEADLINE`]
 //! for it, and browse errors reach the renderer as a fixed
 //! category string, never with the OS error detail (which can
@@ -181,8 +183,13 @@ fn clean_field(field: &str) -> bool {
 }
 
 /// The receivers a round may remember and return: this
-/// protocol only, usable unicast address and port, clean
-/// bounded fields, first answer per id, at most
+/// protocol only, a private or link-local LAN address (the
+/// only places an mDNS answer can really come from; loopback,
+/// `0.0.0.0/8`, public, and reserved sources are spoofs or
+/// junk, and remembering one would let a start connect the
+/// shell to a local service or internet host at the SRV port
+/// the answer named) and usable port, clean bounded fields,
+/// first answer per id, at most
 /// [`MAX_DEVICES`] of them. A bad model string is dropped
 /// rather than losing an otherwise usable receiver; the
 /// model is not part of the picker reply.
@@ -194,9 +201,7 @@ fn sanitize(kind: CastKind, devices: Vec<CastDevice>) -> Vec<CastDevice> {
         }
         if device.kind != kind
             || device.port == 0
-            || device.address.is_unspecified()
-            || device.address.is_broadcast()
-            || device.address.is_multicast()
+            || !(device.address.is_private() || device.address.is_link_local())
             || !clean_field(&device.id)
             || !clean_field(&device.name)
             || kept.iter().any(|known| known.id == device.id)
@@ -948,22 +953,41 @@ mod tests {
         let mut no_port = device(kind, "receiver-6", "No port");
         no_port.port = 0;
         junk.push(no_port);
-        for address in [
+        // Only private or link-local sources are LAN receivers:
+        // unspecified, broadcast, and multicast are unusable,
+        // and loopback, 0.0.0.0/8 (which reaches loopback on
+        // Linux), public, CGNAT, and documentation sources are
+        // spoofed or junk answers a start must never connect
+        // to at the port they named.
+        for (n, address) in [
             Ipv4Addr::UNSPECIFIED,
             Ipv4Addr::BROADCAST,
             Ipv4Addr::new(224, 0, 0, 251),
-        ] {
-            let mut unusable = device(kind, "receiver-7", "Unusable address");
+            Ipv4Addr::LOCALHOST,
+            Ipv4Addr::new(0, 1, 2, 3),
+            Ipv4Addr::new(8, 8, 8, 8),
+            Ipv4Addr::new(100, 64, 1, 1),
+            Ipv4Addr::new(192, 0, 2, 1),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut unusable = device(kind, &format!("spoof-{n}"), "Unusable address");
             unusable.address = address;
             junk.push(unusable);
         }
         let mut bad_model = device(kind, "receiver-8", "Kitchen");
         bad_model.model = Some("bad\u{7}model".to_string());
         junk.push(bad_model);
+        // A link-local receiver (no DHCP on the segment) is
+        // still a real LAN answer and stays.
+        let mut link_local = device(kind, "receiver-9", "Hallway");
+        link_local.address = Ipv4Addr::new(169, 254, 1, 20);
+        junk.push(link_local);
 
         let kept = sanitize(kind, junk);
         let ids: Vec<&str> = kept.iter().map(|device| device.id.as_str()).collect();
-        assert_eq!(ids, ["receiver-1", "receiver-8"]);
+        assert_eq!(ids, ["receiver-1", "receiver-8", "receiver-9"]);
         assert_eq!(kept[0].name, "Bedroom");
         assert_eq!(kept[1].model, None);
 

@@ -978,8 +978,13 @@ pub fn merge_cookies(base: &str, result: &str, current: &str) -> Option<String> 
 /// the open, and a plain open would then block until a writer
 /// appears; `O_NONBLOCK` makes that open return at once, and
 /// the caller re-checks the opened file before reading.
-/// Reading a regular file is unaffected by the flag.
-fn open_file_no_block(path: &Path) -> std::io::Result<std::fs::File> {
+/// Reading a regular file is unaffected by the flag. With
+/// `no_follow`, a symbolic link swapped in after the caller's
+/// `symlink_metadata` check is refused at the open itself
+/// (`O_NOFOLLOW`) instead of followed to whatever it names;
+/// only the owner mark asks for it, since a cookie or queue
+/// file the user placed through a link is theirs to point at.
+fn open_file_no_block(path: &Path, no_follow: bool) -> std::io::Result<std::fs::File> {
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -989,7 +994,7 @@ fn open_file_no_block(path: &Path) -> std::io::Result<std::fs::File> {
         // iOS, and the BSDs. Other Unix targets keep the plain
         // open behind their metadata check.
         #[cfg(any(target_os = "linux", target_os = "android"))]
-        let flags = 0o4000;
+        let flags = 0o4000 | if no_follow { 0o400000 } else { 0 };
         #[cfg(any(
             target_os = "macos",
             target_os = "ios",
@@ -998,7 +1003,7 @@ fn open_file_no_block(path: &Path) -> std::io::Result<std::fs::File> {
             target_os = "netbsd",
             target_os = "dragonfly"
         ))]
-        let flags = 0x0004;
+        let flags = 0x0004 | if no_follow { 0x0100 } else { 0 };
         #[cfg(not(any(
             target_os = "linux",
             target_os = "android",
@@ -1010,8 +1015,11 @@ fn open_file_no_block(path: &Path) -> std::io::Result<std::fs::File> {
             target_os = "dragonfly"
         )))]
         let flags = 0;
+        let _ = no_follow;
         options.custom_flags(flags);
     }
+    #[cfg(not(unix))]
+    let _ = no_follow;
     options.open(path)
 }
 
@@ -1044,7 +1052,7 @@ fn read_cookie_file(path: &Path) -> Option<String> {
     {
         return None;
     }
-    let file = open_file_no_block(path).ok()?;
+    let file = open_file_no_block(path, false).ok()?;
     if !file
         .metadata()
         .is_ok_and(|metadata| metadata.is_file() && metadata.len() <= MAX_COOKIE_FILE_BYTES)
@@ -1512,11 +1520,15 @@ fn redact_absolute_paths(text: &str) -> String {
 /// `ya29.` access token, or a base64url session value echoed
 /// on its own, none of which is hex long enough for the first.
 /// Dots, `+`, `=`, and `%` ride inside the run so a dotted or
-/// percent-encoded token is judged whole, while `/` and `:`
-/// break it, so a URL's scheme, host, and path segments are
-/// judged separately and an ordinary URL survives. A video id
-/// (11 characters), a channel id (24), a percent, and a long
-/// digit-free word are none of these and stay.
+/// percent-encoded token is judged whole. `/` and `:` ride
+/// inside the run too: standard base64 carries `/`, and a
+/// `key:value`-shaped session value carries `:`, so breaking
+/// there left each half under the length rule and the whole
+/// token in the log. A run holding `://` is a URL instead:
+/// its segments are judged separately, so an ordinary URL
+/// survives while a token-shaped path segment still goes. A
+/// video id (11 characters), a channel id (24), a percent,
+/// and a long digit-free word are none of these and stay.
 fn redact_bare_tokens(text: &str) -> String {
     fn token_shaped(run: &str) -> bool {
         // A hex run keeps its rule even with an extension or a
@@ -1530,11 +1542,24 @@ fn redact_bare_tokens(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut run = String::new();
     for ch in text.chars().chain(std::iter::once(' ')) {
-        if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '_' | '+' | '=' | '%') {
+        if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '_' | '+' | '=' | '%' | '/' | ':')
+        {
             run.push(ch);
             continue;
         }
-        if token_shaped(&run) {
+        if run.contains("://") {
+            let segments: Vec<&str> = run
+                .split('/')
+                .map(|segment| {
+                    if token_shaped(segment) {
+                        "[redacted]"
+                    } else {
+                        segment
+                    }
+                })
+                .collect();
+            out.push_str(&segments.join("/"));
+        } else if token_shaped(&run) {
             out.push_str("[redacted]");
         } else {
             out.push_str(&run);
@@ -1852,9 +1877,10 @@ fn temporary_folder_owner(folder: &Path) -> Option<Option<u32>> {
     }
     // A process id needs a few bytes; a planted owner file must
     // not make startup read whatever size it claims. The open
-    // is non-blocking and the opened file re-checked, so a
-    // FIFO swapped in after the stat cannot hang startup.
-    let file = open_file_no_block(&owner).ok()?;
+    // is non-blocking, refuses a symbolic link swapped in
+    // after the stat above, and the opened file is re-checked,
+    // so neither plant can hang startup or name a dead pid.
+    let file = open_file_no_block(&owner, true).ok()?;
     if !file.metadata().is_ok_and(|metadata| metadata.is_file()) {
         return None;
     }
@@ -2564,7 +2590,7 @@ fn read_queue_file(path: &Path) -> Option<Vec<PersistedJob>> {
     // itself is capped: a file swapped or grown between a stat
     // and a read must not be loaded without bound, and a FIFO
     // swapped in must not block the open.
-    let mut file = match open_file_no_block(path) {
+    let mut file = match open_file_no_block(path, false) {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Some(Vec::new()),
         Err(_) => {
@@ -5946,12 +5972,35 @@ mod tests {
             "550e8400-e29b-41d4-a716-446655440000",
             "ya29.AHES6ZRnQJmK2vX8pL4sT9wY1bN3cD5eF7gH9jK",
             "abcDEF123-_ghiJKL456mnoPQR789stuVWX",
+            // Standard base64 carries `/` and a session pair
+            // carries `:`; neither may split the token into
+            // halves short enough to survive.
+            "abcDEF123+/ghiJKL456mnoPQR789stuVWX",
+            "abcDEF123:ghiJKL456mnoPQR789stuVWXyz",
             "0123456789abcdef01234567.mp4",
         ] {
             let clean = sanitize_log_line(&format!("echo {bare} done"), &[token], dir);
             assert!(!clean.contains(bare), "{bare} -> {clean}");
             assert_eq!(clean, "echo [redacted] done", "{bare}");
         }
+        // A long ordinary URL survives whole, but a
+        // token-shaped segment of its path does not.
+        assert_eq!(
+            sanitize_log_line(
+                "see https://example.com/some/long/path/page123",
+                &[token],
+                dir
+            ),
+            "see https://example.com/some/long/path/page123"
+        );
+        assert_eq!(
+            sanitize_log_line(
+                "see https://example.com/abcDEF123ghiJKL456mnoPQR789stuVWX/file",
+                &[token],
+                dir
+            ),
+            "see https://example.com/[redacted]/file"
+        );
         // A channel id is 24 characters and stays, like the
         // video id above.
         assert_eq!(
@@ -6889,7 +6938,24 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// The owner mark's open refuses a symbolic link itself,
+    /// so a link swapped in between the `symlink_metadata`
+    /// check and the open cannot name a dead pid; a plain
+    /// open (the cookie and queue files) still follows one.
     #[cfg(unix)]
+    #[test]
+    fn no_follow_open_refuses_a_swapped_in_link() {
+        let root = temporary_test_root("no-follow");
+        let target = root.join("target");
+        std::fs::write(&target, "123").unwrap();
+        let link = root.join("link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(open_file_no_block(&link, true).is_err());
+        assert!(open_file_no_block(&link, false).is_ok());
+        assert!(open_file_no_block(&target, true).is_ok());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn fifo_owner_and_queue_file_do_not_hang_restore() {
         let root = temporary_test_root("fifo");

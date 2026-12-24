@@ -71,7 +71,14 @@ test('runbook reaches a real phone honestly', () => {
 
 test('no false pass: secure context, clean downgrade, dist stamp', () => {
   // LAN http cannot earn the viewport pass.
-  assert.match(html, /coarsePointer && zoomReset && isSecureContext/)
+  assert.match(html,
+    /phoneScreen && noOverflow && metaOk && touch &&\s*coarsePointer && zoomReset && isSecureContext/)
+  // A narrow window on a tablet/laptop screen is not a phone:
+  // the screen's short side is judged and published, not just
+  // the window's.
+  assert.match(html,
+    /Math\.min\(screen\.width, screen\.height\) <= 480/)
+  assert.match(html, /screenWidth: screen\?\.width \?\? null/)
   // Evidence binds to the browser and the dist actually checked.
   assert.match(html, /gate\.environment = \{/)
   assert.match(html, /secureContext: isSecureContext/)
@@ -141,9 +148,10 @@ test('no false pass: run-all coherence, exact 404, stamp, height', () => {
   assert.match(html, /dist stamp incomplete/)
   assert.match(html, /more than one wasm/)
   assert.match(html, /new TextEncoder\(\)\.encode\(html\)\.length/)
-  // A short wide window is not a phone viewport.
+  // A short wide window is not a phone viewport, and neither is
+  // a tall narrow strip past any phone's long side.
   assert.match(html,
-    /innerWidth >= 320 && innerWidth <= 480 &&\s*innerHeight >= 480/)
+    /innerWidth >= 320 && innerWidth <= 480 &&\s*innerHeight >= 480 && innerHeight <= 1024/)
 })
 
 test('no false pass: CSP first-wins, fallback HEAD, 404 token, buffer', () => {

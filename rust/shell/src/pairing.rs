@@ -1229,42 +1229,57 @@ impl std::fmt::Debug for ApproverInputs<'_> {
 /// because the shell has no direct `aes-gcm` dependency
 /// and this file is the whole scope; the `hpke` crate's
 /// AES-256-GCM is reachable only as its HPKE suite, not
-/// as a raw AEAD. The S-box is computed (GF(2^8) inverse
-/// plus the affine transform) rather than transcribed,
-/// so there is no 256-entry table to mistype; the price
-/// is table-free but not constant-time substitution,
-/// which the offline interop vector below pins for
-/// correctness. Swap this for the `aes-gcm` crate if the
-/// shell ever takes it as a direct dependency.
+/// as a raw AEAD. No operation branches on, or indexes
+/// memory by, a key or state byte: the S-box is computed
+/// per byte (GF(2^8) inverse by a fixed addition chain
+/// for a^254, 0 maps to 0, plus the affine transform)
+/// instead of looked up in a table, and every multiply
+/// runs a fixed number of masked steps. That removes the
+/// secret-dependent branches and cache lookups a table
+/// S-box would leak through; it is not a formal
+/// constant-time guarantee (the compiler owes us none),
+/// so swap this for the `aes-gcm` crate, already in the
+/// tree through `hpke`, if the shell ever takes it as a
+/// direct dependency. The offline interop vector below
+/// pins correctness.
 fn aes256_encrypt_block(key: &[u8; AES_256_KEY_BYTES], block: &[u8; 16]) -> [u8; 16] {
     fn xtime(value: u8) -> u8 {
-        (value << 1) ^ if value & 0x80 != 0 { 0x1b } else { 0 }
+        // 0xff when the high bit is set, else 0x00.
+        let mask = 0u8.wrapping_sub(value >> 7);
+        (value << 1) ^ (0x1b & mask)
     }
     fn gf_mul(mut a: u8, mut b: u8) -> u8 {
         let mut product = 0u8;
-        while b != 0 {
-            if b & 1 != 0 {
-                product ^= a;
-            }
+        for _ in 0..8 {
+            // 0xff when this bit of b is set, else 0x00.
+            let mask = 0u8.wrapping_sub(b & 1);
+            product ^= a & mask;
             a = xtime(a);
             b >>= 1;
         }
         product
     }
-    let mut sbox = [0u8; 256];
-    for (value, entry) in sbox.iter_mut().enumerate() {
-        let value = value as u8;
-        // Multiplicative inverse by Fermat (a^254), 0 maps
-        // to 0, then the affine transform s = 0x63 ^ a ^
-        // rotl(a,1) ^ rotl(a,2) ^ rotl(a,3) ^ rotl(a,4).
-        let inverse = (0..254).fold(1u8, |acc, _| gf_mul(acc, value));
-        let inverse = if value == 0 { 0 } else { inverse };
-        *entry = 0x63
-            ^ inverse
+    fn sbox(value: u8) -> u8 {
+        // a^254 by addition chain: 2, 3, 6, 7, 14, 15, 30,
+        // 31, 62, 63, 126, 127, 254. Zero stays zero.
+        let a2 = gf_mul(value, value);
+        let a3 = gf_mul(a2, value);
+        let a6 = gf_mul(a3, a3);
+        let a7 = gf_mul(a6, value);
+        let a14 = gf_mul(a7, a7);
+        let a15 = gf_mul(a14, value);
+        let a30 = gf_mul(a15, a15);
+        let a31 = gf_mul(a30, value);
+        let a62 = gf_mul(a31, a31);
+        let a63 = gf_mul(a62, value);
+        let a126 = gf_mul(a63, a63);
+        let a127 = gf_mul(a126, value);
+        let inverse = gf_mul(a127, a127);
+        0x63 ^ inverse
             ^ inverse.rotate_left(1)
             ^ inverse.rotate_left(2)
             ^ inverse.rotate_left(3)
-            ^ inverse.rotate_left(4);
+            ^ inverse.rotate_left(4)
     }
     // Key expansion: 60 words for Nk=8, Nr=14.
     let mut round_keys = [0u8; 240];
@@ -1279,14 +1294,14 @@ fn aes256_encrypt_block(key: &[u8; AES_256_KEY_BYTES], block: &[u8; 16]) -> [u8;
         ];
         if word % 8 == 0 {
             temp = [
-                sbox[temp[1] as usize] ^ rcon,
-                sbox[temp[2] as usize],
-                sbox[temp[3] as usize],
-                sbox[temp[0] as usize],
+                sbox(temp[1]) ^ rcon,
+                sbox(temp[2]),
+                sbox(temp[3]),
+                sbox(temp[0]),
             ];
             rcon = xtime(rcon);
         } else if word % 8 == 4 {
-            temp = temp.map(|byte| sbox[byte as usize]);
+            temp = temp.map(sbox);
         }
         for index in 0..4 {
             round_keys[4 * word + index] = round_keys[4 * (word - 8) + index] ^ temp[index];
@@ -1301,7 +1316,7 @@ fn aes256_encrypt_block(key: &[u8; AES_256_KEY_BYTES], block: &[u8; 16]) -> [u8;
             break;
         }
         for byte in &mut state {
-            *byte = sbox[*byte as usize];
+            *byte = sbox(*byte);
         }
         // ShiftRows: row r rotates left by r (state is
         // column-major, index = row + 4 * column).
@@ -1334,19 +1349,18 @@ fn aes256_encrypt_block(key: &[u8; AES_256_KEY_BYTES], block: &[u8; 16]) -> [u8;
 
 /// GHASH multiplication in GF(2^128) with the GCM
 /// polynomial (SP 800-38D), bit-reflected as specified.
+/// Branchless like the block cipher above: the hash key
+/// is secret, so no step may branch on its bits.
 fn ghash_mul(x: u128, y: u128) -> u128 {
     const R: u128 = 0xe100_0000_0000_0000_0000_0000_0000_0000;
     let mut product = 0u128;
     let mut shifted = y;
     for bit in (0..128).rev() {
-        if (x >> bit) & 1 != 0 {
-            product ^= shifted;
-        }
-        shifted = if shifted & 1 != 0 {
-            (shifted >> 1) ^ R
-        } else {
-            shifted >> 1
-        };
+        // All ones when this bit of x is set, else zero.
+        let mask = 0u128.wrapping_sub((x >> bit) & 1);
+        product ^= shifted & mask;
+        let reduce = 0u128.wrapping_sub(shifted & 1);
+        shifted = (shifted >> 1) ^ (R & reduce);
     }
     product
 }
@@ -3183,6 +3197,33 @@ mod tests {
         assert_eq!(
             flow_status(&state, &fake).expect("waiting")["state"],
             "waiting"
+        );
+    }
+
+    #[test]
+    fn aes256_gcm_matches_published_vectors() {
+        // FIPS 197 AES-256 example: key 00..1f over block
+        // 00112233..eeff. Exercises the computed S-box and
+        // key expansion against a second key and block
+        // besides the device-info vector below.
+        let key: [u8; AES_256_KEY_BYTES] = std::array::from_fn(|index| index as u8);
+        let block: [u8; 16] = std::array::from_fn(|index| (index * 0x11) as u8);
+        assert_eq!(
+            aes256_encrypt_block(&key, &block),
+            [
+                0x8e, 0xa2, 0xb7, 0xca, 0x51, 0x67, 0x45, 0xbf, 0xea, 0xfc, 0x49, 0x90, 0x4b, 0x49,
+                0x60, 0x89,
+            ]
+        );
+        // AES-256-GCM with zero key and IV over empty
+        // plaintext and additional data is the tag alone
+        // (Node WebCrypto-equivalent `aes-256-gcm`).
+        assert_eq!(
+            aes256_gcm_seal(&[0u8; AES_256_KEY_BYTES], &[0u8; IV_BYTES], &[], &[]),
+            [
+                0x53, 0x0f, 0x8a, 0xfb, 0xc7, 0x45, 0x36, 0xb9, 0xa9, 0x63, 0xb4, 0xf1, 0xc4, 0xcb,
+                0x73, 0x8b,
+            ]
         );
     }
 

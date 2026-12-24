@@ -634,6 +634,8 @@ function publishGate () {
     innerWidth, innerHeight, devicePixelRatio,
     visualWidth: visualViewport?.width ?? null,
     visualScale: visualViewport?.scale ?? null,
+    screenWidth: screen?.width ?? null,
+    screenHeight: screen?.height ?? null,
     maxTouchPoints: navigator.maxTouchPoints
   }
   const statuses = CHECK_IDS.map(id => gate.checks[id].status)
@@ -803,11 +805,12 @@ addEventListener('resize', () => {
   // makes it stale, so drop it back to FAIL until rerun at phone
   // width instead of letting the copied JSON claim both sizes.
   if (gate.checks.viewport.status === 'pass' &&
-      (innerWidth < 320 || innerWidth > 480 || innerHeight < 480)) {
+      (innerWidth < 320 || innerWidth > 480 || innerHeight < 480 ||
+        innerHeight > 1024)) {
     setCheck('viewport', false,
       `FAIL: stale viewport pass invalidated by resize to ` +
       `${innerWidth}x${innerHeight}; rerun at a phone viewport ` +
-      '(width 320-480, height >= 480)')
+      '(width 320-480, height 480-1024)')
   } else {
     publishGate()
   }
@@ -829,9 +832,16 @@ visualViewport?.addEventListener('resize', () => {
 document.getElementById('env-check').addEventListener('click', () => {
   showEnv().forEach(line => log(`env ${line}`))
   // A sliver window under 320 CSS px is not a phone viewport
-  // either; the runbook sizes are 360x740 and 390x844.
+  // either, and neither is a tall narrow strip past any phone's
+  // long side; the runbook sizes are 360x740 and 390x844.
   const phoneWidth = innerWidth >= 320 && innerWidth <= 480 &&
-    innerHeight >= 480
+    innerHeight >= 480 && innerHeight <= 1024
+  // The screen itself must be phone-sized: a narrow split-screen
+  // window on a tablet, or a touchscreen laptop in tablet mode
+  // (where the primary pointer really is coarse), fits every
+  // window test here while the device is no phone.
+  const phoneScreen = screen?.width > 0 && screen?.height > 0 &&
+    Math.min(screen.width, screen.height) <= 480
   const scrollWidth = Math.max(document.documentElement.scrollWidth,
     document.body?.scrollWidth ?? 0)
   const noOverflow = scrollWidth <= innerWidth
@@ -856,9 +866,12 @@ document.getElementById('env-check').addEventListener('click', () => {
   const zoomReset = zoomScale >= 0.99 && zoomScale <= 1.01
   // Plain http on a LAN address is a layout-only look (runbook):
   // it must not earn the viewport pass gate evidence rests on.
-  const ok = phoneWidth && noOverflow && metaOk && touch &&
+  const ok = phoneWidth && phoneScreen && noOverflow && metaOk && touch &&
     coarsePointer && zoomReset && isSecureContext
-  log(`viewport check: phoneViewport(320-480x>=480)=${phoneWidth} noOverflow=${noOverflow} ` +
+  log(`viewport check: phoneViewport(320-480x480-1024)=${phoneWidth} ` +
+    `phoneScreen=${phoneScreen} ` +
+    `screen=${screen?.width ?? 'n/a'}x${screen?.height ?? 'n/a'} ` +
+    `noOverflow=${noOverflow} ` +
     `viewportMetaOk=${metaOk} (${metas.length} meta) touch=${touch} ` +
     `coarsePointer=${coarsePointer} ` +
     `visualScale=${visualViewport?.scale ?? 'n/a'} ` +
@@ -867,12 +880,14 @@ document.getElementById('env-check').addEventListener('click', () => {
     ok ? `pass at ${innerWidth}x${innerHeight}, no horizontal overflow, ` +
          `maxTouchPoints=${navigator.maxTouchPoints}`
        : `FAIL: width=${innerWidth} height=${innerHeight} ` +
+         `screen=${screen?.width ?? 'n/a'}x${screen?.height ?? 'n/a'} ` +
          `scrollWidth=${scrollWidth} ` +
          `viewportMetaOk=${metaOk} maxTouchPoints=${navigator.maxTouchPoints} ` +
          `coarsePointer=${coarsePointer} ` +
          `visualScale=${visualViewport?.scale ?? 'n/a'} ` +
          `secureContext=${isSecureContext}` +
-         ' (run at a touch phone viewport, e.g. 360x740, zoom reset, ' +
+         ' (run at a touch phone viewport, e.g. 360x740, on a ' +
+         'phone-sized screen, zoom reset, ' +
          'secure context: loopback or trusted HTTPS, not LAN http)')
 })
 

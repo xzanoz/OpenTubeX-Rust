@@ -46,8 +46,12 @@
 //! video); without the pair this module errors instead of inventing
 //! a format. Player-buffer-accurate `bufferedRanges`, PO-token
 //! minting/refresh on attestation-pending (status 2), and reloading
-//! the player response stay with the caller: status 2 is reported
-//! in [`UmpHostResponse`], and a `RELOAD_PLAYER_RESPONSE` answer is
+//! the player response stay with the caller: status 2 beside a
+//! segment is reported in [`UmpHostResponse`], status 2 without
+//! one returns at once as [`UmpHostSignal::AttestationPending`]
+//! (the raw answer for the bridge's mint cue; retrying inside the
+//! host would only re-POST the pending token), and a
+//! `RELOAD_PLAYER_RESPONSE` answer is
 //! the structured [`UmpHostSignal::ReloadPlayer`] signal (raw bytes
 //! kept for the bridge, session reset), never an error and never
 //! retried. The signal latches for the retired stream URL, as
@@ -454,6 +458,21 @@ pub fn encode_ump_part(out: &mut Vec<u8>, part_type: u64, payload: &[u8]) {
 pub enum UmpHostSignal {
     /// The answer carried the wanted segment; keep playing.
     Segment,
+    /// The answer carried `STREAM_PROTECTION_STATUS` 2
+    /// (attestation pending) and no wanted segment: the media is
+    /// withheld behind the pending token, as it is after about a
+    /// minute of an unattested session in the source. The raw
+    /// answer rides along so the bridge emits its
+    /// attestation-pending event and mints; the host does not
+    /// retry inside this call, because every internal attempt
+    /// would re-POST the same pending token the request snapshot
+    /// carries, while the caller's retry rebuilds the request
+    /// and can carry the freshly minted token (the source swaps
+    /// a token minted during a backoff wait into the next POST).
+    /// Session state beside the status (redirect, cookie,
+    /// contexts, cuepoints) is already applied, so that retry
+    /// echoes it. Not an error.
+    AttestationPending,
     /// The answer carried a usable `LIVE_METADATA` live head and
     /// no wanted segment was needed to answer the request: a
     /// live-head ask, or a segment ask the server answered with
@@ -505,6 +524,10 @@ impl UmpHostResponse {
 
     pub fn live_head_only(&self) -> bool {
         self.signal == UmpHostSignal::LiveHead
+    }
+
+    pub fn attestation_pending(&self) -> bool {
+        self.signal == UmpHostSignal::AttestationPending
     }
 }
 
@@ -962,6 +985,36 @@ impl UmpHost {
                 if let Some(error) = &parsed.segment_error {
                     return Err(error.clone());
                 }
+            }
+            // Attestation pending without the segment: hand the
+            // raw answer back instead of retrying inside this
+            // call. The request snapshot's token is the pending
+            // one, so internal attempts (and their backoff waits,
+            // under the caller's session lock) can only re-POST
+            // it; the bridge's own segment-less retry emits the
+            // mint cue from these bytes, waits the policy out,
+            // and rebuilds the request, which is how a token
+            // minted meanwhile reaches the next POST. Judged on
+            // this answer's status part, so the returned bytes
+            // always carry the status the caller must see. A
+            // retained head still answers instead, as above.
+            if parsed.stream_protection_status == Some(2) {
+                if let Some((head, ump)) = last_head.take() {
+                    return Ok(UmpHostResponse {
+                        ump,
+                        attempts: attempt,
+                        stream_protection_status: protection_status,
+                        live_head: Some(head),
+                        signal: UmpHostSignal::LiveHead,
+                    });
+                }
+                return Ok(UmpHostResponse {
+                    ump: response.body,
+                    attempts: attempt,
+                    stream_protection_status: protection_status,
+                    live_head: parsed.live_head,
+                    signal: UmpHostSignal::AttestationPending,
+                });
             }
             // Handshake answer (redirect, policy, context update, or
             // an empty segment): session state is applied above, so
@@ -1820,6 +1873,68 @@ mod tests {
         let error = host.handle(&transport, &bridge_request()).unwrap_err();
         assert!(error.to_string().contains("3 attempts"), "{error}");
         assert_eq!(transport.seen.borrow().len(), 3);
+    }
+
+    #[test]
+    fn attestation_pending_without_media_returns_for_a_fresh_token() {
+        // The withheld shape after about a minute unattested:
+        // status 2 plus a backoff policy, no segment. The host
+        // must not burn its attempts (and backoff waits)
+        // re-POSTing the pending token from the request
+        // snapshot; it returns the raw answer at once so the
+        // bridge emits the mint cue and its retry can carry a
+        // freshly minted token. The cookie beside the status is
+        // applied before returning, so that retry echoes it.
+        let mut protection = Vec::new();
+        varint_field(&mut protection, 1, 2);
+        let mut policy = Vec::new();
+        varint_field(&mut policy, 4, 5_000);
+        bytes_field(&mut policy, 7, b"cookie-2");
+        let mut withheld = Vec::new();
+        encode_ump_part(
+            &mut withheld,
+            part_id::STREAM_PROTECTION_STATUS,
+            &protection,
+        );
+        encode_ump_part(&mut withheld, part_id::NEXT_REQUEST_POLICY, &policy);
+        let media = segment_ump(248, 1_700_000_000_000, 1, false, &[21]);
+        let transport = QueueTransport::new(vec![withheld.clone(), media.clone()]);
+        let mut ump_host = host();
+        let response = ump_host.handle(&transport, &bridge_request()).unwrap();
+        assert_eq!(response.signal, UmpHostSignal::AttestationPending);
+        assert!(response.attestation_pending());
+        assert_eq!(response.attempts, 1);
+        assert_eq!(response.stream_protection_status, Some(2));
+        assert_eq!(response.ump, withheld);
+        assert_eq!(transport.seen.borrow().len(), 1);
+        assert_eq!(
+            ump_host.session().unwrap().playback_cookie.as_deref(),
+            Some(b"cookie-2".as_slice())
+        );
+
+        // The caller's retry, now carrying the minted token,
+        // reaches the segment in one POST echoing that cookie.
+        let mut fresh = bridge_request();
+        fresh["poToken"] = json!("ZnJlc2g=");
+        let response = ump_host.handle(&transport, &fresh).unwrap();
+        assert_eq!(response.signal, UmpHostSignal::Segment);
+        assert_eq!(response.attempts, 1);
+        assert_eq!(response.ump, media);
+        let seen = transport.seen.borrow();
+        assert_eq!(seen.len(), 2);
+        assert!(contains(&seen[1].1, b"cookie-2"));
+        assert!(contains(&seen[1].1, b"fresh"));
+        drop(seen);
+
+        // Status 2 beside the segment still delivers the
+        // segment, with the status reported for the mint cue.
+        let mut both = Vec::new();
+        encode_ump_part(&mut both, part_id::STREAM_PROTECTION_STATUS, &protection);
+        both.extend_from_slice(&media);
+        let transport = QueueTransport::new(vec![both]);
+        let response = host().handle(&transport, &bridge_request()).unwrap();
+        assert_eq!(response.signal, UmpHostSignal::Segment);
+        assert_eq!(response.stream_protection_status, Some(2));
     }
 
     #[test]

@@ -2844,6 +2844,7 @@ test('po-token: att/get challenge fetch, attestation reuse, remaining failures',
     // and eacrToken, its protocol-relative interpreter URL is
     // normalized to https, and a lifetime already past clamps to 0.
     const fetches = []
+    let generateItAnswer = ['integrity-token', 50, 100]
     globalThis.fetch = async (url, init) => {
       fetches.push([url, init])
       if (url.includes('att/get')) {
@@ -2856,7 +2857,7 @@ test('po-token: att/get challenge fetch, attestation reuse, remaining failures',
       if (url.includes('interpreter')) {
         return { ok: true, status: 200, text: async () => 'window.MockBgVm = {}' }
       }
-      return { ok: true, status: 200, json: async () => ['integrity-token', 50, 100] }
+      return { ok: true, status: 200, json: async () => generateItAnswer }
     }
     assert.equal(await mintPoToken({
       ...base,
@@ -2866,6 +2867,9 @@ test('po-token: att/get challenge fetch, attestation reuse, remaining failures',
       }
     }), 'token-for-vid1')
     assert.equal(poTokenValidForSecs(), 0)
+    // A lifetime already past is an expired attestation: the
+    // token returns, but its minter is not kept for later videos.
+    assert.equal(await mintFromAttestation('vid2'), null)
     assert.match(fetches[0][0], /youtubei\/v1\/att\/get/)
     assert.equal(fetches[0][1].method, 'POST')
     assert.equal(fetches[0][1].headers['X-Goog-Visitor-Id'], 'visitor-1')
@@ -2882,9 +2886,17 @@ test('po-token: att/get challenge fetch, attestation reuse, remaining failures',
       assert.equal(init.redirect, 'error')
     }
 
-    // Attestation reuse: later videos mint with no new fetch, and a
+    // Attestation reuse: a fresh mint with a live lifetime is
+    // kept, later videos mint with no new fetch, and a
     // throwing/empty minter is coded mint-failed, not a raw error or
     // an empty token; the attestation survives both.
+    generateItAnswer = ['integrity-token', 3700, 100]
+    assert.equal(await mintPoToken({
+      ...base,
+      initialAttestationData:
+        withInterpreter('https://example.invalid/interpreter.js')
+    }), 'token-for-vid1')
+    assert.equal(poTokenValidForSecs(), 3600)
     const fetchCount = fetches.length
     assert.equal(await mintFromAttestation('vid2'), 'token-for-vid2')
     assert.equal(fetches.length, fetchCount)
@@ -2992,6 +3004,79 @@ test('po-token: att/get challenge fetch, attestation reuse, remaining failures',
     delete globalThis.window
     delete globalThis.__poBgFail
     delete globalThis.__poMint
+    discardAttestation()
+  }
+})
+
+// The kept attestation expires: mintFromAttestation reuses it
+// inside the GenerateIT lifetime, answers null and drops it past
+// that lifetime (the plain-web bridge is the only keeper there;
+// the shell host enforces the same stale check), and a mint that
+// only lands after expiry is dropped the same way. The clock is
+// stubbed forward instead of sleeping through a real lifetime.
+test('po-token: attestation expiry stops mint-from-attestation', async () => {
+  const bgutilsUrls = mockBgutilsUrls({
+    botguard: `
+      export const BotGuardClient = {
+        async create() {
+          return { async snapshot({ webPoSignalOutput }) {
+            webPoSignalOutput.push('signal')
+            return 'botguard-response'
+          } }
+        }
+      }`,
+    utils: `
+      export const GOOG_API_KEY = 'mock-key'
+      export const buildURL = () => 'https://example.invalid/GenerateIT'`,
+    webpo: `
+      export const WebPoMinter = {
+        async create() {
+          return { mintAsWebsafeString: async videoId => {
+            if (globalThis.__poHoldMint) await globalThis.__poHoldMint
+            return \`token-for-\${videoId}\`
+          } }
+        }
+      }`
+  })
+  const base = {
+    bgutilsUrls, videoId: 'vid1',
+    context: { client: { clientVersion: 'mock' } }, ytConfig: {},
+    initialAttestationData: { R: { bgChallenge: {
+      program: 'p', globalName: 'MockBgVm',
+      interpreterUrl: { privateDoNotAccessOrElseTrustedResourceUrlWrappedValue:
+        'https://example.invalid/interpreter.js' }
+    } } }
+  }
+  const realFetch = globalThis.fetch
+  const realNow = Date.now
+  globalThis.window = {}
+  try {
+    globalThis.fetch = async url => url.includes('interpreter')
+      ? { ok: true, status: 200, text: async () => 'window.MockBgVm = {}' }
+      : { ok: true, status: 200, json: async () => ['integrity-token', 3700, 100] }
+    assert.equal(await mintPoToken(base), 'token-for-vid1')
+    assert.equal(await mintFromAttestation('vid2'), 'token-for-vid2')
+    const mintedAt = realNow()
+    Date.now = () => mintedAt + 3601_000
+    assert.equal(await mintFromAttestation('vid2'), null)
+    assert.equal(poTokenValidForSecs(), 0)
+    Date.now = realNow
+
+    // Expiry landing while a mint-from-attestation is in flight.
+    assert.equal(await mintPoToken(base), 'token-for-vid1')
+    let release
+    globalThis.__poHoldMint = new Promise(resolve => { release = resolve })
+    const inFlight = mintFromAttestation('vid2')
+    const heldAt = realNow()
+    Date.now = () => heldAt + 3601_000
+    release()
+    assert.equal(await inFlight, null)
+    assert.equal(poTokenValidForSecs(), 0)
+  } finally {
+    Date.now = realNow
+    globalThis.fetch = realFetch
+    delete globalThis.window
+    delete globalThis.__poHoldMint
     discardAttestation()
   }
 })
@@ -4006,6 +4091,20 @@ test('browserGate: stub phone, advancing sample, frozen/error/paused states', as
   assert.equal(byId(finePointer)['viewport'].status, 'warn')
   assert.equal(byId(finePointer)['viewport'].detail.coarsePointer, false)
   win.matchMedia = query => ({ matches: query === '(pointer: coarse)' })
+  // A phone-sized window on a big screen is still no phone: a
+  // tablet split-screen (or a touchscreen laptop in tablet mode,
+  // where the primary pointer really is coarse) fits every window
+  // test, so advancing playback there earns no live verdict.
+  win.screen = { width: 1280, height: 800 }
+  setTimeout(() => { state.currentTime += 0.04 }, 10)
+  const bigScreen = await gate({ sampleMs: 40 })
+  assert.equal(byId(bigScreen)['viewport'].status, 'warn')
+  assert.equal(byId(bigScreen)['viewport'].detail.phoneViewport, true)
+  assert.equal(byId(bigScreen)['viewport'].detail.phoneScreen, false)
+  assert.equal(byId(bigScreen)['player-live'].status, 'pass')
+  assert.equal(bigScreen.verdict, 'ready-for-manual-check')
+  assert.equal(bigScreen.passed, false)
+  win.screen = { width: 390, height: 844 }
 
   // Advancing without a video frame (audio-only or frameless) and
   // advancing in a hidden page earn no live verdict.

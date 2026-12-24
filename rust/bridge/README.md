@@ -380,7 +380,9 @@ and malformed attestation stays absent from the watch document
 instead of reaching the mint.
 
 - `mintFromAttestation(videoId)`: mint from the current attestation
-  without a new BotGuard run; `null` when there is none.
+  without a new BotGuard run; `null` when there is none or it has
+  expired (the kept minter carries the GenerateIT lifetime, counted
+  from the start of the run; a lifetime already spent is not kept).
 - `poTokenValidForSecs()`: attestation lifetime from the last run.
 - `discardAttestation()`: drop it (e.g. after a proxy/IP change).
 - `schedulePoTokenRemint({ videoId, onToken, onError?, mint?,
@@ -434,7 +436,9 @@ phone-plus-player gate report below, which runs even with no player
 attached so a broken attach still reports. Its `passed` is always
 `false`, its verdict tops out at
 `live-playback-observed-manual-pending` (and only when the viewport
-check passes as a phone-sized touch viewport with no horizontal
+check passes as a phone-sized touch viewport on a phone-sized
+screen (screen short side <= 480 CSS px; a narrow window on a
+tablet/laptop screen is not a phone) with no horizontal
 overflow and zoom reset, the page is visible, the sampled
 position advances at roughly playback speed, and the state
 carries a real video frame; a desktop window, a one-frame creep,
@@ -625,7 +629,10 @@ afterwards, clears `runAllCompleted` and caps the verdict at
 
 1. **Check phone viewport + overflow.** Reports inner size, pixel
    ratio, touch points, `navigator.language(s)`, and whether the page
-   scrolls sideways. Passes only at a phone viewport (width <= 480 CSS px, height >= 480)
+   scrolls sideways. Passes only at a phone viewport (width 320-480 CSS px, height 480-1024)
+   on a phone-sized screen (screen short side <= 480 CSS px, so a
+   narrow split-screen window on a tablet or a touchscreen laptop
+   in tablet mode cannot earn it either)
    with the single expected viewport meta, touch points, pinch zoom
    reset (`visualViewport.scale` ~1, neither zoomed in nor out),
    no horizontal overflow, and a secure context (plain LAN http is

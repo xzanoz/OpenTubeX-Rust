@@ -327,16 +327,34 @@
 //! account, YouTube stays in front with the
 //! external platforms behind the one
 //! "Platform lain" menu, no live or desktop
-//! run recorded, and no P0 status rose).
-//! Latest known test counts: web 472, net
-//! 188, and bridge 194/194 in total. No CI
-//! result for `557f4b9` is recorded here; in
-//! the latest CI reported before it
+//! run recorded, and no P0 status rose), and
+//! `6bce197`/`98eca78`/`afb8d16`/`86a6ace`
+//! (documentation alignment only here: shell
+//! `pairing_action`/`pairing_status` commands
+//! plus renderer invoke and poll, the approver
+//! QR claim/approve side with encrypted device
+//! info and a claim kept for retry after a
+//! failed seal or approve, SABR cuepoints
+//! parsed under caps and echoed in segment
+//! requests, gate and recorder vetoes, and
+//! iOS/tvOS CI asserting simulator tests ran;
+//! pairing is shell-only, plain web still
+//! reports it unavailable, none of it is proven
+//! live against a sync server or on a desktop,
+//! watching still needs no account, YouTube
+//! stays in front with the external platforms
+//! behind the one "Platform lain" menu, no
+//! live or desktop run recorded, and no P0
+//! status rose).
+//! Latest known test counts: web 475, net
+//! 194, and bridge 218/218 in total. No CI
+//! result for `86a6ace` is recorded here; in
+//! the latest CI reported before `afb8d16`
 //! Conflicts, rust, web, and tvos succeeded
 //! and the rest were still running or queued
 //! when reported; running or queued is not a
 //! pass, that report is not a result for
-//! `557f4b9`, and none of that closes a P0
+//! `86a6ace`, and none of that closes a P0
 //! below.
 //!
 //! This module is documentation plus the pure decisions the wiring
@@ -392,7 +410,7 @@
 //! proof (deep-link delivery, PO mint, SABR/UMP playback
 //! in a packaged shell, presentation transitions) is
 //! missing. The five live-proof P0 gates in
-//! `RUST-MIGRATION.md` all five stay open at `557f4b9`:
+//! `RUST-MIGRATION.md` all five stay open at `86a6ace`:
 //! (1) a PO-token mint inside the packaged app,
 //! with live proof still missing;
 //! (2) YouTube/SABR playback end to end, sustained and
@@ -409,13 +427,14 @@
 //! load-more is wired in code for the non-Twitch and Twitch
 //! home/search routes (`f16d4bc`, Twitch at `9ac8078`), not yet proven
 //! live, so it closes none of the five
-//! P0 gates. Latest known counts: web 472 tests
-//! (net 188; bridge 194/194) close none of them.
-//! No CI result for `557f4b9` is recorded here;
-//! the latest CI reported before it (Conflicts,
-//! rust, web, and tvos succeeded, the rest still
-//! running or queued when reported) is not a
-//! result for `557f4b9` and closes none of them.
+//! P0 gates. Latest known counts: web 475 tests
+//! (net 194; bridge 218/218) close none of them.
+//! No CI result for `86a6ace` is recorded here;
+//! the latest CI reported before `afb8d16`
+//! (Conflicts, rust, web, and tvos succeeded, the
+//! rest still running or queued when reported) is
+//! not a result for `86a6ace` and closes none of
+//! them.
 //! A headless-Chromium harness run did decode
 //! real SABR segments (`currentTime` 2.398 s,
 //! `playbackProven: true`), but `STREAM_PROTECTION_STATUS`
@@ -793,10 +812,15 @@ pub const PARITY_AUDIT: &[ParityItem] = &[
                      exist in core (sync_pairing_payload.rs, \
                      sync_pairing_transfer.rs) with renderer \
                      caller functions for invite, receiver, \
-                     seal, and open (screens/misc.rs), but the \
-                     shell HPKE adapter and pairing handler do \
-                     not exist yet, so the app still reports \
-                     pairing unavailable. The custom theme \
+                     seal, and open (screens/misc.rs), and the \
+                     shell HPKE adapter, pairing_action/ \
+                     pairing_status commands, and approver \
+                     claim/approve exist in code (pairing.rs) \
+                     with the renderer invoking and polling \
+                     in the Tauri shell; plain web still \
+                     reports pairing unavailable, and none \
+                     of it is proven live against a sync \
+                     server or on a desktop. The custom theme \
                      editor edits customThemes and web \
                      apply_theme applies its background, accent, \
                      and the remaining custom tokens when \
@@ -806,10 +830,10 @@ pub const PARITY_AUDIT: &[ParityItem] = &[
         status: ParityStatus::Partial,
         next_step: "Renderer data screens decide what is missing; \
                     sync/backup need their own design, not a shell \
-                    command copy; wire the shell HPKE adapter \
-                    and pairing handler and verify custom \
-                    theme tokens in a live browser before \
-                    claiming either works end to end.",
+                    command copy; prove pairing against a \
+                    live sync server on a desktop and verify \
+                    custom theme tokens in a live browser \
+                    before claiming either works end to end.",
     },
     ParityItem {
         area: "Downloads and yt-dlp",
@@ -1400,9 +1424,18 @@ pub const PARITY_AUDIT: &[ParityItem] = &[
 /// still a gap), downloads caps, and CI
 /// timeouts, code, harness, and CI
 /// configuration only with no live or
-/// desktop run and no P0 status rose;
-/// latest known test counts web 472,
-/// net 188, bridge 194/194,
+/// desktop run and no P0 status rose, and at
+/// `6bce197`/`98eca78`/`afb8d16`/`86a6ace`
+/// for the pairing shell commands plus
+/// renderer invoke and poll, the approver
+/// claim/approve side with encrypted device
+/// info and retry of a kept claim, SABR
+/// cuepoints, gate and recorder vetoes, and
+/// iOS/tvOS CI test-count assertions, code,
+/// harness, and CI configuration only with
+/// no live or desktop run and no P0 status
+/// rose; latest known test counts web 475,
+/// net 194, bridge 218/218,
 /// bridge Twitch account tests 14/14; the
 /// SoundCloud/PeerTube/Rumble trending endpoint fixes
 /// from `96dd1a3` replace the endpoints that failed the
@@ -1410,12 +1443,12 @@ pub const PARITY_AUDIT: &[ParityItem] = &[
 /// proof claimed, and continuation load-more is
 /// wired in code for the non-Twitch home/search
 /// route and Twitch live/search, not yet proven live;
-/// no CI result for `557f4b9` is recorded here,
-/// and in the latest CI reported before it
-/// Conflicts, rust, web, and tvos succeeded and
-/// the rest were still running or queued when
-/// reported, which is not a pass for the rest
-/// and not a result for `557f4b9`); the
+/// no CI result for `86a6ace` is recorded here,
+/// and in the latest CI reported before
+/// `afb8d16` Conflicts, rust, web, and tvos
+/// succeeded and the rest were still running or
+/// queued when reported, which is not a pass for
+/// the rest and not a result for `86a6ace`); the
 /// rest stand
 /// as last audited. Closed and therefore absent: the
 /// renderer PO-mint dispatch (opentubex-web
@@ -1471,7 +1504,7 @@ pub const NEXT_GAPS: &[(&str, &str, &str)] = &[
     ("P2", "Datastore and settings data",
      "The custom theme editor edits and deletes customThemes (rust/crates/opentubex-web/src/screens/misc.rs) and apply_theme in rust/crates/opentubex-web/src/app.rs applies the background, accent, and the remaining custom tokens (text, surfaces, border, error, shadow) when present and valid in code, with missing or broken fields keeping the built-in palette value, and no live run proves it."),
     ("P2", "Datastore and settings data",
-     "The sync pairing payload codec and transfer exist in core (rust/crates/opentubex-core/src/sync_pairing_payload.rs, sync_pairing_transfer.rs) with renderer caller functions for invite, receiver, seal, and open (rust/crates/opentubex-web/src/screens/misc.rs), the shell HPKE adapter exists (ShellHpke in rust/shell/src/pairing.rs, hpke 0.15 X25519/HKDF-SHA256/AES-GCM-256 PSK mode, interop-vector tested offline), and since 557f4b9 the sync-server exchange client is real code too (PairingClient in rust/shell/src/pairing.rs: capabilities and create/get/claim/approve/consume/cancel on /v1/pairing over ureq, core-validated, no redirects, capped body, normalized HTTPS origins only), and in the batch after 557f4b9 it gained its caller: shell pairing_action/pairing_status commands own the flow state (invite minting, recipient session, poll, consume, HPKE open) and the renderer invokes and polls in the Tauri shell, while plain web still reports pairing unavailable honestly. The approver side (entering the other device's QR code to claim and approve with the account token and privacy transfer) is still a gap and refuses by name, and none of it is proven live or on a desktop, so pairing cannot complete end to end yet."),
+     "The sync pairing payload codec and transfer exist in core (rust/crates/opentubex-core/src/sync_pairing_payload.rs, sync_pairing_transfer.rs) with renderer caller functions for invite, receiver, seal, and open (rust/crates/opentubex-web/src/screens/misc.rs), the shell HPKE adapter exists (ShellHpke in rust/shell/src/pairing.rs, hpke 0.15 X25519/HKDF-SHA256/AES-GCM-256 PSK mode, interop-vector tested offline), and since 557f4b9 the sync-server exchange client is real code too (PairingClient in rust/shell/src/pairing.rs: capabilities and create/get/claim/approve/consume/cancel on /v1/pairing over ureq, core-validated, no redirects, capped body, normalized HTTPS origins only), and in the batch after 557f4b9 it gained its caller: shell pairing_action/pairing_status commands own the flow state (invite minting, recipient session, poll, consume, HPKE open) and the renderer invokes and polls in the Tauri shell, while plain web still reports pairing unavailable honestly. The approver side landed in code at 98eca78 (entering the other device's QR code to claim and approve with the account token and privacy transfer), at afb8d16 its claim carries encrypted device info, and at 86a6ace a claim is kept for retry of the same code after a failed seal or approve; it is proven only against a fake transport offline, and none of it is proven live against a sync server or on a desktop, so pairing is not proven end to end yet."),
     ("P2", "Cast and external playback",
      "The Google Cast mDNS TXT parser in core (rust/crates/opentubex-core/src/cast_mdns_txt.rs) is the single source shell discovery uses, the shell registers remote_cast_discover (rust/shell/src/cast_discovery.rs) for Google Cast/FCast mDNS discovery, and the renderer picker invokes it for discovery and start/stop (rust/crates/opentubex-web/src/screens/extra.rs): receivers are choosable, remote start/status/control/stop commands exist in shell (UI start/stop toggle), the shell caps and cleans LAN answers and returns fixed error categories, and no physical receiver run is recorded, so Google Cast/FCast casting is wired in code but not proven live."),
     ("P2", "Tray, dock, and taskbar media controls",

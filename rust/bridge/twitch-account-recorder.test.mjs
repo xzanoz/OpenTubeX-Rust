@@ -1295,3 +1295,83 @@ test('suffix claims, neutral secrets, credential ids, flat logs veto', () => {
       chatMessages: 3, redeemEnabled: 0 }
   ])).passed, false)
 })
+
+test('embedded secrets scrub; obfuscated claims veto', () => {
+  // An id or login embedding the whole secret between
+  // padding or separators, its reversal, or fragments split
+  // across a secret object is that secret echoed, not an
+  // identity; a zero-width Bearer label still names one.
+  for (const [extra, id] of [
+    [{ token: 'abcd1234secret' }, 'xxabcd1234secretyy'],
+    [{ token: 'abcd1234secret' }, 'abcd-1234-secret'],
+    [{ token: 'abcd1234secret' }, 'terces4321dcba'],
+    [{ token: { a: 'abcd1234', b: 'efgh5678' } },
+      'abcd1234efgh5678'],
+    [{ note: 'Bear\u200ber planted-neutral' }, 'planted-neutral']
+  ]) {
+    const snapshot = complete({ live: true, ...extra })
+    snapshot.chat.messages = [{ id }]
+    const report = recordTwitchAccountEvidence(snapshot)
+    assert.deepEqual([report.passed, report.sections.chat.ids],
+      [false, []], id)
+    assert.ok(!JSON.stringify(report).includes(id), id)
+  }
+  const loginEmbed = complete({ live: true, token: 'abc123' })
+  loginEmbed.signIn.user.login = 'xabc123y'
+  assert.equal(
+    recordTwitchAccountEvidence(loginEmbed).sections.signIn.login,
+    null)
+
+  // Zero-width and fullwidth spellings of a failure claim
+  // veto exactly like the plain spelling, in a section, at
+  // the top level, and as a duplicate section alias.
+  for (const extra of [
+    { chat: { status: 'sent', messages: [{ id: 'msg-1' }],
+      'e\u200brror': 'send failed' } },
+    { chat: { status: 'sent', messages: [{ id: 'msg-1' }],
+      '\uff45\uff52\uff52\uff4f\uff52': 'send failed' } },
+    { chat: { status: 'sent', messages: [{ id: 'msg-1' }],
+      sendStatus: 'fail\u200bed' } },
+    { chat: { status: 'sent', messages: [{ id: 'msg-1' }],
+      ok: '\u200bfalse' } },
+    { kind: 'fixt\u200bure' },
+    { 'ch\u200bat': 'failed' },
+    { meta: { isLive: '\u200bfalse' } }
+  ]) {
+    assert.equal(
+      recordTwitchAccountEvidence(complete({ live: true, ...extra }))
+        .passed,
+      false, JSON.stringify(extra))
+  }
+
+  // The wrapper log reads the same way: a click disabled or
+  // errored under an obfuscated key is not an enabled click,
+  // a standing generic error vetoes, and two spellings of
+  // chatError in one event do not clear each other.
+  const events = [
+    { signedOut: true, followPressed: false, chatError: null,
+      chatMessages: 1, redeemEnabled: 2 },
+    { signedIn: true, followPressed: true, chatError: null,
+      chatMessages: 2, redeemEnabled: 1 }
+  ]
+  const clicks = [{ kind: 'chat-send' }, { kind: 'redeem' },
+    { kind: 'follow' }]
+  const wrap = (over) => ({
+    passed: false, verdict: 'manual-pending', errors: [],
+    events, clicks, recorderSnapshot: complete({ live: true }),
+    ...over
+  })
+  assert.equal(recordTwitchAccountEvidence(wrap({})).passed, true)
+  for (const over of [
+    { clicks: [{ kind: 'chat-send', 'dis\u200babled': true },
+      ...clicks.slice(1)] },
+    { clicks: [{ kind: 'chat-send', error: 'send failed' },
+      ...clicks.slice(1)] },
+    { events: [events[0], { ...events[1], error: 'boom' }] },
+    { events: [events[0],
+      { ...events[1], chatError: 'boom', 'chat\u200bError': null }] }
+  ]) {
+    assert.equal(recordTwitchAccountEvidence(wrap(over)).passed,
+      false, JSON.stringify(over))
+  }
+})

@@ -4057,6 +4057,13 @@ export async function createExtractor(options = {}) {
 // Electron main process did; this module cannot isolate itself.
 let poMinter = null
 let poValidForSecs = 0
+// When the kept attestation expires (epoch ms, counted from the
+// start of the BotGuard run, as the shell host counts it). The
+// shell enforces its own expiry, but on the plain web this module
+// is the only keeper: without the instant, mintFromAttestation
+// would reuse an attestation long past the lifetime GenerateIT
+// granted, and a non-positive lifetime would be kept forever.
+let poExpiresAtMs = 0
 // Mint/discard generations: a discard (proxy/IP change) during an
 // in-flight mint must not be undone by that mint storing its
 // minter afterwards, and of two overlapping mints only the later
@@ -4288,6 +4295,7 @@ async function mintPoTokenInner(options = {}, deadline) {
   }
   const mintSeq = ++poMintSeq
   const discardSeq = poDiscardSeq
+  const mintStartedAtMs = Date.now()
   let botguardMod, utilsMod, webpoMod
   try {
     [botguardMod, utilsMod, webpoMod] = await Promise.all([
@@ -4472,9 +4480,19 @@ async function mintPoTokenInner(options = {}, deadline) {
     if (mintSeq === poMintSeq) discardAttestation()
     return token
   }
+  // A lifetime already spent (non-positive, or shorter than the
+  // run that earned it) is an expired attestation, as the core
+  // and shell judge it: the token still returns, but its minter
+  // is not kept for later videos.
+  const expiresAtMs = mintStartedAtMs + validForSecs * 1000
+  if (expiresAtMs <= Date.now()) {
+    if (mintSeq === poMintSeq) discardAttestation()
+    return token
+  }
   if (mintSeq === poMintSeq) {
     poMinter = minter
     poValidForSecs = validForSecs
+    poExpiresAtMs = expiresAtMs
   }
   return token
 }
@@ -4518,12 +4536,26 @@ export async function mintPoToken(options = {}) {
 export async function mintFromAttestation(videoId) {
   requirePoVideoId(videoId)
   if (!poMinter) return null
+  // Expired attestation: drop it and answer null, so the caller
+  // runs BotGuard again instead of minting against a lifetime
+  // GenerateIT no longer grants (the shell host's stale check).
+  if (Date.now() >= poExpiresAtMs) {
+    discardAttestation()
+    return null
+  }
   const minter = poMinter
+  const expiresAtMs = poExpiresAtMs
   const discardSeq = poDiscardSeq
   try {
     const token = await minter.mintAsWebsafeString(videoId)
     // Discarded while minting: the token attests the old route.
     if (discardSeq !== poDiscardSeq) return null
+    // Expired while minting: same answer, and only this mint's
+    // own minter is dropped (a newer mint may have replaced it).
+    if (Date.now() >= expiresAtMs) {
+      if (poMinter === minter) discardAttestation()
+      return null
+    }
     if (!isPoToken(token)) {
       throw bridgeFail('po-token/mint-failed', 'Minting from attestation returned no token')
     }
@@ -4552,6 +4584,7 @@ export function discardAttestation() {
   poDiscardSeq++
   poMinter = null
   poValidForSecs = 0
+  poExpiresAtMs = 0
 }
 
 // Bridge-side re-mint timer, only when the host asks for it: nothing
@@ -5333,7 +5366,12 @@ export async function browserGate(options = {}) {
   // also has a floor (a 200x300 sliver is no phone) and the primary
   // pointer must be coarse, as the harness viewport check already
   // requires: a touchscreen laptop in a narrow window has touch
-  // points but a fine primary pointer. Anything else is 'warn', not
+  // points but a fine primary pointer. The screen itself must be
+  // phone-sized too: a narrow split-screen window (or an iframe) on
+  // a tablet, or a touchscreen laptop in tablet mode where the
+  // primary pointer really is coarse, fits every window test above
+  // while the device is no phone, and screenWidth/screenHeight sat
+  // in the report unchecked. Anything else is 'warn', not
   // 'fail': a desktop run is still useful diagnostics, it just
   // cannot support the phone verdict below.
   viewport.phoneViewport = viewport.width > 0 && viewport.height > 0 &&
@@ -5341,6 +5379,9 @@ export async function browserGate(options = {}) {
     Math.min(viewport.width, viewport.height) <= 480 &&
     Math.max(viewport.width, viewport.height) >= 480 &&
     Math.max(viewport.width, viewport.height) <= 1024
+  viewport.phoneScreen = viewport.screenWidth > 0 &&
+    viewport.screenHeight > 0 &&
+    Math.min(viewport.screenWidth, viewport.screenHeight) <= 480
   viewport.horizontalOverflow = scrollWidth != null && viewport.width > 0
     ? scrollWidth > viewport.width : null
   try {
@@ -5348,16 +5389,19 @@ export async function browserGate(options = {}) {
       ? win.matchMedia('(pointer: coarse)').matches === true : null
   } catch { viewport.coarsePointer = null }
   const viewportOk = viewport.phoneViewport &&
+    viewport.phoneScreen &&
     viewport.maxTouchPoints > 0 &&
     viewport.coarsePointer === true &&
     viewport.horizontalOverflow !== true &&
     (viewport.visualScale == null ||
       (viewport.visualScale >= 0.99 && viewport.visualScale <= 1.01))
   viewport.note = viewportOk
-    ? 'phone-sized touch viewport, no horizontal overflow'
+    ? 'phone-sized touch viewport on a phone-sized screen, ' +
+      'no horizontal overflow'
     : 'not a phone viewport run: need short side 320-480, long ' +
-      'side 480-1024, touch points, coarse primary pointer, zoom ' +
-      'reset, no horizontal overflow'
+      'side 480-1024, screen short side <= 480 (a narrow window ' +
+      'on a tablet/laptop screen is not a phone), touch points, ' +
+      'coarse primary pointer, zoom reset, no horizontal overflow'
   checks.push(gateCheck('viewport', viewportOk ? 'pass' : 'warn', viewport))
 
   const mediaSource = win?.MediaSource ?? win?.ManagedMediaSource ?? null

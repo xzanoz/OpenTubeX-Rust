@@ -59,7 +59,10 @@
 //   for one item or the signed-in user, or a follow whose only
 //   target is the signed-in user themself, by id or by login.
 //   The CLI also refuses duplicate JSON keys: a second "chat"
-//   key would silently overwrite a failed first one.
+//   key would silently overwrite a failed first one. Claim
+//   names and values compare after NFKC and invisible-
+//   character stripping, so a zero-width or fullwidth
+//   spelling of error/failed/false vetoes like the plain one.
 // - Input is bounded: the CLI reads the snapshot as a stream and
 //   refuses it over 2 MiB (a growing file or a device such as
 //   /dev/zero cannot slip past a size check), a section over
@@ -73,8 +76,10 @@
 //   whitelisted id or login that equals a secret value elsewhere
 //   in the snapshot is scrubbed rather than echoed, as is one
 //   that is a substring, a separator-free joining, or a
-//   base64 spelling of that secret; a credential shape
-//   (Bearer/Basic/oauth, a JWT, a labelled or query value)
+//   base64 spelling of that secret, one embedding the whole
+//   secret between padding or separators, or its reversal;
+//   a credential shape (Bearer/Basic/oauth, a JWT, a
+//   labelled or query value)
 //   sitting in a neutral field is collected the same way,
 //   and an id that is itself a bare credential shape (a
 //   Twitch stream key, a provider token) never counts. A
@@ -109,26 +114,60 @@ const SECRET_KEY_SHORT =
 // fullwidth spellings normalize to the name they pose as.
 const SECRET_KEY_TAIL =
   /(?:[a-z]Key|[-_][Kk]ey|[-_]KEY|[a-z]Pin|[-_][Pp]in|[-_]PIN|[a-z]Salt|[-_][Ss]alt|[-_]SALT|[a-z]Seed|[-_][Ss]eed|[-_]SEED)$/
+const INVISIBLE = /[\u00ad\u200b-\u200d\u2060\ufeff]/g
+const stripInvisible = (value) =>
+  value.normalize('NFKC').replace(INVISIBLE, '')
+// Claim names compare normalized everywhere: casing,
+// separators, dots, spaces, zero-width characters, and
+// fullwidth spellings name the same claim (Chat, chat_send,
+// a zero-width ch-at, a fullwidth error), never a silently
+// ignored one.
+const normalizeName = (name) =>
+  stripInvisible(name).toLowerCase().replace(/[-_.\s]/g, '')
+const normClaim = (value) => typeof value === 'string'
+  ? stripInvisible(value).trim().toLowerCase()
+  : value
 const isSecretKey = (key) => {
   // A dotted or spaced spelling (api.key, client id) names
   // the same field as its hyphenated one.
-  const name = key.normalize('NFKC')
-    .replace(/[\u00ad\u200b-\u200d\u2060\ufeff]/g, '')
-    .replace(/[\s.]+/g, '-')
+  const name = stripInvisible(key).replace(/[\s.]+/g, '-')
   if (/^public[-_]?key$/i.test(name)) return false
   return SECRET_KEY.test(name) || SECRET_KEY_SHORT.test(name) ||
     SECRET_KEY_TAIL.test(name)
 }
 // The scan stores case-folded secret values; an id or login
 // matches in any case it is written in.
-const secretMatch = (secrets, value) =>
-  secrets.values.has(value) ||
-  secrets.values.has(value.toLowerCase()) ||
+const secretMatch = (secrets, value) => {
+  const lower = value.toLowerCase()
+  if (secrets.values.has(value) || secrets.values.has(lower)) {
+    return true
+  }
   // A head, tail, or middle slice of a secret, long enough
   // to be that secret and not a coincidence, is still it.
-  (value.length >= 8 &&
-    secrets.longs.some((secret) =>
-      secret.includes(value.toLowerCase())))
+  if (value.length >= 8 &&
+      secrets.longs.some((secret) => secret.includes(lower))) {
+    return true
+  }
+  // The converse embedding leaks the same way: an id or
+  // login carrying the whole secret (or one split fragment,
+  // word, joined, encoded, or reversed spelling of it)
+  // between padding or separators is that secret echoed.
+  // Substring lookup against the collected set keeps this
+  // bounded by the id length, not the snapshot size.
+  if (!secrets.lengths) {
+    secrets.lengths = [...new Set([...secrets.values]
+      .map((entry) => entry.length)
+      .filter((length) => length >= 4 && length <= 64))]
+  }
+  for (const form of [value, lower, lower.replace(/[^a-z0-9]/g, '')]) {
+    for (const length of secrets.lengths) {
+      for (let i = 0; i + length <= form.length; i++) {
+        if (secrets.values.has(form.slice(i, i + length))) return true
+      }
+    }
+  }
+  return false
+}
 const ID_PATTERN = /^[\w-]{1,64}$/
 const LOGIN_PATTERN = /^[A-Za-z0-9_]{1,25}$/
 const MAX_ITEMS = 1000
@@ -214,6 +253,15 @@ function scanSecrets (value) {
       if (joined.length >= 4) {
         values.add(joined.slice(0, 64).toLowerCase())
       }
+      // A reversed secret posing as an id is still that
+      // secret, readable backwards in the evidence.
+      if (trimmed.length >= 4 && trimmed.length <= 64) {
+        values.add([...trimmed].reverse().join('').toLowerCase())
+      }
+      if (joined.length >= 4) {
+        values.add([...joined].reverse().join('')
+          .slice(0, 64).toLowerCase())
+      }
       if (trimmed.length >= 8) {
         longs.push(trimmed.slice(0, 10_000).toLowerCase())
       }
@@ -272,7 +320,7 @@ function scanSecrets (value) {
         // quoting a Bearer header, a homepage URL carrying
         // ?token=) is still that credential: collect the
         // value so it cannot ride out as a whitelisted id.
-        const shapes = entry.slice(0, 10_000).matchAll(
+        const shapes = stripInvisible(entry.slice(0, 10_000)).matchAll(
           /\b(?:Bearer|Basic)(?:\s*:\s*|\s+)([A-Za-z0-9._~+/=-]+)|oauth:([A-Za-z0-9._~+/=-]+)|\b(eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)?)|[?&](?:code|otp|sig|signature|auth|key|token|access_token|refresh_token|api_key|client_secret|password|session|secret)=([^&\s"]+)|\b(?:access[-_]?token|refresh[-_]?token|token|secret|api[-_]?key|client[-_]?secret|password|session[-_]?id)\s*[:=]\s*"?([^\s"',}]+)/gi)
         let shaped = false
         for (const match of shapes) {
@@ -325,7 +373,7 @@ const FAILURE_STATUSES = new Set([
 // boundary keeps 'unblocked' from reading as 'blocked'.
 const isFailureStatus = (value) => {
   if (typeof value !== 'string') return false
-  const normalized = value.toLowerCase()
+  const normalized = stripInvisible(value).toLowerCase()
     .replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '')
   return [...FAILURE_STATUSES].some((status) =>
     normalized === status ||
@@ -382,7 +430,7 @@ function deepError (section) {
       // Key casing and separators are the snapshot author's
       // choice, not evidence: Error, FAILED, and error_code
       // veto exactly like their lowercase forms.
-      const name = key.toLowerCase().replace(/[-_]/g, '')
+      const name = normalizeName(key)
       // isPending, hasFailed, wasDenied name the same claim
       // as their bare forms.
       const bare = name.replace(/^(?:is|has|was)(?=[a-z])/, '')
@@ -408,21 +456,21 @@ function deepError (section) {
               Number(entry) === 0)) ||
           (name === 'errorcode' && present &&
             !['0', 'ok', 'success', 'none'].includes(
-              String(entry).toLowerCase())) ||
+              normClaim(String(entry)))) ||
           (CLAIM_FIELDS.has(bare) &&
             (entry === false || entry === 0 ||
               (typeof entry === 'string' &&
                 ['false', 'no', 'off', '0'].includes(
-                  entry.trim().toLowerCase())))) ||
+                  normClaim(entry))))) ||
           (FAILURE_FIELDS.has(bare) &&
             (entry === true || entry === 1 ||
               (typeof entry === 'string' &&
                 ['true', 'yes', 'on', '1'].includes(
-                  entry.trim().toLowerCase())))) ||
+                  normClaim(entry))))) ||
           (['failed', 'failedat'].includes(bare) && present &&
             !(typeof entry === 'string' &&
               ['false', 'no', 'off', '0'].includes(
-                entry.trim().toLowerCase()))) ||
+                normClaim(entry)))) ||
           ((name === 'status' || name === 'state' ||
               name === 'result' || name === 'outcome' ||
               name === 'verdict' || name === 'phase' ||
@@ -452,11 +500,11 @@ function deepError (section) {
             typeof entry === 'string' &&
             ['fixture', 'mock', 'simulated', 'replay', 'dryrun',
               'dry-run', 'manual-pending', 'fetch',
-              'live-incomplete'].includes(entry.toLowerCase())) ||
+              'live-incomplete'].includes(normClaim(entry))) ||
           // A section (or the snapshot) labelling its own
           // evidence anything but live contradicts a live pass.
           ((name === 'evidencetier' || name === 'tier') &&
-            entry !== 'live')) {
+            normClaim(entry) !== 'live')) {
         return 'error'
       }
       if (entry && typeof entry === 'object') stack.push(entry)
@@ -482,7 +530,6 @@ const sectionOf = (snapshot, names) => {
 // neither is a casing/separator variant (Chat, chat_send):
 // names compare normalized, so a variant beside the real
 // section is a second claim, never silently ignored.
-const normalizeName = (name) => name.toLowerCase().replace(/[-_]/g, '')
 const duplicateSection = (snapshot, names) => {
   const wanted = new Set(names.map(normalizeName))
   return Object.keys(snapshot ?? {}).filter((name) =>
@@ -932,7 +979,7 @@ export function recordTwitchAccountEvidence (snapshot) {
           (value === false || value === 0 ||
             (typeof value === 'string' &&
               ['false', 'no', 'off', '0'].includes(
-                value.trim().toLowerCase())))) return true
+                normClaim(value))))) return true
     }
     let budget = 100_000
     while (stack.length > 0) {
@@ -947,7 +994,7 @@ export function recordTwitchAccountEvidence (snapshot) {
             (value === false || value === 0 ||
               (typeof value === 'string' &&
                 ['false', 'no', 'off', '0'].includes(
-                  value.trim().toLowerCase())))) return true
+                  normClaim(value))))) return true
         if (value && typeof value === 'object') stack.push(value)
       }
     }
@@ -961,12 +1008,12 @@ export function recordTwitchAccountEvidence (snapshot) {
     duplicateCapturedAt ||
     (typeof input.verdict === 'string' &&
       !['account-half-passed', 'passed', 'ok', 'success']
-        .includes(input.verdict.toLowerCase())) ||
+        .includes(normClaim(input.verdict))) ||
     // A snapshot that labels its own evidence anything but
     // live (fixture, fetch, manual-pending) contradicts the
     // live claim beside it, however clean the sections read.
     (Object.prototype.hasOwnProperty.call(input, 'evidenceTier') &&
-      input.evidenceTier !== 'live')
+      normClaim(input.evidenceTier) !== 'live')
   // The wrapper's own error fields veto too: the console
   // legitimately wraps the skeleton in passed false and
   // manual-pending, but a session that recorded page errors,
@@ -976,7 +1023,7 @@ export function recordTwitchAccountEvidence (snapshot) {
   // skeleton, not only at the wrapper's top level; the
   // passed/verdict exemption is the top level's alone.
   const wrapperEntryVeto = (key, value, top) => {
-    const name = key.toLowerCase().replace(/[-_]/g, '')
+    const name = normalizeName(key)
     const bare = name.replace(/^(?:is|has|was)(?=[a-z])/, '')
     const present = Array.isArray(value)
       ? value.length > 0 : Boolean(value)
@@ -993,16 +1040,16 @@ export function recordTwitchAccountEvidence (snapshot) {
       // inside it. passed/verdict are exempt at the top
       // level only: the console legitimately wraps the
       // skeleton in passed false and manual-pending.
-      (name === 'evidencetier' && value !== 'live') ||
+      (name === 'evidencetier' && normClaim(value) !== 'live') ||
       (name === 'verdict' && typeof value === 'string' &&
-        value.toLowerCase() !== (top ? 'manual-pending' : 'passed')) ||
+        normClaim(value) !== (top ? 'manual-pending' : 'passed')) ||
       ((name === 'result' || name === 'outcome') &&
         isFailureStatus(value)) ||
       (FAILURE_FIELDS.has(bare) &&
         (value === true || value === 1 ||
           (typeof value === 'string' &&
             ['true', 'yes', 'on', '1'].includes(
-              value.trim().toLowerCase())))) ||
+              normClaim(value))))) ||
       ((name === 'phase' || name === 'health' ||
           name === 'stage') && isFailureStatus(value)) ||
       ((name === 'httpstatus' || name === 'statuscode' ||
@@ -1016,14 +1063,14 @@ export function recordTwitchAccountEvidence (snapshot) {
         typeof value === 'string' &&
         ['fixture', 'mock', 'simulated', 'replay', 'dryrun',
           'dry-run', 'manual-pending', 'fetch',
-          'live-incomplete'].includes(value.toLowerCase())) ||
+          'live-incomplete'].includes(normClaim(value))) ||
       ((CLAIM_FIELDS.has(bare) || name === 'live' ||
           name === 'islive') &&
         !(top && (name === 'passed' || name === 'verdict')) &&
         (value === false || value === 0 ||
           (typeof value === 'string' &&
             ['false', 'no', 'off', '0'].includes(
-              value.trim().toLowerCase())))) ||
+              normClaim(value))))) ||
       ((name === 'status' || name === 'state' ||
           name.endsWith('status') || name.endsWith('state') ||
           name.endsWith('result') || name.endsWith('outcome')) &&
@@ -1080,10 +1127,21 @@ export function recordTwitchAccountEvidence (snapshot) {
       if (!Array.isArray(snapshot.clicks)) return true
       const clickedKind = (kind) => snapshot.clicks.some((click) =>
         isObject(click) && click.kind === kind &&
-        !(click.disabled === true || click.disabled === 1 ||
-          (typeof click.disabled === 'string' &&
-            ['true', 'yes', 'on', '1'].includes(
-              click.disabled.trim().toLowerCase()))))
+        !Object.entries(click).some(([key, value]) => {
+          const name = normalizeName(key)
+          const present = Array.isArray(value)
+            ? value.length > 0 : Boolean(value)
+          return (name === 'disabled' &&
+              (value === true || value === 1 ||
+                (typeof value === 'string' &&
+                  ['true', 'yes', 'on', '1'].includes(
+                    normClaim(value))))) ||
+            (((name.startsWith('err') || name.endsWith('error') ||
+                name.endsWith('failure')) && name !== 'noerror') &&
+              present &&
+              !((name === 'errorcount' || name === 'errorscount') &&
+                Number(value) === 0))
+        }))
       if (!clickedKind('chat-send') || !clickedKind('redeem') ||
           !clickedKind('follow')) {
         return true
@@ -1095,10 +1153,10 @@ export function recordTwitchAccountEvidence (snapshot) {
     if (events.length === 0) return false
     const truthy = (value) => value === true || value === 1 ||
       (typeof value === 'string' &&
-        ['true', 'yes', 'on', '1'].includes(value.trim().toLowerCase()))
+        ['true', 'yes', 'on', '1'].includes(normClaim(value)))
     const falsy = (value) => value === false || value === 0 ||
       (typeof value === 'string' &&
-        ['false', 'no', 'off', '0'].includes(value.trim().toLowerCase()))
+        ['false', 'no', 'off', '0'].includes(normClaim(value)))
     let accountOk = false
     let followOk = false
     let chatError = null
@@ -1116,11 +1174,29 @@ export function recordTwitchAccountEvidence (snapshot) {
     let previousPressed = null
     let previousMessages = null
     let previousRedeemable = null
-    for (const event of events) {
-      const account = truthy(event.signedIn) ? 'in'
-        : truthy(event.signedOut) ||
-            truthy(event.signInCodePending) ||
-            truthy(event.signInNotWired) ? 'out' : null
+    for (const rawEvent of events) {
+      // Keys compare normalized, and two spellings of one
+      // claim in a single event are ambiguous, not a clear:
+      // chatError beside a zero-width twin holding null must
+      // not read as the error going away.
+      const event = {}
+      for (const [key, value] of Object.entries(rawEvent)) {
+        const name = normalizeName(key)
+        if (Object.prototype.hasOwnProperty.call(event, name)) {
+          return true
+        }
+        event[name] = value
+        if (((name.startsWith('err') || name.endsWith('error') ||
+              name.endsWith('failure')) && name !== 'noerror') &&
+            !((name === 'errorcount' || name === 'errorscount') &&
+              Number(value) === 0)) {
+          chatError = value
+        }
+      }
+      const account = truthy(event.signedin) ? 'in'
+        : truthy(event.signedout) ||
+            truthy(event.signincodepending) ||
+            truthy(event.signannotwired) ? 'out' : null
       if (account !== null) {
         if (account === 'in' && previousAccount === 'out') {
           accountBracketed = true
@@ -1129,31 +1205,28 @@ export function recordTwitchAccountEvidence (snapshot) {
         previousAccount = account
         accountOk = account === 'in'
       }
-      if (truthy(event.followPressed)) {
+      if (truthy(event.followpressed)) {
         if (previousPressed === false) followBracketed = true
         previousPressed = true
         followOk = true
-      } else if (falsy(event.followPressed)) {
+      } else if (falsy(event.followpressed)) {
         followBracketed = false
         previousPressed = false
         followOk = false
       }
-      if (typeof event.chatMessages === 'number') {
+      if (typeof event.chatmessages === 'number') {
         if (previousMessages !== null &&
-            event.chatMessages > previousMessages) {
+            event.chatmessages > previousMessages) {
           chatBracketed = true
         }
-        previousMessages = event.chatMessages
+        previousMessages = event.chatmessages
       }
-      if (typeof event.redeemEnabled === 'number') {
+      if (typeof event.redeemenabled === 'number') {
         if (previousRedeemable !== null &&
-            event.redeemEnabled < previousRedeemable) {
+            event.redeemenabled < previousRedeemable) {
           redeemBracketed = true
         }
-        previousRedeemable = event.redeemEnabled
-      }
-      if (Object.prototype.hasOwnProperty.call(event, 'chatError')) {
-        chatError = event.chatError
+        previousRedeemable = event.redeemenabled
       }
     }
     return !accountOk || !followOk || Boolean(chatError) ||
