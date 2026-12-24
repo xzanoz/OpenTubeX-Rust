@@ -1896,3 +1896,77 @@ test('Atbash labels scrub; Atbash claims veto', () => {
   })
   assert.equal(recordTwitchAccountEvidence(neighbours).passed, true)
 })
+
+test('negated claims veto like their positive form denied', () => {
+  // notEnabled, unverified, and loggedOut true beside a
+  // success status are enabled, verified, and signed-in
+  // denied in their negated spelling, as a field name (any
+  // prefix, reversed, or ROT13) and as a status value.
+  for (const extra of [
+    { chat: { status: 'sent', messages: [{ id: 'msg-1' }],
+      notEnabled: true } },
+    { chat: { status: 'sent', messages: [{ id: 'msg-1' }],
+      isNotReady: true } },
+    { chat: { status: 'sent', messages: [{ id: 'msg-1' }],
+      nonVerified: true } },
+    { chat: { status: 'sent', messages: [{ id: 'msg-1' }],
+      unverified: 'yes' } },
+    { chat: { status: 'sent', messages: [{ id: 'msg-1' }],
+      loggedOut: true } },
+    { chat: { status: 'sent', messages: [{ id: 'msg-1' }],
+      invisible: true, disallowed: 1 } },
+    { chat: { status: 'sent', messages: [{ id: 'msg-1' }],
+      delbaneton: true } },
+    { chat: { status: 'sent', messages: [{ id: 'msg-1' }],
+      abgranoyrq: true } },
+    { chat: { status: 'sent',
+      messages: [{ id: 'msg-1', detail: { status: 'not-enabled' } }] } },
+    { chat: { status: 'sent',
+      messages: [{ id: 'msg-1', detail: { status: 'logged out' } }] } },
+    { chat: { status: 'sent', messages: [{ id: 'msg-1' }],
+      result: 'unverified' } },
+    { signIn: { method: 'device-code', status: 'signed-in',
+      loggedOut: true, user: { id: '123', login: 'someuser' } } }
+  ]) {
+    assert.equal(
+      recordTwitchAccountEvidence(complete({ live: true, ...extra }))
+        .passed,
+      false, JSON.stringify(extra))
+  }
+  // The denial of a failure is not a negated claim, and a
+  // negated claim denied is the positive claim: both clean.
+  assert.equal(recordTwitchAccountEvidence(complete({
+    live: true,
+    chat: { status: 'sent',
+      messages: [{ id: 'msg-1', detail: { status: 'unblocked' } }],
+      notEnabled: false, notFailed: true, unverified: false }
+  })).passed, true)
+
+  // The wrapper reads the same way: a not-enabled click is
+  // not the enabled click the skeleton claims from, and an
+  // event ending logged out (beside its own signedIn) is a
+  // signed-out ending, not a pass.
+  const events = [
+    { signedOut: true, followPressed: false, chatError: null,
+      chatMessages: 1, redeemEnabled: 2 },
+    { signedIn: true, followPressed: true, chatError: null,
+      chatMessages: 2, redeemEnabled: 1 }
+  ]
+  const clicks = [{ kind: 'chat-send' }, { kind: 'redeem' },
+    { kind: 'follow' }]
+  const wrap = (over) => ({
+    passed: false, verdict: 'manual-pending', errors: [],
+    events, clicks, recorderSnapshot: complete({ live: true }),
+    ...over
+  })
+  assert.equal(recordTwitchAccountEvidence(wrap({})).passed, true)
+  for (const over of [
+    { notEnabled: true },
+    { clicks: [{ kind: 'chat-send', notEnabled: true },
+      ...clicks.slice(1)] },
+    { events: [events[0], { ...events[1], loggedOut: true }] }
+  ]) {
+    assert.equal(recordTwitchAccountEvidence(wrap(over)).passed,
+      false, JSON.stringify(over))
+  }
+})

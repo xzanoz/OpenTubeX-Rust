@@ -2100,11 +2100,15 @@ fn parse_ump_response_inner(
                 }
             }
             part_id::RELOAD_PLAYER_RESPONSE => {
-                charge_metadata(1, 0)?;
+                // Charge the payload before the framing scan:
+                // it copies nothing, but a part padded with
+                // tiny fields is walked field by field (the
+                // nested params a second time), so an entry-only
+                // charge left that scan outside the budget the
+                // other scanned metadata parts pay.
+                charge_metadata(1, payload.len())?;
                 // Only a payload that decodes as
-                // ReloadPlaybackContext signals the reload; the
-                // framing scan copies nothing and each byte is
-                // walked once, so the entry charge bounds it.
+                // ReloadPlaybackContext signals the reload.
                 if reload_payload_decodes(payload) {
                     parsed.reload_player = true;
                 }
@@ -6983,6 +6987,7 @@ mod tests {
             part_id::SABR_CONTEXT_UPDATE,
             part_id::SABR_CONTEXT_SENDING_POLICY,
             part_id::STREAM_PROTECTION_STATUS,
+            part_id::RELOAD_PLAYER_RESPONSE,
         ] {
             let mut payload = Vec::new();
             put_bytes_field(&mut payload, 99, &vec![0; MAX_UMP_METADATA_BYTES + 1]);

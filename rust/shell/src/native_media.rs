@@ -48,7 +48,9 @@
 use std::collections::HashMap;
 use std::fs::OpenOptions;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs, UdpSocket};
+use std::net::{
+    IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs, UdpSocket,
+};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -140,28 +142,29 @@ fn bracket_host(host: &str) -> String {
 
 fn parse_authority(authority: &str, https: bool) -> Option<(String, u16, bool)> {
     let default_port = if https { 443 } else { 80 };
-    let (host, port, explicit_port) = if let Some(rest) = authority.strip_prefix('[') {
+    let (host, port, explicit_port, bracketed) = if let Some(rest) = authority.strip_prefix('[') {
         let (host, tail) = rest.split_once(']')?;
-        // IPv6 literal: hex, colons, and dots (IPv4-mapped) only.
-        if host.is_empty()
-            || !host
-                .chars()
-                .all(|c| c.is_ascii_hexdigit() || c == ':' || c == '.')
-        {
+        // A bracketed host is an IPv6 literal or it is nothing:
+        // a loose hex/colon/dot check would hand the resolver
+        // and the `Host` header a string that is no address.
+        if host.parse::<Ipv6Addr>().is_err() {
             return None;
         }
         match tail {
-            "" => (host, default_port, false),
-            _ => (host, parse_port(tail.strip_prefix(':')?)?, true),
+            "" => (host, default_port, false, true),
+            _ => (host, parse_port(tail.strip_prefix(':')?)?, true, true),
         }
     } else {
         match authority.rsplit_once(':') {
-            Some((host, port)) => (host, parse_port(port)?, true),
-            None => (authority, default_port, false),
+            Some((host, port)) => (host, parse_port(port)?, true, false),
+            None => (authority, default_port, false, false),
         }
     };
+    // An unbracketed host is a name or an IPv4 literal, so a
+    // colon in it (an unbracketed IPv6 address, a second port)
+    // is invalid, not a reason to skip the character check.
     if host.is_empty()
-        || (!host.contains(':')
+        || (!bracketed
             && !host
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_')))
@@ -1638,6 +1641,83 @@ mod cast_mux_tests {
         assert!(response.starts_with("HTTP/1.1 502"), "{response:?}");
         assert!(failed.load(Ordering::Relaxed));
     }
+
+    // A peer that is not the casting device is dropped at accept
+    // time, before it can hold a bounded handler slot with a
+    // slow or silent request head and starve the real device.
+    // It learns nothing: the connection just closes.
+    #[cfg(unix)]
+    #[test]
+    fn cast_proxies_drop_non_device_peers_at_accept() {
+        let loopback: IpAddr = "127.0.0.1".parse().unwrap();
+        let other_device: IpAddr = "127.0.0.2".parse().unwrap();
+        let expect_immediate_eof = |url: &str| {
+            let port = parse_http_url(url).unwrap().port;
+            let mut client = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            client
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            // Send nothing: a handler waiting on the request
+            // head would hold this open past the read timeout.
+            let mut byte = [0u8; 1];
+            assert_eq!(client.read(&mut byte).unwrap(), 0, "{url}");
+        };
+        let single =
+            start_media_proxy_on("https://example.com/v.mp4", loopback, other_device, true)
+                .unwrap();
+        expect_immediate_eof(&single.url);
+        single.stop();
+        let muxed = start_cast_media_proxy_on(
+            Some(stream(
+                "https://example.com/v.mp4",
+                "video/mp4; codecs=\"avc1.640028\"",
+            )),
+            Some(stream(
+                "https://example.com/a.m4a",
+                "audio/mp4; codecs=\"mp4a.40.2\"",
+            )),
+            Some(Path::new("/bin/true")),
+            0.0,
+            0.0,
+            loopback,
+            other_device,
+            true,
+        )
+        .unwrap();
+        expect_immediate_eof(&muxed.url);
+        muxed.stop();
+    }
+
+    // A bare FFmpeg name resolves to the checked file itself,
+    // as an absolute path the mux can spawn directly: an empty
+    // `PATH` entry ahead of it must not turn the working
+    // directory into the muxer, and on its own it finds nothing.
+    #[cfg(unix)]
+    #[test]
+    fn ffmpeg_bare_name_resolves_to_the_checked_path() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!(
+            "opentubex-cast-ffmpeg-test-{}-{}",
+            std::process::id(),
+            media_token()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ffmpeg = dir.join("ffmpeg");
+        std::fs::write(&ffmpeg, b"#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&ffmpeg, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let expected = std::fs::canonicalize(&ffmpeg).unwrap();
+        let path_var = std::env::join_paths([Path::new(""), &dir]).unwrap();
+        assert_eq!(
+            resolve_ffmpeg_in(Path::new("ffmpeg"), Some(path_var)),
+            Some(expected.clone())
+        );
+        assert_eq!(
+            resolve_ffmpeg_in(Path::new("ffmpeg"), Some(std::ffi::OsString::new())),
+            None
+        );
+        assert_eq!(resolve_ffmpeg_in(&ffmpeg, None), Some(expected));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 /// A running cast media server for one cast, whichever shape
@@ -1735,7 +1815,7 @@ fn start_cast_media_proxy_on(
     {
         return Err("invalid cast start position or duration".to_string());
     }
-    let ffmpeg = ffmpeg_path.filter(|path| ffmpeg_available(path));
+    let ffmpeg = ffmpeg_path.and_then(resolve_ffmpeg);
     match plan_cast_mux(primary, audio, ffmpeg.is_some()) {
         CastMuxPlan::Single { url, content_type } => {
             let proxy = start_media_proxy_on(url, bind_ip, device_ip, allow_private_upstream)?;
@@ -1751,7 +1831,7 @@ fn start_cast_media_proxy_on(
             let ffmpeg = ffmpeg.expect("mux plan without a muxer");
             let proxy = start_muxed_media_proxy(
                 &plan,
-                ffmpeg,
+                &ffmpeg,
                 start_seconds,
                 duration_seconds,
                 bind_ip,
@@ -1767,10 +1847,25 @@ fn start_cast_media_proxy_on(
     }
 }
 
-/// Whether `path` names an executable FFmpeg: a path with a
-/// directory part must be an executable file, a bare name is
-/// looked up on `PATH` the way spawning it would.
+/// Whether `path` names an executable FFmpeg.
 fn ffmpeg_available(path: &Path) -> bool {
+    resolve_ffmpeg(path).is_some()
+}
+
+/// The executable FFmpeg `path` names, resolved once: a path
+/// with a directory part must be an executable file, a bare
+/// name is looked up on `PATH`. The mux spawns this resolved
+/// path, never the bare name, so what was checked is what
+/// runs: spawning a bare name searches again under different
+/// rules (an empty `PATH` entry means the working directory
+/// to `execvp`, and Windows searches the executable's own
+/// directory before `PATH`), which could substitute a
+/// different `ffmpeg` than the one that was verified.
+fn resolve_ffmpeg(path: &Path) -> Option<PathBuf> {
+    resolve_ffmpeg_in(path, std::env::var_os("PATH"))
+}
+
+fn resolve_ffmpeg_in(path: &Path, path_var: Option<std::ffi::OsString>) -> Option<PathBuf> {
     fn executable(file: &Path) -> bool {
         let Ok(metadata) = std::fs::metadata(file) else {
             return false;
@@ -1788,21 +1883,30 @@ fn ffmpeg_available(path: &Path) -> bool {
             true
         }
     }
-    if path
+    let found = if path
         .parent()
         .is_some_and(|parent| !parent.as_os_str().is_empty())
     {
-        return executable(path);
-    }
-    let Some(path_var) = std::env::var_os("PATH") else {
-        return false;
-    };
-    std::env::split_paths(&path_var)
-        .filter(|dir| !dir.as_os_str().is_empty())
-        .any(|dir| {
-            executable(&dir.join(path))
-                || (cfg!(windows) && executable(&dir.join(path).with_extension("exe")))
-        })
+        executable(path).then(|| path.to_path_buf())
+    } else {
+        // Empty entries are skipped, never read as the working
+        // directory, and a relative entry is pinned by the
+        // canonicalization below.
+        std::env::split_paths(&path_var?)
+            .filter(|dir| !dir.as_os_str().is_empty())
+            .find_map(|dir| {
+                let candidate = dir.join(path);
+                if executable(&candidate) {
+                    Some(candidate)
+                } else if cfg!(windows) {
+                    let candidate = candidate.with_extension("exe");
+                    executable(&candidate).then_some(candidate)
+                } else {
+                    None
+                }
+            })
+    }?;
+    Some(std::fs::canonicalize(&found).unwrap_or(found))
 }
 
 /// FFmpeg's header for two tracks is a few kilobytes; a header
@@ -1921,6 +2025,13 @@ fn start_muxed_media_proxy(
             while !stop.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((stream, peer)) => {
+                        // Only the device may fetch: anyone else
+                        // is dropped here, before a bounded
+                        // handler slot and a request-head wait
+                        // can be held against the real device.
+                        if normalize_ip(peer.ip()) != normalize_ip(config.device_ip) {
+                            continue;
+                        }
                         if handlers.fetch_add(1, Ordering::Relaxed) >= MAX_PROXY_HANDLERS {
                             handlers.fetch_sub(1, Ordering::Relaxed);
                             continue;
@@ -2450,11 +2561,17 @@ fn start_media_proxy_on(
         // Bounded handlers: anyone on the LAN can connect to this
         // port, and each connection costs a thread plus an upstream
         // fetch, so excess connections are dropped, not queued.
+        // A peer that is not the device is dropped at accept
+        // time, before it can hold a handler slot with a slow
+        // or silent request head and starve the real device.
         let handlers = Arc::new(AtomicUsize::new(0));
         std::thread::spawn(move || {
             while !stop.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((stream, peer)) => {
+                        if normalize_ip(peer.ip()) != normalize_ip(device_ip) {
+                            continue;
+                        }
                         if handlers.fetch_add(1, Ordering::Relaxed) >= MAX_PROXY_HANDLERS {
                             handlers.fetch_sub(1, Ordering::Relaxed);
                             continue;
@@ -8094,6 +8211,15 @@ mod tests {
             "https:///a",
             "https://example.com:0/a",
             "https://example.com:99999/a",
+            // An unbracketed IPv6 host is not a URL authority,
+            // and a bracketed host must be a real IPv6 address:
+            // neither may smuggle a colon (or worse) into the
+            // host the fetcher resolves and sends as `Host`.
+            "http://::1/a",
+            "http://::ffff:127.0.0.1/a",
+            "http://example.com:80:80/a",
+            "http://[12345::]/a",
+            "http://[::ffff:999.1.1.1]/a",
             "example.com/a",
             "",
         ] {

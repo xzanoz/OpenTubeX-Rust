@@ -940,7 +940,7 @@ test('duplicate spellings, stub wasm, HTML-body JS earn no clean verdict', async
   assert.equal(fetchedDynamic.new.runs[0].externalAssetCount, 0)
   assert.equal(fetchedDynamic.new.runs[0].unmeasuredAssetCount, 0)
   assert.equal(fetchedDynamic.old.runs[0].dynamicLoadCount, 0)
-  assert.match(fetchedDynamic.dynamicWarning, /inline or fetched/)
+  assert.match(fetchedDynamic.dynamicWarning, /inline, handler, or fetched/)
   assert.equal(fetchedDynamic.verdict,
     'measured-with-warnings-manual-pending')
   // A copy of the old build plus one dummy asset is still the
@@ -1208,4 +1208,88 @@ test('quoted url() in an inline style is counted like unquoted', async () => {
   assert.equal(report.old.runs[0].externalAssetCount, 0)
   assert.match(report.externalWarning, /cross-origin assets/)
   assert.equal(report.verdict, 'measured-with-warnings-manual-pending')
+})
+
+test('handler, comment-gap, bracket, and computed loads are caught', async () => {
+  // Load spellings the scans missed, each earning the clean
+  // verdict for a build shipping weight from a CDN: an inline
+  // event handler (no script block at all), a comment between
+  // the load keyword and its string, the bracket assignment
+  // s['src'], a literal .poster assignment, and the computed
+  // template/concat spellings in every load API except import()
+  // (the only one held to that rule). Inert handlers, a literal
+  // address after a comment, and location navigation stay clean.
+  const base = {
+    newUrl: 'http://127.0.0.1:9/new/', oldUrl: 'http://127.0.0.1:9/old/',
+    runs: 5, head: 'abcdef0' }
+  const shell = (extraHtml = '', js = 'x') => async url =>
+    url.endsWith('.wasm')
+      ? new Response('\0asm' + 'x'.repeat(70000),
+          { headers: { 'content-type': 'application/wasm' } })
+      : url.includes('app.js')
+        ? new Response(url.includes('/old/') ? 'y' : js)
+        : htmlRes('<script src="app.js"></script>' +
+            "<script>init('./app_bg.wasm')</script>" +
+            (url.includes('/new/') ? extraHtml : ''))
+  for (const [label, fetchImpl] of [
+    ['handler import', shell(
+      '<body onload="import(\'https://cdn.example/bundle.js\')">')],
+    ['handler toggle', shell(
+      '<details open ontoggle="import(\'https://esm.sh/lit\')">')],
+    ['fetched import comment', shell('',
+      "import /*c*/ 'https://cdn.example/bundle.js'")],
+    ['inline extensionless import comment', shell(
+      "<script type=module>import /*c*/ 'https://esm.sh/lit'</script>")],
+    ['worker comment', shell('',
+      "new /*c*/ Worker(/*c*/'https://cdn.example/worker.js')")],
+    ['bracket src', shell('',
+      "const s=document.createElement('script');" +
+      "s['src']='https://cdn.example/bundle'")],
+    ['poster literal', shell('',
+      "v.poster='https://cdn.example/big.jpg'")]
+  ]) {
+    const report = await compareLoads({ ...base, fetchImpl })
+    assert.equal(report.passed, false, label)
+    assert.equal(report.new.runs[0].externalAssetCount, 1, label)
+    assert.equal(report.verdict,
+      'measured-with-warnings-manual-pending', label)
+  }
+  for (const [label, fetchImpl] of [
+    ['src concat', shell('',
+      "const s=document.createElement('script');" +
+      "s.src='https://'+'cdn.example/bundle'")],
+    ['src template', shell(
+      '<script>const i=new Image();' +
+      'i.src=`https://cdn.example/${name}.png`</script>')],
+    ['worker concat', shell('',
+      "new Worker('https://'+'cdn.example/worker.js')")],
+    ['setAttribute template', shell(
+      "<script>el.setAttribute('src'," +
+      '`https://cdn.example/${name}`)</script>')],
+    ['bracket variable', shell('', "s['src']=bundleUrl")],
+    ['handler dynamic', shell(
+      '<img src="app.js" onerror="this.src=this.dataset.fallback">')]
+  ]) {
+    const report = await compareLoads({ ...base, fetchImpl })
+    assert.equal(report.passed, false, label)
+    assert.ok(report.new.runs[0].dynamicLoadCount >= 1, label)
+    assert.match(report.dynamicWarning, /computed address/, label)
+    assert.equal(report.verdict,
+      'measured-with-warnings-manual-pending', label)
+  }
+  for (const [label, fetchImpl] of [
+    ['inert handler', shell(
+      '<template><body onload="import(' +
+      '\'https://cdn.example/x.js\')"></template>')],
+    ['literal after comment', shell(
+      "<script>import(/*c*/'./app_bg.wasm')</script>")],
+    ['location concat', shell('', "location.href='https://'+host")],
+    ['location bracket', shell('', "location['href']=nextPage")]
+  ]) {
+    const report = await compareLoads({ ...base, fetchImpl })
+    assert.equal(report.passed, false, label)
+    assert.equal(report.new.runs[0].externalAssetCount, 0, label)
+    assert.equal(report.new.runs[0].dynamicLoadCount, 0, label)
+    assert.equal(report.verdict, 'measured-manual-pending', label)
+  }
 })

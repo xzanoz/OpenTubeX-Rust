@@ -4933,8 +4933,15 @@ async function mintPoTokenInner(options = {}, deadline) {
   const { BotGuardClient } = botguardMod ?? {}
   const { buildURL, GOOG_API_KEY } = utilsMod ?? {}
   const { WebPoMinter } = webpoMod ?? {}
+  // GOOG_API_KEY is judged as the header value it becomes on the
+  // GenerateIT request, like the att/get header values below: a
+  // Headers constructor quotes an invalid value in its TypeError,
+  // and bridgeFail appends that message, so a corrupt or swapped
+  // utils module would otherwise ride the key back in the error.
   if (typeof BotGuardClient?.create !== 'function' || typeof buildURL !== 'function' ||
-      GOOG_API_KEY == null || typeof WebPoMinter?.create !== 'function') {
+      typeof GOOG_API_KEY !== 'string' || GOOG_API_KEY.length > 256 ||
+      !/^[!-~]+$/.test(GOOG_API_KEY) ||
+      typeof WebPoMinter?.create !== 'function') {
     throw bridgeFail('po-token/library-invalid',
       'bgutils-js modules are missing BotGuardClient, buildURL/GOOG_API_KEY or WebPoMinter')
   }

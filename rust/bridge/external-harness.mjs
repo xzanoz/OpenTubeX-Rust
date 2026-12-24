@@ -220,27 +220,50 @@ const foldWord = (lower, exactOnly) => {
 }
 const foldLeetReversed = (value) => value
   // A separator-joined spelling (4pi-k3y, yek_ipa,
-  // nekot-ssecca) joins to the label it poses as; exact
-  // joined forms only, so sign-in and channel-points keep
-  // their spelling.
+  // nekot-ssecca) joins to the label it poses as, and so
+  // does the plain label split the same way (t-o-k-e-n,
+  // a-p-i-k-e-y): exact joined forms only, so sign-in and
+  // channel-points keep their spelling.
   .replace(/\b[A-Za-z0-9@$!+]+(?:[-_.][A-Za-z0-9@$!+]+)+\b/g,
-    (joined) => foldWord(
-      joined.toLowerCase().replace(/[-_.]/g, ''), true) ?? joined)
+    (joined) => {
+      const stripped = joined.toLowerCase().replace(/[-_.]/g, '')
+      return LEET_WORDS.has(stripped)
+        ? stripped : foldWord(stripped, true) ?? joined
+    })
   .replace(/[!+]?[A-Za-z0-9@$]+(?:[!+][A-Za-z0-9@$]+)*/g,
     (token) => foldWord(token.toLowerCase(), false) ?? token)
-const redact = (value) => foldLeetReversed(String(value)
-  // Fullwidth spellings name the same label or scheme as
-  // their plain forms (a fullwidth token label, Bearer, or
-  // colon), and an HTML-entity separator hides the same
-  // assignment: normalize both before any pattern runs, as
-  // the recorder's claim scan already does. Format
-  // characters (zero-width, bidi marks and isolates) and
-  // variation selectors split a label or a credential past
-  // every pattern below; they carry no evidence.
-  .normalize('NFKC')
-  .replace(/&#(?:61|x3d);?|&equals;?/gi, '=')
-  .replace(/&#(?:58|x3a);?|&colon;?/gi, ':')
-  .replace(/[\p{Cf}\u034f\u180e\u115f\u1160\u2800\u3164\ufe00-\ufe0f\u{e0100}-\u{e01ef}]/gu, ''))
+// Fullwidth spellings name the same label or scheme as
+// their plain forms (a fullwidth token label, Bearer, or
+// colon), and an HTML-entity or percent-encoded letter,
+// space, or separator hides the same assignment
+// (tok&#101;n, token&#32;, access_token%3D): normalize
+// all before any pattern runs, as the recorder's claim
+// scan already does. Format characters (zero-width, bidi
+// marks and isolates), variation selectors, and combining
+// marks split a label or a credential past every pattern
+// below; they carry no evidence.
+const normalizeFreeText = (value) => {
+  // Decompose first, or NFKC composes a combining mark
+  // back into the letter it was splitting (toke + acute).
+  let text = String(value).normalize('NFD')
+    .replace(/[\p{Mn}\p{Me}]/gu, '').normalize('NFKC')
+    .replace(/&equals;?/gi, '=').replace(/&colon;?/gi, ':')
+    .replace(/&#(x[0-9a-f]+|\d+);?/gi, (entity, code) => {
+      const point = code[0] === 'x' || code[0] === 'X'
+        ? parseInt(code.slice(1), 16) : Number(code)
+      return point === 9 || point === 10 || point === 13 ||
+        (point >= 32 && point <= 126)
+        ? String.fromCharCode(point) : entity
+    })
+  // Twice, so a double-encoded separator (%253D) also lands.
+  for (let pass = 0; pass < 2; pass++) {
+    text = text.replace(/%25/gi, '%').replace(/%(3d|3a|20|09)/gi,
+      (encoded, hex) => String.fromCharCode(parseInt(hex, 16)))
+  }
+  return text.replace(
+    /[\p{Cf}\p{Mn}\p{Me}\u034f\u180e\u115f\u1160\u2800\u3164\ufe00-\ufe0f\u{e0100}-\u{e01ef}]/gu, '')
+}
+const redact = (value) => foldLeetReversed(normalizeFreeText(value))
   .replace(/\b(Bearer|Basic)(?:\s*:\s*|\s+)[A-Za-z0-9._~+/=-]+/gi, '$1 [redacted]')
   .replace(/oauth:[A-Za-z0-9._~+/=-]+/gi, 'oauth:[redacted]')
   // The shapes the shell redactor in desktop-session.sh
@@ -266,7 +289,7 @@ const redact = (value) => foldLeetReversed(String(value)
   .replace(/(^|[\s"'(\[#=;:<>])\/\/[^/\s"]+@/g, '$1//[redacted]@')
   // A credential in a path segment needs no label either:
   // /reset/<token> is that token in the evidence.
-  .replace(/(\/(?:reset|invite|magic[-_]?link|verify|verification|confirm|confirmation|recovery|token|secret|webhook|auth|session|signed|presigned)\/)[^\s/"'?&#]+/gi,
+  .replace(/(\/(?:reset|invite|magic[-_]?link|verify|verification|confirm|confirmation|recovery|token|secret|webhook|auth|session|signed|presigned|password|passwd|credentials?|activate|activation|redeem|share|otp|pin)\/)[^\s/"'?&#]+/gi,
     '$1[redacted]')
   .replace(/\b(authorization["'\s]*[:=]["'\s]*)(?!(?:Bearer|Basic)\b)[^\n\r]*/gi,
     '$1[redacted]')
@@ -274,35 +297,38 @@ const redact = (value) => foldLeetReversed(String(value)
     '$1[redacted]')
   .replace(/([?&](?:code|otp|sig|signature|auth|key|token|access_token|refresh_token|api_key|client_secret|password|session|secret)=)[^&\s"]+/gi,
     '$1[redacted]')
-  // A percent-encoded separator hides the same label:
-  // token%3D<value> in a heading is that token kept.
-  .replace(/\b(token|secret|api[-_. ]?key|client[-_. ]?id|password|session|auth|code|key)(%3d|%3a)([^\s&%"']+)/gi,
-    '$1$2[redacted]')
   // An unquoted passphrase or recovery phrase is spaces
   // and all: eating only its first word leaves the rest.
   // Quoted values are left to the quoted pattern below.
-  .replace(/\b(pass(?:word|phrase))(["']?\s*(?:[:=]\s*|(?:is|was)\s+|\s+))(?!\s*["'])[^\n\r}]+/gi,
+  .replace(/\b(pass(?:word|phrase|[-_ ]phrase))(["']?\s*(?:[:=]\s*|(?:is|was)\s+|\s+))(?!\s*["'])[^\n\r}]+/gi,
     '$1$2[redacted]')
   .replace(/\b((?:recovery|seed)[-_ ]phrase|mnemonic|private[-_. ]key)(?:["']?\s*(?:[:=]\s*|(?:is|was)\s+)|\s+)(?!\s*["'])[^\n\r}]+/gi,
     '$1 [redacted]')
   // A secret named in a sentence is spaces and all the
   // same way: 'token is <words>' keeps only its first
   // word under the generic pattern below.
-  .replace(/\b((?:access|refresh|auth|id)[-_ ]?token|token|secret|api[-_. ]?key|client[-_. ]?secret|stream[-_. ]?key)(["']?\s*(?:is|was)\s+)(?!\s*["'])[^\n\r}]+/gi,
+  .replace(/\b((?:access|refresh|auth|id)[-_ ]?token|token|secret|api[-_. ]?key|client[-_. ]?secret|stream[-_. ]?key|credential|session|cookie|nonce|signature|otp|totp|mfa|csrf|xsrf|jwt|bearer|code|key|auth|pass)(["']?\s*(?:is|was)\s+)(?!\s*["'])[^\n\r}]+/gi,
+    '$1$2[redacted]')
+  // Weak labels name a credential only with an assignment
+  // behind them (private=, refresh:, verification=): a
+  // space after them is an ordinary title word.
+  .replace(/\b(private|refresh|verification|recovery|access|entropy)(["']?\s*[:=]\s*)(["'])(?:\\[\s\S]|(?!\3)[\s\S])*?(?:\3|$)/gi,
+    '$1$2$3[redacted]$3')
+  .replace(/\b(private|refresh|verification|recovery|access|entropy)(["']?\s*[:=]\s*)[^\s"',}]+/gi,
     '$1$2[redacted]')
   // Bare labels too: a device code reported as plain
   // "code:", "key:", "auth:", or "pass:" is still a
   // credential. Word-edged, so author/keyboard survive.
-  .replace(/\b(code|key|auth|pass|mnemonic|seed|webhook|dsn|hash)(["']?\s*(?:[:=]\s*|(?:is|was)\s+|(?:->|=>)\s*|[-|/]\s+))(["'])(?:\\[\s\S]|(?!\3)[\s\S])*?(?:\3|$)/gi,
+  .replace(/\b(code|key|auth|pass(?![-_ ]phrase\b)|mnemonic|seed|hash)(["']?\s*(?:[:=]\s*|(?:is|was)\s+|(?:->|=>)\s*|[-|/]\s+))(["'])(?:\\[\s\S]|(?!\3)[\s\S])*?(?:\3|$)/gi,
     '$1$2$3[redacted]$3')
-  .replace(/\b(code|key|auth|pass|mnemonic|seed|webhook|dsn|hash)(["':=\s]+(?:(?:is|was)["':=\s]+|(?:->|=>)\s*|[-|/]\s+)?)[^\s"',}]+/gi,
+  .replace(/\b(code|key|auth|pass(?![-_ ]phrase\b)|mnemonic|seed|hash)(["':=\s]+(?:(?:is|was)["':=\s]+|(?:->|=>)\s*|[-|/]\s+)?)[^\s"',}]+/gi,
     '$1$2[redacted]')
   // A quoted secret value can contain spaces, and an
   // unterminated quote (or one past the kept-text cap)
   // must not leave its later words behind.
-  .replace(/\b([\w-]*(?:api[-_. ]?key|(?:stream|ssh|access|signing|encryption|decryption|auth|login|recovery|backup|webhook|channel|device|user|master)[-_ ]?key|key(?:store|pair)|pass[-_ ]?word|(?:recovery|backup|master)[-_ ]?seed|webhook|dsn|client[-_. ]?id|(?:user|device|verification|auth|confirmation|security|recovery|login)[-_ ]?code|one[-_ ]?time[-_ ]?code|(?:recovery|seed)[-_ ]?phrase|secret[-_. ]?key|private[-_. ]?key|token|pass(?:word|wd|phrase|code)|pwd|pin(?:code)?|otp|totp|mfa|authorization|cookie|secret|session|credential|nonce|bearer|jwt|oauth|csrf|xsrf|signature|response|verifier|assertion|attestation|digest|proof|magic[-_ ]?link|signed[-_ ]?url|presigned[-_ ]?url|(?:reset|invite)[-_ ]?link)[\w-]*)(["']?\s*(?:[:=]\s*|(?:is|was)\s+|(?:->|=>)\s*|[-|/]\s+))(["'])(?:\\[\s\S]|(?!\3)[\s\S])*?(?:\3|$)/gi,
+  .replace(/\b([\w-]*(?:api[-_. ]?key|(?:stream|ssh|access|signing|encryption|decryption|auth|login|recovery|backup|webhook|channel|device|user|master)[-_ ]?key|key(?:store|pair)|pass[-_ ]?word|(?:recovery|backup|master)[-_ ]?seed|webhook(?:[-_ ]?(?:url|link))?|dsn|client[-_. ]?id|(?:user|device|verification|auth|confirmation|security|recovery|login)[-_ ]?code|one[-_ ]?time[-_ ]?code|(?:recovery|seed)[-_ ]?phrase|secret[-_. ]?key|private[-_. ]?key|token|pass(?:word|wd|phrase|code)|pwd|pin(?:code)?|otp|totp|mfa|authorization|cookie|secret|session|credential|nonce|bearer|jwt|oauth|csrf|xsrf|signature|response|verifier|assertion|attestation|digest|proof|magic[-_ ]?link|signed[-_ ]?url|presigned[-_ ]?url|(?:reset|invite|login|sign[-_ ]?in)[-_ ]?link|hmac|2fa|two[-_ ]?factor|connection[-_ ]?string|(?:database|db)[-_ ]?url)[\w-]*)(["']?\s*(?:[:=]\s*|(?:is|was)\s+|(?:->|=>)\s*|[-|/]\s+))(["'])(?:\\[\s\S]|(?!\3)[\s\S])*?(?:\3|$)/gi,
     '$1$2$3[redacted]$3')
-  .replace(/\b([\w-]*(?:api[-_. ]?key|(?:stream|ssh|access|signing|encryption|decryption|auth|login|recovery|backup|webhook|channel|device|user|master)[-_ ]?key|key(?:store|pair)|pass[-_ ]?word|(?:recovery|backup|master)[-_ ]?seed|webhook|dsn|client[-_. ]?id|(?:user|device|verification|auth|confirmation|security|recovery|login)[-_ ]?code|one[-_ ]?time[-_ ]?code|(?:recovery|seed)[-_ ]?phrase|secret[-_. ]?key|private[-_. ]?key|token|pass(?:word|wd|phrase|code)|pwd|pin(?:code)?|otp|totp|mfa|authorization|cookie|secret|session|credential|nonce|bearer|jwt|oauth|csrf|xsrf|signature|response|verifier|assertion|attestation|digest|proof|magic[-_ ]?link|signed[-_ ]?url|presigned[-_ ]?url|(?:reset|invite)[-_ ]?link)[\w-]*)(["':=\s]+(?:(?:is|was)["':=\s]+|(?:->|=>)\s*|[-|/]\s+)?)[^\s"',}]+/gi,
+  .replace(/\b([\w-]*(?:api[-_. ]?key|(?:stream|ssh|access|signing|encryption|decryption|auth|login|recovery|backup|webhook|channel|device|user|master)[-_ ]?key|key(?:store|pair)|pass[-_ ]?word|(?:recovery|backup|master)[-_ ]?seed|webhook(?:[-_ ]?(?:url|link))?|dsn|client[-_. ]?id|(?:user|device|verification|auth|confirmation|security|recovery|login)[-_ ]?code|one[-_ ]?time[-_ ]?code|(?:recovery|seed)[-_ ]?phrase|secret[-_. ]?key|private[-_. ]?key|token|pass(?:word|wd|phrase|code)|pwd|pin(?:code)?|otp|totp|mfa|authorization|cookie|secret|session|credential|nonce|bearer|jwt|oauth|csrf|xsrf|signature|response|verifier|assertion|attestation|digest|proof|magic[-_ ]?link|signed[-_ ]?url|presigned[-_ ]?url|(?:reset|invite|login|sign[-_ ]?in)[-_ ]?link|hmac|2fa|two[-_ ]?factor|connection[-_ ]?string|(?:database|db)[-_ ]?url)[\w-]*)(["':=\s]+(?:(?:is|was)["':=\s]+|(?:->|=>)\s*|[-|/]\s+)?)[^\s"',}]+/gi,
     '$1$2[redacted]')
 const headerText = (value) =>
   value == null ? null : redact(value).slice(0, 80)
@@ -327,7 +353,10 @@ class RumbleSession {
   }
 
   cookieNames () {
-    return [...new Set([...this.cookies.values()].map(c => c.name))].sort()
+    // A cookie name is server free text too: a credential
+    // set as the name must not ride out as a name.
+    return [...new Set([...this.cookies.values()]
+      .map(c => redact(c.name)))].sort()
   }
 
   cookieHeader (url) {
@@ -478,6 +507,9 @@ class RumbleSession {
         server: headerText(response.headers.get('server')),
         bytes: body.length,
         body,
+        // Internal only, never printed: the caller checks the
+        // redirects landed on the page that was asked for.
+        finalUrl: current,
         hops: [...this.hops]
       }
     }
@@ -487,8 +519,21 @@ class RumbleSession {
 
 // Marker-level mirrors of parse_video_results / parse_channel_videos:
 // enough to say the page carried readable results, not a full parse.
+// Markers inside a comment or template are not rendered
+// results; a search article inside a script is not either.
+// The channel grid's own script is its evidence, so scripts
+// stay for that count.
+const stripInert = (html, scripts = false) => {
+  const visible = html
+    .replace(/<!--[\s\S]*?(?:-->|$)/g, '')
+    .replace(/<template\b[^>]*>[\s\S]*?(?:<\/template\s*>|$)/gi, '')
+  return scripts
+    ? visible.replace(/<script\b[^>]*>[\s\S]*?(?:<\/script\s*>|$)/gi, '')
+    : visible
+}
 export function countRumbleSearchResults (html) {
-  const blocks = html.split(/<article\b[^>]*class="[^"]*\bvideo-item\b/).slice(1)
+  const blocks = stripInert(html, true)
+    .split(/<article\b[^>]*class="[^"]*\bvideo-item\b/).slice(1)
   // A flood of result-shaped blocks is not a search page:
   // fail closed instead of counting it as evidence.
   if (blocks.length > 10_000) {
@@ -502,7 +547,10 @@ export function countRumbleSearchResults (html) {
     // rails) are not this result, and a repeated video counts
     // once, as parse_video_results dedupes by id.
     const block = raw.split(/<\/article\b/i)[0]
-    const id = block.match(/\/v([0-9a-zA-Z]{1,20})[-.]/)?.[1]
+    // The video link itself, on Rumble or relative: a
+    // /v<id> shape in text or on another host is no result.
+    const id = block.match(
+      /href\s*=\s*["'](?:https:\/\/(?:www\.)?rumble\.com)?\/v([0-9a-zA-Z]{1,20})[-.]/i)?.[1]
     if (!id || seen.has(id)) continue
     seen.add(id)
     if (!firstTitle) {
@@ -523,7 +571,7 @@ export function countRumbleSearchResults (html) {
 export function countRumbleChannelVideos (html) {
   const seen = new Set()
   let grids = 0
-  for (const match of html.matchAll(/<rum-videos-grid\b[^>]*>\s*<script\b[^>]*>([\s\S]*?)<\/script>/g)) {
+  for (const match of stripInert(html).matchAll(/<rum-videos-grid\b[^>]*>\s*<script\b[^>]*>([\s\S]*?)<\/script>/g)) {
     grids++
     try {
       const items = JSON.parse(match[1]).items
@@ -551,6 +599,20 @@ export function countRumbleChannelVideos (html) {
   return { grids, videos: seen.size }
 }
 
+// A redirect that lands elsewhere (home, login, another
+// channel, another query) is not the page that was asked
+// for, however result-shaped its body is. The final URL
+// itself is never printed; only this verdict is.
+function onRequestedPage (finalUrl, paths, query = null) {
+  try {
+    const url = new URL(finalUrl)
+    const path = url.pathname.toLowerCase()
+    return paths.some(expected =>
+      path === expected || path.startsWith(`${expected}/`)) &&
+      (query === null || url.searchParams.get('q') === query)
+  } catch { return false }
+}
+
 async function rumbleSteps (config, fetchImpl) {
   const session = new RumbleSession(fetchImpl)
   const steps = []
@@ -572,11 +634,16 @@ async function rumbleSteps (config, fetchImpl) {
   let channelId = null
   if (search.body && !search.browserCheck) {
     const counted = countRumbleSearchResults(search.body)
+    const onPage = onRequestedPage(
+      search.finalUrl, ['/search/video'], config.rumbleQuery)
     step.results = counted.results
     step.firstTitle = counted.firstTitle
-    channelId = counted.firstChannelId
-    step.firstChannelId = channelId
-    step.ok = search.status === 200 && counted.results > 0 && !step.error
+    // A channel named by some other page is not followed.
+    channelId = onPage ? counted.firstChannelId : null
+    step.firstChannelId = channelId ? redact(channelId) : null
+    if (!onPage) step.error ??= 'redirected away from requested page'
+    step.ok = search.status === 200 && counted.results > 0 &&
+      onPage && !step.error
   }
   steps.push(step)
 
@@ -584,7 +651,7 @@ async function rumbleSteps (config, fetchImpl) {
     const page = await session.getPage(`${RUMBLE_ORIGIN}/${channelId}`)
     const channelStep = {
       step: 'rumble-channel',
-      channelId,
+      channelId: redact(channelId),
       ok: false,
       status: page.status ?? null,
       hops: page.hops,
@@ -596,10 +663,18 @@ async function rumbleSteps (config, fetchImpl) {
     }
     if (page.body && !page.browserCheck) {
       const counted = countRumbleChannelVideos(page.body)
+      // /c/<name> and /user/<name> name the same channel;
+      // a tab under it is still its page, another name is not.
+      const name = channelId.split('/')[1].toLowerCase()
+      const onPage = onRequestedPage(
+        page.finalUrl, [`/c/${name}`, `/user/${name}`])
       channelStep.grids = counted.grids
       channelStep.videos = counted.videos
+      if (!onPage) {
+        channelStep.error ??= 'redirected away from requested page'
+      }
       channelStep.ok = page.status === 200 && counted.videos > 0 &&
-        !channelStep.error
+        onPage && !channelStep.error
     }
     steps.push(channelStep)
   }
@@ -631,9 +706,8 @@ const isClaimId = (value) =>
 // or excludes the item: error/errors beside the payload, a
 // non-success errorCode/code, a failure status/state, or an
 // ok/success/successful false.
-const stripInvisible = (value) => foldLeetReversed(
-  value.normalize('NFKC')
-    .replace(/[\p{Cf}\u034f\u180e\u115f\u1160\u2800\u3164\ufe00-\ufe0f\u{e0100}-\u{e01ef}]/gu, ''))
+const stripInvisible = (value) =>
+  foldLeetReversed(normalizeFreeText(value))
 // Claim names compare normalized, as in the recorder: casing,
 // separators, dots, spaces, invisible characters, and
 // fullwidth spellings name the same claim.
@@ -651,31 +725,39 @@ const FAILURE_STATUSES = new Set([
   'unknown', 'offline', 'disconnected', 'rate-limited',
   'declined', 'aborted', 'skipped', 'partial', 'incomplete',
   'banned', 'suspended', 'deleted', 'disabled', 'inactive',
-  'gone', 'timed-out'
+  'gone', 'timed-out', 'fail', 'signed-out', 'not-signed-in',
+  'loading', 'truncated', 'mock', 'simulated', 'dry-run',
+  'replay'
 ])
+const FAILURE_COMPACT = new Set(
+  [...FAILURE_STATUSES].map(status => status.replace(/-/g, '')))
 // A failure status with words around it ('denied by server')
 // is still that failure, as in the Twitch recorder: match a
-// known status as a hyphen-bounded part of the phrase.
+// known status as a hyphen-bounded part of the phrase. The
+// compact spelling (timedout, signedout, notfound) is the
+// same status with its separators dropped.
 const failureStatus = (value) => {
   if (typeof value !== 'string') return false
   const normalized = stripInvisible(value).toLowerCase()
     .replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '')
-  return [...FAILURE_STATUSES].some((status) =>
-    normalized === status ||
-    normalized.startsWith(`${status}-`) ||
-    normalized.endsWith(`-${status}`) ||
-    normalized.includes(`-${status}-`))
+  return FAILURE_COMPACT.has(normalized.replace(/-/g, '')) ||
+    [...FAILURE_STATUSES].some((status) =>
+      normalized.startsWith(`${status}-`) ||
+      normalized.endsWith(`-${status}`) ||
+      normalized.includes(`-${status}-`))
 }
 // The error may sit nested in a container (result.meta, an
 // item's value object) beside otherwise clean items, in any
 // claim spelling: a false ok/success, a fixture label, a
-// failure status phrase. Item lists stay per-item, so arrays
-// are not walked here. Past the entry budget the shape is
-// unscanned and vetoes rather than passing clean.
+// failure status phrase. Item lists stay per-item, so those
+// arrays are not walked here; a container array (meta: [{…}])
+// is walked like the object it wraps. Past the entry budget
+// the shape is unscanned and vetoes rather than passing clean.
 function hasErrorShape (obj, top = false) {
-  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return false
+  if (!obj || typeof obj !== 'object') return false
   const seen = new WeakSet()
-  const stack = [[obj, top]]
+  const stack = Array.isArray(obj)
+    ? obj.map(entry => [entry, top]) : [[obj, top]]
   let budget = 100_000
   while (stack.length > 0) {
     const [current, isTop] = stack.pop()
@@ -706,22 +788,35 @@ function hasErrorShape (obj, top = false) {
           (['ok', 'success', 'successful', 'issuccess',
             'succeeded', 'passed', 'complete', 'completed',
             'done', 'verified', 'confirmed', 'valid',
-            'available'].includes(name) && falseClaim) ||
+            'available'].includes(name) &&
+            (falseClaim || failureStatus(value))) ||
           // live:false vetoes only at the document/result top:
           // inside an item it can name a stream state.
           (isTop && (name === 'live' || name === 'islive') &&
             falseClaim) ||
-          (['fixture', 'isfixture', 'mock', 'simulated',
-            'dryrun', 'replay', 'truncated', 'incomplete',
-            'partial', 'pending', 'blocked', 'denied',
-            'rejected', 'revoked', 'expired', 'cancelled',
-            'canceled', 'skipped', 'aborted', 'declined',
-            'banned', 'suspended', 'disabled', 'deleted',
-            'inactive', 'unavailable', 'gone'].includes(name) &&
+          // is/has spellings name the same flag: isBlocked,
+          // hasError, isMock, hasFailed.
+          (['fixture', 'mock', 'simulated', 'error', 'failed',
+            'failure', 'dryrun', 'replay', 'truncated',
+            'incomplete', 'partial', 'pending', 'blocked',
+            'denied', 'rejected', 'revoked', 'expired',
+            'cancelled', 'canceled', 'skipped', 'aborted',
+            'declined', 'banned', 'suspended', 'disabled',
+            'deleted', 'inactive', 'unavailable', 'gone']
+            .includes(name.replace(/^(?:is|has)/, '')) &&
             trueFlag) ||
+          ((name === 'failedcount' || name === 'failurescount') &&
+            Number(value) > 0) ||
           ((name === 'status' || name === 'state' ||
               name === 'result' || name === 'outcome' ||
-              name === 'verdict') && failureStatus(value)) ||
+              name === 'verdict' || name === 'statuscode' ||
+              name === 'httpstatus') &&
+            (failureStatus(value) || Number(value) >= 400)) ||
+          // A nested error code is the error it names; a
+          // nested language or country code is not, so only
+          // an HTTP-shaped or failure-word code vetoes here.
+          (name === 'code' &&
+            (Number(value) >= 400 || failureStatus(value))) ||
           ((name === 'evidencetier' || name === 'tier') &&
             normClaim(value) !== 'live' &&
             normClaim(value) !== 'fetch') ||
@@ -733,8 +828,14 @@ function hasErrorShape (obj, top = false) {
               normClaim(String(value))))) {
         return true
       }
-      if (value && typeof value === 'object' &&
-          !Array.isArray(value)) stack.push([value, false])
+      if (Array.isArray(value)) {
+        if (!['items', 'hits', 'results', 'claims'].includes(name)) {
+          if (value.length > budget) return true
+          for (const entry of value) stack.push([entry, false])
+        }
+      } else if (value && typeof value === 'object') {
+        stack.push([value, false])
+      }
     }
   }
   return false
@@ -795,7 +896,10 @@ async function odyseeSteps (config, fetchImpl) {
   // is known (odysee_channel_page_request, videos tab).
   const resolveUrl = `lbry://${config.odyseeChannel.replace(':', '#')}`
   const resolveStep = {
-    step: 'odysee-resolve', channel: config.odyseeChannel, ok: false, status: null, error: null
+    // The channel is free text a credential could be pasted
+    // into, like the queries: echoed redacted, used as given.
+    step: 'odysee-resolve', channel: redact(config.odyseeChannel),
+    ok: false, status: null, error: null
   }
   let claimId = null
   try {
@@ -855,11 +959,29 @@ async function odyseeSteps (config, fetchImpl) {
       const items = doc?.result?.items
       pageStep.error = tooLarge ? 'response too large' : rpcError(doc)
       if (Array.isArray(items)) {
-        // Only this channel's own claims count (signing_channel,
-        // as odysee_author reads it): another channel's page
-        // riding in the answer is not this channel's proof.
+        // Only this channel's own stream claims count
+        // (signing_channel, as odysee_author reads it):
+        // another channel's page, the channel claim itself,
+        // a non-stream claim, or a private/unlisted/members
+        // item the request excluded is not this channel's
+        // public video proof. Absent type fields stay
+        // allowed, as in the Rumble grid count.
+        const itemTags = item => [item?.tags, item?.value?.tags]
+          .flatMap(tags => Array.isArray(tags) ? tags : [tags])
+          .filter(tag => typeof tag === 'string')
+          .map(tag => tag.toLowerCase())
+        const streamType = item =>
+          item?.value?.stream_type ?? item?.stream_type
         const valid = items.length > 10_000 ? [] : [...new Map(
           items.filter(item => isClaimId(item?.claim_id) &&
+            item.claim_id !== claimId &&
+            (item?.value_type === undefined ||
+              item.value_type === 'stream') &&
+            (streamType(item) === undefined ||
+              ['video', 'audio'].includes(streamType(item))) &&
+            !itemTags(item).some(tag =>
+              ['c:unlisted', 'c:private', 'c:members-only']
+                .includes(tag)) &&
             !hasErrorShape(item) &&
             !hasErrorShape(item?.signing_channel) &&
             item?.signing_channel?.claim_id === claimId)
@@ -923,10 +1045,13 @@ if (import.meta.url === `file://${process.argv[1]}`) {
     console.log(usage())
   } else if (config.dryRun) {
     // Queries are free text a credential could be pasted
-    // into; the plan names the channel, never the queries.
+    // into; the plan names the channel redacted, never the
+    // queries.
     console.log(JSON.stringify({
       ...config, rumbleQuery: '[redacted]',
-      odyseeQuery: '[redacted]', network: false
+      odyseeQuery: '[redacted]',
+      odyseeChannel: redact(config.odyseeChannel),
+      network: false
     }))
   } else {
     const report = await run(config)

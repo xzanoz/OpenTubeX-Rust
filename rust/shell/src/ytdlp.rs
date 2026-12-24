@@ -504,16 +504,20 @@ fn custom_args_have_positional(arguments: &[String]) -> bool {
 }
 
 /// Whether a custom argument carries a credential in its value:
-/// an `Authorization`, `Proxy-Authorization`, or `Cookie` header
-/// added with `--add-header(s)`, or userinfo in a `--proxy` or
-/// `--geo-verification-proxy` URL. The denied options above keep
-/// passwords and cookies out of the argument vector (and so out
-/// of the process list and the persisted queue file), and the
-/// configured cookie source is the only way cookies reach
-/// yt-dlp; these values would walk the same credential back in,
-/// and yt-dlp sends an added authorization header to every
-/// domain it requests, not just the media host. Ordinary
-/// headers and proxies without userinfo stay allowed, as do
+/// a credential header added with `--add-header(s)` (not just
+/// `Authorization`/`Cookie`: `X-Api-Key`, `X-Auth-Token`, and
+/// their kin name the same secret), userinfo in a URL-valued
+/// option (`--proxy`, `--geo-verification-proxy`, `--referer`,
+/// `--sponsorblock-api`), or a credential extractor argument
+/// (`youtube:po_token=...`, `visitor_data=...`). The denied
+/// options above keep passwords and cookies out of the argument
+/// vector (and so out of the process list and the persisted
+/// queue file), and the configured cookie source is the only
+/// way cookies reach yt-dlp; these values would walk the same
+/// credential back in, and yt-dlp sends an added authorization
+/// header to every domain it requests, not just the media host.
+/// Ordinary headers, URLs without userinfo, and extractor
+/// arguments like `player_client` stay allowed, as do
 /// unambiguous abbreviations of the option names.
 fn custom_args_have_credential(arguments: &[String]) -> bool {
     for (index, argument) in arguments.iter().enumerate() {
@@ -527,25 +531,91 @@ fn custom_args_have_credential(arguments: &[String]) -> bool {
         let header = ["add-header", "add-headers"]
             .iter()
             .any(|name| name.starts_with(option));
-        let proxy = ["proxy", "geo-verification-proxy"]
-            .iter()
-            .any(|name| name.starts_with(option));
-        if !header && !proxy {
+        let url = [
+            "proxy",
+            "geo-verification-proxy",
+            "referer",
+            "sponsorblock-api",
+        ]
+        .iter()
+        .any(|name| name.starts_with(option));
+        let extractor = "extractor-args".starts_with(option);
+        if !header && !url && !extractor {
             continue;
         }
         let Some(value) = attached.or_else(|| arguments.get(index + 1).map(String::as_str)) else {
             continue;
         };
         if header {
+            // A line break in the value could smuggle a second
+            // header past the name check below.
+            if value.contains(['\r', '\n']) {
+                return true;
+            }
             let name = value.split(':').next().unwrap_or_default().trim();
-            if ["authorization", "proxy-authorization", "cookie", "cookie2"]
-                .iter()
-                .any(|credential| name.eq_ignore_ascii_case(credential))
+            let normalized: String = name
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric())
+                .collect::<String>()
+                .to_ascii_lowercase();
+            if normalized.contains("apikey")
+                || name.split(['-', '_']).any(|segment| {
+                    [
+                        "authorization",
+                        "cookie",
+                        "cookie2",
+                        "token",
+                        "secret",
+                        "password",
+                        "passwd",
+                        "auth",
+                        "session",
+                        "credential",
+                        "credentials",
+                    ]
+                    .iter()
+                    .any(|credential| segment.eq_ignore_ascii_case(credential))
+                })
             {
                 return true;
             }
+        } else if extractor {
+            // `extractor:key=value;key=value`; only the keys
+            // name a credential, values stay the user's.
+            let args = value.split_once(':').map_or(value, |(_, rest)| rest);
+            if args.split(';').any(|pair| {
+                let key = pair.split('=').next().unwrap_or_default().trim();
+                [
+                    "po_token",
+                    "visitor_data",
+                    "api_key",
+                    "apikey",
+                    "access_token",
+                    "refresh_token",
+                    "auth_token",
+                    "token",
+                    "password",
+                    "passwd",
+                    "username",
+                    "secret",
+                    "cookie",
+                    "cookies",
+                    "authorization",
+                ]
+                .iter()
+                .any(|credential| key.eq_ignore_ascii_case(credential))
+            }) {
+                return true;
+            }
         } else {
-            let authority = value.split("://").nth(1).unwrap_or(value);
+            // Scheme-relative (`//user:pass@host`) carries the
+            // same userinfo into the argument vector and the
+            // persisted queue, even though yt-dlp then refuses
+            // the scheme-less proxy.
+            let authority = value
+                .split("://")
+                .nth(1)
+                .unwrap_or_else(|| value.strip_prefix("//").unwrap_or(value));
             let authority = authority.split(['/', '?', '#']).next().unwrap_or_default();
             if authority
                 .rsplit_once('@')
@@ -4949,9 +5019,24 @@ mod tests {
             vec!["--add-header", "Authorization: Bearer secret"],
             vec!["--add-headers=Cookie: session=secret"],
             vec!["--add-header", " proxy-authorization : Basic secret"],
+            // Credential headers beyond Authorization/Cookie,
+            // and a second header smuggled after a line break.
+            vec!["--add-header", "X-Api-Key: secret"],
+            vec!["--add-header", "X-Auth-Token: secret"],
+            vec!["--add-header", "X-Test: 1\r\nCookie: session=secret"],
             vec!["--proxy", "http://user:pass@127.0.0.1:8080"],
             vec!["--prox=socks5://user@127.0.0.1:1080"],
+            vec!["--proxy", "//user:pass@127.0.0.1:8080"],
             vec!["--geo-verification-proxy", "https://user:pass@example.com"],
+            vec!["--referer", "https://user:pass@example.com/"],
+            vec!["--sponsorblock-api=https://user:pass@example.com"],
+            // Credential extractor arguments, alone and after
+            // an ordinary one.
+            vec!["--extractor-args", "youtube:po_token=web+secret"],
+            vec![
+                "--extractor-args",
+                "youtube:player_client=default;visitor_data=secret",
+            ],
         ] {
             let request = DownloadRequest {
                 custom_args: custom.iter().map(|arg| arg.to_string()).collect(),
@@ -4967,9 +5052,15 @@ mod tests {
         // still the user's to configure.
         for custom in [
             vec!["--add-header", "X-Test: 1"],
+            vec!["--add-header", "Author: someone"],
             vec!["--add-header", "Referer: https://example.com/"],
             vec!["--proxy", "https://127.0.0.1:8080"],
             vec!["--proxy", "socks5://[::1]:1080"],
+            vec!["--referer", "https://example.com/watch"],
+            vec![
+                "--extractor-args",
+                "youtube:player_client=default,ios_producer",
+            ],
         ] {
             let request = DownloadRequest {
                 custom_args: custom.iter().map(|arg| arg.to_string()).collect(),

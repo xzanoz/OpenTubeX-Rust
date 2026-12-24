@@ -2614,9 +2614,12 @@ fn pairing_action_with<T: PairingTransport>(
 
 /// The `pairing_status` command body, generic over the
 /// transport so tests drive it against a fake. A waiting
-/// or failed poll restores the flow for the next poll;
-/// only a completed pairing, an expired invite, or a
-/// session that no longer matches the invite clears it.
+/// poll, or one that fails before the session is consumed,
+/// restores the flow for the next poll; a completed
+/// pairing, an expired invite, a session that no longer
+/// matches the invite, and any failure after a successful
+/// consume clear it, because the spent session must not
+/// be consumed again under a swapped payload.
 fn pairing_status_with<T: PairingTransport>(
     state: &PairingFlowState,
     make_transport: impl FnMut(&str) -> T,
@@ -2638,6 +2641,13 @@ fn pairing_status_at<T: PairingTransport>(
         _ => unreachable!("take_pollable only returns recipient or inviter"),
     };
     let origin = flow.origin.clone();
+    // Set once the server hands the sealed transfer over:
+    // from there every failure is terminal for this flow
+    // (the source releases the receiver on any poll error),
+    // so a later poll cannot consume the spent session
+    // again and pair under a payload swapped in after the
+    // first one failed to open or verify.
+    let mut consumed = false;
     let outcome = (|| {
         let mut client =
             PairingClient::with_transport(&flow.origin, None, make_transport(&flow.origin))
@@ -2686,16 +2696,17 @@ fn pairing_status_at<T: PairingTransport>(
                 bind_pairing_request_to_account(flow.request.clone(), account_id)
             })
             .ok_or_else(|| "The pairing request changed on the sync server.".to_owned())?;
-        let consumed = client
+        let consumed_transfer = client
             .consume_session(&flow.recipient.session_id, &flow.recipient.recipient_token)
             .map_err(exchange_error)?;
+        consumed = true;
         let mut hpke = ShellHpke;
         let transfer = decrypt_pairing_key(
             &mut hpke,
             &bound,
-            &consumed.approving_device_id,
+            &consumed_transfer.approving_device_id,
             &flow.recipient.recipient_key,
-            &consumed.encrypted_payload,
+            &consumed_transfer.encrypted_payload,
         )
         .map_err(|_| "The pairing response could not be verified.".to_owned())?;
         // An invite recipient already showed the
@@ -2763,11 +2774,19 @@ fn pairing_status_at<T: PairingTransport>(
             Ok(value)
         }
         Err(error) => {
-            // A consume may already have spent the session
-            // before a verification failure; restoring then
-            // only lets the next poll report the server's
-            // refusal instead of inventing a state here.
-            state.finish(Some(PairingFlow::Recipient(flow)));
+            // Before the consume, a failed poll is
+            // transient and the flow waits for the next
+            // one. After it, the session is spent: keeping
+            // the flow would let a later poll consume it
+            // again, so a server (or approver) that swaps
+            // the payload after a decrypt, comparison-code,
+            // or privacy-key failure could still complete
+            // this pairing without a fresh user action.
+            state.finish(if consumed {
+                None
+            } else {
+                Some(PairingFlow::Recipient(flow))
+            });
             Err(error)
         }
     }
@@ -5259,6 +5278,32 @@ mod tests {
         assert!(refused.contains("does not open"), "{refused}");
         assert!(!refused.contains(&privacy.key));
         assert!(!refused.contains(&privacy.token));
+
+        // The session was already consumed when verification
+        // failed, so the flow is gone: a later poll must not
+        // consume the spent session again and pair under a
+        // payload swapped in after the refusal, even one
+        // that would verify. Nothing is sent either.
+        fake.queue(vec![
+            FlowResponse::Session(Some(ACCOUNT_ID.to_owned()), true),
+            FlowResponse::Fixed(
+                200,
+                serde_json::json!({
+                    "approving_device_id": VECTOR_APPROVING_DEVICE_ID,
+                    "encrypted_payload": payload,
+                })
+                .to_string(),
+            ),
+            FlowResponse::Fixed(200, manifest_body()),
+            FlowResponse::Fixed(
+                200,
+                serde_json::json!({ "revision": 1, "payload": collection_payload() }).to_string(),
+            ),
+        ]);
+        let sent_before = fake.requests().len();
+        let gone = flow_status(&state, &fake).expect_err("flow cleared after consume");
+        assert!(gone.contains("No pairing session"), "{gone}");
+        assert_eq!(fake.requests().len(), sent_before);
     }
 
     /// Registers this device as a receiver showing its
@@ -5498,7 +5543,7 @@ mod tests {
                 &fake,
                 "usePairingCode",
                 Some(&qr_code()),
-                None,
+                Some(ORIGIN),
                 Some(false),
                 None
             ),
@@ -5510,7 +5555,7 @@ mod tests {
                 &fake,
                 "usePairingCode",
                 Some(&qr_code()),
-                None,
+                Some(ORIGIN),
                 None,
                 None
             ),

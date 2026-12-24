@@ -493,3 +493,224 @@ test('console-shaped secrets and normalized claims fail closed', async () => {
       JSON.stringify(extra))
   }
 })
+
+test('redirects away, inert markers, external links do not pass', async () => {
+  // Markers in a comment, script, or template, a video shape
+  // in plain text, and a video link on another host are not
+  // search results; a grid in a comment is not a channel page.
+  const article = '<article class="video-item ">' +
+    '<a href="/v1abc-x.html"></a><a href="/c/chan"></a></article>'
+  for (const html of [
+    `<!-- ${article} -->`,
+    `<script>const x = '${article}'</script>`,
+    `<template>${article}</template>`,
+    '<article class="video-item ">see /v1abc-x.html</article>',
+    '<article class="video-item ">' +
+      '<a href="https://evil.example.test/v1abc-x.html"></a></article>'
+  ]) {
+    assert.equal(countRumbleSearchResults(html).results, 0, html)
+  }
+  assert.equal(countRumbleChannelVideos(
+    '<!-- <rum-videos-grid><script>{"items":' +
+    '[{"url":"/v1abc-x.html"}]}</script></rum-videos-grid> -->').videos, 0)
+
+  const claim = 'a'.repeat(40)
+  const rest = async (url) => {
+    if (url.includes('lighthouse')) {
+      return Response.json([{ claimId: claim }])
+    }
+    if (url.includes('m=resolve')) {
+      return Response.json({ result: { 'lbry://@Odysee': {
+        claim_id: claim, value_type: 'channel', name: '@Odysee' } } })
+    }
+    return Response.json({ result: { items: [{
+      claim_id: 'c'.repeat(40),
+      signing_channel: { claim_id: claim }, name: 'one' }] } })
+  }
+  const page = (body) => new Response(body,
+    { headers: { 'content-type': 'text/html' } })
+  const grid = '<rum-videos-grid><script>{"items":' +
+    '[{"object_type":"video","url":"/v1abc-x.html"}]}' +
+    '</script></rum-videos-grid>'
+
+  // Search redirected home (or to another query) is not a
+  // search, and its channel is not followed; a channel
+  // redirected to another channel is not that channel.
+  for (const [searchTarget, channelTarget, searchOk, channelOk] of [
+    ['https://rumble.com/', null, false, null],
+    ['https://rumble.com/search/video?q=other', null, false, null],
+    [null, 'https://rumble.com/c/Other', true, false],
+    // Canonical hops still pass: www, trailing slash, a tab
+    // under the same channel.
+    ['https://www.rumble.com/search/video/?q=lofi',
+      'https://rumble.com/c/chan/videos', true, true]
+  ]) {
+    const fetchImpl = async (url) => {
+      url = String(url)
+      if (url === 'https://rumble.com/search/video?q=lofi' &&
+          searchTarget) {
+        return new Response('', {
+          status: 302, headers: { location: searchTarget } })
+      }
+      if (url.includes('/search/video')) return page(article)
+      if (url === 'https://rumble.com/') return page(article)
+      if (url.endsWith('/c/chan') && channelTarget) {
+        return new Response('', {
+          status: 302, headers: { location: channelTarget } })
+      }
+      if (url.includes('rumble.com/c/')) return page(grid)
+      return rest(url)
+    }
+    const report = await run(parseArgs([]), fetchImpl)
+    assert.equal(report.verdict.rumble.searchOk, searchOk, searchTarget)
+    assert.equal(report.verdict.rumble.channelOk, channelOk,
+      channelTarget)
+    assert.equal(report.passed, false)
+  }
+})
+
+test('Odysee non-stream, private, and claim-shaped errors do not pass', async () => {
+  const claim = 'a'.repeat(40)
+  const item = (extra) => ({
+    claim_id: 'c'.repeat(40),
+    signing_channel: { claim_id: claim }, name: 'one', ...extra
+  })
+  const fetchFor = (pageDoc, resolveDoc) => async (url) => {
+    url = String(url)
+    if (url.includes('rumble.com/search')) {
+      return new Response(
+        '<article class="video-item"><a href="/v1abc-x.html"></a>' +
+        '<h3 class="video-item--title">X</h3>' +
+        '<a href="/c/chan"></a></article>',
+        { headers: { 'content-type': 'text/html' } })
+    }
+    if (url.includes('rumble.com/c/')) {
+      return new Response(
+        '<rum-videos-grid><script>{"items":' +
+        '[{"object_type":"video","url":"/v1abc-x.html"}]}' +
+        '</script></rum-videos-grid>',
+        { headers: { 'content-type': 'text/html' } })
+    }
+    if (url.includes('lighthouse')) {
+      return Response.json([{ claimId: claim }])
+    }
+    if (url.includes('m=resolve')) {
+      return Response.json(resolveDoc ?? { result: {
+        'lbry://@Odysee': {
+          claim_id: claim, value_type: 'channel', name: '@Odysee' } } })
+    }
+    return Response.json(pageDoc)
+  }
+  // The channel claim itself, a channel/non-video claim, a
+  // private item, and error claims in container arrays and
+  // is/has/status-code spellings are not a public video page.
+  for (const bad of [
+    item({ claim_id: claim }),
+    item({ value_type: 'channel' }),
+    item({ value: { stream_type: 'document' } }),
+    item({ value: { tags: ['c:private'] } }),
+    item({ meta: [{ error: 'gone' }] }),
+    item({ hasError: true }),
+    item({ isBlocked: true }),
+    item({ statusCode: 500 }),
+    item({ status: 'signedout' }),
+    item({ status: 'timedout' }),
+    item({ success: 'failed' }),
+    item({ meta: { code: 403 } })
+  ]) {
+    const report = await run(parseArgs([]),
+      fetchFor({ result: { items: [bad] } }))
+    assert.equal(report.verdict.odysee.channelPageOk, false,
+      JSON.stringify(bad))
+    assert.equal(report.verdict.odysee.channelItems, 0)
+  }
+  // A clean stream item beside a bad one still counts once:
+  // item lists stay per-item.
+  const mixed = await run(parseArgs([]), fetchFor({ result: { items: [
+    item({ hasError: true }),
+    item({ claim_id: 'd'.repeat(40), value_type: 'stream',
+      value: { stream_type: 'video', tags: ['lofi'] } })
+  ] } }))
+  assert.equal(mixed.verdict.odysee.channelPageOk, true)
+  assert.equal(mixed.verdict.odysee.channelItems, 1)
+
+  // An error in a resolve container array, or a status code
+  // on the document, vetoes the resolve beside a clean claim.
+  for (const doc of [
+    { result: {
+      'lbry://@Odysee': {
+        claim_id: claim, value_type: 'channel', name: '@Odysee' },
+      meta: [{ error: 'gone' }] } },
+    { statusCode: 500, result: {
+      'lbry://@Odysee': {
+        claim_id: claim, value_type: 'channel', name: '@Odysee' } } }
+  ]) {
+    const report = await run(parseArgs([]),
+      fetchFor({ result: { items: [] } }, doc))
+    assert.equal(report.verdict.odysee.resolveOk, false)
+    assert.equal(report.verdict.odysee.channelPageOk, null)
+  }
+})
+
+test('split, encoded, and weak-label secrets do not survive', async () => {
+  for (const title of [
+    't-o-k-e-n=planted-split',
+    'a-p-i-k-e-y=planted-split-api',
+    'tok&#101;n=planted-entity-letter',
+    'token&#32;planted-entity-space',
+    'toke\u0301n=planted-combining',
+    'access_token%3Dplanted-percent',
+    'refresh_token%253Dplanted-double-percent',
+    'hmac=planted-hmac',
+    'private=planted-private',
+    'verification=planted-verification',
+    'pass phrase: planted-phrase horse',
+    'webhook url: https://example.invalid/planted-webhook',
+    'login link: https://example.invalid/planted-login',
+    'connection string: planted-connection',
+    'credential is planted-credential horse',
+    'https://example.invalid/password/planted-path',
+    'https://example.invalid/activate/planted-activate'
+  ]) {
+    const html = '<article class="video-item ">' +
+      '<a href="/v1abc-x.html"></a>' +
+      `<h3 class="video-item--title">${title}</h3>` +
+      '<a href="/c/Example">E</a></article>'
+    assert.ok(!countRumbleSearchResults(html).firstTitle
+      .includes('planted'), title)
+  }
+  // A weak label with only a space after it is a title word.
+  const plain = '<article class="video-item ">' +
+    '<a href="/v1abc-x.html"></a>' +
+    '<h3 class="video-item--title">Private Dance</h3></article>'
+  assert.equal(countRumbleSearchResults(plain).firstTitle,
+    'Private Dance')
+
+  // A credential set as a cookie name, and one pasted as the
+  // Odysee channel, are echoed redacted, never as given.
+  const fetchImpl = async (url, options = {}) => {
+    url = String(url)
+    if (url.includes('/search/video') && !options.headers?.Cookie) {
+      return new Response('', {
+        status: 302,
+        headers: {
+          location: url,
+          'set-cookie': 'ghp_' + 'A'.repeat(36) + '=1; Path=/'
+        }
+      })
+    }
+    if (url.includes('rumble.com')) {
+      return new Response(
+        '<article class="video-item"><a href="/v1abc-x.html"></a>' +
+        '<a href="/c/chan"></a></article>',
+        { headers: { 'content-type': 'text/html' } })
+    }
+    if (url.includes('lighthouse')) return Response.json([])
+    return Response.json({ error: { message: 'no' } })
+  }
+  const report = await run(
+    parseArgs(['--odysee-channel', '@token=planted-channel']),
+    fetchImpl)
+  assert.ok(!JSON.stringify(report).includes('ghp_'))
+  assert.ok(!JSON.stringify(report).includes('planted-channel'))
+})

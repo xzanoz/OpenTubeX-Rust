@@ -39,6 +39,12 @@ const MAX_BODY_BYTES = 64 * 1024 * 1024
 // wasm check and earn the clean verdict; below this floor the
 // new build is treated as naming no real wasm.
 const MIN_WASM_BYTES = 64 * 1024
+// Whitespace and comments between load-syntax tokens:
+// import /*c*/ 'https://cdn.example/bundle.js' and
+// new Worker(/*c*/ '...') are the same loads with a comment in
+// the gap, and a \s*-only pattern missed both spellings.
+const GAP = String.raw`(?:\s|/\*[\s\S]*?\*/|//[^\n]*\n)*`
+const GAP1 = String.raw`(?:\s|/\*[\s\S]*?\*/|//[^\n]*\n)+`
 
 // Reports name origin + pathname only: a query string can
 // carry a signed asset or a token, and neither belongs in
@@ -133,9 +139,32 @@ function inlineScripts(html) {
   return blocks
 }
 
+// Inline event handlers run the same code as an inline script:
+// <body onload="import('https://cdn.example/bundle.js')"> and
+// <details open ontoggle=...> load with no script block at all,
+// so scanning only <script> bodies let a handler-shipped bundle
+// vanish from both totals under the clean verdict. The handler
+// value is entity-decoded like any attribute before it runs.
+// Callers pass inert-stripped HTML, so a handler inside a
+// template/noscript (never wired up) counts for nothing.
+function handlerScripts(html) {
+  const blocks = []
+  for (const tag of html.matchAll(
+    /<[a-z](?:[^>"']|"[^"]*"|'[^']*')*>/gi)) {
+    for (const attr of tag[0].matchAll(
+      /[\s/]on[a-z]+\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/gi)) {
+      blocks.push(decodeEntities(attr[1] ?? attr[2] ?? attr[3]))
+    }
+  }
+  return blocks
+}
+
+const inlineCode = html =>
+  [...inlineScripts(html), ...handlerScripts(html)]
+
 function assetRefs(html) {
   html = inertStripped(html)
-  const scripts = inlineScripts(html)
+  const scripts = inlineCode(html)
   // src/href on load tags, plus quoted relative .js/.css/.wasm/.json
   // paths: the dist index boots via an inline module
   // (import './opentubex-web.js'; init('./opentubex-web_bg.wasm')),
@@ -222,7 +251,9 @@ function assetRefs(html) {
     // through the import map, not against the page URL, and a
     // template with ${} names no single file to fetch.
     ...scripts.flatMap(block =>
-      [...block.matchAll(/\b(?:from|import|importScripts)\s*\(?\s*["'`]([^"'`]+)["'`]/g)]
+      [...block.matchAll(new RegExp(
+        String.raw`\b(?:from|import|importScripts)${GAP}\(?${GAP}["'\`]([^"'\`]+)["'\`]`,
+        'g'))]
         .map(match => match[1])
         .filter(ref => !ref.includes('${') &&
           (/^(?:https?:)?\/\//i.test(ref) || /^\.\.?\//.test(ref) ||
@@ -368,38 +399,46 @@ function codeRefs(text, isCss) {
       /url\(\s*["']?([^"')]+)["']?\s*\)/gi)) refs.push(match[1].trim())
     return refs
   }
-  for (const match of text.matchAll(
-    /\b(?:from|import|importScripts)\s*\(?\s*["'`]([^"'`]+)["'`]/g)) {
+  for (const match of text.matchAll(new RegExp(
+    String.raw`\b(?:from|import|importScripts)${GAP}\(?${GAP}["'\`]([^"'\`]+)["'\`]`,
+    'g'))) {
     refs.push(match[1])
   }
-  for (const match of text.matchAll(
-    /\bnew\s+(?:URL|Worker|SharedWorker)\s*\(\s*["'`]([^"'`]+)["'`]/g)) {
+  for (const match of text.matchAll(new RegExp(
+    String.raw`\bnew${GAP1}(?:URL|Worker|SharedWorker)${GAP}\(${GAP}["'\`]([^"'\`]+)["'\`]`,
+    'g'))) {
     refs.push(match[1])
   }
-  for (const match of text.matchAll(
-    /\bserviceWorker\s*\.\s*register\s*\(\s*["'`]([^"'`]+)["'`]/g)) {
+  for (const match of text.matchAll(new RegExp(
+    String.raw`\bserviceWorker${GAP}\.${GAP}register${GAP}\(${GAP}["'\`]([^"'\`]+)["'\`]`,
+    'g'))) {
     refs.push(match[1])
   }
-  // A created element loads when its src/href/srcset is set:
-  // const s = document.createElement('script');
+  // A created element loads when its src/href/srcset/poster is
+  // set: const s = document.createElement('script');
   // s.src = 'https://cdn.example/bundle' named no import and no
   // attribute, so the CDN bundle vanished from both totals.
+  // The bracket spelling s['src'] = ... and a literal .poster
+  // assignment load exactly the same way and vanished too.
   // location.href is navigation, not a load of build weight.
-  for (const match of text.matchAll(
-    /\.(?:src|href|srcset)\s*=\s*["'`]([^"'`]+)["'`]/g)) {
+  for (const match of text.matchAll(new RegExp(
+    String.raw`(?:\.${GAP}(?:src|href|srcset|poster)|\[${GAP}["'\`](?:src|href|srcset|poster)["'\`]${GAP}\])${GAP}\+?=${GAP}["'\`]([^"'\`]+)["'\`]`,
+    'g'))) {
     if (text.slice(Math.max(0, match.index - 8), match.index)
       .endsWith('location')) continue
     refs.push(match[1].trim().split(/[\s,]+/)[0])
   }
-  for (const match of text.matchAll(
-    /\bsetAttribute\s*\(\s*["'`](?:src|href|srcset)["'`]\s*,\s*["'`]([^"'`]+)["'`]/g)) {
+  for (const match of text.matchAll(new RegExp(
+    String.raw`\bsetAttribute${GAP}\(${GAP}["'\`](?:src|href|srcset|poster)["'\`]${GAP},${GAP}["'\`]([^"'\`]+)["'\`]`,
+    'g'))) {
     refs.push(match[1].trim().split(/[\s,]+/)[0])
   }
   // XMLHttpRequest.open(method, url) loads a code asset exactly
   // like fetch(url): naming only fetch let an XHR-loaded CDN
   // bundle vanish from both totals under the clean verdict.
-  for (const match of text.matchAll(
-    /(?:\bfetch\s*\(|\.open\s*\(\s*["'`][A-Za-z]+["'`]\s*,)\s*["'`]([^"'`]+\.(?:m?js|css|wasm|json)(?:[?#][^"'`]*)?)["'`]/g)) {
+  for (const match of text.matchAll(new RegExp(
+    String.raw`(?:\bfetch${GAP}\(|\.open${GAP}\(${GAP}["'\`][A-Za-z]+["'\`]${GAP},)${GAP}["'\`]([^"'\`]+\.(?:m?js|css|wasm|json)(?:[?#][^"'\`]*)?)["'\`]`,
+    'g'))) {
     refs.push(match[1])
   }
   return refs
@@ -410,16 +449,32 @@ function codeRefs(text, isCss) {
 // registration from a variable, an element src/href/srcset/poster
 // assigned from a variable (the lazy-load spelling
 // img.src = img.dataset.src, or setAttribute('src', url)).
-// Literal spellings are measured or flagged by the reference
-// scans; computed ones name no file any scan can fetch or count,
-// so they are flagged instead. An empty import() (the usual
-// comment spelling) loads nothing and is not counted, and
-// neither is location.href navigation or a == comparison.
+// The same computed spellings in the other load APIs counted
+// for nothing: s.src = 'https://' + host, a template-literal
+// element src, new Worker('https://' + host), and the bracket
+// assignment s['src'] = url each shipped an uncounted bundle
+// under the clean verdict, while only import() was held to
+// the template/concat rule. Literal spellings are measured or
+// flagged by the reference scans; computed ones name no file
+// any scan can fetch or count, so they are flagged instead.
+// An empty import() (the usual comment spelling) loads nothing
+// and is not counted, and neither is location.href navigation
+// or a == comparison.
 function countDynamicLoads(text) {
-  const calls = [...text.matchAll(
-    /\b(?:import|importScripts)\s*\(\s*(?:`[^`]*\$\{|["'][^"']*["']\s*\+|(?![\s"'`)]))|\bnew\s+(?:Worker|SharedWorker)\s*\(\s*(?:`[^`]*\$\{|(?![\s"'`)]))|\bserviceWorker\s*\.\s*register\s*\(\s*(?:`[^`]*\$\{|(?![\s"'`)]))|\bsetAttribute\s*\(\s*["'`](?:src|href|srcset|poster)["'`]\s*,\s*(?![\s"'`])/g)].length
-  const assignments = [...text.matchAll(
-    /\.(?:src|href|srcset|poster)\s*\+?=(?![=>])\s*(?![\s"'`])/g)]
+  // The lookahead also excludes /: otherwise the GAP before it
+  // backtracks off a comment and a literal address after the
+  // comment (import(/*c*/ './chunk.js')) reads as computed.
+  const computed =
+    String.raw`(?:\`[^\`]*\$\{|["'][^"']*["']${GAP}\+|(?![\s"'\`)/]))`
+  const calls = [...text.matchAll(new RegExp(
+    String.raw`\b(?:import|importScripts)${GAP}\(${GAP}${computed}` +
+    String.raw`|\bnew${GAP1}(?:Worker|SharedWorker)${GAP}\(${GAP}${computed}` +
+    String.raw`|\bserviceWorker${GAP}\.${GAP}register${GAP}\(${GAP}${computed}` +
+    String.raw`|\bsetAttribute${GAP}\(${GAP}["'\`](?:src|href|srcset|poster)["'\`]${GAP},${GAP}${computed}`,
+    'g'))].length
+  const assignments = [...text.matchAll(new RegExp(
+    String.raw`(?:\.${GAP}(?:src|href|srcset|poster)|\[${GAP}["'\`](?:src|href|srcset|poster)["'\`]${GAP}\])${GAP}\+?=(?![=>])${GAP}${computed}`,
+    'g'))]
     .filter(match => !text.slice(Math.max(0, match.index - 8),
       match.index).endsWith('location')).length
   return calls + assignments
@@ -593,8 +648,11 @@ export async function measureOnce(pageUrl, fetchImpl = fetch) {
     // spellings are measured above; computed ones are flagged.
     // Fetched JS assets add theirs below: the dist bridge itself
     // loads its player/extractor with import(url), and scanning
-    // only the inline boot script let that weight vanish.
-    dynamicLoadCount = inlineScripts(html).reduce(
+    // only the inline boot script let that weight vanish. Inline
+    // event handlers are boot code too, and inert copies
+    // (template/noscript) run nothing, so both go through the
+    // same stripped inline-code scan as the reference scans.
+    dynamicLoadCount = inlineCode(live).reduce(
       (count, block) => count + countDynamicLoads(block), 0)
     const found = assetUrls(html, page.finalUrl)
     // Link-header loads merge into the same measured set as the
@@ -951,7 +1009,8 @@ export async function compareLoads(
       'named in the initial HTML or its Link header only (lazy ' +
       'chunks, fonts, and CSS ' +
       'url() assets named inside fetched JS/CSS are flagged as ' +
-      'unmeasured, and computed loads in inline or fetched scripts ' +
+      'unmeasured, and computed loads in inline, handler, or fetched ' +
+      'scripts ' +
       'are flagged as dynamic, neither counted), decoded bytes (fetch ' +
       'decompresses, so this is not wire size), no rendering/WASM ' +
       'compile/phone radio. Compare medians only when both builds ' +
@@ -998,7 +1057,7 @@ export async function compareLoads(
         'build it runs'
     } : {}),
     ...(dynamicLoads ? {
-      dynamicWarning: 'a build script (inline or fetched) ' +
+      dynamicWarning: 'a build script (inline, handler, or fetched) ' +
         'loads through a computed address (template/concatenated ' +
         'import, import/worker or element src/href from a ' +
         'variable; see ' +

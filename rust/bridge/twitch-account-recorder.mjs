@@ -55,7 +55,9 @@
 //   value (ok: 'failed'), an HTTP-style status
 //   code of 400 or more however written, a nonzero failed
 //   count, an is-prefixed
-//   failure flag, a fixture/mock kind or mode label, a second
+//   failure flag, a negated claim (notEnabled, unverified,
+//   loggedOut, a status of not-enabled or logged-out), a
+//   fixture/mock kind or mode label, a second
 //   alias for the same section in any
 //   shape, a malformed (non-list) item list, conflicting ids
 //   for one item or the signed-in user, or a follow whose only
@@ -269,7 +271,11 @@ const LEET_WORDS = new Set(('token secret password passphrase passcode passwd ' 
   'result outcome verdict ok manualpending signedout notsignedin timedout ' +
   'ratelimited internalerror serviceunavailable toomanyrequests notok errorcode ' +
   'errorcount hasfailed isfailed haserror iserror issuccess isfixture ismock ' +
-  'isreplay evidencetier httpstatus statuscode').split(' '))
+  'isreplay evidencetier httpstatus statuscode notenabled notready ' +
+  'notconnected notverified unverified loggedout notloggedin ' +
+  'notauthenticated unauthenticated notallowed notapproved unapproved ' +
+  'notdone notcompleted notvisible invisible disallowed notonline ' +
+  'notactive notvalid').split(' '))
 const LEET_COMPOUND = new RegExp([...LEET_WORDS]
   .filter((word) => word.length >= 5).join('|'))
 const LEET = { 0: 'o', 1: 'il', 3: 'e', 4: 'a', 5: 's', 6: 'g', 7: 't',
@@ -661,6 +667,17 @@ const FAILURE_STATUSES = new Set([
   // The short and plain spellings of the same endings: a
   // nested result of fail, exception, or false beside a
   // success status contradicts it like failed does.
+  // The negated spelling of a positive claim is the same
+  // ending as its failure flag: not-enabled beside a success
+  // is enabled false, logged-out is signed-out.
+  'not-enabled', 'not-ready', 'not-connected', 'not-online',
+  'not-visible', 'invisible', 'not-clickable', 'not-allowed',
+  'disallowed', 'not-granted', 'not-accepted', 'not-approved',
+  'unapproved', 'not-present', 'not-reachable', 'not-working',
+  'not-operational', 'not-healthy', 'not-verified', 'unverified',
+  'not-authenticated', 'unauthenticated', 'not-authorized',
+  'not-logged-in', 'logged-out', 'not-done', 'not-completed',
+  'not-complete', 'not-valid', 'not-successful', 'not-active',
   'fail', 'failing', 'fails', 'exception', 'crashed', 'crash',
   'broken', 'not-available', 'undelivered', 'not-delivered',
   'unreachable', 'not-reachable', 'halted', 'stopped',
@@ -736,6 +753,18 @@ const CLAIM_FIELDS = new Set([
   'working', 'operational', 'healthy', 'access'
 ])
 
+// A negated claim name is the failure flag of its positive
+// form: notEnabled, nonVerified, and unverified true veto
+// like enabled, verified false. The denial of a failure
+// (notFailed, unblocked) is not negated this way: failed and
+// blocked are not claim fields, so those stay clean.
+const isFailureField = (bare) => FAILURE_FIELDS.has(bare) ||
+  bare === 'loggedout' || bare === 'invisible' ||
+  bare === 'inaccessible' || bare === 'disallowed' ||
+  ((bare.startsWith('not') || bare.startsWith('non')) &&
+    CLAIM_FIELDS.has(bare.slice(3))) ||
+  (bare.startsWith('un') && CLAIM_FIELDS.has(bare.slice(2)))
+
 function deepError (section) {
   const seen = new WeakSet()
   const stack = [section]
@@ -783,7 +812,7 @@ function deepError (section) {
               (typeof entry === 'string' &&
                 ['false', 'no', 'off', '0', 'nope', 'nottrue', 'untrue', 'negative'].includes(
                   normClaim(entry))))) ||
-          (FAILURE_FIELDS.has(bare) &&
+          (isFailureField(bare) &&
             (entry === true || entry === 1 ||
               (typeof entry === 'string' &&
                 ['true', 'yes', 'on', '1', 'yep', 'yeah', 'affirmative'].includes(
@@ -792,7 +821,7 @@ function deepError (section) {
           // value (ok: 'failed', complete: 'pending',
           // pending: 'pending') contradicts the success
           // beside it exactly as a status field would.
-          ((CLAIM_FIELDS.has(bare) || FAILURE_FIELDS.has(bare)) &&
+          ((CLAIM_FIELDS.has(bare) || isFailureField(bare)) &&
             isFailureStatus(entry)) ||
           // A failed claim named by suffix (chatFailed, and
           // chatDeliaf folded to it) vetoes like the bare
@@ -1380,7 +1409,7 @@ export function recordTwitchAccountEvidence (snapshot) {
         normClaim(value) !== (top ? 'manualpending' : 'passed')) ||
       ((name === 'result' || name === 'outcome') &&
         isFailureStatus(value)) ||
-      (FAILURE_FIELDS.has(bare) &&
+      (isFailureField(bare) &&
         (value === true || value === 1 ||
           (typeof value === 'string' &&
             ['true', 'yes', 'on', '1', 'yep', 'yeah', 'affirmative'].includes(
@@ -1388,7 +1417,7 @@ export function recordTwitchAccountEvidence (snapshot) {
       // The top-level passed/verdict exemption above covers
       // this too: manual-pending around the skeleton is the
       // console's own verdict, not a nested failure claim.
-      ((CLAIM_FIELDS.has(bare) || FAILURE_FIELDS.has(bare)) &&
+      ((CLAIM_FIELDS.has(bare) || isFailureField(bare)) &&
         !(top && (name === 'passed' || name === 'verdict')) &&
         isFailureStatus(value)) ||
       ((name === 'phase' || name === 'health' ||
@@ -1526,10 +1555,14 @@ export function recordTwitchAccountEvidence (snapshot) {
           chatError = value
         }
       }
-      const account = truthy(event.signedin) ? 'in'
-        : truthy(event.signedout) ||
-            truthy(event.signincodepending) ||
-            truthy(event.signannotwired) ? 'out' : null
+      // An out claim in the same event as signedIn is the
+      // contradiction it reads as, not a clear signed-in.
+      const account = truthy(event.signedout) ||
+          truthy(event.loggedout) || truthy(event.notsignedin) ||
+          truthy(event.notloggedin) ||
+          truthy(event.signincodepending) ||
+          truthy(event.signannotwired) ? 'out'
+        : truthy(event.signedin) ? 'in' : null
       if (account !== null) {
         if (account === 'in' && previousAccount === 'out') {
           accountBracketed = true

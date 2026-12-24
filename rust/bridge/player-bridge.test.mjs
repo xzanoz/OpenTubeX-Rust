@@ -2988,6 +2988,77 @@ test('po-token: globalObject is window, or globalThis when the VM landed there',
   }
 })
 
+// GOOG_API_KEY rides the GenerateIT request as a header value, and
+// a Headers constructor quotes an invalid value in its TypeError,
+// which bridgeFail would append to the coded error: a corrupt or
+// swapped utils module must be library-invalid before any request,
+// and the key must never ride the error back to the host or a log.
+test('po-token: unusable GOOG_API_KEY is library-invalid, never quoted', async () => {
+  const realFetch = globalThis.fetch
+  let fetches = 0
+  globalThis.window = {}
+  // Like a real fetch, building the headers is where an invalid
+  // value throws (quoting it); the interpreter answer is local.
+  globalThis.fetch = async (url, init) => {
+    fetches++
+    if (String(url).includes('interpreter')) {
+      return { ok: true, status: 200, text: async () => 'window.MockBgVm = {}' }
+    }
+    new Headers(init.headers)
+    return { ok: true, status: 200, json: async () => ['integrity-token', 3700, 100] }
+  }
+  try {
+    for (const badKey of ['mock-secret\nInjected: 1', '', 'has space', 42,
+      'x'.repeat(257)]) {
+      const bgutilsUrls = mockBgutilsUrls({
+        botguard: `
+          export const BotGuardClient = {
+            async create() {
+              return { async snapshot() { return 'botguard-response' } }
+            }
+          }`,
+        utils: `
+          export const GOOG_API_KEY = ${JSON.stringify(badKey)}
+          export const buildURL = () => 'https://example.invalid/GenerateIT'`,
+        webpo: `
+          export const WebPoMinter = {
+            async create() {
+              return { mintAsWebsafeString: async () => 'mock-token' }
+            }
+          }`
+      })
+      await assert.rejects(mintPoToken({
+        bgutilsUrls,
+        videoId: 'vid1',
+        context: {},
+        initialAttestationData: {
+          R: {
+            bgChallenge: {
+              program: 'mock-program',
+              globalName: 'MockBgVm',
+              interpreterUrl: {
+                privateDoNotAccessOrElseTrustedResourceUrlWrappedValue:
+                  'https://www.youtube.com/interpreter.js'
+              }
+            }
+          }
+        },
+        ytConfig: {}
+      }), error => {
+        assert.equal(error.code, 'po-token/library-invalid')
+        assert.ok(!error.message.includes('mock-secret'),
+          `error quoted the key: ${error.message}`)
+        return true
+      })
+    }
+    assert.equal(fetches, 0)
+  } finally {
+    globalThis.fetch = realFetch
+    delete globalThis.window
+    discardAttestation()
+  }
+})
+
 // bgutilsUrls may arrive by host injection
 // (window.OpenTubeXHost.bgutilsUrls, the webview/renderer path) with
 // an explicit key winning per key; challenge failures are coded

@@ -1584,7 +1584,7 @@ pub const PARITY_AUDIT: &[ParityItem] = &[
 /// Innertube P1, not as a P0 closure.
 pub const NEXT_GAPS: &[(&str, &str, &str)] = &[
     ("P0", "Innertube and SABR data path",
-     "The plain web has a fetch UMP transport (createWebSabrUmpRequest in rust/bridge/player-bridge.js, SabrUmpHost::Web in rust/crates/opentubex-web/src/player.rs), but its CORS path to googlevideo is unproven in a real browser and a rejected fetch has no runtime fallback to a direct or manifest source, so the player can fail outright on plain web; plain-web BotGuard would also run in the page, not an isolated session. Code only, audited at 662a3ae6; no live plain-web or phone SABR run, so this gap stands."),
+     "The plain web has a fetch UMP transport (createWebSabrUmpRequest in rust/bridge/player-bridge.js, SabrUmpHost::Web in rust/crates/opentubex-web/src/player.rs), but its CORS path to googlevideo is unproven in a real browser and a rejected fetch has no runtime fallback to a direct or manifest source, so the player can fail outright on plain web; plain-web BotGuard would also run in the page, not an isolated session. Code only, audited at e6b57cce; no live plain-web or phone SABR run, so this gap stands."),
     ("P1", "Session, permissions, proxy, and request hooks",
      "macOS proxy applies only on macOS 14+ (macos-proxy is default-on in rust/shell/Cargo.toml, gated helper in po_token.rs macos_proxy_supported_for/proxy_url_supported); below 14 windows log direct, and no real-Mac proof exists yet; proxy_enable/disable cannot retarget open windows (creation-time proxy_url only)."),
     ("P1", "Deep links (opentubex://)",
