@@ -132,11 +132,36 @@ impl TwitchGqlError {
 
 /// What the caller sends: a POST to [`TWITCH_GQL_URL`] with these headers
 /// and body, giving up after `timeout_ms` or when its own signal aborts.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct GqlHttpRequest {
     pub headers: Vec<(String, String)>,
     pub body: String,
     pub timeout_ms: u64,
+}
+
+/// The `Authorization` header carries the account token, so `Debug`
+/// redacts its value (whatever the header name's case) instead of
+/// letting a logged request leak it. Other headers print as they are.
+impl std::fmt::Debug for GqlHttpRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let headers: Vec<(&str, &str)> = self
+            .headers
+            .iter()
+            .map(|(name, value)| {
+                let value = if name.eq_ignore_ascii_case("authorization") {
+                    "<redacted>"
+                } else {
+                    value.as_str()
+                };
+                (name.as_str(), value)
+            })
+            .collect();
+        f.debug_struct("GqlHttpRequest")
+            .field("headers", &headers)
+            .field("body", &self.body)
+            .field("timeout_ms", &self.timeout_ms)
+            .finish()
+    }
 }
 
 /// What the caller got back. `body` is the response text, or the error
@@ -161,7 +186,7 @@ pub struct PersistedQuery {
 /// viewer when Twitch refuses the token, instead of failing with
 /// [`TwitchGqlError::Unauthorized`]. `max_bytes` is the largest response
 /// read, when set.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct TwitchGqlRequest {
     pub query: Option<String>,
     pub persisted: Option<PersistedQuery>,
@@ -171,6 +196,23 @@ pub struct TwitchGqlRequest {
     pub timeout_ms: u64,
     pub retry_anonymous_on_401: bool,
     pub max_bytes: Option<usize>,
+}
+
+/// `Debug` shows only whether a token is present, never the token
+/// itself, so a logged request cannot leak the sign-in.
+impl std::fmt::Debug for TwitchGqlRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TwitchGqlRequest")
+            .field("query", &self.query)
+            .field("persisted", &self.persisted)
+            .field("variables", &self.variables)
+            .field("client_id", &self.client_id)
+            .field("token", &self.token.as_ref().map(|_| "<redacted>"))
+            .field("timeout_ms", &self.timeout_ms)
+            .field("retry_anonymous_on_401", &self.retry_anonymous_on_401)
+            .field("max_bytes", &self.max_bytes)
+            .finish()
+    }
 }
 
 impl Default for TwitchGqlRequest {
@@ -890,5 +932,43 @@ mod tests {
             with_twitch_after(&JsonValue::Object(Vec::new()), next).stringify(),
             "{\"after\":\"MzA=\"}"
         );
+    }
+
+    #[test]
+    fn debug_never_shows_the_token() {
+        let request = TwitchGqlRequest {
+            query: Some("{ user }".to_string()),
+            token: Some(TOKEN.to_string()),
+            ..TwitchGqlRequest::default()
+        };
+        let shown = format!("{request:?}");
+        assert!(!shown.contains(TOKEN), "{shown}");
+        assert!(shown.contains("token: Some(\"<redacted>\")"), "{shown}");
+
+        // Even an empty token is redacted, and no token stays `None`.
+        let empty = TwitchGqlRequest {
+            token: Some(String::new()),
+            ..TwitchGqlRequest::default()
+        };
+        assert!(format!("{empty:?}").contains("token: Some(\"<redacted>\")"));
+        let anonymous = TwitchGqlRequest::default();
+        assert!(format!("{anonymous:?}").contains("token: None"));
+
+        // The built HTTP request redacts its Authorization value,
+        // whatever the header name's case, and keeps the rest.
+        for name in ["Authorization", "authorization", "AUTHORIZATION"] {
+            let http = GqlHttpRequest {
+                headers: vec![
+                    ("Client-ID".to_string(), TWITCH_TV_CLIENT_ID.to_string()),
+                    (name.to_string(), format!("OAuth {TOKEN}")),
+                ],
+                body: "{}".to_string(),
+                timeout_ms: 1,
+            };
+            let shown = format!("{http:?}");
+            assert!(!shown.contains(TOKEN), "{shown}");
+            assert!(shown.contains("<redacted>"), "{shown}");
+            assert!(shown.contains(TWITCH_TV_CLIENT_ID), "{shown}");
+        }
     }
 }

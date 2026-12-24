@@ -211,6 +211,107 @@ pub fn describe_error(error: &SignInError) -> DescribedError {
     }
 }
 
+/// One account capability a live check can prove. Watching never
+/// needs an account, so these cover only what signing in adds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TwitchAccountCheck {
+    SignIn,
+    Chat,
+    Redeem,
+    Follow,
+}
+
+/// What one check showed. `Missing` is no proof yet: not attempted,
+/// still pending, or the shell callback is not wired. `Failed` is an
+/// attempt Twitch refused or did not confirm (a denied or expired
+/// sign-in, an unauthorized token, a redeem error code, a follow
+/// mutation without its follow). Signed out is `Missing`, never
+/// `Failed`: it is a supported state, not an error.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TwitchCheckOutcome {
+    Confirmed,
+    #[default]
+    Missing,
+    Failed,
+}
+
+/// The proof gathered for a Twitch account, one outcome per check.
+/// It holds no token, device code, or account identity, so its
+/// `Debug` output is safe to log as it is.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TwitchAccountEvidence {
+    pub sign_in: TwitchCheckOutcome,
+    pub chat: TwitchCheckOutcome,
+    pub redeem: TwitchCheckOutcome,
+    pub follow: TwitchCheckOutcome,
+}
+
+/// Whether the evidence proves the account end to end.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TwitchAccountVerdict {
+    /// Every check confirmed.
+    Complete,
+    /// Nothing failed, but some check has no proof yet.
+    Incomplete,
+    /// At least one check was attempted and refused or left
+    /// unconfirmed, whatever the others show.
+    Failed,
+}
+
+impl TwitchAccountEvidence {
+    fn outcomes(&self) -> [(TwitchAccountCheck, TwitchCheckOutcome); 4] {
+        [
+            (TwitchAccountCheck::SignIn, self.sign_in),
+            (TwitchAccountCheck::Chat, self.chat),
+            (TwitchAccountCheck::Redeem, self.redeem),
+            (TwitchAccountCheck::Follow, self.follow),
+        ]
+    }
+
+    /// The verdict. A failure dominates: one refused check is a
+    /// broken account flow, not merely an unproven one, even when
+    /// another check confirmed (the token may have been revoked
+    /// since). Downstream proof does not substitute for the sign-in
+    /// check itself, so chat/redeem/follow confirmed with sign-in
+    /// still `Missing` stays `Incomplete`.
+    pub fn verdict(&self) -> TwitchAccountVerdict {
+        let outcomes = self.outcomes();
+        if outcomes
+            .iter()
+            .any(|(_, outcome)| *outcome == TwitchCheckOutcome::Failed)
+        {
+            TwitchAccountVerdict::Failed
+        } else if outcomes
+            .iter()
+            .all(|(_, outcome)| *outcome == TwitchCheckOutcome::Confirmed)
+        {
+            TwitchAccountVerdict::Complete
+        } else {
+            TwitchAccountVerdict::Incomplete
+        }
+    }
+
+    /// The checks still without proof, in sign-in/chat/redeem/follow
+    /// order.
+    pub fn missing(&self) -> Vec<TwitchAccountCheck> {
+        self.checks_with(TwitchCheckOutcome::Missing)
+    }
+
+    /// The checks that were attempted and refused or left
+    /// unconfirmed, in the same order.
+    pub fn failed(&self) -> Vec<TwitchAccountCheck> {
+        self.checks_with(TwitchCheckOutcome::Failed)
+    }
+
+    fn checks_with(&self, wanted: TwitchCheckOutcome) -> Vec<TwitchAccountCheck> {
+        self.outcomes()
+            .into_iter()
+            .filter(|(_, outcome)| *outcome == wanted)
+            .map(|(check, _)| check)
+            .collect()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -356,5 +457,82 @@ mod tests {
             settings,
             ["twitchAccountSyncFollows", "twitchAccountEarnChannelPoints"]
         );
+    }
+
+    fn evidence(
+        sign_in: TwitchCheckOutcome,
+        chat: TwitchCheckOutcome,
+        redeem: TwitchCheckOutcome,
+        follow: TwitchCheckOutcome,
+    ) -> TwitchAccountEvidence {
+        TwitchAccountEvidence {
+            sign_in,
+            chat,
+            redeem,
+            follow,
+        }
+    }
+
+    #[test]
+    fn verdict_complete_only_when_every_check_confirmed() {
+        use TwitchCheckOutcome::*;
+        let all = evidence(Confirmed, Confirmed, Confirmed, Confirmed);
+        assert_eq!(all.verdict(), TwitchAccountVerdict::Complete);
+        assert!(all.missing().is_empty());
+        assert!(all.failed().is_empty());
+    }
+
+    #[test]
+    fn verdict_signed_out_is_incomplete_not_failed() {
+        // No account is a supported state (watching needs none), so
+        // the default evidence is unproven, never failed.
+        let none = TwitchAccountEvidence::default();
+        assert_eq!(none.verdict(), TwitchAccountVerdict::Incomplete);
+        assert_eq!(
+            none.missing(),
+            [
+                TwitchAccountCheck::SignIn,
+                TwitchAccountCheck::Chat,
+                TwitchAccountCheck::Redeem,
+                TwitchAccountCheck::Follow,
+            ]
+        );
+        assert!(none.failed().is_empty());
+    }
+
+    #[test]
+    fn verdict_downstream_proof_does_not_replace_sign_in() {
+        use TwitchCheckOutcome::*;
+        let downstream = evidence(Missing, Confirmed, Confirmed, Confirmed);
+        assert_eq!(downstream.verdict(), TwitchAccountVerdict::Incomplete);
+        assert_eq!(downstream.missing(), [TwitchAccountCheck::SignIn]);
+    }
+
+    #[test]
+    fn verdict_any_failure_dominates() {
+        use TwitchCheckOutcome::*;
+        // One refusal among confirmations is failed, not incomplete.
+        let refused = evidence(Confirmed, Confirmed, Failed, Confirmed);
+        assert_eq!(refused.verdict(), TwitchAccountVerdict::Failed);
+        assert_eq!(refused.failed(), [TwitchAccountCheck::Redeem]);
+        assert!(refused.missing().is_empty());
+
+        // A failure also dominates checks still missing, and both
+        // lists keep sign-in/chat/redeem/follow order.
+        let mixed = evidence(Failed, Missing, Failed, Missing);
+        assert_eq!(mixed.verdict(), TwitchAccountVerdict::Failed);
+        assert_eq!(
+            mixed.failed(),
+            [TwitchAccountCheck::SignIn, TwitchAccountCheck::Redeem]
+        );
+        assert_eq!(
+            mixed.missing(),
+            [TwitchAccountCheck::Chat, TwitchAccountCheck::Follow]
+        );
+
+        // Sign-in refused after downstream checks once confirmed
+        // (for example the token was revoked since) is failed.
+        let revoked = evidence(Failed, Confirmed, Confirmed, Confirmed);
+        assert_eq!(revoked.verdict(), TwitchAccountVerdict::Failed);
     }
 }

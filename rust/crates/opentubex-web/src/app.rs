@@ -59,10 +59,11 @@
 //! `download_*` registry is never touched with their ids), retry
 //! and retry-all restart a row through `ytdlp_download_start`
 //! from its `retryPayload` like Downloads.vue, pause-all and
-//! resume-all fan out to the per-row commands, and clearing a
-//! row edits the carrier list. Move, log, open, queue, and file
-//! removal have no shell command yet and say so instead of
-//! pretending. Watch
+//! resume-all fan out to the per-row commands, and clearing or
+//! reordering a queued row edits the carrier list (the shell has
+//! no move command yet, so its drain order does not follow).
+//! Log, open, queue, and file removal have no shell command yet
+//! and say so instead of pretending. Watch
 //! fetches DeArrow branding and SponsorBlock segments from the
 //! app (see `sponsor_fetch`) and merges them into the watch info
 //! the player starts with. The watch screen shows the cast menu
@@ -207,7 +208,7 @@ use crate::screens::external::{
     twitch_channel_login, twitch_channel_rewards_from_value, twitch_live_login, ExternalCategory,
     ExternalCategoryScreen, ExternalChannel, ExternalChannelScreen, ExternalItem,
     ExternalMediaScreen, ExternalPlaylist, ExternalPlaylistScreen, TwitchAccount,
-    TwitchChannelRewards, TwitchScreen, TwitchSignInPending,
+    TwitchActionState, TwitchChannelRewards, TwitchScreen, TwitchSignInPending,
 };
 #[cfg(target_arch = "wasm32")]
 use crate::screens::external::{fetch_external_shell_get, shell_fetch_platform};
@@ -1707,9 +1708,9 @@ fn cast_states_from_data(data: &AppData) -> Vec<CastProtocolState> {
 /// shell has one. The rows are yt-dlp records (`ytDlpDownloads`),
 /// so they map to the `ytdlp_download_*` commands, never the
 /// native `download_*` registry whose ids are a different space.
-/// Retry restarts through `download_retry_args`; move, log, open,
-/// queue, and file removal have no shell command yet, so they
-/// return `None` and the caller says so.
+/// Retry restarts through `download_retry_args` and move edits
+/// the carrier; log, open, queue, and file removal have no shell
+/// command yet, so they return `None` and the caller says so.
 fn download_shell_command(action: &str, id: i64) -> Option<(&'static str, Value)> {
     match action {
         "cancel" | "stop" if id > 0 => Some(("ytdlp_download_cancel", json!({ "id": id }))),
@@ -2083,13 +2084,26 @@ fn run_download_bulk(
 /// List-only download actions applied to the `ytDlpDownloads`
 /// carrier (map keyed by id, or array of rows): `clear` removes the
 /// row, `cancelled` marks it after the shell confirms the cancel,
-/// and `clear-failed` drops failed/canceled/skipped/missing rows.
-/// Returns whether anything changed. File deletion is not here:
-/// that is the shell's `download_remove`.
+/// `clear-failed` drops failed/canceled/skipped/missing rows, and
+/// `move-earlier`/`move-later` swap `queuePosition` with the
+/// neighboring queued row (the `move` action in
+/// `src/main/ytDlpDownloads.js`, peers ordered by
+/// `compareQueuedDownloads`). Returns whether anything changed.
+/// File deletion is not here: that is the shell's
+/// `download_remove`. The move edits the carrier only; the shell
+/// has no `ytdlp_download_move` yet, so its own queue drain order
+/// does not follow until that command exists.
 fn apply_download_list_action(data: &mut AppData, id: i64, action: &str) -> bool {
     let Some(carrier) = data.settings.get_mut("ytDlpDownloads") else {
         return false;
     };
+    if let Some(delta) = match action {
+        "move-earlier" => Some(-1isize),
+        "move-later" => Some(1),
+        _ => None,
+    } {
+        return move_download_in_carrier(carrier, id, delta);
+    }
     let row_id = |key: &str, row: &Value| {
         row.get("id")
             .and_then(Value::as_i64)
@@ -2151,6 +2165,70 @@ fn apply_download_list_action(data: &mut AppData, id: i64, action: &str) -> bool
         },
         _ => false,
     }
+}
+
+/// Swaps one queued row's `queuePosition` (falling back to its id,
+/// as the JavaScript does) with the peer `delta` places away.
+/// Peers are the rows still waiting: `queued`, or `paused` before
+/// they ever started. A row at the edge, or not waiting, does not
+/// move.
+fn move_download_in_carrier(carrier: &mut Value, id: i64, delta: isize) -> bool {
+    let mut rows: Vec<(i64, &mut Value)> = match carrier {
+        Value::Object(map) => map
+            .iter_mut()
+            .map(|(key, row)| (key.parse().unwrap_or(0), row))
+            .collect(),
+        Value::Array(rows) => rows.iter_mut().map(|row| (0, row)).collect(),
+        _ => return false,
+    };
+    let row_id =
+        |fallback: i64, row: &Value| row.get("id").and_then(Value::as_i64).unwrap_or(fallback);
+    let mut peers: Vec<usize> = rows
+        .iter()
+        .enumerate()
+        .filter(|(_, (_, row))| {
+            matches!(
+                row.get("status").and_then(Value::as_str),
+                Some("queued" | "paused")
+            ) && row.get("started").and_then(Value::as_bool) != Some(true)
+        })
+        .map(|(index, _)| index)
+        .collect();
+    peers.sort_by_key(|&index| {
+        let (fallback, row) = &rows[index];
+        let id = row_id(*fallback, row);
+        (
+            row.get("queuePosition")
+                .and_then(Value::as_i64)
+                .unwrap_or(id),
+            id,
+        )
+    });
+    let Some(at) = peers
+        .iter()
+        .position(|&index| row_id(rows[index].0, rows[index].1) == id)
+    else {
+        return false;
+    };
+    let Some(&other) = peers.get(at.wrapping_add_signed(delta)) else {
+        return false;
+    };
+    let position = |index: usize, rows: &[(i64, &mut Value)]| {
+        let (fallback, row) = &rows[index];
+        row.get("queuePosition")
+            .and_then(Value::as_i64)
+            .unwrap_or_else(|| row_id(*fallback, row))
+    };
+    let (mine, theirs) = (position(peers[at], &rows), position(other, &rows));
+    if mine == theirs {
+        return false;
+    }
+    for (index, value) in [(peers[at], theirs), (other, mine)] {
+        if let Value::Object(row) = &mut *rows[index].1 {
+            row.insert("queuePosition".to_owned(), json!(value));
+        }
+    }
+    true
 }
 
 /// Cast menu options from the shell's `cast_discover` reply
@@ -4789,18 +4867,65 @@ fn twitch_poll_interval_secs(value: &Value) -> f64 {
         .unwrap_or(5.0)
 }
 
+/// The Twitch panels' signals in one copyable bundle: identity,
+/// pending code, rewards, follow state, and one action state
+/// per shell command, so every reply lands its busy/error where
+/// the panel that offered the action can show it with a Retry.
+#[derive(Clone, Copy)]
+struct TwitchSignals {
+    account: RwSignal<Option<TwitchAccount>>,
+    pending: RwSignal<Option<TwitchSignInPending>>,
+    rewards: RwSignal<Option<TwitchChannelRewards>>,
+    following: RwSignal<Option<bool>>,
+    live_verified: RwSignal<bool>,
+    account_action: RwSignal<TwitchActionState>,
+    send_action: RwSignal<TwitchActionState>,
+    rewards_load_action: RwSignal<TwitchActionState>,
+    redeem_action: RwSignal<TwitchActionState>,
+    follow_action: RwSignal<TwitchActionState>,
+    // Which account command failed last, so the panel's Retry
+    // reruns that one; `None` retries the status check.
+    account_retry: RwSignal<Option<&'static str>>,
+}
+
+impl TwitchSignals {
+    fn new(account: Option<TwitchAccount>, following: Option<bool>) -> Self {
+        Self {
+            account: RwSignal::new(account),
+            pending: RwSignal::new(None),
+            rewards: RwSignal::new(None),
+            following: RwSignal::new(following),
+            live_verified: RwSignal::new(false),
+            account_action: RwSignal::new(TwitchActionState::default()),
+            send_action: RwSignal::new(TwitchActionState::default()),
+            rewards_load_action: RwSignal::new(TwitchActionState::default()),
+            redeem_action: RwSignal::new(TwitchActionState::default()),
+            follow_action: RwSignal::new(TwitchActionState::default()),
+            account_retry: RwSignal::new(None),
+        }
+    }
+}
+
 /// Asks the shell for one channel's rewards document and folds
 /// it into the panel's signal with the screen's own parser; a
 /// failed ask leaves the signal as it is (empty on first load,
-/// the last balance after a redeem), never a faked balance.
-fn refresh_twitch_rewards(login: String, rewards: RwSignal<Option<TwitchChannelRewards>>) {
+/// the last balance after a redeem), never a faked balance, and
+/// records the error for the panel's Retry.
+fn refresh_twitch_rewards(login: String, signals: TwitchSignals) {
+    signals.rewards_load_action.update(|action| action.start());
     invoke_shell(
         "twitch_channel_rewards",
         json!({ "login": login }),
-        Box::new(move |reply| {
-            if let Ok(doc) = reply {
-                rewards.set(twitch_channel_rewards_from_value(&doc));
+        Box::new(move |reply| match reply {
+            Ok(doc) => {
+                signals
+                    .rewards_load_action
+                    .update(|action| action.succeed());
+                signals.rewards.set(twitch_channel_rewards_from_value(&doc));
             }
+            Err(message) => signals
+                .rewards_load_action
+                .update(|action| action.fail("Loading channel points", &message)),
         }),
     );
 }
@@ -4831,63 +4956,92 @@ fn after_secs(_secs: f64, _done: Box<dyn FnOnce()>) {}
 /// JS settings flow does: `pending`/`slow_down` keep polling at
 /// the interval the answer names, `signed_in` lands the account
 /// (and the channel's rewards), `denied`/`expired` clear the
-/// code. A failed poll keeps polling while a sign-in is still
-/// pending in the shell; "no sign-in in progress" stops.
-fn poll_twitch_sign_in(
-    account: RwSignal<Option<TwitchAccount>>,
-    pending: RwSignal<Option<TwitchSignInPending>>,
-    rewards: RwSignal<Option<TwitchChannelRewards>>,
-    login: Option<String>,
-) {
+/// code and say so. A failed poll keeps polling while a sign-in
+/// is still pending in the shell and shows that it is retrying;
+/// "no sign-in in progress" stops.
+fn poll_twitch_sign_in(signals: TwitchSignals, login: Option<String>) {
     invoke_shell(
         "twitch_account_sign_in_poll",
         json!({}),
         Box::new(move |reply| match reply {
             Ok(reply) => match reply.get("state").and_then(Value::as_str) {
                 Some("signed_in") => {
-                    pending.set(None);
-                    account.set(reply.get("account").and_then(twitch_account_identity));
-                    if let Some(login) = login {
-                        refresh_twitch_rewards(login, rewards);
+                    signals.pending.set(None);
+                    signals
+                        .account
+                        .set(reply.get("account").and_then(twitch_account_identity));
+                    signals
+                        .live_verified
+                        .set(signals.account.get_untracked().is_some());
+                    signals.account_action.update(|action| action.succeed());
+                    if signals.account.get_untracked().is_some() {
+                        if let Some(login) = login {
+                            refresh_twitch_rewards(login, signals);
+                        }
                     }
                 }
-                Some("denied" | "expired") => pending.set(None),
+                Some(state @ ("denied" | "expired")) => {
+                    signals.pending.set(None);
+                    signals.account_retry.set(Some("sign_in"));
+                    signals.account_action.update(|action| {
+                        action.fail(
+                            "Signing in to Twitch",
+                            if state == "denied" {
+                                "Twitch sign-in was denied. Try again."
+                            } else {
+                                "The Twitch sign-in code expired. Try again."
+                            },
+                        )
+                    });
+                }
                 _ => {
                     if let Some(next) = reply.get("pending").and_then(twitch_pending_from_value) {
-                        pending.set(Some(next));
+                        signals.pending.set(Some(next));
                     }
+                    signals.account_action.update(|action| action.succeed());
                     let interval = reply
                         .get("pending")
                         .map(twitch_poll_interval_secs)
                         .unwrap_or(5.0);
                     after_secs(
                         interval,
-                        Box::new(move || poll_twitch_sign_in(account, pending, rewards, login)),
+                        Box::new(move || poll_twitch_sign_in(signals, login)),
                     );
                 }
             },
             Err(message) if !message.contains("No Twitch sign-in") => {
-                after_secs(
-                    5.0,
-                    Box::new(move || poll_twitch_sign_in(account, pending, rewards, login)),
-                );
+                signals.account_retry.set(None);
+                signals.account_action.update(|action| {
+                    action.fail(
+                        "Checking the Twitch sign-in",
+                        &format!("{message} Still checking automatically."),
+                    )
+                });
+                after_secs(5.0, Box::new(move || poll_twitch_sign_in(signals, login)));
             }
-            Err(_) => pending.set(None),
+            Err(message) => {
+                signals.pending.set(None);
+                signals.account_retry.set(Some("sign_in"));
+                signals
+                    .account_action
+                    .update(|action| action.fail("Signing in to Twitch", &message));
+            }
         }),
     );
 }
 
 /// What `external_view` hands the Twitch screens. The account
 /// identity and the follow state show from the carrier on the
-/// plain web too; everything that acts goes through the shell's
-/// Twitch commands, so on the plain web the callbacks stay
-/// `None` and the screens render their honest not-wired states
-/// instead of pretending. In the shell the account is the
-/// shell's own (`twitch_account_status`, refreshed on mount;
-/// the token never reaches the renderer), sign-in is its
-/// device-code flow (`twitch_account_sign_in_start`, then
-/// polling `twitch_account_sign_in_poll` while the panel shows
-/// the code), and sign-out is `twitch_account_sign_out`. The
+/// plain web too, labeled saved and not verified live;
+/// everything that acts goes through the shell's Twitch
+/// commands, so on the plain web the callbacks stay `None` and
+/// the screens render their honest not-wired states instead of
+/// pretending. In the shell the account is the shell's own
+/// (`twitch_account_status`, refreshed on mount; the token never
+/// reaches the renderer), sign-in is its device-code flow
+/// (`twitch_account_sign_in_start`, then polling
+/// `twitch_account_sign_in_poll` while the panel shows the
+/// code), and sign-out is `twitch_account_sign_out`. The
 /// remaining commands (camelCase args, a rejected promise is
 /// the error):
 ///
@@ -4903,173 +5057,248 @@ fn poll_twitch_sign_in(
 ///
 /// Rewards load only for a signed-in live channel, and reload
 /// after a redeem so the balance the panel shows is the shell's
-/// latest, not a local subtraction.
+/// latest, not a local subtraction. Every command records its
+/// busy/error in its action signal: nothing claims success
+/// before the shell answers, and a failure stays on the panel
+/// with a Retry instead of being swallowed.
 struct TwitchShellState {
-    account: RwSignal<Option<TwitchAccount>>,
-    pending: RwSignal<Option<TwitchSignInPending>>,
-    rewards: RwSignal<Option<TwitchChannelRewards>>,
+    signals: TwitchSignals,
     on_send: Option<Callback<String>>,
     on_redeem: Option<Callback<String>>,
     on_sign_in: Option<Callback<()>>,
     on_sign_out: Option<Callback<()>>,
-    following: RwSignal<Option<bool>>,
+    on_account_retry: Option<Callback<()>>,
+    on_retry_rewards: Option<Callback<()>>,
     on_follow: Option<Callback<(String, bool)>>,
 }
 
 fn twitch_shell_state(data: RwSignal<AppData>, login: Option<&str>) -> TwitchShellState {
     let snapshot = data.get_untracked();
-    let account = RwSignal::new(twitch_account_from_data(&snapshot));
-    let pending = RwSignal::new(None);
-    let rewards = RwSignal::new(None);
-    let following =
-        RwSignal::new(login.and_then(|login| twitch_following_from_data(&snapshot, login)));
+    let signals = TwitchSignals::new(
+        twitch_account_from_data(&snapshot),
+        login.and_then(|login| twitch_following_from_data(&snapshot, login)),
+    );
     if !in_tauri_shell() {
         // Plain web: send/redeem/sign-in need the shell's account,
         // but following is a local setting, so the toggle works
         // here and persists through the save effect. No carrier
         // list is a known empty list on this build, not unknown.
-        if login.is_some() && following.get_untracked().is_none() {
-            following.set(Some(false));
+        if login.is_some() && signals.following.get_untracked().is_none() {
+            signals.following.set(Some(false));
         }
         let on_follow = login.map(|_| {
             Callback::new(move |(login, follow): (String, bool)| {
                 data.update(|data| set_twitch_followed(data, &login, follow));
-                following.set(Some(follow));
+                signals.following.set(Some(follow));
             })
         });
         return TwitchShellState {
-            account,
-            pending,
-            rewards,
+            signals,
             on_send: None,
             on_redeem: None,
             on_sign_in: None,
             on_sign_out: None,
-            following,
+            on_account_retry: None,
+            on_retry_rewards: None,
             on_follow,
         };
     }
     let login_owned = login.map(str::to_owned);
     // The shell's account is the truth in the shell; the carrier
-    // identity only covers the moment before this answers.
-    {
+    // identity only covers the moment before this answers, and
+    // only this answer (or a finished sign-in) marks it verified
+    // live.
+    let check_status = {
         let login = login_owned.clone();
-        invoke_shell(
-            "twitch_account_status",
-            json!({}),
-            Box::new(move |reply| {
-                if let Ok(reply) = reply {
-                    account.set(reply.get("account").and_then(twitch_account_identity));
-                    if let Some(next) = reply.get("pending").and_then(twitch_pending_from_value) {
-                        pending.set(Some(next));
-                        let interval = reply
-                            .get("pending")
-                            .map(twitch_poll_interval_secs)
-                            .unwrap_or(5.0);
-                        after_secs(
-                            interval,
-                            Box::new(move || poll_twitch_sign_in(account, pending, rewards, login)),
-                        );
-                    } else if account.get_untracked().is_some() {
-                        if let Some(login) = login {
-                            refresh_twitch_rewards(login, rewards);
+        Callback::new(move |()| {
+            let login = login.clone();
+            signals.account_retry.set(None);
+            signals.account_action.update(|action| action.start());
+            invoke_shell(
+                "twitch_account_status",
+                json!({}),
+                Box::new(move |reply| match reply {
+                    Ok(reply) => {
+                        signals
+                            .account
+                            .set(reply.get("account").and_then(twitch_account_identity));
+                        signals
+                            .live_verified
+                            .set(signals.account.get_untracked().is_some());
+                        signals.account_action.update(|action| action.succeed());
+                        if let Some(next) = reply.get("pending").and_then(twitch_pending_from_value)
+                        {
+                            signals.pending.set(Some(next));
+                            let interval = reply
+                                .get("pending")
+                                .map(twitch_poll_interval_secs)
+                                .unwrap_or(5.0);
+                            after_secs(
+                                interval,
+                                Box::new(move || poll_twitch_sign_in(signals, login)),
+                            );
+                        } else if signals.account.get_untracked().is_some() {
+                            if let Some(login) = login {
+                                refresh_twitch_rewards(login, signals);
+                            }
                         }
                     }
-                }
-            }),
-        );
-    }
+                    Err(message) => signals
+                        .account_action
+                        .update(|action| action.fail("Checking the Twitch account", &message)),
+                }),
+            );
+        })
+    };
+    check_status.run(());
     let on_sign_in = {
         let login = login_owned.clone();
         Callback::new(move |()| {
             let login = login.clone();
+            signals.account_retry.set(Some("sign_in"));
+            signals.account_action.update(|action| action.start());
             invoke_shell(
                 "twitch_account_sign_in_start",
                 json!({}),
-                Box::new(move |reply| {
-                    if let Ok(reply) = reply {
-                        if let Some(next) = twitch_pending_from_value(&reply) {
-                            pending.set(Some(next));
+                Box::new(move |reply| match reply {
+                    Ok(reply) => match twitch_pending_from_value(&reply) {
+                        Some(next) => {
+                            signals.pending.set(Some(next));
+                            signals.account_action.update(|action| action.succeed());
                             after_secs(
                                 twitch_poll_interval_secs(&reply),
-                                Box::new(move || {
-                                    poll_twitch_sign_in(account, pending, rewards, login)
-                                }),
+                                Box::new(move || poll_twitch_sign_in(signals, login)),
                             );
                         }
-                    }
+                        None => signals.account_action.update(|action| {
+                            action.fail(
+                                "Signing in to Twitch",
+                                "Twitch sign-in did not start: the shell gave no code.",
+                            )
+                        }),
+                    },
+                    Err(message) => signals
+                        .account_action
+                        .update(|action| action.fail("Signing in to Twitch", &message)),
                 }),
             );
         })
     };
     let on_sign_out = Callback::new(move |()| {
+        signals.account_retry.set(Some("sign_out"));
+        signals.account_action.update(|action| action.start());
         invoke_shell(
             "twitch_account_sign_out",
             json!({}),
-            Box::new(move |reply| {
-                if reply.is_ok() {
-                    account.set(None);
-                    pending.set(None);
-                    rewards.set(None);
+            Box::new(move |reply| match reply {
+                Ok(_) => {
+                    signals.account.set(None);
+                    signals.pending.set(None);
+                    signals.rewards.set(None);
+                    signals.live_verified.set(false);
+                    signals.account_action.update(|action| action.succeed());
                     // Drop any legacy carrier account too, so the
                     // plain web does not resurrect it.
                     data.update(|data| {
                         data.settings.insert("twitchAccount".into(), Value::Null);
                     });
                 }
+                Err(message) => signals
+                    .account_action
+                    .update(|action| action.fail("Signing out of Twitch", &message)),
             }),
         );
     });
-    let (on_send, on_redeem, on_follow) = match login {
+    let on_account_retry = Callback::new(move |()| match signals.account_retry.get_untracked() {
+        Some("sign_in") => on_sign_in.run(()),
+        Some("sign_out") => on_sign_out.run(()),
+        _ => check_status.run(()),
+    });
+    let (on_send, on_redeem, on_retry_rewards, on_follow) = match login {
         Some(login) => {
-            if account.get_untracked().is_some() {
-                refresh_twitch_rewards(login.to_owned(), rewards);
+            if signals.account.get_untracked().is_some() {
+                refresh_twitch_rewards(login.to_owned(), signals);
             }
             let send_login = login.to_owned();
             let on_send = Callback::new(move |message: String| {
+                signals.send_action.update(|action| action.start());
                 invoke_shell(
                     "twitch_send_chat_message",
                     json!({ "login": send_login, "message": message }),
-                    Box::new(|_| {}),
+                    Box::new(move |reply| match reply {
+                        Ok(_) => signals.send_action.update(|action| action.succeed()),
+                        Err(message) => signals
+                            .send_action
+                            .update(|action| action.fail("Sending the chat message", &message)),
+                    }),
                 );
             });
             let redeem_login = login.to_owned();
             let on_redeem = Callback::new(move |reward_id: String| {
                 let login = redeem_login.clone();
+                signals.redeem_action.update(|action| action.start());
                 invoke_shell(
                     "twitch_redeem_reward",
                     json!({ "login": login, "rewardId": reward_id }),
-                    Box::new(move |reply| {
-                        if reply.is_ok() {
-                            refresh_twitch_rewards(login, rewards);
+                    Box::new(move |reply| match reply {
+                        Ok(_) => {
+                            signals.redeem_action.update(|action| action.succeed());
+                            refresh_twitch_rewards(login, signals);
                         }
+                        Err(message) => signals
+                            .redeem_action
+                            .update(|action| action.fail("Redeeming the reward", &message)),
                     }),
                 );
             });
+            let retry_login = login.to_owned();
+            let on_retry_rewards = Callback::new(move |()| {
+                refresh_twitch_rewards(retry_login.clone(), signals);
+            });
             let on_follow = Callback::new(move |(login, follow): (String, bool)| {
+                signals.follow_action.update(|action| action.start());
                 invoke_shell(
                     "twitch_set_follow",
                     json!({ "login": login, "follow": follow }),
-                    Box::new(move |reply| {
-                        if let Ok(reply) = reply {
-                            following.set(Some(reply.as_bool().unwrap_or(follow)));
-                        }
+                    Box::new(move |reply| match reply {
+                        // Only the shell's own answer moves the
+                        // toggle; an answer naming no state is a
+                        // failure, not a guessed success.
+                        Ok(reply) => match reply.as_bool() {
+                            Some(state) => {
+                                signals.following.set(Some(state));
+                                signals.follow_action.update(|action| action.succeed());
+                            }
+                            None => signals.follow_action.update(|action| {
+                                action.fail(
+                                    "Updating follow",
+                                    "The follow update was not confirmed. Try again.",
+                                )
+                            }),
+                        },
+                        Err(message) => signals
+                            .follow_action
+                            .update(|action| action.fail("Updating follow", &message)),
                     }),
                 );
             });
-            (Some(on_send), Some(on_redeem), Some(on_follow))
+            (
+                Some(on_send),
+                Some(on_redeem),
+                Some(on_retry_rewards),
+                Some(on_follow),
+            )
         }
-        None => (None, None, None),
+        None => (None, None, None, None),
     };
     TwitchShellState {
-        account,
-        pending,
-        rewards,
+        signals,
         on_send,
         on_redeem,
         on_sign_in: Some(on_sign_in),
         on_sign_out: Some(on_sign_out),
-        following,
+        on_account_retry: Some(on_account_retry),
+        on_retry_rewards,
         on_follow,
     }
 }
@@ -5249,14 +5478,23 @@ fn external_view(
                     on_play=Callback::new(|command: crate::player::BridgeCommand| {
                         dispatch_external_command(&command);
                     })
-                    twitch_account=twitch.account
-                    twitch_sign_in_pending=twitch.pending
-                    twitch_rewards=twitch.rewards
+                    twitch_account=twitch.signals.account
+                    twitch_sign_in_pending=twitch.signals.pending
+                    twitch_rewards=twitch.signals.rewards
                     on_twitch_send=twitch.on_send
                     on_twitch_redeem=twitch.on_redeem
                     on_twitch_sign_in=twitch.on_sign_in
-                    twitch_following=twitch.following
+                    twitch_following=twitch.signals.following
                     on_twitch_follow=twitch.on_follow
+                    twitch_live_verified=twitch.signals.live_verified
+                    twitch_account_action=twitch.signals.account_action
+                    on_twitch_account_retry=twitch.on_account_retry
+                    on_twitch_sign_out=twitch.on_sign_out
+                    twitch_send_action=twitch.signals.send_action
+                    twitch_rewards_load_action=twitch.signals.rewards_load_action
+                    twitch_redeem_action=twitch.signals.redeem_action
+                    on_twitch_retry_rewards=twitch.on_retry_rewards
+                    twitch_follow_action=twitch.signals.follow_action
                 />
             }
             .into_any()
@@ -5476,10 +5714,13 @@ fn external_view(
                         categories=Vec::new()
                         status=FeedStatus::Loading
                         on_search=on_search
-                        account=twitch.account
-                        sign_in_pending=twitch.pending
+                        account=twitch.signals.account
+                        sign_in_pending=twitch.signals.pending
                         on_sign_in=twitch.on_sign_in
                         on_sign_out=twitch.on_sign_out
+                        account_live_verified=twitch.signals.live_verified
+                        account_action=twitch.signals.account_action
+                        on_account_retry=twitch.on_account_retry
                     />
                 }
                 .into_any(),
@@ -5490,10 +5731,13 @@ fn external_view(
                         status=FeedStatus::Error(message)
                         on_search=on_search
                         on_retry=retry
-                        account=twitch.account
-                        sign_in_pending=twitch.pending
+                        account=twitch.signals.account
+                        sign_in_pending=twitch.signals.pending
                         on_sign_in=twitch.on_sign_in
                         on_sign_out=twitch.on_sign_out
+                        account_live_verified=twitch.signals.live_verified
+                        account_action=twitch.signals.account_action
+                        on_account_retry=twitch.on_account_retry
                     />
                 }
                 .into_any(),
@@ -5515,10 +5759,13 @@ fn external_view(
                                 page.doc.get("categories").unwrap_or(&Value::Null),
                             )
                             on_search=on_search
-                            account=twitch.account
-                            sign_in_pending=twitch.pending
+                            account=twitch.signals.account
+                            sign_in_pending=twitch.signals.pending
                             on_sign_in=twitch.on_sign_in
                             on_sign_out=twitch.on_sign_out
+                            account_live_verified=twitch.signals.live_verified
+                            account_action=twitch.signals.account_action
+                            on_account_retry=twitch.on_account_retry
                             has_more=has_more
                             loading_more=page.loading_more
                             load_error=page.load_error.clone().unwrap_or_default()
@@ -7197,6 +7444,17 @@ fn render_destination(
                             "That download is no longer in the list.".to_owned()
                         });
                     }
+                    "move-earlier" | "move-later" => {
+                        let mut changed = false;
+                        data.update(|data| {
+                            changed = apply_download_list_action(data, id, &action);
+                        });
+                        notice.set(if changed {
+                            "Queue order updated.".to_owned()
+                        } else {
+                            "That download cannot move further.".to_owned()
+                        });
+                    }
                     "retry" => start_download_retry(data, notice, id),
                     _ => match download_shell_command(&action, id) {
                         Some((command, args)) => {
@@ -7227,7 +7485,7 @@ fn render_destination(
                                 }),
                             );
                         }
-                        // Move/log/queue/open/remove-file: no shell
+                        // Log/queue/open/remove-file: no shell
                         // command yet.
                         None => {
                             notice.set(format!("\"{action}\" is not available in this shell yet."))
@@ -9458,21 +9716,30 @@ mod tests {
         // and no carrier list is a known not-following.
         let data = RwSignal::new(AppData::default());
         let state = twitch_shell_state(data, Some("someone"));
-        assert!(state.account.get_untracked().is_none());
-        assert!(state.pending.get_untracked().is_none());
-        assert!(state.rewards.get_untracked().is_none());
+        assert!(state.signals.account.get_untracked().is_none());
+        assert!(state.signals.pending.get_untracked().is_none());
+        assert!(state.signals.rewards.get_untracked().is_none());
         assert!(state.on_send.is_none() && state.on_redeem.is_none());
         assert!(state.on_sign_in.is_none() && state.on_sign_out.is_none());
-        assert_eq!(state.following.get_untracked(), Some(false));
+        // Nothing is verified live or in flight on the plain web,
+        // and no retry pretends a shell command can rerun here.
+        assert!(!state.signals.live_verified.get_untracked());
+        assert_eq!(
+            state.signals.account_action.get_untracked(),
+            TwitchActionState::default()
+        );
+        assert!(state.on_account_retry.is_none());
+        assert!(state.on_retry_rewards.is_none());
+        assert_eq!(state.signals.following.get_untracked(), Some(false));
         let on_follow = state.on_follow.expect("plain-web follow toggle");
         on_follow.run(("someone".to_owned(), true));
-        assert_eq!(state.following.get_untracked(), Some(true));
+        assert_eq!(state.signals.following.get_untracked(), Some(true));
         assert_eq!(
             twitch_following_from_data(&data.get_untracked(), "someone"),
             Some(true)
         );
         on_follow.run(("someone".to_owned(), false));
-        assert_eq!(state.following.get_untracked(), Some(false));
+        assert_eq!(state.signals.following.get_untracked(), Some(false));
         assert_eq!(
             twitch_following_from_data(&data.get_untracked(), "someone"),
             Some(false)
@@ -11033,6 +11300,42 @@ mod tests {
         assert!(downloads_from_data(&data).is_empty());
         assert!(!apply_download_list_action(&mut data, 2, "clear"));
         assert!(!apply_download_list_action(&mut data, 2, "pause"));
+
+        // Move swaps queuePosition with the neighboring waiting
+        // row; a started pause and a running row are not peers,
+        // and the edge rows stay put. Missing positions fall
+        // back to the row id.
+        data.settings.insert(
+            "ytDlpDownloads".to_owned(),
+            json!({
+                "1": { "status": "queued", "queuePosition": 10 },
+                "2": { "status": "downloading", "queuePosition": 5 },
+                "3": { "status": "paused", "started": true, "queuePosition": 6 },
+                "4": { "status": "paused" },
+                "5": { "status": "queued", "queuePosition": 20 }
+            }),
+        );
+        let queued_order = |data: &AppData| {
+            let mut rows: Vec<(i64, i64)> = downloads_from_data(data)
+                .iter()
+                .filter(|download| {
+                    matches!(download.status.as_str(), "queued" | "paused") && !download.started
+                })
+                .map(|download| (download.id, download.queue_position.unwrap_or(download.id)))
+                .collect();
+            rows.sort_by_key(|&(_, position)| position);
+            rows.iter().map(|&(id, _)| id).collect::<Vec<_>>()
+        };
+        assert_eq!(queued_order(&data), [4, 1, 5]);
+        assert!(!apply_download_list_action(&mut data, 4, "move-earlier"));
+        assert!(!apply_download_list_action(&mut data, 2, "move-later"));
+        assert!(apply_download_list_action(&mut data, 5, "move-earlier"));
+        assert_eq!(queued_order(&data), [4, 5, 1]);
+        assert!(apply_download_list_action(&mut data, 5, "move-earlier"));
+        assert_eq!(queued_order(&data), [5, 4, 1]);
+        assert!(apply_download_list_action(&mut data, 5, "move-later"));
+        assert_eq!(queued_order(&data), [4, 5, 1]);
+        assert!(!apply_download_list_action(&mut data, 1, "move-later"));
     }
 
     #[test]

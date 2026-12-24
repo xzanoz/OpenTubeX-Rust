@@ -1,0 +1,248 @@
+// Offline tests for the optional Twitch account desktop session:
+// desktop-session.sh --twitch-account (dry-run plan and the shell
+// redactor) and twitch-account-desktop-console.js driven against
+// a fake DOM. No network, no account, and neither piece may claim
+// a pass or record a credential: the live run stays a human
+// checklist, and watching needs no account.
+
+import assert from 'node:assert/strict'
+import { spawnSync } from 'node:child_process'
+import { readFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
+import test from 'node:test'
+import { fileURLToPath } from 'node:url'
+import vm from 'node:vm'
+
+const dir = dirname(fileURLToPath(import.meta.url))
+const repo = join(dir, '..', '..')
+const snippet = readFileSync(
+  join(dir, 'twitch-account-desktop-console.js'), 'utf8')
+const shell = readFileSync(join(dir, 'desktop-session.sh'), 'utf8')
+
+test('snippet selectors exist in the Rust screen it observes', () => {
+  const screen = readFileSync(join(repo,
+    'rust/crates/opentubex-web/src/screens/external.rs'), 'utf8')
+  for (const cls of [
+    'twitchAccount', 'twitchAccountName', 'twitchAccountSignedOut',
+    'twitchAccountPending', 'twitchAccountNotWired', 'twitchChat',
+    'twitchChatStatus', 'twitchChatError', 'twitchChatMessage',
+    'twitchChatComposer', 'twitchRewards', 'twitchRewardsBalance',
+    'twitchRewardsEmpty', 'twitchReward', 'twitchFollow',
+    'twitchFollowNote'
+  ]) {
+    assert.ok(screen.includes(cls), `${cls} missing from Rust screen`)
+    assert.ok(snippet.includes(cls), `${cls} unused by snippet`)
+  }
+  // The recorder reads no credential surface and claims no pass.
+  assert.ok(!/localStorage|sessionStorage|document\.cookie/.test(snippet))
+  assert.match(snippet, /tokenRecorded: false/)
+  assert.match(snippet, /passed: false/)
+  assert.match(snippet, /manual-pending/)
+})
+
+test('desktop-session --twitch-account dry-run plan, exclusions', () => {
+  const run = spawnSync('sh',
+    [join(dir, 'desktop-session.sh'), '--dry-run', '--twitch-account'],
+    { encoding: 'utf8' })
+  assert.equal(run.status, 0, run.stderr)
+  assert.match(run.stdout, /Twitch account \(optional sign-in/)
+  assert.match(run.stdout, /watching needs no account/)
+  assert.match(run.stdout, /profile deleted on exit/)
+  assert.match(run.stdout, /manual-pending/)
+  assert.ok(!/passed: true/.test(run.stdout))
+  // Separate sessions, and no VIDEO_ID: both refused, exit 2.
+  for (const args of [
+    ['--twitch-account', '--external'],
+    ['--twitch-account', 'abcdefghijk']
+  ]) {
+    const bad = spawnSync('sh',
+      [join(dir, 'desktop-session.sh'), ...args], { encoding: 'utf8' })
+    assert.equal(bad.status, 2, args.join(' '))
+  }
+  // The anonymous external session plan is unchanged.
+  const external = spawnSync('sh',
+    [join(dir, 'desktop-session.sh'), '--dry-run', '--external'],
+    { encoding: 'utf8' })
+  assert.equal(external.status, 0, external.stderr)
+  assert.match(external.stdout, /anonymous, no sign-in/)
+})
+
+test('shell redactor strips token-shaped app output', () => {
+  const pattern = shell.match(/^redact='(.*)'$/m)[1]
+    .replaceAll(`'"'"'`, `'`)
+  const input = 'oauth:abc123 token=sekret "access_token": "sekret2" ' +
+    'Authorization: Bearer abc.def ACCESS_TOKEN=sekret3 ' +
+    'password=hunter2 twitch chat error'
+  const run = spawnSync('sed', ['-E', pattern],
+    { input, encoding: 'utf8' })
+  assert.equal(run.status, 0, run.stderr)
+  for (const secret of [
+    'abc123', 'sekret', 'sekret2', 'abc.def', 'sekret3', 'hunter2'
+  ]) {
+    assert.ok(!run.stdout.includes(secret), `${secret} survived redaction`)
+  }
+  assert.match(run.stdout, /twitch chat error/)
+})
+
+// Fake DOM: one mutable scene; buttons know their section so the
+// click classifier can be driven the way a human drives it.
+function runSnippet () {
+  let tick = null
+  let click = null
+  const scene = {
+    signedIn: false, pending: false, notWired: false,
+    accountDisabled: false, chat: false, chatError: null,
+    messages: 0, composerDisabled: true, rewards: false,
+    balance: false, redeemButtons: [], follow: false,
+    followPressed: false, followDisabled: false
+  }
+  const button = (kind, disabled = false) => ({
+    disabled,
+    getAttribute: name => name === 'aria-pressed'
+      ? String(scene.followPressed) : null,
+    closest: selector => selector.includes(kind) ||
+      selector.includes('button') ? (selector.includes('button') &&
+        selector.includes(',') ? button(kind, disabled) : {}) : null
+  })
+  const el = (textContent = '', extra = {}) => ({ textContent, ...extra })
+  const document = {
+    addEventListener (name, handler) {
+      if (name === 'click') click = handler
+    },
+    querySelector (selector) {
+      switch (selector) {
+        case '.twitchAccountName':
+          return scene.signedIn
+            ? el('Signed in to Twitch as SecretName') : null
+        case '.twitchAccountSignedOut':
+          return scene.signedIn ? null : el('Signed out of Twitch.')
+        case '.twitchAccountPending':
+          return scene.pending
+            ? el('Enter this code at https://example.invalid: ABCD-EFGH')
+            : null
+        case '.twitchAccountNotWired':
+          return scene.notWired ? el('not wired') : null
+        case '.twitchAccount button':
+          return button('twitchAccount', scene.accountDisabled)
+        case '.twitchChat': return scene.chat ? el() : null
+        case '.twitchChatStatus': return null
+        case '.twitchChatError':
+          return scene.chatError ? el(scene.chatError) : null
+        case '.twitchChatComposer input':
+          return scene.chat
+            ? el('', { disabled: scene.composerDisabled }) : null
+        case '.twitchChatComposer button':
+          return scene.chat
+            ? button('twitchChatComposer', scene.composerDisabled) : null
+        case '.twitchRewards': return scene.rewards ? el() : null
+        case '.twitchRewardsBalance':
+          return scene.balance ? el('Points: 12345') : null
+        case '.twitchRewardsEmpty': return null
+        case '.twitchFollow button':
+          return scene.follow
+            ? button('twitchFollow', scene.followDisabled) : null
+        case '.twitchFollowNote': return null
+        default: return null
+      }
+    },
+    querySelectorAll (selector) {
+      if (selector === '.twitchChatMessage') {
+        return Array.from({ length: scene.messages },
+          () => el('someone: secret chat text'))
+      }
+      if (selector === '.twitchReward') {
+        return Array.from({ length: scene.redeemButtons.length },
+          () => el())
+      }
+      if (selector === '.twitchReward button') {
+        return scene.redeemButtons.map(
+          disabled => button('twitchReward', disabled))
+      }
+      return []
+    }
+  }
+  const context = {
+    console: { log () {} },
+    document,
+    location: { hash: '#/twitch' },
+    addEventListener () {},
+    setInterval: callback => { tick = callback; return 1 },
+    clearInterval () {}
+  }
+  context.window = context
+  vm.createContext(context)
+  const greeting = vm.runInContext(snippet, context)
+  return {
+    context, scene, greeting,
+    tick: () => tick(),
+    clickKind: kind => click({ target: button(kind) })
+  }
+}
+
+test('recorder tracks sign-in/chat/redeem/follow state, no secrets', () => {
+  const { context, scene, greeting, tick, clickKind } = runSnippet()
+  assert.match(greeting, /no token/)
+  const report = context.__twitchAccountDesktop
+  assert.equal(report.events.length, 1)
+  assert.equal(report.events[0].signedOut, true)
+  assert.equal(report.events[0].signedIn, false)
+
+  // Sign-in: code pending, then signed in. Neither the code nor
+  // the account name may enter the report.
+  clickKind('twitchAccount')
+  scene.pending = true
+  tick()
+  scene.pending = false
+  scene.signedIn = true
+  tick()
+
+  // Live channel: chat arrives, composer enabled, one send.
+  context.location.hash =
+    '#/external-media?url=https%3A%2F%2Fwww.twitch.tv%2Fsomeone'
+  Object.assign(scene, {
+    chat: true, messages: 2, composerDisabled: false,
+    rewards: true, balance: true, redeemButtons: [false, true],
+    follow: true
+  })
+  tick()
+  clickKind('twitchChatComposer')
+  scene.messages = 3
+  tick()
+
+  // Redeem the enabled reward; it stops being redeemable.
+  clickKind('twitchReward')
+  scene.redeemButtons = [true, true]
+  tick()
+
+  // Follow flips the pressed state.
+  clickKind('twitchFollow')
+  scene.followPressed = true
+  tick()
+
+  // An error line carrying credentials is redacted, not kept raw.
+  scene.chatError = 'failed Authorization: Bearer abc.def token=xyz'
+  tick()
+
+  const done = report.finish()
+  assert.deepEqual([...done.clicks.map(c => c.kind)],
+    ['account', 'chat-send', 'redeem', 'follow'])
+  const states = done.events
+  assert.ok(states.some(e => e.signInCodePending))
+  assert.ok(states.some(e => e.signedIn && e.chatMessages === 3 &&
+    e.chatComposerEnabled && e.redeemEnabled === 1))
+  assert.ok(states.some(e => e.redeemEnabled === 0 && e.rewards === 2))
+  assert.equal(states.at(-1).followPressed, true)
+  assert.equal(states.at(-1).hash, '#/external-media')
+  assert.ok(!states.at(-1).chatError.includes('abc.def'))
+  assert.ok(!states.at(-1).chatError.includes('xyz'))
+  const json = JSON.stringify(done)
+  for (const secret of [
+    'SecretName', 'ABCD-EFGH', 'secret chat text', '12345', 'someone'
+  ]) {
+    assert.ok(!json.includes(secret), `${secret} leaked into report`)
+  }
+  assert.equal(done.passed, false)
+  assert.equal(done.verdict, 'manual-pending')
+  assert.equal(done.tokenRecorded, false)
+  assert.equal(done.anonymous, false)
+})

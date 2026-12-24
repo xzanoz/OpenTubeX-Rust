@@ -97,6 +97,24 @@ const TWITCH_IRC_HOST: &str = "irc.chat.twitch.tv";
 const TWITCH_IRC_PORT: u16 = 6697;
 /// Chat text cap, as `MAX_MESSAGE_LENGTH` in `TwitchChat.vue`.
 const MAX_CHAT_MESSAGE_CHARS: usize = 500;
+/// Renderer input caps, checked before any copying or network
+/// work: a login is at most 25 characters, a reward ID is a short
+/// opaque string, and the chat composer already caps its text, so
+/// anything past these bounds is not a real command payload.
+const MAX_LOGIN_INPUT_BYTES: usize = 64;
+const MAX_REWARD_ID_BYTES: usize = 128;
+const MAX_CHAT_INPUT_BYTES: usize = 8 * 1024;
+/// Server-supplied text echoed in an error is cut to this many
+/// characters, with control characters removed, so an error can
+/// never carry an unbounded body back to the renderer.
+const MAX_ERROR_TEXT_CHARS: usize = 200;
+/// One IRC line from Twitch chat; enforced while reading, not
+/// after an unbounded line has already been allocated.
+const MAX_IRC_LINE_BYTES: usize = 16 * 1024;
+/// Display names are persisted and shown; Twitch's are short.
+const MAX_DISPLAY_NAME_CHARS: usize = 100;
+/// Avatar addresses are persisted and loaded by the renderer.
+const MAX_AVATAR_BYTES: usize = 2048;
 /// `slow_down` adds this to the poll interval, as the JS does.
 const SLOW_DOWN_STEP_SECS: f64 = 5.0;
 
@@ -344,6 +362,49 @@ fn status_value(account: Option<&StoredAccount>, pending: Option<&PendingSignIn>
     })
 }
 
+/// Server text safe to echo in an error: control characters
+/// become spaces and the result is capped, so a hostile or broken
+/// answer cannot smuggle terminal escapes or an unbounded body
+/// into the renderer's error surface.
+fn bounded_error_text(text: &str) -> String {
+    text.chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .take(MAX_ERROR_TEXT_CHARS)
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+/// A display name safe to persist and show, or `fallback` when
+/// the supplied one is blank once controls are removed.
+fn bounded_display_name(name: &str, fallback: &str) -> String {
+    let cleaned: String = name
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .take(MAX_DISPLAY_NAME_CHARS)
+        .collect();
+    let cleaned = cleaned.trim();
+    if cleaned.is_empty() {
+        fallback.to_string()
+    } else {
+        cleaned.to_string()
+    }
+}
+
+/// An avatar address safe to persist and hand the renderer:
+/// `https`, bounded, and free of whitespace or controls that
+/// could break out of an attribute or a log line.
+fn checked_avatar(avatar: Option<&str>) -> Option<String> {
+    avatar
+        .map(str::trim)
+        .filter(|avatar| {
+            avatar.len() <= MAX_AVATAR_BYTES
+                && avatar.starts_with("https://")
+                && !avatar.chars().any(|c| c.is_control() || c.is_whitespace())
+        })
+        .map(str::to_string)
+}
+
 /// Reads and validates the account file. Anything unusable (absent,
 /// oversized, malformed, a token or login of the wrong shape) is
 /// signed out, not an error, mirroring `getTwitchAccount`.
@@ -372,11 +433,12 @@ fn load_account(path: &Path) -> Option<StoredAccount> {
         access_token: access_token.to_string(),
         id: id.to_string(),
         login: login.to_ascii_lowercase(),
-        name: text("name").unwrap_or(login).to_string(),
-        avatar: text("avatar")
-            .filter(|avatar| avatar.starts_with("https://"))
-            .map(str::to_string),
-        sign_in_id: text("signInId").unwrap_or_default().to_string(),
+        name: bounded_display_name(text("name").unwrap_or(login), login),
+        avatar: checked_avatar(text("avatar")),
+        sign_in_id: text("signInId")
+            .filter(|id| id.len() <= MAX_REWARD_ID_BYTES && !id.chars().any(char::is_control))
+            .unwrap_or_default()
+            .to_string(),
     })
 }
 
@@ -614,6 +676,7 @@ fn gql_error(doc: &Value) -> Option<String> {
         errors[0]
             .get("message")
             .and_then(Value::as_str)
+            .map(bounded_error_text)
             .filter(|message| !message.is_empty())
             .map_or_else(
                 || "Twitch returned an error".to_string(),
@@ -625,6 +688,11 @@ fn gql_error(doc: &Value) -> Option<String> {
 /// A channel login the renderer may name, lowercased, or the
 /// error the web crate's planners use for the same check.
 fn checked_login(login: &str) -> Result<String, String> {
+    // Bound the payload before copying it, and never echo an
+    // oversized or control-bearing input back in the error.
+    if login.len() > MAX_LOGIN_INPUT_BYTES || login.chars().any(char::is_control) {
+        return Err("That is not a Twitch channel.".to_string());
+    }
     let login = login.trim().to_ascii_lowercase();
     if is_twitch_login(&login) {
         Ok(login)
@@ -640,11 +708,20 @@ fn checked_login(login: &str) -> Result<String, String> {
 /// refused because it is a command the app runs itself, not a
 /// message.
 fn chat_privmsg_line(login: &str, message: &str) -> Result<String, String> {
+    if message.len() > MAX_CHAT_INPUT_BYTES {
+        return Err("The message is too long".to_string());
+    }
+    // Flatten line breaks and neutralize every other control
+    // character: a raw \u{1} would let typed text forge a CTCP
+    // action, and a raw \r could split the IRC line.
     let flattened: String = message
         .split(['\r', '\n'])
         .filter(|part| !part.is_empty())
         .collect::<Vec<_>>()
-        .join(" ");
+        .join(" ")
+        .chars()
+        .map(|c| if c.is_control() && c != '\t' { ' ' } else { c })
+        .collect();
     let typed: String = flattened
         .trim()
         .chars()
@@ -689,13 +766,33 @@ fn chat_send_outcome(line: &str) -> Option<Result<String, String>> {
     }
     let notice_id = tag_value(&command.tags, "msg-id").unwrap_or_default();
     if notice_id.starts_with("msg_") || notice_id == "unrecognized_cmd" {
-        return Some(Err(if command.text.is_empty() {
-            notice_id.to_string()
+        let text = bounded_error_text(&command.text);
+        return Some(Err(if text.is_empty() {
+            bounded_error_text(notice_id)
         } else {
-            command.text
+            text
         }));
     }
     None
+}
+
+/// The `PONG` answering one server `PING` payload: only the
+/// first whitespace-free, control-free token is echoed, so a
+/// crafted payload cannot inject a second IRC line (the `PASS`
+/// line's session must never take orders from the wire).
+fn chat_pong_line(ping_payload: &str) -> String {
+    let token: String = ping_payload
+        .trim()
+        .trim_start_matches(':')
+        .chars()
+        .take_while(|c| !c.is_control() && !c.is_whitespace())
+        .take(128)
+        .collect();
+    if token.is_empty() {
+        "PONG :tmi.twitch.tv\r\n".to_string()
+    } else {
+        format!("PONG :{token}\r\n")
+    }
 }
 
 /// Sends one prepared `PRIVMSG` line as the account and answers
@@ -744,9 +841,24 @@ impl TwitchAccountState {
         transport: &dyn TwitchTransport,
         now: f64,
     ) -> Result<Value, String> {
+        // Hold the lock across the request, like every other
+        // operation: two concurrent starts must not mint two
+        // device codes with the loser shown to the user, and a
+        // cancel or sign-out must not be overwritten by a start
+        // that was already on the wire.
+        let mut inner = self.lock()?;
         let request = post_form("device", client_form(&[("scopes", TWITCH_SCOPES)]));
         let (status, body) = transport.send(&request)?;
         let code = parse_sign_in_code(status, parse_body(&body).as_ref(), now)?;
+        // The codes are persisted in memory and shown; a broken
+        // answer with unbounded fields is not a sign-in.
+        if code.user_code.len() > 64
+            || code.device_code.len() > MAX_REWARD_ID_BYTES
+            || code.user_code.chars().any(char::is_control)
+            || code.device_code.chars().any(char::is_control)
+        {
+            return Err("Twitch returned no sign-in code".to_string());
+        }
         let pending = PendingSignIn {
             user_code: code.user_code,
             sign_in_url: code.sign_in_url,
@@ -757,7 +869,7 @@ impl TwitchAccountState {
             next_poll_at_ms: now + code.interval.max(1.0) * 1000.0,
         };
         let value = pending_value(&pending);
-        self.lock()?.pending = Some(pending);
+        inner.pending = Some(pending);
         Ok(value)
     }
 
@@ -827,6 +939,16 @@ impl TwitchAccountState {
             }
             TwitchSignInPoll::Http(status) => Err(format!("Twitch returned HTTP {status}")),
             TwitchSignInPoll::AccessToken(access_token) => {
+                // Never use or persist a token of the wrong shape;
+                // the stored-account reader would reject it on the
+                // next launch anyway. It is not echoed or revoked
+                // (revoking would send the malformed value back).
+                if !is_twitch_access_token(&access_token) {
+                    if let Some(pending) = inner.pending.as_mut() {
+                        pending.next_poll_at_ms = now + pending.interval_secs * 1000.0;
+                    }
+                    return Err("Twitch returned no sign-in".to_string());
+                }
                 let saved = fetch_account_user(transport, &access_token)
                     .map_err(|error| match error {
                         FetchUserError::Unauthorized => "Twitch returned HTTP 401".to_string(),
@@ -836,9 +958,9 @@ impl TwitchAccountState {
                         let account = StoredAccount {
                             access_token: access_token.clone(),
                             id: user.id,
+                            name: bounded_display_name(&user.name, &user.login),
                             login: user.login,
-                            name: user.name,
-                            avatar: user.avatar,
+                            avatar: checked_avatar(user.avatar.as_deref()),
                             sign_in_id: new_sign_in_id(),
                         };
                         save_account(&self.path, &account).map(|()| account)
@@ -902,9 +1024,10 @@ impl TwitchAccountState {
             Ok(user) => {
                 // A response without the avatar keeps the known one.
                 let updated = StoredAccount {
-                    name: user.name,
+                    name: bounded_display_name(&user.name, &user.login),
                     login: user.login,
-                    avatar: user.avatar.or_else(|| account.avatar.clone()),
+                    avatar: checked_avatar(user.avatar.as_deref())
+                        .or_else(|| account.avatar.clone()),
                     ..account.clone()
                 };
                 if updated.name != account.name
@@ -1007,6 +1130,16 @@ impl TwitchAccountState {
         reward_id: &str,
     ) -> Result<Value, String> {
         let login = checked_login(login)?;
+        // Refuse a malformed reward ID before spending a request
+        // (or holding the account lock) on it; it is never echoed.
+        if reward_id.is_empty()
+            || reward_id.len() > MAX_REWARD_ID_BYTES
+            || reward_id
+                .chars()
+                .any(|c| c.is_control() || c.is_whitespace())
+        {
+            return Err("That reward is no longer offered".to_string());
+        }
         let mut inner = self.lock()?;
         let account = self.require_account(&mut inner)?;
         let doc = post_gql(
@@ -1090,13 +1223,12 @@ impl TwitchAccountState {
             .filter(|id| is_twitch_id(id))
             .ok_or_else(|| "Twitch returned no channel".to_string())?
             .to_string();
-        let name = user
-            .get("displayName")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|name| !name.is_empty())
-            .unwrap_or(&login)
-            .to_string();
+        let name = bounded_display_name(
+            user.get("displayName")
+                .and_then(Value::as_str)
+                .unwrap_or(""),
+            &login,
+        );
         let doc = post_gql(
             transport,
             &account.access_token,
@@ -1260,13 +1392,18 @@ impl TwitchChatTransport for IrcChatTransport {
         // plus the socket timeout bound the wait either way.
         for _ in 0..10_000 {
             let mut line = String::new();
-            let read = reader.read_line(&mut line).map_err(|_| {
-                if sent {
-                    "Twitch did not confirm the message".to_string()
-                } else {
-                    failed()
-                }
-            })?;
+            // Cap while reading: an endless line must not be
+            // allocated whole before its length is checked.
+            let read = Read::by_ref(&mut reader)
+                .take(MAX_IRC_LINE_BYTES as u64 + 1)
+                .read_line(&mut line)
+                .map_err(|_| {
+                    if sent {
+                        "Twitch did not confirm the message".to_string()
+                    } else {
+                        failed()
+                    }
+                })?;
             if read == 0 {
                 return Err(if sent {
                     "Twitch did not confirm the message".to_string()
@@ -1274,14 +1411,13 @@ impl TwitchChatTransport for IrcChatTransport {
                     failed()
                 });
             }
-            if line.len() > 16 * 1024 {
+            if line.len() > MAX_IRC_LINE_BYTES {
                 return Err(failed());
             }
             if let Some(ping) = line.strip_prefix("PING ") {
-                let pong = format!("PONG {}", ping.trim_end());
                 reader
                     .get_mut()
-                    .write_all(format!("{pong}\r\n").as_bytes())
+                    .write_all(chat_pong_line(ping).as_bytes())
                     .map_err(|_| failed())?;
                 reader.get_mut().flush().map_err(|_| failed())?;
                 continue;
@@ -2020,6 +2156,112 @@ mod tests {
         assert_eq!(sent, json!({ "id": "msg-1" }));
         assert!(!sent.to_string().contains(TOKEN));
         assert_eq!(*chat.0.lock().unwrap(), ["PRIVMSG #streamer :hello\r\n"]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn oversized_and_control_inputs_refuse_without_echo_or_network() {
+        let (dir, state) = signed_in_state("input-caps");
+        let transport = FakeTransport::new(vec![]);
+        // A huge login is neither echoed nor sent anywhere.
+        let huge_login = "a".repeat(100_000);
+        let error = state.channel_rewards(&transport, &huge_login).unwrap_err();
+        assert_eq!(error, "That is not a Twitch channel.");
+        assert!(
+            state
+                .set_follow(&transport, "bad\nlogin", true)
+                .unwrap_err()
+                .len()
+                < 64
+        );
+        // A malformed reward ID refuses before the rewards fetch.
+        for reward_id in ["", "has space", "bad\nid", &"r".repeat(129)] {
+            assert_eq!(
+                state
+                    .redeem_reward(&transport, "streamer", reward_id)
+                    .unwrap_err(),
+                "That reward is no longer offered"
+            );
+        }
+        assert!(transport.seen().is_empty());
+
+        // Chat: oversized payloads refuse, typed controls cannot
+        // forge a CTCP action or split the IRC line.
+        assert!(chat_privmsg_line("streamer", &"x".repeat(MAX_CHAT_INPUT_BYTES + 1)).is_err());
+        assert_eq!(
+            chat_privmsg_line("streamer", "\u{1}ACTION waves\u{1}").unwrap(),
+            "PRIVMSG #streamer :ACTION waves\r\n"
+        );
+        assert_eq!(
+            chat_pong_line(":tmi.twitch.tv\r\nPASS oauth:secret"),
+            "PONG :tmi.twitch.tv\r\n"
+        );
+        assert_eq!(chat_pong_line(""), "PONG :tmi.twitch.tv\r\n");
+
+        // Server text echoed in errors is bounded and control-free.
+        let doc =
+            json!({ "errors": [{ "message": format!("boom\u{1b}[31m{}", "x".repeat(500)) }] });
+        let error = gql_error(&doc).unwrap();
+        assert!(error.chars().count() <= "Twitch returned an error: ".len() + MAX_ERROR_TEXT_CHARS);
+        assert!(!error.contains('\u{1b}'));
+        let notice = format!(
+            "@msg-id=msg_slowmode :tmi.twitch.tv NOTICE #streamer :{}",
+            "y".repeat(500)
+        );
+        let Some(Err(error)) = chat_send_outcome(&notice) else {
+            panic!("notice must refuse");
+        };
+        assert_eq!(error.chars().count(), MAX_ERROR_TEXT_CHARS);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sign_in_start_is_single_flight_against_cancel() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let (dir, state) = temp_state("start-single-flight");
+        let state = Arc::new(state);
+        let (entered_tx, entered_rx) = mpsc::channel::<()>();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        struct BlockingTransport {
+            entered: mpsc::Sender<()>,
+            release: Mutex<mpsc::Receiver<()>>,
+        }
+        impl TwitchTransport for BlockingTransport {
+            fn send(&self, _request: &TwitchRequest) -> Result<(u16, String), String> {
+                let _ = self.entered.send(());
+                let _ = self.release.lock().unwrap().recv();
+                device_answer()
+            }
+        }
+        let transport = Arc::new(BlockingTransport {
+            entered: entered_tx,
+            release: Mutex::new(release_rx),
+        });
+        let starter = {
+            let state = Arc::clone(&state);
+            let transport = Arc::clone(&transport);
+            std::thread::spawn(move || state.sign_in_start(&*transport, 0.0))
+        };
+        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        // While the device request is on the wire, a cancel waits
+        // instead of being overwritten by the start afterwards.
+        let (cancel_tx, cancel_rx) = mpsc::channel::<bool>();
+        let canceller = {
+            let state = Arc::clone(&state);
+            std::thread::spawn(move || {
+                let _ = cancel_tx.send(state.sign_in_cancel().unwrap());
+            })
+        };
+        assert!(cancel_rx.recv_timeout(Duration::from_millis(200)).is_err());
+        release_tx.send(()).unwrap();
+        assert_eq!(starter.join().unwrap().unwrap()["userCode"], "ABCD-EFGH");
+        // The cancel then drops exactly the pending sign-in the
+        // start created.
+        assert!(cancel_rx.recv_timeout(Duration::from_secs(5)).unwrap());
+        canceller.join().unwrap();
+        assert_eq!(state.status().unwrap()["pending"], Value::Null);
         let _ = fs::remove_dir_all(&dir);
     }
 }

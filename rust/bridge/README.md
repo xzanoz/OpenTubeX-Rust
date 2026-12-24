@@ -1177,6 +1177,49 @@ and timeout steps):
 node --test rust/bridge/external-desktop.test.mjs
 ```
 
+### Twitch account session (optional sign-in)
+
+Watching needs no account on any platform, Twitch included.
+The account features -- sending chat, redeeming channel
+points, following -- are proven separately, only when a human
+chooses to sign in:
+
+```sh
+rust/bridge/desktop-session.sh --twitch-account --dry-run
+rust/bridge/desktop-session.sh --twitch-account
+rust/bridge/desktop-session.sh --twitch-account --debug-devtools
+```
+
+Same build and fresh profile as the other sessions, but the
+checklist walks sign-in by hand (device code entered at the
+URL the app shows, never screenshotted or logged; a disabled
+or not-wired Sign in is recorded verbatim and ends the account
+steps -- never paste a token in by hand), one harmless chat
+message on a live channel, one channel-points redeem only if
+the human is willing to spend the points, and a follow toggle
+left as it was found. In a debug build, paste the generated
+`twitch-account-console.js`
+(`twitch-account-desktop-console.js`) before signing in: it
+records state only -- signed out, code pending, signed in,
+composer/redeem/follow control states, chat and reward counts,
+which account control was clicked -- and never a token, the
+device code, the account name, chat text, or the points
+balance. `__twitchAccountDesktop.finish()` prints the JSON to
+save as `twitch-account-console.json`. App output is redacted
+for token-shaped text before it reaches `app.log`, and the
+session profile -- the only place a session token could rest
+-- is deleted when the app exits, crash included; a profile
+that cannot be deleted fails the session even on a clean app
+exit, and a crashed app keeps its own exit status. The verdict
+stays `manual-pending` until the checklist answers are
+recorded. Offline contract tests (selector drift, fake-DOM
+state walk with secret-leak assertions, the shell redactor,
+dry-run plan and mode exclusions):
+
+```sh
+node --test rust/bridge/twitch-account-desktop.test.mjs
+```
+
 ## Updating a vendored or pinned bundle (rescan required)
 
 Every library the bridge loads is third-party code running with the

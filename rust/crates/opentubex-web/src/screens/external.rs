@@ -3209,6 +3209,28 @@ pub fn ExternalMediaScreen(
     // The shell owns the list and any account sync, so following
     // works signed out, as `PlatformFollowButton` does.
     #[prop(default = None)] on_twitch_follow: Option<Callback<(String, bool)>>,
+    // The account actions as the shell last left them, so a
+    // failed sign-in, send, redeem, rewards load or follow shows
+    // its error with a Retry instead of vanishing, and each
+    // control stays busy until the shell answers.
+    #[prop(default = RwSignal::new(false))] twitch_live_verified: RwSignal<bool>,
+    #[prop(default = RwSignal::new(TwitchActionState::default()))] twitch_account_action: RwSignal<
+        TwitchActionState,
+    >,
+    #[prop(default = None)] on_twitch_account_retry: Option<Callback<()>>,
+    #[prop(default = None)] on_twitch_sign_out: Option<Callback<()>>,
+    #[prop(default = RwSignal::new(TwitchActionState::default()))] twitch_send_action: RwSignal<
+        TwitchActionState,
+    >,
+    #[prop(default = RwSignal::new(TwitchActionState::default()))]
+    twitch_rewards_load_action: RwSignal<TwitchActionState>,
+    #[prop(default = RwSignal::new(TwitchActionState::default()))] twitch_redeem_action: RwSignal<
+        TwitchActionState,
+    >,
+    #[prop(default = None)] on_twitch_retry_rewards: Option<Callback<()>>,
+    #[prop(default = RwSignal::new(TwitchActionState::default()))] twitch_follow_action: RwSignal<
+        TwitchActionState,
+    >,
 ) -> impl IntoView {
     let (play_state, set_play_state) = signal(ExternalPlayState::Idle);
     let player = RwSignal::new(Player::new());
@@ -3508,17 +3530,38 @@ pub fn ExternalMediaScreen(
                         account=twitch_account
                         sign_in_pending=twitch_sign_in_pending
                         on_sign_in=on_twitch_sign_in
+                        on_sign_out=on_twitch_sign_out
+                        live_verified=twitch_live_verified
+                        action=twitch_account_action
+                        on_retry=on_twitch_account_retry
                     />
                     <div class="twitchFollow">
                         {move || {
                             let following = twitch_following.get();
-                            let follow_block =
-                                twitch_follow_block(following, on_twitch_follow.is_some());
+                            let follow_block = twitch_follow_block(
+                                following,
+                                on_twitch_follow.is_some(),
+                                twitch_follow_action.get().busy,
+                            );
+                            let retry_login = follow_login.clone();
+                            let retry_follow = on_twitch_follow.map(|on_follow| {
+                                Callback::new(move |()| {
+                                    if let Some(following) =
+                                        twitch_following.get_untracked()
+                                    {
+                                        on_follow.run((retry_login.clone(), !following));
+                                    }
+                                })
+                            });
                             let follow_login = follow_login.clone();
                             view! {
                                 <button
                                     type="button"
                                     aria-pressed=following.unwrap_or(false).to_string()
+                                    aria-busy=twitch_follow_action
+                                        .get_untracked()
+                                        .busy
+                                        .then_some("true")
                                     disabled=follow_block.is_some()
                                     on:click=move |_| {
                                         if let (Some(on_follow), Some(following)) =
@@ -3545,9 +3588,24 @@ pub fn ExternalMediaScreen(
                                                 "Twitch Account.Follow Not Wired",
                                                 "Following channels is not wired up in this build yet.",
                                             ),
+                                            TwitchFollowBlock::Busy => tr(
+                                                "Twitch Account.Follow Working",
+                                                "Updating follow…",
+                                            ),
                                         }}
                                     </p>
                                 })}
+                                {(twitch_account.get().is_none()
+                                    && follow_block.is_none())
+                                .then(|| view! {
+                                    <p class="twitchFollowNote" role="status">
+                                        {tr(
+                                            "Twitch Account.Follow Local Note",
+                                            "Signed out, following is saved in this app's list only.",
+                                        )}
+                                    </p>
+                                })}
+                                {twitch_action_error_view(twitch_follow_action, retry_follow)}
                             }
                         }}
                     </div>
@@ -3555,11 +3613,15 @@ pub fn ExternalMediaScreen(
                         login=login
                         account=twitch_account
                         on_send=on_twitch_send
+                        send_action=twitch_send_action
                     />
                     <TwitchRewardsPanel
                         rewards=twitch_rewards
                         account=twitch_account
                         on_redeem=on_twitch_redeem
+                        load_action=twitch_rewards_load_action
+                        redeem_action=twitch_redeem_action
+                        on_retry_load=on_twitch_retry_rewards
                     />
                 }
             })}
@@ -3585,6 +3647,11 @@ pub fn TwitchScreen(
     #[prop(default = RwSignal::new(None))] sign_in_pending: RwSignal<Option<TwitchSignInPending>>,
     #[prop(default = None)] on_sign_in: Option<Callback<()>>,
     #[prop(default = None)] on_sign_out: Option<Callback<()>>,
+    #[prop(default = RwSignal::new(false))] account_live_verified: RwSignal<bool>,
+    #[prop(default = RwSignal::new(TwitchActionState::default()))] account_action: RwSignal<
+        TwitchActionState,
+    >,
+    #[prop(default = None)] on_account_retry: Option<Callback<()>>,
     // Next page of the live streams, when the shell holds their
     // continuation; the categories tab has none, as in
     // `TwitchPage.vue`, so the button renders under the live
@@ -3612,6 +3679,9 @@ pub fn TwitchScreen(
                 sign_in_pending=sign_in_pending
                 on_sign_in=on_sign_in
                 on_sign_out=on_sign_out
+                live_verified=account_live_verified
+                action=account_action
+                on_retry=on_account_retry
             />
             {on_search.is_some().then(|| view! {
                 <div class="twitchSearch">
@@ -3746,6 +3816,87 @@ pub struct TwitchSignInPending {
     pub sign_in_url: String,
 }
 
+/// One Twitch account action as the shell last left it: busy
+/// while its command is still unanswered, then either settled
+/// clean or carrying the shell's error for the panel to show
+/// with a Retry. A click never claims success before the reply.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TwitchActionState {
+    pub busy: bool,
+    pub error: Option<String>,
+}
+
+impl TwitchActionState {
+    pub fn start(&mut self) {
+        self.busy = true;
+        self.error = None;
+    }
+
+    pub fn succeed(&mut self) {
+        self.busy = false;
+        self.error = None;
+    }
+
+    /// `action` names what failed ("Signing in to Twitch") for
+    /// the fallback when the shell's message is blank.
+    pub fn fail(&mut self, action: &str, message: &str) {
+        self.busy = false;
+        let message = message.trim();
+        self.error = Some(if message.is_empty() {
+            tr_format(
+                "Twitch Account.Action Failed",
+                "{action} failed. Try again.",
+                &[("action", action)],
+            )
+        } else {
+            message.to_owned()
+        });
+    }
+}
+
+/// The account row's headline: only a shell-confirmed identity
+/// reads as signed in; an identity restored from local settings
+/// (plain web, or before the shell answers) is named saved and
+/// not yet verified live, never dressed up as a live session.
+pub fn twitch_account_status_text(name: &str, live_verified: bool) -> String {
+    if live_verified {
+        tr_format(
+            "Settings.Twitch Account Settings.Signed In As",
+            "Signed in to Twitch as {name}",
+            &[("name", name)],
+        )
+    } else {
+        tr_format(
+            "Twitch Account.Saved Not Verified",
+            "Twitch account saved in this build: {name}. It has not been verified live yet.",
+            &[("name", name)],
+        )
+    }
+}
+
+/// The shared error line for a failed Twitch action: the
+/// shell's message in an alert, plus a Retry button whenever
+/// the caller can run the action again.
+fn twitch_action_error_view(
+    action: RwSignal<TwitchActionState>,
+    on_retry: Option<Callback<()>>,
+) -> impl IntoView {
+    move || {
+        action.get().error.map(|message| {
+            view! {
+                <div class="twitchActionError" role="alert">
+                    <p>{message}</p>
+                    {on_retry.map(|retry| view! {
+                        <button type="button" on:click=move |_| retry.run(())>
+                            {tr("User Playlists.SinglePlaylistView.Retry", "Retry")}
+                        </button>
+                    })}
+                </div>
+            }
+        })
+    }
+}
+
 /// Rows a live chat keeps; older ones drop off the top, as the
 /// replay buffer keeps its last 500.
 pub const TWITCH_CHAT_MAX_ROWS: usize = 500;
@@ -3840,6 +3991,7 @@ pub fn twitch_reward_block(
 pub enum TwitchFollowBlock {
     UnknownState,
     NotWired,
+    Busy,
 }
 
 /// The first reason following is out of reach; `None` means the
@@ -3847,12 +3999,19 @@ pub enum TwitchFollowBlock {
 /// must not claim "Follow" for a channel already followed.
 /// Signed out does not block, as `PlatformFollowButton` follows
 /// into the shell's own list and syncs to the account there.
-pub fn twitch_follow_block(following: Option<bool>, wired: bool) -> Option<TwitchFollowBlock> {
+pub fn twitch_follow_block(
+    following: Option<bool>,
+    wired: bool,
+    busy: bool,
+) -> Option<TwitchFollowBlock> {
     if following.is_none() {
         return Some(TwitchFollowBlock::UnknownState);
     }
     if !wired {
         return Some(TwitchFollowBlock::NotWired);
+    }
+    if busy {
+        return Some(TwitchFollowBlock::Busy);
     }
     None
 }
@@ -3877,29 +4036,71 @@ pub enum TwitchChatStatus {
     Unavailable(String),
 }
 
+/// Why the chat composer cannot send right now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TwitchChatSendBlock {
+    SignedOut,
+    NotWired,
+    Busy,
+}
+
+/// Signed out blocks first, then missing wiring, then a send
+/// already in flight: the composer must not offer a send the
+/// account, this build, or the pending reply cannot carry.
+pub fn twitch_chat_send_block(
+    signed_in: bool,
+    wired: bool,
+    busy: bool,
+) -> Option<TwitchChatSendBlock> {
+    if !signed_in {
+        return Some(TwitchChatSendBlock::SignedOut);
+    }
+    if !wired {
+        return Some(TwitchChatSendBlock::NotWired);
+    }
+    if busy {
+        return Some(TwitchChatSendBlock::Busy);
+    }
+    None
+}
+
 /// Live chat for one channel, read anonymously over Twitch's IRC
 /// WebSocket the way `TwitchChat.vue` reads it signed out: no
 /// account, messages as they arrive, reconnect after five
 /// seconds while the panel stays mounted. Sending is the
-/// account's: without `on_send` the composer says so and stays
-/// disabled instead of pretending an anonymous nick can write.
+/// account's: signed out, without `on_send`, or while a send is
+/// unanswered the composer says so and stays disabled instead of
+/// pretending an anonymous nick can write. The draft survives a
+/// failed send, whose error shows with a Retry that resends it;
+/// it clears only once the shell confirms the send.
 #[component]
 pub fn TwitchChatPanel(
     login: String,
     #[prop(default = RwSignal::new(None))] account: RwSignal<Option<TwitchAccount>>,
     #[prop(default = None)] on_send: Option<Callback<String>>,
+    #[prop(default = RwSignal::new(TwitchActionState::default()))] send_action: RwSignal<
+        TwitchActionState,
+    >,
 ) -> impl IntoView {
     let messages = RwSignal::new(Vec::<TwitchChatMessage>::new());
     let (status, set_status) = signal(TwitchChatStatus::Connecting);
+    // The live socket, replaceable so a failed connection can be
+    // retried by hand; `None` off wasm, where there is no socket
+    // to retry and the panel says so instead of offering one.
     #[cfg(target_arch = "wasm32")]
-    {
-        let session = StoredValue::new_local(twitch_chat_socket::connect(
-            login.clone(),
-            messages,
-            set_status,
-        ));
-        on_cleanup(move || session.with_value(|session| session.close()));
-    }
+    let session = StoredValue::new_local(Some(twitch_chat_socket::connect(
+        login.clone(),
+        messages,
+        set_status,
+    )));
+    #[cfg(target_arch = "wasm32")]
+    on_cleanup(move || {
+        session.with_value(|session| {
+            if let Some(session) = session {
+                session.close();
+            }
+        })
+    });
     #[cfg(not(target_arch = "wasm32"))]
     {
         let _ = &login;
@@ -3908,11 +4109,49 @@ pub fn TwitchChatPanel(
                 .to_owned(),
         ));
     }
+    let reconnect = Callback::new(move |()| {
+        #[cfg(target_arch = "wasm32")]
+        {
+            set_status.set(TwitchChatStatus::Connecting);
+            session.update_value(|session| {
+                if let Some(old) = session.take() {
+                    old.close();
+                }
+                *session = Some(twitch_chat_socket::connect(
+                    login.clone(),
+                    messages,
+                    set_status,
+                ));
+            });
+        }
+    });
     let (draft, set_draft) = signal(String::new());
-    let send = Callback::new(move |()| {
-        if let (Some(on_send), Some(text)) = (on_send, twitch_chat_draft(&draft.get())) {
-            on_send.run(text);
+    let awaiting = RwSignal::new(false);
+    // Clear the draft only when the shell confirms the send;
+    // a failed send keeps it for the Retry button.
+    Effect::new(move |previous: Option<bool>| {
+        let busy = send_action.get().busy;
+        if previous == Some(true)
+            && !busy
+            && awaiting.get_untracked()
+            && send_action.get_untracked().error.is_none()
+        {
+            awaiting.set(false);
             set_draft.set(String::new());
+        }
+        busy
+    });
+    let send = Callback::new(move |()| {
+        let block = twitch_chat_send_block(
+            account.get_untracked().is_some(),
+            on_send.is_some(),
+            send_action.get_untracked().busy,
+        );
+        if block.is_none() {
+            if let (Some(on_send), Some(text)) = (on_send, twitch_chat_draft(&draft.get())) {
+                awaiting.set(true);
+                on_send.run(text);
+            }
         }
     });
     let placeholder = move || match (account.get(), on_send.is_some()) {
@@ -3928,8 +4167,25 @@ pub fn TwitchChatPanel(
         .unwrap_err()
         .to_owned(),
     };
+    let send_block = move || {
+        twitch_chat_send_block(
+            account.get().is_some(),
+            on_send.is_some(),
+            send_action.get().busy,
+        )
+    };
     view! {
-        <section class="twitchChat" aria-label=tr("Video.Live Chat", "Live chat")>
+        <section
+            class="twitchChat"
+            aria-label=tr("Video.Live Chat", "Live chat")
+            aria-busy=move || {
+                (matches!(
+                    status.get(),
+                    TwitchChatStatus::Connecting | TwitchChatStatus::Reconnecting
+                ) || send_action.get().busy)
+                    .then_some("true")
+            }
+        >
             <h3>{tr("Video.Live Chat", "Live chat")}</h3>
             {move || match status.get() {
                 TwitchChatStatus::Connecting => view! {
@@ -3943,9 +4199,20 @@ pub fn TwitchChatPanel(
                     </p>
                 }.into_any(),
                 TwitchChatStatus::Unavailable(message) => view! {
-                    <p class="twitchChatError" role="alert">{message}</p>
+                    <div class="twitchChatError" role="alert">
+                        <p>{message}</p>
+                        {cfg!(target_arch = "wasm32").then(|| view! {
+                            <button type="button" on:click=move |_| reconnect.run(())>
+                                {tr("User Playlists.SinglePlaylistView.Retry", "Retry")}
+                            </button>
+                        })}
+                    </div>
                 }.into_any(),
-                TwitchChatStatus::Live => ().into_any(),
+                TwitchChatStatus::Live => view! {
+                    <p class="twitchChatStatus" role="status">
+                        {tr("Twitch Chat.Connected", "Connected to live chat.")}
+                    </p>
+                }.into_any(),
             }}
             <ul class="twitchChatMessages">
                 {move || messages.get().into_iter().map(|message| {
@@ -3963,6 +4230,25 @@ pub fn TwitchChatPanel(
                     }
                 }).collect_view()}
             </ul>
+            {twitch_action_error_view(send_action, Some(send))}
+            {move || send_block().map(|block| view! {
+                <p class="twitchChatSendNote" role="status">
+                    {match block {
+                        TwitchChatSendBlock::SignedOut => opentubex_core::external_twitch_models::account_gate(
+                            opentubex_core::external_twitch_models::TwitchAccountAction::SendChatMessage,
+                            false,
+                        ).unwrap_err().to_owned(),
+                        TwitchChatSendBlock::NotWired => tr(
+                            "Twitch Account.Send Not Wired",
+                            "Sending chat messages is not wired up in this build yet.",
+                        ),
+                        TwitchChatSendBlock::Busy => tr(
+                            "Twitch Account.Sending",
+                            "Sending…",
+                        ),
+                    }}
+                </p>
+            })}
             <div class="twitchChatComposer">
                 <input
                     type="text"
@@ -3970,7 +4256,7 @@ pub fn TwitchChatPanel(
                     placeholder=placeholder
                     aria-label=tr("Twitch Account.Send a Message", "Send a message")
                     prop:value=move || draft.get()
-                    disabled=on_send.is_none()
+                    disabled=move || send_block().is_some()
                     on:input=move |event| set_draft.set(event_target_value(&event))
                     on:keydown=move |event: leptos::ev::KeyboardEvent| {
                         if event.key() == "Enter" {
@@ -3978,7 +4264,12 @@ pub fn TwitchChatPanel(
                         }
                     }
                 />
-                <button type="button" disabled=on_send.is_none() on:click=move |_| send.run(())>
+                <button
+                    type="button"
+                    disabled=move || send_block().is_some()
+                    aria-busy=move || send_action.get().busy.then_some("true")
+                    on:click=move |_| send.run(())
+                >
                     {tr("Twitch Account.Send", "Send")}
                 </button>
             </div>
@@ -4148,6 +4439,40 @@ mod twitch_chat_socket {
     }
 }
 
+/// Why the rewards panel holds no document yet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TwitchRewardsEmpty {
+    SignedOut,
+    NotWired,
+    Loading,
+    Failed,
+    NoRewards,
+}
+
+/// Only a settled fetch may claim a channel offers no rewards:
+/// signed out, unwired, still loading, and failed each outrank
+/// that claim, in that order.
+pub fn twitch_rewards_empty(
+    signed_in: bool,
+    wired: bool,
+    busy: bool,
+    failed: bool,
+) -> TwitchRewardsEmpty {
+    if !signed_in {
+        return TwitchRewardsEmpty::SignedOut;
+    }
+    if !wired {
+        return TwitchRewardsEmpty::NotWired;
+    }
+    if busy {
+        return TwitchRewardsEmpty::Loading;
+    }
+    if failed {
+        return TwitchRewardsEmpty::Failed;
+    }
+    TwitchRewardsEmpty::NoRewards
+}
+
 /// Channel-points rewards for the stream being watched. Balance
 /// and redeeming are the account's: signed out, or without a
 /// redeem callback, the panel names that instead of offering a
@@ -4157,30 +4482,73 @@ pub fn TwitchRewardsPanel(
     #[prop(default = RwSignal::new(None))] rewards: RwSignal<Option<TwitchChannelRewards>>,
     #[prop(default = RwSignal::new(None))] account: RwSignal<Option<TwitchAccount>>,
     #[prop(default = None)] on_redeem: Option<Callback<String>>,
+    // The rewards fetch and the redeem spend, as the shell last
+    // left them; absent callbacks leave both honestly unwired.
+    #[prop(default = RwSignal::new(TwitchActionState::default()))] load_action: RwSignal<
+        TwitchActionState,
+    >,
+    #[prop(default = RwSignal::new(TwitchActionState::default()))] redeem_action: RwSignal<
+        TwitchActionState,
+    >,
+    #[prop(default = None)] on_retry_load: Option<Callback<()>>,
 ) -> impl IntoView {
+    // The last reward a redeem was attempted for, so its Retry
+    // respends the same reward, never a guessed one.
+    let last_redeem = RwSignal::new(None::<String>);
+    let retry_redeem = Callback::new(move |()| {
+        if let (Some(on_redeem), Some(reward_id)) = (on_redeem, last_redeem.get_untracked()) {
+            on_redeem.run(reward_id);
+        }
+    });
     move || {
         let signed_in = account.get().is_some();
         let Some(rewards) = rewards.get() else {
-            let message = if signed_in {
-                tr(
+            // No document yet is not "no rewards": loading, a
+            // failed fetch, and missing wiring each say so, and
+            // only a settled fetch may claim the channel offers
+            // none.
+            let empty = twitch_rewards_empty(
+                signed_in,
+                on_redeem.is_some(),
+                load_action.get().busy,
+                load_action.get().error.is_some(),
+            );
+            let message = match empty {
+                TwitchRewardsEmpty::SignedOut => {
+                    opentubex_core::external_twitch_models::account_gate(
+                        opentubex_core::external_twitch_models::TwitchAccountAction::RedeemReward,
+                        false,
+                    )
+                    .unwrap_err()
+                    .to_owned()
+                }
+                TwitchRewardsEmpty::NotWired => tr(
+                    "Twitch Account.Rewards Not Wired",
+                    "Channel points are not wired up in this build yet.",
+                ),
+                TwitchRewardsEmpty::Loading => {
+                    tr("Twitch Account.Loading Rewards", "Loading channel points…")
+                }
+                TwitchRewardsEmpty::Failed => String::new(),
+                TwitchRewardsEmpty::NoRewards => tr(
                     "Twitch Account.No Rewards",
                     "This channel offers no rewards for channel points right now.",
-                )
-            } else {
-                opentubex_core::external_twitch_models::account_gate(
-                    opentubex_core::external_twitch_models::TwitchAccountAction::RedeemReward,
-                    false,
-                )
-                .unwrap_err()
-                .to_owned()
+                ),
             };
             return view! {
-            <section class="twitchRewards" aria-label=tr("Twitch Account.Channel Points", "Channel points")>
-                <h3>{tr("Twitch Account.Channel Points", "Channel points")}</h3>
-                <p class="twitchRewardsEmpty" role="status">{message}</p>
-            </section>
-        }
-        .into_any();
+                <section
+                    class="twitchRewards"
+                    aria-label=tr("Twitch Account.Channel Points", "Channel points")
+                    aria-busy=(empty == TwitchRewardsEmpty::Loading).then_some("true")
+                >
+                    <h3>{tr("Twitch Account.Channel Points", "Channel points")}</h3>
+                    {(!message.is_empty()).then(|| view! {
+                        <p class="twitchRewardsEmpty" role="status">{message}</p>
+                    })}
+                    {twitch_action_error_view(load_action, on_retry_load)}
+                </section>
+            }
+            .into_any();
         };
         let balance = rewards.balance;
         let points_name = if rewards.points_name.is_empty() {
@@ -4195,9 +4563,20 @@ pub fn TwitchRewardsPanel(
         );
         let now = now_ms();
         view! {
-        <section class="twitchRewards" aria-label=tr("Twitch Account.Channel Points", "Channel points")>
+        <section
+            class="twitchRewards"
+            aria-label=tr("Twitch Account.Channel Points", "Channel points")
+            aria-busy=(load_action.get().busy || redeem_action.get().busy).then_some("true")
+        >
             <h3>{tr("Twitch Account.Channel Points", "Channel points")}</h3>
             <p class="twitchRewardsBalance">{balance_line}</p>
+            {twitch_action_error_view(load_action, on_retry_load)}
+            {twitch_action_error_view(redeem_action, Some(retry_redeem))}
+            {(redeem_action.get().busy).then(|| view! {
+                <p class="twitchRewardsBusy" role="status">
+                    {tr("Twitch Account.Redeeming", "Redeeming…")}
+                </p>
+            })}
             {if rewards.rewards.is_empty() {
                 view! {
                     <p class="twitchRewardsEmpty" role="status">
@@ -4248,9 +4627,13 @@ pub fn TwitchRewardsPanel(
                                     })}
                                     <button
                                         type="button"
-                                        disabled=block.is_some() || on_redeem.is_none()
+                                        disabled=block.is_some()
+                                            || on_redeem.is_none()
+                                            || redeem_action.get_untracked().busy
+                                        aria-busy=redeem_action.get_untracked().busy.then_some("true")
                                         on:click=move |_| {
                                             if let Some(on_redeem) = on_redeem {
+                                                last_redeem.set(Some(reward_id.clone()));
                                                 on_redeem.run(reward_id.clone());
                                             }
                                         }
@@ -4259,6 +4642,14 @@ pub fn TwitchRewardsPanel(
                                     </button>
                                     {reason.map(|reason| view! {
                                         <span class="twitchRewardReason">{reason}</span>
+                                    })}
+                                    {(block.is_none() && on_redeem.is_none()).then(|| view! {
+                                        <span class="twitchRewardReason">
+                                            {tr(
+                                                "Twitch Account.Rewards Not Wired",
+                                                "Channel points are not wired up in this build yet.",
+                                            )}
+                                        </span>
                                     })}
                                 </li>
                             }
@@ -4276,41 +4667,59 @@ pub fn TwitchRewardsPanel(
 /// while a sign-in waits for approval, or the sign-in the shell
 /// has not wired yet. Without `on_sign_in` the button is
 /// disabled and says so; it never opens a login this build
-/// cannot finish.
+/// cannot finish. An identity the shell has not confirmed live
+/// (`live_verified` false: restored from local settings, or the
+/// status answer still out) is labeled saved, not signed in.
+/// The last account command's state rides `action`: busy while
+/// unanswered, its error shown with `on_retry` rerunning
+/// whichever command failed.
 #[component]
 pub fn TwitchAccountPanel(
     #[prop(default = RwSignal::new(None))] account: RwSignal<Option<TwitchAccount>>,
     #[prop(default = RwSignal::new(None))] sign_in_pending: RwSignal<Option<TwitchSignInPending>>,
     #[prop(default = None)] on_sign_in: Option<Callback<()>>,
     #[prop(default = None)] on_sign_out: Option<Callback<()>>,
+    #[prop(default = RwSignal::new(false))] live_verified: RwSignal<bool>,
+    #[prop(default = RwSignal::new(TwitchActionState::default()))] action: RwSignal<
+        TwitchActionState,
+    >,
+    #[prop(default = None)] on_retry: Option<Callback<()>>,
 ) -> impl IntoView {
     view! {
-        <section class="twitchAccount" aria-label=tr("Settings.Twitch Account Settings.Twitch Account Settings", "Twitch account")>
+        <section
+            class="twitchAccount"
+            aria-label=tr("Settings.Twitch Account Settings.Twitch Account Settings", "Twitch account")
+            aria-busy=move || {
+                (action.get().busy || sign_in_pending.get().is_some()).then_some("true")
+            }
+        >
             <h3>{tr("Settings.Twitch Account Settings.Twitch Account Settings", "Twitch account")}</h3>
             {move || match account.get() {
                 Some(account) => view! {
-                    <p class="twitchAccountName">
-                        {tr_format(
-                            "Settings.Twitch Account Settings.Signed In As",
-                            "Signed in to Twitch as {name}",
-                            &[("name", &account.name)],
-                        )}
+                    <p class="twitchAccountName" role="status">
+                        {twitch_account_status_text(&account.name, live_verified.get())}
                     </p>
                     {on_sign_out.map(|on_sign_out| view! {
-                        <button type="button" on:click=move |_| on_sign_out.run(())>
+                        <button
+                            type="button"
+                            disabled=move || action.get().busy
+                            aria-busy=move || action.get().busy.then_some("true")
+                            on:click=move |_| on_sign_out.run(())
+                        >
                             {tr("Settings.Twitch Account Settings.Sign Out", "Sign out")}
                         </button>
                     })}
                 }.into_any(),
                 None => {
                     let pending = sign_in_pending.get();
+                    let busy = action.get().busy;
                     view! {
                         <p class="twitchAccountSignedOut" role="status">
                             {tr("Settings.Twitch Account Settings.Signed Out", "Signed out of Twitch")}
                             {". "}
                             {tr(
                                 "Twitch Account.Signed Out Note",
-                                "Live chat still reads anonymously. Sending messages, following channels and channel points need a Twitch account.",
+                                "Watching and live chat reading need no account. Sending messages and channel points need a Twitch account.",
                             )}
                         </p>
                         {pending.map(|pending| view! {
@@ -4329,10 +4738,24 @@ pub fn TwitchAccountPanel(
                                     {pending.sign_in_url.clone()}
                                 </a>
                             </p>
+                            <p class="twitchAccountWaiting" role="status">
+                                {tr(
+                                    "Twitch Account.Waiting For Approval",
+                                    "Waiting for approval…",
+                                )}
+                            </p>
+                        })}
+                        {(busy && sign_in_pending.get_untracked().is_none()).then(|| view! {
+                            <p class="twitchAccountBusy" role="status">
+                                {tr("Twitch Account.Working", "Working…")}
+                            </p>
                         })}
                         <button
                             type="button"
-                            disabled=on_sign_in.is_none() || sign_in_pending.get_untracked().is_some()
+                            disabled=on_sign_in.is_none()
+                                || sign_in_pending.get_untracked().is_some()
+                                || busy
+                            aria-busy=busy.then_some("true")
                             on:click=move |_| {
                                 if let Some(on_sign_in) = on_sign_in {
                                     on_sign_in.run(());
@@ -4352,6 +4775,7 @@ pub fn TwitchAccountPanel(
                     }.into_any()
                 }
             }}
+            {twitch_action_error_view(action, on_retry)}
         </section>
     }
 }
@@ -5739,20 +6163,85 @@ mod tests {
         assert_eq!(twitch_reward_block(&cooling, 500, 1_500, true), None);
 
         // Follow never guesses: unknown state blocks even wired,
-        // a known state still needs the shell's callback.
+        // a known state still needs the shell's callback, and an
+        // unanswered toggle blocks a second one.
         assert_eq!(
-            twitch_follow_block(None, true),
+            twitch_follow_block(None, true, false),
             Some(TwitchFollowBlock::UnknownState)
         );
         assert_eq!(
-            twitch_follow_block(None, false),
+            twitch_follow_block(None, false, false),
             Some(TwitchFollowBlock::UnknownState)
         );
         assert_eq!(
-            twitch_follow_block(Some(false), false),
+            twitch_follow_block(Some(false), false, false),
             Some(TwitchFollowBlock::NotWired)
         );
-        assert_eq!(twitch_follow_block(Some(false), true), None);
-        assert_eq!(twitch_follow_block(Some(true), true), None);
+        assert_eq!(
+            twitch_follow_block(Some(false), true, true),
+            Some(TwitchFollowBlock::Busy)
+        );
+        assert_eq!(twitch_follow_block(Some(false), true, false), None);
+        assert_eq!(twitch_follow_block(Some(true), true, false), None);
+
+        // Chat sending gates in order: signed out, unwired, busy.
+        assert_eq!(
+            twitch_chat_send_block(false, true, false),
+            Some(TwitchChatSendBlock::SignedOut)
+        );
+        assert_eq!(
+            twitch_chat_send_block(true, false, false),
+            Some(TwitchChatSendBlock::NotWired)
+        );
+        assert_eq!(
+            twitch_chat_send_block(true, true, true),
+            Some(TwitchChatSendBlock::Busy)
+        );
+        assert_eq!(twitch_chat_send_block(true, true, false), None);
+
+        // No rewards document is only "no rewards" once a wired
+        // fetch settled clean; loading and failure say so.
+        assert_eq!(
+            twitch_rewards_empty(false, true, false, false),
+            TwitchRewardsEmpty::SignedOut
+        );
+        assert_eq!(
+            twitch_rewards_empty(true, false, false, false),
+            TwitchRewardsEmpty::NotWired
+        );
+        assert_eq!(
+            twitch_rewards_empty(true, true, true, false),
+            TwitchRewardsEmpty::Loading
+        );
+        assert_eq!(
+            twitch_rewards_empty(true, true, false, true),
+            TwitchRewardsEmpty::Failed
+        );
+        assert_eq!(
+            twitch_rewards_empty(true, true, false, false),
+            TwitchRewardsEmpty::NoRewards
+        );
+
+        // An action is busy until the shell answers, then keeps
+        // its error for the Retry; a blank error still names the
+        // action, and starting again clears the old failure.
+        let mut action = TwitchActionState::default();
+        action.start();
+        assert!(action.busy && action.error.is_none());
+        action.fail("Signing in to Twitch", "  ");
+        assert!(!action.busy);
+        assert!(action.error.as_deref().unwrap().contains("Signing in"));
+        action.start();
+        assert!(action.busy && action.error.is_none());
+        action.fail("Sending the chat message", "Slow down");
+        assert_eq!(action.error.as_deref(), Some("Slow down"));
+        action.succeed();
+        assert_eq!(action, TwitchActionState::default());
+
+        // Only a shell-confirmed identity reads as signed in; a
+        // locally restored one is saved, not verified live.
+        assert!(twitch_account_status_text("Ann", true).contains("Signed in"));
+        let saved = twitch_account_status_text("Ann", false);
+        assert!(saved.contains("saved") && saved.contains("not been verified live"));
     }
 }

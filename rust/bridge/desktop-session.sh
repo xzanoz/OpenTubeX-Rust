@@ -11,11 +11,21 @@
 #                           [--log-dir DIR] [VIDEO_ID]
 #        desktop-session.sh --dry-run [VIDEO_ID]
 #        desktop-session.sh --external [--debug-devtools] [--dry-run]
+#        desktop-session.sh --twitch-account [--debug-devtools]
+#                           [--dry-run]
 # --external runs the P0-5 external/Twitch render session instead
 # of the Watch session: same build and fresh anonymous profile,
 # but the checklist and console snippet walk the eight external
 # platforms (landing + home/Twitch page, then one played card per
 # platform). No VIDEO_ID, and still no sign-in anywhere.
+# --twitch-account runs the optional Twitch account session:
+# watching still needs no account, but a human signs in to Twitch
+# by hand to prove chat send, channel-points redeem, and follow.
+# The recorder keeps state only (never a token, the device code,
+# the account name, or chat text), app output is redacted before
+# it reaches app.log, and the fresh profile -- the only place a
+# session token could rest -- is deleted when the app exits,
+# crash included. No VIDEO_ID; not combinable with --external.
 # VIDEO_ID defaults to a public video longer than 60 s already used
 # in this repo's tests. --debug-devtools builds the debug binary
 # instead of the release one so the shell's devtools menu works and
@@ -26,6 +36,7 @@ set -eu
 video_id=aqz-KE-bpKQ
 video_id_set=0
 external=0
+twitch_account=0
 # PLATFORM_METADATA order (find_platform_by_host.rs); the console
 # snippet carries the same list and its test fails on drift.
 external_platforms='twitch soundcloud odysee rumble dailymotion bilibili mediaccc peertube'
@@ -39,11 +50,12 @@ while [ $# -gt 0 ]; do
     --build-only) build_only=1 ;;
     --dry-run) dry_run=1 ;;
     --external) external=1 ;;
+    --twitch-account) twitch_account=1 ;;
     --log-dir)
       [ $# -ge 2 ] || { echo "--log-dir needs a directory" >&2; exit 2; }
       shift; log_dir=$1 ;;
     --help|-h)
-      sed -n '2,23p' "$0" | sed 's/^# \{0,1\}//'
+      sed -n '2,32p' "$0" | sed 's/^# \{0,1\}//'
       exit 0 ;;
     -*) echo "unknown option: $1" >&2; exit 2 ;;
     *)
@@ -55,6 +67,12 @@ while [ $# -gt 0 ]; do
 done
 if [ "$external" = 1 ] && [ "$video_id_set" = 1 ]; then
   echo "--external takes no VIDEO_ID" >&2; exit 2
+fi
+if [ "$twitch_account" = 1 ] && [ "$video_id_set" = 1 ]; then
+  echo "--twitch-account takes no VIDEO_ID" >&2; exit 2
+fi
+if [ "$twitch_account" = 1 ] && [ "$external" = 1 ]; then
+  echo "--twitch-account and --external are separate sessions" >&2; exit 2
 fi
 case $video_id in
   *[!A-Za-z0-9_-]*|'') echo "bad video id: $video_id" >&2; exit 2 ;;
@@ -73,7 +91,12 @@ bin=$shell/target/$profile/opentubex-shell
 [ -f "$bin.exe" ] && bin=$bin.exe
 
 plan() {
-  if [ "$external" = 1 ]; then
+  if [ "$twitch_account" = 1 ]; then
+    echo "session:    Twitch account (optional sign-in; watching needs no account)"
+    echo "route:      #/twitch, then one live channel by hand"
+    echo "proof:      sign-in state, one chat send, one redeem, follow toggle"
+    echo "privacy:    recorder keeps state only; app output redacted into app.log; profile deleted on exit"
+  elif [ "$external" = 1 ]; then
     echo "session:    external/Twitch render (anonymous, no sign-in)"
     for platform in $external_platforms; do
       if [ "$platform" = twitch ]; then
@@ -99,7 +122,10 @@ plan() {
     echo "shell:      cargo build --release --manifest-path $shell/Cargo.toml (no tauri CLI: plain cargo binary, no installer bundle)"
   fi
   echo "binary:     $bin"
-  if [ "$external" = 1 ]; then
+  if [ "$twitch_account" = 1 ]; then
+    echo "launch:     fresh profile under the log dir (XDG + HOME + APPDATA), deleted when the app exits; sign in to Twitch by hand"
+    echo "record:     build.log, app.log (redacted), signals.txt, summary.txt, twitch-account-console.js (paste-ready)"
+  elif [ "$external" = 1 ]; then
     echo "launch:     fresh profile under the log dir (XDG + HOME + APPDATA); Platform lain menu, then the routes above"
     echo "record:     build.log, app.log, signals.txt, summary.txt, external-console.js (paste-ready)"
   else
@@ -124,9 +150,13 @@ if [ -d "$log_dir" ] && [ -n "$(ls -A "$log_dir" 2>/dev/null)" ]; then
   exit 2
 fi
 mkdir -p "$log_dir/profile"
-# Paste-ready console snippet: the external recorder as-is, or
-# the Watch recorder with this run's video id filled in.
-if [ "$external" = 1 ]; then
+# Paste-ready console snippet: the external or Twitch-account
+# recorder as-is, or the Watch recorder with this run's video
+# id filled in.
+if [ "$twitch_account" = 1 ]; then
+  cp "$bridge_dir/twitch-account-desktop-console.js" \
+    "$log_dir/twitch-account-console.js"
+elif [ "$external" = 1 ]; then
   cp "$bridge_dir/external-desktop-console.js" "$log_dir/external-console.js"
 else
   sed "s/__VIDEO_ID__/$video_id/g" "$bridge_dir/desktop-session-console.js" \
@@ -162,7 +192,61 @@ fi || {
 echo "built: $bin" | tee -a "$log_dir/summary.txt"
 [ "$build_only" = 1 ] && { echo "build-only: not launched. Logs: $log_dir"; exit 0; }
 
-if [ "$external" = 1 ]; then
+if [ "$twitch_account" = 1 ]; then
+cat <<EOF
+
+== checklist (human, in order) ==
+1. The app opens on a fresh profile. Watching needs no account;
+   sign-in in this session is Twitch-only and optional, and it
+   happens by hand in the app. Never paste a token or password
+   anywhere, and never put the device sign-in code, a token, or
+   the signed-in account name in a screenshot, note, or log. The
+   profile is deleted when the app exits, so save evidence in
+   the log dir root, not inside the profile.
+2. Open #/twitch. In debug mode paste
+   $log_dir/twitch-account-console.js into devtools before
+   signing in; it records account state only (signed out, code
+   pending, signed in, control states and counts), never the
+   code, name, chat text, or balance. In a release build there
+   is no devtools, so screenshot each settled state instead,
+   cropped so no code or account name shows.
+3. Sign in: press Sign in, enter the device code at the URL the
+   app shows (that code is a credential while it lives; do not
+   screenshot it), and record the time the account row flips to
+   signed in and that Sign out is offered. If Sign in is
+   disabled or the panel says sign-in is not wired up in this
+   build, record that text verbatim and stop the account steps:
+   that is the honest result, not a reason to paste a token in
+   by hand.
+4. Chat: open one live channel, press play, and confirm chat
+   messages arrive. Send one harmless message where sending is
+   welcome (your own channel is best) and record that it
+   appeared in the list, with the time; the recorder's message
+   count and chat-send click bracket it. A disabled composer or
+   a chat error is recorded as itself.
+5. Redeem: on the same channel, note the points balance and
+   the cheapest enabled reward (title and cost). Redeeming
+   spends real points and cannot be undone here, so redeem
+   only if you are willing to spend them; then record the
+   balance after and any reward state change. No rewards, none
+   enabled, or not enough points is recorded as the result;
+   do not buy points for this session.
+6. Follow: note the Follow/Following state before touching it.
+   If not following, follow, screenshot the Following state,
+   then unfollow again to leave things as they were unless you
+   want to keep following; record both states. If already
+   following a channel you care about, do not unfollow it for
+   this session; record already-following and use another
+   channel or leave follow as that record. A disabled toggle
+   or its note text is recorded verbatim.
+7. Save the console JSON (debug) as
+   $log_dir/twitch-account-console.json, sign out in the app
+   if Sign out is offered, then close the app. This script
+   then redacts nothing further (app output was redacted on
+   its way into app.log), greps signals.txt, and deletes the
+   profile so no session token rests on disk.
+EOF
+elif [ "$external" = 1 ]; then
 cat <<EOF
 
 == checklist (human, in order) ==
@@ -230,11 +314,21 @@ echo "== launch (close the app to finish) =="
 # anonymous. Output goes through a fifo so tee still streams it
 # live while $? stays the app's own exit status (in a pipeline
 # POSIX sh reports tee's status, which is almost always 0).
+# The Twitch account session inserts a redactor in that stream:
+# token-shaped output is stripped before it reaches the terminal
+# or app.log, so no credential is written to disk even if the
+# app logs one. Without a fifo there is no redacted stream, so
+# that session refuses to launch instead of logging raw.
+redact='s/[Bb]earer[[:space:]]+[A-Za-z0-9._-]+/Bearer [redacted]/g; s/[Oo][Aa][Uu][Tt][Hh]:[A-Za-z0-9_-]+/oauth:[redacted]/g; s/(([Aa]ccess_[Tt]oken|[Rr]efresh_[Tt]oken|[Ii]d_[Tt]oken|[Tt]oken|[Pp]assword|[Aa]uthorization|[A-Z_]*TOKEN|[A-Z_]*PASSWORD)["'"'"' :=]+)[^[:space:]",}]+/\1[redacted]/g'
 set +e
 fifo=$log_dir/.app-output.fifo
 rm -f "$fifo"
 if mkfifo "$fifo" 2>/dev/null; then
-  tee "$log_dir/app.log" < "$fifo" &
+  if [ "$twitch_account" = 1 ]; then
+    sed -u -E "$redact" < "$fifo" | tee "$log_dir/app.log" &
+  else
+    tee "$log_dir/app.log" < "$fifo" &
+  fi
   tee_pid=$!
   HOME=$log_dir/profile/home \
   XDG_DATA_HOME=$log_dir/profile/data \
@@ -247,6 +341,11 @@ if mkfifo "$fifo" 2>/dev/null; then
   app_status=$?
   wait "$tee_pid"
   rm -f "$fifo"
+elif [ "$twitch_account" = 1 ]; then
+  echo "no fifo available, refusing to launch the Twitch account" >&2
+  echo "session with unredacted app output" >&2
+  app_status=1
+  : > "$log_dir/app.log"
 else
   HOME=$log_dir/profile/home \
   XDG_DATA_HOME=$log_dir/profile/data \
@@ -262,15 +361,46 @@ fi
 set -e
 grep -iE 'cors|mint|sabr|attestation|po-token|botguard|external|twitch|platform|error' \
   "$log_dir/app.log" > "$log_dir/signals.txt" || true
+# The Twitch session profile is the one place a session token
+# could rest, so it goes when the app exits -- crash included,
+# which is why this runs before the summary either way. A
+# profile that cannot be deleted fails the session below even
+# when the app itself exited cleanly.
+cleanup_status=0
+profile_note=
+if [ "$twitch_account" = 1 ]; then
+  case $log_dir in
+    /*|?:*)
+      if [ -L "$log_dir/profile" ]; then
+        profile_note="profile: NOT deleted (symlink, refusing): $log_dir/profile"
+        cleanup_status=1
+      elif rm -rf "$log_dir/profile"; then
+        profile_note="profile: deleted (no session token kept on disk)"
+      else
+        profile_note="profile: NOT deleted (rm failed): $log_dir/profile"
+        cleanup_status=1
+      fi ;;
+    *)
+      profile_note="profile: NOT deleted (log dir not absolute): $log_dir/profile"
+      cleanup_status=1 ;;
+  esac
+fi
 {
   echo "app exit: $app_status"
+  [ -z "$profile_note" ] || echo "$profile_note"
   echo "signals: $(wc -l < "$log_dir/signals.txt" | tr -d ' ') matching log lines in signals.txt (empty proves nothing either way)"
-  if [ "$external" = 1 ]; then
+  if [ "$twitch_account" = 1 ]; then
+    echo "verdict: manual-pending; record sign-in, chat send, redeem and follow results from the checklist before calling account features proven"
+  elif [ "$external" = 1 ]; then
     echo "verdict: manual-pending; record per-platform render, search, load-more and played-card results from the checklist before calling P0-5 proven"
   else
     echo "verdict: manual-pending; record mint result, CORS lines, >=60s playback and status changes from the checklist before calling this proven"
   fi
 } | tee -a "$log_dir/summary.txt"
 echo "logs: $log_dir"
-# A crashed app must not exit 0 behind a manual-pending summary.
+# A crashed app must not exit 0 behind a manual-pending summary,
+# and neither must a Twitch profile left undeleted.
+if [ "$app_status" -eq 0 ] && [ "$cleanup_status" -ne 0 ]; then
+  exit 1
+fi
 exit "$app_status"

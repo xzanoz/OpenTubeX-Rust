@@ -6,9 +6,9 @@ be reviewed on its own. Phase 1 (this branch) is only the foundation plus the
 first ported module; the application still runs the existing JavaScript/Vue
 code unchanged.
 
-## Status snapshot (2026-12-24, HEAD `c8870cf`)
+## Status snapshot (2026-12-24, HEAD `00a70cd`)
 
-This is a phase report, not "full Rust done". As of HEAD `c8870cf`
+This is a phase report, not "full Rust done". As of HEAD `00a70cd`
 (2026-12-24): logic and wiring keep moving, but no P0 below is closed.
 SABR decode is proven only as a short headless-Chromium run
 (`currentTime` 2.398 s, `playbackProven: true`,
@@ -41,11 +41,25 @@ evidence and no P0 status rises. At `908110d` the P0 proof
 paths were hardened in code and harness only: mint validation,
 a SABR 60-second harness, the phone gate, emulator CI, and an
 external desktop recorder; `c8870cf` then fixed a shell test
-compile error (`GenerateArgs` has no `Debug`). None of that is
-live evidence and no P0 status rises. Test counts at this
-HEAD: web 460, bridge 89/89, and net 164 and storage 91 last
-known earlier. Rising test counts close logic regressions,
-not P0s. CI run 51520150687 at the time of this snapshot:
+compile error (`GenerateArgs` has no `Debug`). At `00a70cd`
+the P0 verdicts and parsers were hardened further, in code and
+harness only: mint input caps in the shell (video-id, generate
+payload, and token size), a SABR played-time verdict and a shared
+UMP session-metadata byte budget in net, gate and external
+recorders whose reports keep `passed: false` on fetch-tier or
+incomplete evidence, and CI Apple signing secrets scoped to the
+macOS leg only. This batch adds the Twitch account half of that
+recording (`rust/bridge/twitch-account-recorder.mjs`): an offline
+evidence recorder that reduces a desktop-session snapshot of
+device-code sign-in, chat send, channel-points redeem, and follow
+to a verdict, `passed` only with complete live evidence and
+secret-shaped fields counted, never printed. It touches no
+network, records no live run here, watching still needs no
+account, and no live sign-in, send, redeem, or follow is claimed.
+None of that is live evidence and no P0 status rises. Test
+counts, last known: web 460, net 164, bridge 89/89, and storage
+91 earlier. Rising test counts close logic regressions,
+not P0s. CI run 51520150687 at the previous snapshot (`c8870cf`):
 Conflicts, rust, web, and tvos succeeded; android and the shell jobs on
 Ubuntu and Windows were still running, and iOS and macOS were
 still pending in their queue, so none of those is claimed
@@ -66,7 +80,7 @@ is the existing Swift workflow, not a Rust tvOS build.
   the Innertube transport, the subscription RSS parser, SponsorBlock,
   SABR/UMP (including pushing a fresh PO token into the running SABR
   plugin for later segment requests), and the raw attestation producer
-  in front of PO-token minting (162 tests). The local extractor stays
+  in front of PO-token minting (164 tests). The local extractor stays
   in the JS bridge
   (phase 7).
 - **Web renderer (phase 6): started, not yet the live site.** The Leptos
@@ -150,7 +164,7 @@ is the existing Swift workflow, not a Rust tvOS build.
   disruptive bugs and proven faster. The real-phone browser gate has
   not passed.
 
-### Platform parity (honest status, 2026-12-24, HEAD `c8870cf`)
+### Platform parity (honest status, 2026-12-24, HEAD `00a70cd`)
 
 | Platform | Proven so far | Not yet proven / not done |
 | --- | --- | --- |
@@ -162,7 +176,7 @@ is the existing Swift workflow, not a Rust tvOS build.
 
 ### Remaining gates
 
-Open P0s at HEAD `c8870cf`, in impact order; none is closed:
+Open P0s at HEAD `00a70cd`, in impact order; none is closed:
 
 External trending live check (once, anonymous, 24 Dec 2026,
 `rust/bridge/external-trending-live.mjs`): Odysee, Dailymotion,
@@ -199,8 +213,9 @@ proven live; Twitch continuation load-more is wired in code at `9ac8078`, not ye
    since `de4e891` the watch renderer calls `po_token_status` once
    and gates minting on it, and a failed attestation produce shows
    a fixed-code failure notice with bounded retry instead of
-   failing silently. Mint validation was hardened at `908110d`;
-   that is code, not a live mint.
+   failing silently. Mint validation was hardened at `908110d`
+   and mint input caps (video-id, generate payload, token size)
+   landed at `00a70cd`; that is code, not a live mint.
 2. **YouTube/SABR playback end to end:** SABR segments, UMP, and
    timeline guards are wired, `LOGIN_REQUIRED` answers are
    classified (bot attestation, age, sign-in) with bounded retry
@@ -216,8 +231,9 @@ proven live; Twitch continuation load-more is wired in code at `9ac8078`, not ye
    session are still unproven, so this P0 stays open. Live-head
    payloads now decode in the net UMP path (`de4e891`,
    unit-tested, no live stream played). A SABR 60-second harness
-   landed at `908110d`; a harness is not a 60-second attested
-   session. The earlier
+   landed at `908110d` and its played-time verdict plus the net
+   UMP session-metadata budget were hardened at `00a70cd`; a
+   harness verdict is not a 60-second attested session. The earlier
    jsdom run appended 7 real segments (532,943 bytes) into a labeled
    MSE stub that decodes nothing; the Chromium run supersedes it as
    decode evidence, within the limits above.
@@ -260,8 +276,13 @@ proven live; Twitch continuation load-more is wired in code at `9ac8078`, not ye
    head as well as the `cf-mitigated` header) and challenge/fetch
    user-agent alignment landed in code at `de4e891`; Rumble is
    still not proven live from this network. An external desktop
-   recorder landed at `908110d`; recorder harness only, no
-   desktop run is recorded here.
+   recorder landed at `908110d` and its verdicts were hardened at
+   `00a70cd`; this batch adds the Twitch account evidence
+   recorder (`rust/bridge/twitch-account-recorder.mjs`, offline,
+   snapshot in, verdict out, `passed` only on complete live
+   evidence). Recorder harness only: no desktop run and no live
+   Twitch account run is recorded here, and watching needs no
+   account.
 
 - **Live browser, phone plus player:** open and exercise the Leptos/WASM
   build, including the thin JS player bridge, in a real browser on a
