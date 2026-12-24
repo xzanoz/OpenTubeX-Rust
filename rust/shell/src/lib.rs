@@ -155,32 +155,60 @@ impl DownloadJob {
     }
 }
 
-
 struct SettingsFollowStore {
     data_dir: PathBuf,
     opened: Arc<Mutex<Vec<OpenedDatastore>>>,
 }
 
 impl twitch_account::FollowedChannelsStore for SettingsFollowStore {
-    fn persist_twitch_follow(&self, channel_id:&str, login:&str, name:&str, follow:bool, sign_in_id:&str)->Result<(),String>{
-        with_datastore(&self.data_dir,&self.opened,"settings",|entry|{
-            for (key,next) in [
+    fn persist_twitch_follow(
+        &self,
+        channel_id: &str,
+        login: &str,
+        name: &str,
+        follow: bool,
+        sign_in_id: &str,
+    ) -> Result<(), String> {
+        with_datastore(&self.data_dir, &self.opened, "settings", |entry| {
+            for (key, next) in [
                 ("followedChannels", {
-                    let cur=entry.store.get(&DocId::Text("followedChannels".into())).map_err(|e|e.to_string())?
-                        .and_then(|d|serde_json::from_str::<Value>(&d.data).ok())
-                        .and_then(|v|v.get("value").cloned()).unwrap_or(Value::Null);
-                    twitch_account::followed_channels_after(&cur,channel_id,login,name,follow)
+                    let cur = entry
+                        .store
+                        .get(&DocId::Text("followedChannels".into()))
+                        .map_err(|e| e.to_string())?
+                        .and_then(|d| serde_json::from_str::<Value>(&d.data).ok())
+                        .and_then(|v| v.get("value").cloned())
+                        .unwrap_or(Value::Null);
+                    twitch_account::followed_channels_after(&cur, channel_id, login, name, follow)
                 }),
                 ("twitchAccountSyncState", {
-                    let cur=entry.store.get(&DocId::Text("twitchAccountSyncState".into())).map_err(|e|e.to_string())?
-                        .and_then(|d|serde_json::from_str::<Value>(&d.data).ok())
-                        .and_then(|v|v.get("value").cloned()).unwrap_or(Value::Null);
-                    twitch_account::twitch_sync_state_after(&cur,sign_in_id,channel_id,follow)
+                    let cur = entry
+                        .store
+                        .get(&DocId::Text("twitchAccountSyncState".into()))
+                        .map_err(|e| e.to_string())?
+                        .and_then(|d| serde_json::from_str::<Value>(&d.data).ok())
+                        .and_then(|v| v.get("value").cloned())
+                        .unwrap_or(Value::Null);
+                    twitch_account::twitch_sync_state_after(&cur, sign_in_id, channel_id, follow)
                 }),
-            ]{
-                let id=DocId::Text(key.into());
-                let has_children=entry.store.get(&id).map_err(|e|e.to_string())?.map(|d|d.has_children).unwrap_or(false);
-                entry.store.upsert(&id,&Doc{data:serde_json::json!({"_id":key,"value":next}).to_string(),has_children}).map_err(|e|e.to_string())?;
+            ] {
+                let id = DocId::Text(key.into());
+                let has_children = entry
+                    .store
+                    .get(&id)
+                    .map_err(|e| e.to_string())?
+                    .map(|d| d.has_children)
+                    .unwrap_or(false);
+                entry
+                    .store
+                    .upsert(
+                        &id,
+                        &Doc {
+                            data: serde_json::json!({"_id":key,"value":next}).to_string(),
+                            has_children,
+                        },
+                    )
+                    .map_err(|e| e.to_string())?;
             }
             Ok(())
         })
@@ -3556,7 +3584,14 @@ pub fn run() {
             app.manage(rumble_session::RumbleState::new());
             app.manage(rumble_challenge::RumbleChallengeState::new());
             let opened = Arc::new(Mutex::new(Vec::new()));
-            app.manage(twitch_account::TwitchAccountState::new(&data_dir).with_follow_store(Arc::new(SettingsFollowStore{data_dir:data_dir.clone(),opened:Arc::clone(&opened)})));
+            app.manage(
+                twitch_account::TwitchAccountState::new(&data_dir).with_follow_store(Arc::new(
+                    SettingsFollowStore {
+                        data_dir: data_dir.clone(),
+                        opened: Arc::clone(&opened),
+                    },
+                )),
+            );
             app.manage(AppState {
                 data_dir,
                 opened,
