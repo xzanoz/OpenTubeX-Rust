@@ -1300,6 +1300,7 @@ fn cast_select_device(
 /// failed start stops the proxy and frees the slot.
 #[tauri::command]
 async fn cast_start(
+    app: tauri::AppHandle,
     state: tauri::State<'_, AppState>,
     device_id: String,
     media_url: String,
@@ -1356,6 +1357,8 @@ async fn cast_start(
                 device_id: device.id.clone(),
                 proxy,
             });
+            drop(active);
+            let _ = tray::cast_power_save_sync(&app, tray::DLNA_CAST_POWER_SAVE_HOLDER, true);
             Ok(serde_json::json!({
                 "deviceId": device.id,
                 "deviceName": device.name,
@@ -1365,6 +1368,7 @@ async fn cast_start(
             if let Ok(mut active) = active_cast.lock() {
                 *active = None;
             }
+            let _ = tray::cast_power_save_sync(&app, tray::DLNA_CAST_POWER_SAVE_HOLDER, false);
             Err(error)
         }
     }
@@ -1417,13 +1421,20 @@ async fn start_cast(
 /// (like the Electron shell), so the slot is freed even when the
 /// device does not answer Stop; that failure is still reported.
 #[tauri::command]
-async fn cast_stop(state: tauri::State<'_, AppState>) -> Result<Value, String> {
+async fn cast_stop(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+) -> Result<Value, String> {
     let cast_devices = Arc::clone(&state.cast_devices);
     let active_cast = Arc::clone(&state.active_cast);
     let slot = {
         let mut active = active_cast.lock().map_err(|e| e.to_string())?;
         match &*active {
-            None => return Err("no active cast to stop".to_string()),
+            None => {
+                drop(active);
+                let _ = tray::cast_power_save_sync(&app, tray::DLNA_CAST_POWER_SAVE_HOLDER, false);
+                return Err("no active cast to stop".to_string());
+            }
             Some(CastSlot::Starting { .. }) => {
                 return Err("cast is still starting; try again in a moment".to_string())
             }
@@ -1434,6 +1445,7 @@ async fn cast_stop(state: tauri::State<'_, AppState>) -> Result<Value, String> {
         return Err("no active cast to stop".to_string());
     };
     proxy.stop();
+    let _ = tray::cast_power_save_sync(&app, tray::DLNA_CAST_POWER_SAVE_HOLDER, false);
     let device = {
         let known = cast_devices.lock().map_err(|e| e.to_string())?;
         known.get(&device_id).cloned()

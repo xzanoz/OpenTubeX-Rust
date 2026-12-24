@@ -6,9 +6,9 @@ be reviewed on its own. Phase 1 (this branch) is only the foundation plus the
 first ported module; the application still runs the existing JavaScript/Vue
 code unchanged.
 
-## Status snapshot (2026-12-24, HEAD `d4671ce`)
+## Status snapshot (2026-12-24, HEAD `8dd408b`)
 
-This is a phase report, not "full Rust done". As of HEAD `d4671ce`
+This is a phase report, not "full Rust done". As of HEAD `8dd408b`
 (2026-12-24): logic and wiring keep moving, but no P0 below is closed.
 SABR decode is proven only as a short headless-Chromium run
 (`currentTime` 2.398 s, `playbackProven: true`,
@@ -151,11 +151,34 @@ an available iOS simulator runtime at or above 17.4 before
 building. All of that is code, harness, and CI
 configuration only; no live cast, mint, SABR, phone,
 device, or Twitch account run is recorded, and no P0
+status rises. At `f824542` the pairing shell seam landed
+in code, cast destroy stops the session, bridge mint streams
+are capped, the gate harness gained a reset, the desktop/
+external/Twitch recorders redact Basic credentials and
+`client_id`-shaped fields, and CI signing secrets are withheld
+on pull-request runs; at `8dd408b` cast controls gained a UI
+with FCast playback state and sanitized cast replies, a
+`desktop-session.sh --cast` checklist session exists
+(manual-pending, no receiver run recorded), and CI checkouts
+no longer persist credentials. On top of `8dd408b`, this
+batch hardens only the external/Twitch bridge recorders and
+harnesses: response bodies are read under caps (8 MiB, the
+SoundCloud home page 2 MiB) and refused past them instead of
+truncated into a parse, the Rumble harness cookie jar mirrors
+the Rust caps and Domain/Path/expiry scoping, kept free text
+and error/sample lists are bounded, and the Twitch account
+recorder counts `client_id` fields among the secrets it
+drops. All of that is code, harness, and CI configuration
+only; no live cast, mint, SABR, phone, device, external
+desktop, or Twitch account run is recorded, watching still
+needs no account, YouTube stays in front with the external
+platforms behind the one "Platform lain" menu, and no P0
 status rises. Test
-counts, last known: web 469, net 168, bridge 89/89, the bridge
-Twitch account tests 14/14, and storage
-91 earlier. Rising test counts close logic regressions,
-not P0s. CI run 51554573848: Conflicts,
+counts: bridge 123/123 in total, of which the external/
+Twitch recorder and harness tests are 52/52 (both run for
+this batch); web 469, net 168, and storage 91 are last
+known, not recounted here. Rising test counts close logic
+regressions, not P0s. CI run 51554573848: Conflicts,
 tvos, and web succeeded; the rest were still queued when
 last reported, so none of those is claimed green here;
 queued is not a pass. The tvos success
@@ -229,8 +252,8 @@ is the existing Swift workflow, not a Rust tvOS build.
   is the one documented bridge (Shaka Player, Innertube/youtubei.js
   extractor, PO-token/BotGuard hook); the Rust player state machine,
   queue, quality, caption, and SponsorBlock logic sits around it. The
-  bridge surface is mock-tested (89/89 tests)
-  (`rust/bridge/player-bridge.test.mjs`). bgutils-js 4.0.3 is vendored
+  bridge surface is mock-tested (123/123 bridge tests in
+  total across `rust/bridge/*.test.mjs`). bgutils-js 4.0.3 is vendored
   under `rust/bridge/vendor/bgutils-js-4.0.3/` and synced to
   `dist/bgutils/`; minting is vendor-only everywhere (the bridge and
   the shell refuse remote or inline bgutils URLs), plain web defaults
@@ -261,7 +284,7 @@ is the existing Swift workflow, not a Rust tvOS build.
   disruptive bugs and proven faster. The real-phone browser gate has
   not passed.
 
-### Platform parity (honest status, 2026-12-24, HEAD `d4671ce`)
+### Platform parity (honest status, 2026-12-24, HEAD `8dd408b`)
 
 | Platform | Proven so far | Not yet proven / not done |
 | --- | --- | --- |
@@ -273,7 +296,7 @@ is the existing Swift workflow, not a Rust tvOS build.
 
 ### Remaining gates
 
-Open P0s at HEAD `d4671ce`, in impact order; none is closed:
+Open P0s at HEAD `8dd408b`, in impact order; none is closed:
 
 External trending live check (once, anonymous, 24 Dec 2026,
 `rust/bridge/external-trending-live.mjs`): Odysee, Dailymotion,
@@ -423,10 +446,17 @@ proven live; Twitch continuation load-more is wired in code at `9ac8078`, not ye
    `10dd9ed` Twitch follows sync with the account and at
    `c5d898f` pending follow/unfollow changes are resent
    (`pendingFollows`); code only, no live account run, so
-   this P0 stays open. At `d4671ce` the external and Twitch
-   desktop recorders also redact `client_id` values;
-   recorder hardening only, no desktop or live account run
-   is recorded.
+   this P0 stays open. At `d4671ce` and `f824542` the
+   external and Twitch desktop recorders redact `client_id`
+   values and Basic credentials; on top of `8dd408b` this
+   batch bounds the external/Twitch recorder and harness
+   evidence (capped response bodies refused past the cap, a
+   Rumble cookie jar mirroring the Rust caps and scoping,
+   bounded free text and error/sample lists, `client_id`
+   counted among dropped secrets). Recorder and harness
+   hardening only: no desktop render/playback run and no
+   live Twitch account run is recorded, so this P0 stays
+   open.
 
 - **Live browser, phone plus player:** open and exercise the Leptos/WASM
   build, including the thin JS player bridge, in a real browser on a
@@ -437,7 +467,7 @@ proven live; Twitch continuation load-more is wired in code at `9ac8078`, not ye
   in Node/jsdom, and SABR segments decoded in headless Chromium
   (2.398 s, `playbackProven: true`, status 2); the packaged-app mint
   and playback, a phone, and a fully attested long session are still
-  open. Mock tests (89/89) do not close this.
+  open. Mock tests (123/123 bridge) do not close this.
 - **yt.nazuaf.com switch-over:** only after the live-browser gate above;
   it has not been pointed at the Rust build yet.
 - **README replacement:** only after the port works normally and is

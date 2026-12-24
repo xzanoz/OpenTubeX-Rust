@@ -28,6 +28,33 @@
 const PAGE_SIZE = 20; // soundcloud_path / bilibili / dailymotion PAGE_SIZE
 const TIMEOUT_MS = 30_000;
 const HEADERS = { 'User-Agent': 'OpenTubeX', Accept: 'application/json' };
+// Bodies are read under a cap and refused past it, never truncated
+// into a parse: JSON answers and SoundCloud scripts at 8 MiB, the
+// SoundCloud home page at 2 MiB, mirroring rust/shell/src/
+// soundcloud.rs (MAX_RESOLVE_BYTES, MAX_SCRIPT_BYTES, MAX_HOME_BYTES).
+const MAX_BODY_BYTES = 8 * 1024 * 1024;
+const MAX_HOME_BYTES = 2 * 1024 * 1024;
+async function readBounded(response, cap = MAX_BODY_BYTES) {
+  if (!response.body?.getReader) {
+    const text = await response.text();
+    return text.length > cap ? null : text;
+  }
+  const reader = response.body.getReader();
+  const chunks = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.length;
+    if (total > cap) {
+      await reader.cancel().catch(() => {});
+      return null;
+    }
+    chunks.push(value);
+  }
+  return Buffer.concat(chunks).toString('utf8');
+}
+
 
 const defaults = {
   soundcloud: 'marshmello',
@@ -82,7 +109,8 @@ async function getJson(url, label) {
   } catch (error) {
     throw new Error(`${label}: ${error.cause?.code || error.name || error.message}`);
   }
-  const text = await response.text();
+  const text = await readBounded(response);
+  if (text === null) throw new Error(`${label}: response too large`);
   let json = null;
   try {
     json = JSON.parse(text);
@@ -109,7 +137,8 @@ async function scrapeSoundCloudClientId() {
     signal: AbortSignal.timeout(TIMEOUT_MS),
   });
   if (!home.ok) throw new Error(`home page HTTP ${home.status}`);
-  const html = await home.text();
+  const html = await readBounded(home, MAX_HOME_BYTES);
+  if (html === null) throw new Error('home page response too large');
   const scripts = [];
   for (const match of html.matchAll(/<script[^>]*\ssrc="([^"]+)"/g)) {
     const url = match[1];
@@ -129,7 +158,8 @@ async function scrapeSoundCloudClientId() {
         signal: AbortSignal.timeout(TIMEOUT_MS),
       });
       if (!script.ok) continue;
-      const body = await script.text();
+      const body = await readBounded(script);
+      if (body === null) continue;
       const found = body.match(/client_id\s*:\s*"([A-Za-z0-9]{32})"/);
       if (found) return found[1];
     } catch {

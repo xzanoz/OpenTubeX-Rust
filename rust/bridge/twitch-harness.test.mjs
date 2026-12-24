@@ -167,3 +167,21 @@ test('verdict requires the channel route; bad arguments exit 2 offline', () => {
   assert.equal(dry.status, 0, dry.stderr)
   assert.match(dry.stdout, /channel:somechannel/)
 })
+
+test('oversized body and error floods are bounded, never ok', async () => {
+  const oversized = async () => new Response('x'.repeat(8 * 1024 * 1024 + 1))
+  const big = await checkChannelLoadMore('somechannel', 'prev', oversized)
+  assert.deepEqual([big.ok, big.passed, big.error, big.nextCursor],
+    [false, false, 'response too large', null])
+
+  const flood = async () => Response.json({
+    data: { user: { login: 'somechannel', videos: { edges: [] } } },
+    errors: Array.from({ length: 25 }, (_, i) => ({
+      message: `error ${i} ${'y'.repeat(500)}`
+    }))
+  })
+  const flooded = await checkChannelLoadMore('somechannel', 'prev', flood)
+  assert.equal(flooded.ok, false)
+  assert.equal(flooded.graphqlErrors.length, 10)
+  assert.ok(flooded.graphqlErrors.every(message => message.length <= 200))
+})

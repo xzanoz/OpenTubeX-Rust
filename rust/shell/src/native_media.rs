@@ -3612,10 +3612,12 @@ impl ChromecastConnection {
 // proxy above, not the Electron cast media server, so manifest
 // rewriting and subtitle registration are not here and a start
 // carrying captions is refused instead of leaking caption URLs to
-// the receiver. There is no power-save hold in this file either;
-// `power_save_wanted` tells the shell when the JavaScript sessions
-// would hold one. The host is synchronous, so receiver packets are
-// pumped during start/status/control calls and the heartbeat
+// the receiver. The power-save hold itself is not in this file
+// either: `power_save_wanted` tells the shell when the JavaScript
+// sessions would hold one, and `cast_discovery.rs` syncs the
+// tray inhibitor from it after every session call. The host is
+// synchronous, so receiver packets are pumped during
+// start/status/control calls and the heartbeat
 // checks run there too, instead of on JavaScript timers.
 
 use opentubex_core::chromecast_session as chrome_session;

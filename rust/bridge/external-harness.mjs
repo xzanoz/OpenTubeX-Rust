@@ -39,6 +39,42 @@ const ODYSEE_PAGE_SIZE = 20
 const TIMEOUT_MS = 15_000
 const MAX_REDIRECTS = 10
 const CHALLENGE_PREFIX_BYTES = 64_000
+// Response bodies are read under a cap and refused past it, never
+// truncated into a parse: a broken or hostile answer must not grow
+// memory without bound inside the timeout. 8 MiB matches the
+// shell's largest external answer cap (SoundCloud resolve/script).
+const MAX_BODY_BYTES = 8 * 1024 * 1024
+// Cookie caps mirrored from rumble_text.rs (MAX_SESSION_COOKIES,
+// MAX_COOKIE_BYTES, MAX_SESSION_COOKIE_BYTES,
+// MAX_SET_COOKIE_BYTES, MAX_SET_COOKIES_PER_RESPONSE).
+const MAX_SESSION_COOKIES = 50
+const MAX_COOKIE_BYTES = 4096
+const MAX_SESSION_COOKIE_BYTES = 32 * 1024
+const MAX_SET_COOKIE_BYTES = 8192
+const MAX_SET_COOKIES_PER_RESPONSE = 64
+
+// Bounded body read: the text, or null past the cap (the stream is
+// cancelled, not drained). Throws only on a transport read error.
+async function readBounded (response, cap = MAX_BODY_BYTES) {
+  if (!response.body?.getReader) {
+    const text = await response.text()
+    return text.length > cap ? null : text
+  }
+  const reader = response.body.getReader()
+  const chunks = []
+  let total = 0
+  for (;;) {
+    const { done, value } = await reader.read()
+    if (done) break
+    total += value.length
+    if (total > cap) {
+      await reader.cancel().catch(() => {})
+      return null
+    }
+    chunks.push(value)
+  }
+  return Buffer.concat(chunks).toString('utf8')
+}
 
 const DEFAULTS = {
   rumbleQuery: 'lofi',
@@ -114,16 +150,96 @@ function shortTitle (value) {
 
 // The anonymous Rumble session: cookies Rumble sets are kept in
 // memory and sent back, redirects followed by hand so a redirect can
-// set the cookie the next hop needs, only to Rumble hosts.
+// set the cookie the next hop needs, only to Rumble hosts. The jar
+// mirrors rumble_text.rs: name/value validation, Domain/Path
+// scoping, expiry deletion, and the caps above, so a hostile or
+// broken answer cannot grow it, scope a cookie outside Rumble, or
+// keep a deleted cookie alive. Values are never printed.
 class RumbleSession {
   constructor (fetchImpl) {
     this.fetch = fetchImpl
-    this.cookies = new Map() // name -> value, never printed
+    this.cookies = new Map() // domain|path|name -> cookie, values unprinted
     this.hops = []
   }
 
   cookieNames () {
-    return [...this.cookies.keys()].sort()
+    return [...new Set([...this.cookies.values()].map(c => c.name))].sort()
+  }
+
+  cookieHeader (url) {
+    const sending = [...this.cookies.values()].filter(cookie =>
+      (cookie.hostOnly
+        ? url.hostname === cookie.domain
+        : url.hostname === cookie.domain ||
+          url.hostname.endsWith(`.${cookie.domain}`)) &&
+      (url.pathname === cookie.path ||
+        (url.pathname.startsWith(cookie.path) &&
+          (cookie.path.endsWith('/') ||
+            url.pathname[cookie.path.length] === '/'))))
+    return sending.length
+      ? sending.map(c => `${c.name}=${c.value}`).join('; ')
+      : null
+  }
+
+  storeCookies (setCookies, host) {
+    for (const header of setCookies.slice(0, MAX_SET_COOKIES_PER_RESPONSE)) {
+      if (typeof header !== 'string' || header.length > MAX_SET_COOKIE_BYTES) {
+        continue
+      }
+      const segments = header.split(';')
+      const pair = segments[0]
+      const eq = pair.indexOf('=')
+      if (eq <= 0) continue
+      const name = pair.slice(0, eq).trim()
+      let value = pair.slice(eq + 1).trim()
+      if (value.startsWith('"') && value.endsWith('"') && value.length > 1) {
+        value = value.slice(1, -1)
+      }
+      // Token name; printable value with no quote, separator, or
+      // backslash, as in rumble_text.rs: it goes back out verbatim.
+      if (!/^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/.test(name) ||
+          !/^[\x21-\x7e]*$/.test(value) || /["\\]/.test(value) ||
+          name.length + value.length > MAX_COOKIE_BYTES) {
+        continue
+      }
+      let domain = null
+      let path = '/'
+      let expired = false
+      for (const attribute of segments.slice(1)) {
+        const [rawKey, ...rest] = attribute.split('=')
+        const key = rawKey.trim().toLowerCase()
+        const attrValue = rest.join('=').trim()
+        if (key === 'domain') domain = attrValue.replace(/^\./, '').toLowerCase()
+        else if (key === 'path' && attrValue.startsWith('/')) path = attrValue
+        else if (key === 'max-age' && Number(attrValue) <= 0) expired = true
+        else if (key === 'expires' && Date.parse(attrValue) <= Date.now()) {
+          expired = true
+        }
+      }
+      // A Domain outside Rumble, or one the setting host is not
+      // under, is dropped as a browser drops it.
+      if (domain !== null &&
+          (!RUMBLE_HOSTS.includes(domain) ||
+            (host !== domain && !host.endsWith(`.${domain}`)))) {
+        continue
+      }
+      const cookie = {
+        name, value, domain: domain ?? host, hostOnly: domain === null, path
+      }
+      const key = `${cookie.domain}|${path}|${name}`
+      this.cookies.delete(key)
+      if (expired) continue
+      this.cookies.set(key, cookie)
+      // Oldest first when a cap needs the room.
+      let total = [...this.cookies.values()]
+        .reduce((sum, c) => sum + c.name.length + c.value.length, 0)
+      while (this.cookies.size > MAX_SESSION_COOKIES ||
+             total > MAX_SESSION_COOKIE_BYTES) {
+        const [oldestKey, oldest] = this.cookies.entries().next().value
+        this.cookies.delete(oldestKey)
+        total -= oldest.name.length + oldest.value.length
+      }
+    }
   }
 
   async getPage (url) {
@@ -134,9 +250,8 @@ class RumbleSession {
         return { ok: false, error: 'redirect left Rumble hosts', hops: this.hops }
       }
       const headers = { Accept: 'text/html' }
-      if (this.cookies.size) {
-        headers.Cookie = [...this.cookies].map(([n, v]) => `${n}=${v}`).join('; ')
-      }
+      const cookie = this.cookieHeader(new URL(current))
+      if (cookie) headers.Cookie = cookie
       let response
       try {
         response = await this.fetch(current, {
@@ -147,21 +262,18 @@ class RumbleSession {
       } catch (error) {
         return { ok: false, error: errorText(error), hops: this.hops }
       }
-      for (const setCookie of response.headers.getSetCookie?.() ?? []) {
-        const pair = setCookie.split(';', 1)[0]
-        const eq = pair.indexOf('=')
-        if (eq > 0) this.cookies.set(pair.slice(0, eq).trim(), pair.slice(eq + 1).trim())
-      }
+      this.storeCookies(response.headers.getSetCookie?.() ?? [], host)
       this.hops.push(response.status)
       const location = response.headers.get('location')
       if (response.status >= 300 && response.status < 400 && location) {
-        await response.text().catch(() => '')
+        // The redirect body is not evidence; cancel, never drain it.
+        await response.body?.cancel().catch(() => {})
         current = new URL(location, current).href
         continue
       }
       let body
       try {
-        body = await response.text()
+        body = await readBounded(response)
       } catch (error) {
         return {
           ok: false,
@@ -170,6 +282,17 @@ class RumbleSession {
           cfMitigated: headerText(response.headers.get('cf-mitigated')),
           server: headerText(response.headers.get('server')),
           error: `body read failed: ${errorText(error)}`,
+          hops: this.hops
+        }
+      }
+      if (body === null) {
+        return {
+          ok: false,
+          status: response.status,
+          browserCheck: isBrowserCheck(response.status, response.headers, ''),
+          cfMitigated: headerText(response.headers.get('cf-mitigated')),
+          server: headerText(response.headers.get('server')),
+          error: 'response too large',
           hops: this.hops
         }
       }
@@ -304,8 +427,10 @@ async function odyseeRpc (fetchImpl, method, params) {
     body: JSON.stringify({ jsonrpc: '2.0', method, params }),
     signal: AbortSignal.timeout(TIMEOUT_MS)
   })
-  const doc = await response.json().catch(() => null)
-  return { status: response.status, doc }
+  const text = await readBounded(response)
+  let doc = null
+  try { doc = text === null ? null : JSON.parse(text) } catch { /* not JSON */ }
+  return { status: response.status, doc, tooLarge: text === null }
 }
 
 // is_claim_id / is_channel_claim in odysee.rs.
@@ -336,8 +461,12 @@ async function odyseeSteps (config, fetchImpl) {
       signal: AbortSignal.timeout(TIMEOUT_MS)
     })
     searchStep.status = response.status
-    const hits = await response.json().catch(() => null)
-    if (Array.isArray(hits)) {
+    const text = await readBounded(response)
+    let hits = null
+    try { hits = text === null ? null : JSON.parse(text) } catch { /* not JSON */ }
+    if (text === null) {
+      searchStep.error = 'response too large'
+    } else if (Array.isArray(hits)) {
       // odysee_search_ids keeps only hits with a valid claimId,
       // deduped; a hit list of anything else loads no results.
       const ids = [...new Set(
@@ -361,7 +490,7 @@ async function odyseeSteps (config, fetchImpl) {
   }
   let claimId = null
   try {
-    const { status, doc } = await odyseeRpc(fetchImpl, 'resolve', { urls: [resolveUrl] })
+    const { status, doc, tooLarge } = await odyseeRpc(fetchImpl, 'resolve', { urls: [resolveUrl] })
     resolveStep.status = status
     const claim = doc?.result?.[resolveUrl]
     // Only a channel claim (is_channel_claim) may drive the
@@ -385,8 +514,8 @@ async function odyseeSteps (config, fetchImpl) {
       /^[a-z][a-z_-]{0,31}$/.test(claim.value_type)
         ? claim.value_type
         : null
-    resolveStep.error = rpcError(doc) ??
-      (claim?.error ? 'resolve error' : null)
+    resolveStep.error = tooLarge ? 'response too large'
+      : rpcError(doc) ?? (claim?.error ? 'resolve error' : null)
     resolveStep.ok = status === 200 && resolveStep.claimFound &&
       Boolean(claimId)
   } catch (error) {
@@ -397,7 +526,7 @@ async function odyseeSteps (config, fetchImpl) {
   if (claimId) {
     const pageStep = { step: 'odysee-channel-page', ok: false, status: null, error: null }
     try {
-      const { status, doc } = await odyseeRpc(fetchImpl, 'claim_search', {
+      const { status, doc, tooLarge } = await odyseeRpc(fetchImpl, 'claim_search', {
         channel_ids: [claimId],
         claim_type: ['stream'],
         order_by: ['release_time'],
@@ -409,7 +538,7 @@ async function odyseeSteps (config, fetchImpl) {
       })
       pageStep.status = status
       const items = doc?.result?.items
-      pageStep.error = rpcError(doc)
+      pageStep.error = tooLarge ? 'response too large' : rpcError(doc)
       if (Array.isArray(items)) {
         // Only this channel's own claims count (signing_channel,
         // as odysee_author reads it): another channel's page

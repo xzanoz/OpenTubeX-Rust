@@ -277,15 +277,24 @@ const summary = {
 // raw samples the page returns.
 function playedFromSamples(samples) {
   let playedSeconds = 0
+  let wallSeconds = 0
   let seeksDetected = 0
+  if (!Array.isArray(samples)) return { playedSeconds, wallSeconds, seeksDetected }
   for (let i = 1; i < samples.length; i++) {
     const prev = samples[i - 1]
     const cur = samples[i]
     if (![prev, cur].every(s => s &&
-        Number.isFinite(s.currentTime) && Number.isFinite(s.wallMs))) {
+        Number.isFinite(s.currentTime) && s.currentTime >= 0 &&
+        Number.isFinite(s.wallMs))) {
       continue
     }
-    const elapsed = Math.max(0, (cur.wallMs - prev.wallMs) / 1000)
+    // Samples land every 500 ms; a longer gap (sleep, a suspended
+    // tab, a clock jump) is unobserved time. Credit at most 2 s
+    // of it, or one gap plus a seek inside it would read as a
+    // sustained watch in a single step.
+    const elapsed = Math.min(2,
+      Math.max(0, (cur.wallMs - prev.wallMs) / 1000))
+    if (!prev.paused) wallSeconds += elapsed
     const rate = Number.isFinite(prev.playbackRate) && prev.playbackRate > 0
       ? prev.playbackRate : 1
     const expected = prev.paused ? 0 : elapsed * rate
@@ -300,7 +309,7 @@ function playedFromSamples(samples) {
       playedSeconds += Math.min(delta, expected)
     }
   }
-  return { playedSeconds, seeksDetected }
+  return { playedSeconds, wallSeconds, seeksDetected }
 }
 
 // The verdict is derived only from what the steps measured; a failed
@@ -452,6 +461,7 @@ function buildVerdict(steps) {
             // Seek-proof played time behind the sustained tier;
             // currentTimeEnd - currentTimeStart is not it.
             playedSeconds: browser.playedSeconds ?? null,
+            wallSeconds: browser.wallSeconds ?? null,
             seeksDetected: browser.seeksDetected ?? null,
             // Sustained playback is its own tier: decode proof
             // past 0.5 s must never be read as the 60 s session.
@@ -2105,6 +2115,7 @@ if (flags.has('--browser')) {
       currentTimeSamples: [],
       currentTimeAdvanced: false,
       playedSeconds: null,
+      wallSeconds: null,
       seeksDetected: null,
       manifestDuration: null,
       decodedFrames: null,
@@ -2213,6 +2224,7 @@ const result = {
   loadError: null,
   playOk: false,
   playError: null,
+  streamProtectionStatus: null,
   currentTimeSamples: []
 }
 window.__sabrProgress = result
@@ -2245,6 +2257,11 @@ try {
       })
     }
     if (type.startsWith('sabr:')) result.sabrEvents.push(type)
+    // Last protection status the session reported, so the host
+    // verdict is not blind to it (it stayed null before).
+    if (detailEvent?.streamProtectionStatus != null) {
+      result.streamProtectionStatus = detailEvent.streamProtectionStatus
+    }
   }
   const sabrUmpRequest = async request => {
     const response = await fetch('/ump', {
@@ -2361,15 +2378,18 @@ try {
     result.droppedFrames = quality?.droppedVideoFrames ?? null
     const played = playedFromSamples(result.currentTimeSamples)
     result.playedSeconds = played.playedSeconds
+    result.wallSeconds = played.wallSeconds
     result.seeksDetected = played.seeksDetected
     if (video.ended ||
         (played.playedSeconds > 2 && (result.decodedFrames ?? 0) > 0 &&
-          played.playedSeconds >= result.sustainedTargetSeconds)) break
+          played.playedSeconds >= result.sustainedTargetSeconds &&
+          played.wallSeconds >= result.sustainedTargetSeconds)) break
     if (!result.loadOk && result.currentTimeSamples.length >= 4) break
     await new Promise(resolve => setTimeout(resolve, 500))
   }
   result.sustained60sProven = !!result.loadOk &&
-    (result.playedSeconds ?? 0) >= 60 && (result.decodedFrames ?? 0) > 0
+    (result.playedSeconds ?? 0) >= 60 &&
+    (result.wallSeconds ?? 0) >= 60 && (result.decodedFrames ?? 0) > 0
   result.ended = video.ended
   result.duration = video.duration
   result.currentTimeEnd = video.currentTime
@@ -2575,7 +2595,8 @@ await finish()
         duration: page.duration ?? null,
         buffered: page.buffered ?? null,
         manifestDuration: page.manifestDuration ?? null,
-        sustainedTargetSeconds: page.sustainedTargetSeconds ?? null
+        sustainedTargetSeconds: page.sustainedTargetSeconds ?? null,
+        streamProtectionStatus: page.streamProtectionStatus ?? null
       })
     } catch (error) {
       detail.blockers.push('browser-run-failed')
@@ -2604,6 +2625,7 @@ await finish()
       Array.isArray(detail.currentTimeSamples)
         ? detail.currentTimeSamples : [])
     detail.playedSeconds = played.playedSeconds
+    detail.wallSeconds = played.wallSeconds
     detail.seeksDetected = played.seeksDetected
     detail.currentTimeAdvanced = detail.playedSeconds > 0.5
     if (!detail.currentTimeAdvanced) detail.blockers.push('currenttime-not-advanced')
@@ -2614,7 +2636,7 @@ await finish()
     // frames in the real browser. A video shorter than that can
     // never prove it, however clean the decode.
     detail.sustained60sProven = !!detail.playbackProven &&
-      detail.playedSeconds >= 60
+      detail.playedSeconds >= 60 && detail.wallSeconds >= 60
     if (detail.manifestDuration > 0 && detail.manifestDuration < 61.5) {
       detail.blockers.push('video-too-short-for-60s')
     } else if (detail.playbackProven && !detail.sustained60sProven) {

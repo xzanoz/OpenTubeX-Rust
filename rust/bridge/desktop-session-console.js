@@ -38,6 +38,7 @@
     statusLine: [],
     errors: [],
     playedSeconds: 0,
+    wallSeconds: 0,
     seeksDetected: 0,
     startCurrentTime: null,
     maxCurrentTime: null,
@@ -105,6 +106,7 @@
       wrappedBridge.emitEvent = wrappedInner
     }
     report.playedSeconds = Math.round(report.playedSeconds * 10) / 10
+    report.wallSeconds = Math.round(report.wallSeconds * 10) / 10
     const codes = report.statusLine.flatMap(s => s.codes)
     const statuses = report.sabrEvents
       .map(e => e.streamProtectionStatus).filter(s => s != null)
@@ -178,10 +180,16 @@
       report.maxCurrentTime = Math.max(
         report.maxCurrentTime ?? video.currentTime, video.currentTime)
       if (lastTime != null && lastWall != null) {
-        const elapsed = Math.max(0, (now - lastWall) / 1000)
-        const expected = video.paused
-          ? 0
-          : elapsed * (video.playbackRate || 1)
+        // Polls land every second; a longer gap (sleep, a
+        // suspended tab, a clock jump) is unobserved, so credit
+        // at most 2 s of it. Wall time counts only unpaused
+        // intervals: at 2x the media clock reaches 65 s in half
+        // the session time this recording is meant to prove.
+        const elapsed = Math.min(2, Math.max(0, (now - lastWall) / 1000))
+        if (!video.paused) report.wallSeconds += elapsed
+        const rate = Number.isFinite(video.playbackRate) &&
+          video.playbackRate > 0 ? video.playbackRate : 0
+        const expected = video.paused ? 0 : elapsed * rate
         const delta = video.currentTime - lastTime
         if (delta > expected + 0.35 || delta < -0.35) {
           report.seeksDetected++
@@ -202,8 +210,9 @@
       lastTime = null
       lastWall = null
     }
-    if (report.playedSeconds >= 65) finish('played >= 65 s')
-    else if (now - started > 240000) finish('240 s wall time')
+    if (report.playedSeconds >= 65 && report.wallSeconds >= 65) {
+      finish('played >= 65 s')
+    } else if (now - started > 240000) finish('240 s wall time')
   }, 1000)
 
   location.hash = `#/watch/${videoId}`

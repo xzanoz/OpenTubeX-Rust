@@ -38,7 +38,7 @@ test('played time: a seek past 60 s is not a 60 s watch', () => {
   // A seek while paused counts nothing at all.
   const pausedSeek = samples([0, 65], { paused: true })
   assert.deepEqual(playedFromSamples(pausedSeek),
-    { playedSeconds: 0, seeksDetected: 1 })
+    { playedSeconds: 0, wallSeconds: 0, seeksDetected: 1 })
 
   // A backward seek is recorded and the replayed span counts
   // once per actual pass.
@@ -87,15 +87,36 @@ test('played time: honest playback, stalls, and rate', () => {
   // Garbage samples are skipped, never thrown on.
   assert.deepEqual(
     playedFromSamples([null, { currentTime: 'x' }, undefined]),
-    { playedSeconds: 0, seeksDetected: 0 })
+    { playedSeconds: 0, wallSeconds: 0, seeksDetected: 0 })
   assert.deepEqual(playedFromSamples([]),
-    { playedSeconds: 0, seeksDetected: 0 })
+    { playedSeconds: 0, wallSeconds: 0, seeksDetected: 0 })
+  assert.deepEqual(playedFromSamples(null),
+    { playedSeconds: 0, wallSeconds: 0, seeksDetected: 0 })
+
+  // One long unobserved gap (sleep, suspended tab, clock jump)
+  // credits at most 2 s, however far the media clock moved
+  // inside it, and the move reads as a seek.
+  const gap = [
+    { currentTime: 0, wallMs: 0, playbackRate: 1, paused: false },
+    { currentTime: 65, wallMs: 120000, playbackRate: 1, paused: false }
+  ]
+  const gapResult = playedFromSamples(gap)
+  assert.equal(gapResult.seeksDetected, 1)
+  assert.ok(gapResult.playedSeconds <= 2,
+    `played ${gapResult.playedSeconds}`)
+  assert.ok(gapResult.wallSeconds <= 2,
+    `wall ${gapResult.wallSeconds}`)
+
+  // At 2x the media clock clears 60 s in 30 s of wall time; the
+  // wall accounting is what keeps that from proving a 60 s
+  // session.
+  assert.ok(playedFromSamples(fast).wallSeconds < 60)
 })
 
 test('sustained verdict reads played time, not end minus start', () => {
   // Wiring guard: the host derivation and the page stop
   // condition both go through the seek-proof accounting.
-  assert.match(source, /detail\.sustained60sProven = !!detail\.playbackProven &&\s*\n\s*detail\.playedSeconds >= 60/)
+  assert.match(source, /detail\.sustained60sProven = !!detail\.playbackProven &&\s*\n\s*detail\.playedSeconds >= 60 && detail\.wallSeconds >= 60/)
   assert.match(source, /played\.playedSeconds >= result\.sustainedTargetSeconds/)
   assert.ok(!/sustained60sProven = !!detail\.playbackProven &&\s*\n\s*detail\.currentTimeEnd/.test(source))
   // The too-short blocker needs the manifest duration the page

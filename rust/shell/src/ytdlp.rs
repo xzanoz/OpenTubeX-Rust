@@ -25,8 +25,14 @@
 //! so waiting downloads survive the app closing. On restore a
 //! queued job queues again, a paused one stays paused, and one that
 //! was running when the app closed comes back paused with an
-//! "interrupted" error instead of pretending it kept running;
-//! resuming it restarts the download. The file holds the request
+//! "interrupted" error instead of pretending it kept running.
+//! Resuming a download that is not running (waiting, or
+//! interrupted) rebuilds it under the same validation as a fresh
+//! start and queues it again under the same slot cap and queue
+//! order, with `--continue` so a partial file resumes where that
+//! is safe; a resume the validation refuses stays paused with a
+//! generic error. Resuming a stopped process only counts when
+//! the continue signal reaches it. The file holds the request
 //! (including any external URL) because restoring needs it, so it
 //! is never logged; a corrupt or oversized file is ignored, never
 //! a startup failure.
@@ -2041,12 +2047,15 @@ fn run_part(
             if let Some(cookies) = &mut cookies {
                 cookies.release();
             }
-            let message = format!("could not start yt-dlp: {error}");
-            job.push_log(sanitize_log_line(
-                &message,
+            // The spawn error can name the executable path; the
+            // job error the renderer sees is sanitized like the
+            // log, never the raw line.
+            let message = sanitize_log_line(
+                &format!("could not start yt-dlp: {error}"),
                 &[line_token],
                 &job.download_dir(),
-            ));
+            );
+            job.push_log(message.clone());
             return (false, vec![message]);
         }
     };
@@ -2132,7 +2141,10 @@ fn run_part(
             return;
         }
         if !stdout && !text.is_empty() && !text.starts_with("__OPENTUBEX_") {
-            error_lines.push(text);
+            // Kept for the job error, so sanitized at capture
+            // like the log: no file path or token reaches the
+            // renderer through the error either.
+            error_lines.push(sanitize_log_line(&text, &[line_token], &job.download_dir()));
             if error_lines.len() > MAX_ERROR_LINES {
                 let excess = error_lines.len() - MAX_ERROR_LINES;
                 error_lines.drain(..excess);
@@ -2497,9 +2509,102 @@ fn pause_in(registry: &Registry, id: u64) -> bool {
     true
 }
 
-/// Resumes a paused download: a waiting one returns to `queued`
-/// and starts at once if a slot is free, a running one gets
-/// `SIGCONT`, and a Windows `pausing` mark is cleared. Returns
+/// Adds `--continue` to a resumed download's arguments so a
+/// partial file or fragment resumes instead of restarting, where
+/// that is safe. `--continue` is yt-dlp's default, but a custom
+/// argument may have turned it off, so a resume states it. It is
+/// left out when the custom arguments already decide the
+/// continue/part/overwrite behavior (`--no-continue`,
+/// `--no-part`, `--force-overwrites`, and their prefixes or
+/// `-c`): overriding a choice the user configured would not be a
+/// resume of the download they set up. Subtitles-only downloads
+/// write no partial media file, so they get none either.
+fn add_resume_continue(request: &DownloadRequest, args: &mut Vec<String>) {
+    const DECIDED: &[&str] = &[
+        "--continue",
+        "--no-continue",
+        "--part",
+        "--no-part",
+        "--force-overwrites",
+        "--no-force-overwrites",
+    ];
+    if request.mode == "subtitles"
+        || request
+            .custom_args
+            .iter()
+            .any(|arg| matches_option(arg, DECIDED, "c"))
+    {
+        return;
+    }
+    // After the custom arguments and cookie source, before the
+    // options the shell itself appends; the URLs stay last, as
+    // `split_download_args` expects.
+    let at = args
+        .iter()
+        .rposition(|arg| arg == "--no-simulate")
+        .unwrap_or(args.len());
+    args.insert(at, "--continue".to_string());
+}
+
+/// Rebuilds the launch of a download that is not running, under
+/// the same validation a fresh start applies: the executable and
+/// download folder rules, then `build_download_args` with a fresh
+/// line token, so a request that would be refused at start (a
+/// denied custom argument, a bad media URL, a broken cookie
+/// source) is refused at resume too instead of running on the
+/// strength of an older check. The error is one of the start
+/// path's codes, never a path or token. The notify callback is
+/// the waiting launch's own; a job without one cannot resume.
+fn rebuilt_resume_launch(job: &Job) -> Result<Launch, String> {
+    let request = job
+        .request
+        .lock()
+        .map_err(|_| "invalid-download".to_string())?
+        .clone()
+        .ok_or_else(|| "invalid-download".to_string())?;
+    let executable = job
+        .executable
+        .lock()
+        .map_err(|_| "invalid-executable".to_string())?
+        .clone()
+        .ok_or_else(|| "invalid-executable".to_string())?;
+    if executable.as_os_str().is_empty()
+        || executable.to_string_lossy().chars().any(char::is_control)
+    {
+        return Err("invalid-executable".to_string());
+    }
+    let download_dir = job.download_dir();
+    if download_dir.as_os_str().is_empty()
+        || download_dir.to_string_lossy().chars().any(char::is_control)
+    {
+        return Err("invalid-download-folder".to_string());
+    }
+    let notify = job
+        .launch
+        .lock()
+        .map_err(|_| "invalid-download".to_string())?
+        .as_ref()
+        .map(|launch| Arc::clone(&launch.notify))
+        .ok_or_else(|| "invalid-download".to_string())?;
+    let line_token = random_token();
+    let mut args = build_download_args(&request, &download_dir, &line_token)?;
+    add_resume_continue(&request, &mut args);
+    let parts = split_download_args(&request, &args, MAX_ACTIVE);
+    Ok(Launch {
+        executable,
+        parts,
+        line_token,
+        notify,
+    })
+}
+
+/// Resumes a paused download. A waiting or interrupted one is
+/// rebuilt under the start validation and returns to `queued`
+/// in its existing queue place, so the slot cap and queue order
+/// decide when it runs; one the validation refuses stays paused
+/// with the refusal as its error. A stopped process gets
+/// `SIGCONT` and only counts as resumed when the signal reaches
+/// every part. A Windows `pausing` mark is cleared. Returns
 /// whether it resumed.
 pub fn resume_download(id: u64) -> bool {
     resume_in(registry(), id)
@@ -2509,34 +2614,102 @@ fn resume_in(registry: &Arc<Registry>, id: u64) -> bool {
     let Some(job) = find_job(registry, id) else {
         return false;
     };
-    if job.status() == "paused" && !job.started.load(Ordering::Relaxed) {
-        let Ok(mut status) = job.status.lock() else {
-            return false;
-        };
-        if *status != "paused" {
-            return false;
-        }
-        job.paused.store(false, Ordering::Relaxed);
-        *status = "queued".to_string();
-        drop(status);
-        drain_queue(registry);
-        persist_queue(registry);
-        return true;
+    if job.cancel.load(Ordering::Relaxed) {
+        return false;
     }
-    match job.status().as_str() {
-        "paused" => {
-            job.signal_parts("CONT");
+    if job.status() == "paused" && !job.started.load(Ordering::Relaxed) {
+        let launch = match rebuilt_resume_launch(&job) {
+            Ok(launch) => launch,
+            Err(code) => {
+                // Stay paused: claiming a resume that cannot run
+                // would strand the job as queued forever. The
+                // code is one of the start path's, so the error
+                // names no path or token.
+                let message = format!("resume refused: {code}");
+                if let Ok(mut slot) = job.error.lock() {
+                    *slot = Some(message.clone());
+                }
+                job.push_log(message);
+                let notify =
+                    job.launch.lock().ok().and_then(|launch| {
+                        launch.as_ref().map(|launch| Arc::clone(&launch.notify))
+                    });
+                if let Some(notify) = notify {
+                    notify(job.snapshot());
+                }
+                persist_queue(registry);
+                return false;
+            }
+        };
+        let notify = Arc::clone(&launch.notify);
+        {
+            // Claim under the status lock, against a cancel or a
+            // second resume landing while the launch rebuilt.
+            let Ok(mut status) = job.status.lock() else {
+                return false;
+            };
+            if *status != "paused"
+                || job.started.load(Ordering::Relaxed)
+                || job.cancel.load(Ordering::Relaxed)
+            {
+                return false;
+            }
+            if let Ok(mut slot) = job.launch.lock() {
+                *slot = Some(launch);
+            }
             job.paused.store(false, Ordering::Relaxed);
+            *status = "queued".to_string();
         }
-        "pausing" => {}
-        _ => return false,
+        // The interrupted error described a download waiting to
+        // be resumed; it no longer applies once it queues again.
+        if let Ok(mut slot) = job.error.lock() {
+            *slot = None;
+        }
+        persist_queue(registry);
+        notify(job.snapshot());
+        // Starts at once only if a slot is free and no earlier
+        // waiting download is ahead of it.
+        drain_queue(registry);
+        return true;
     }
     let resume = job
         .resume_status
         .lock()
         .map(|status| status.clone())
         .unwrap_or_else(|_| "downloading".to_string());
-    job.set_status(&resume);
+    let resume = if matches!(resume.as_str(), "downloading" | "processing") {
+        resume
+    } else {
+        "downloading".to_string()
+    };
+    {
+        // Claim under the status lock so a worker finishing at
+        // the same moment cannot be overwritten back to running.
+        let Ok(mut status) = job.status.lock() else {
+            return false;
+        };
+        match status.as_str() {
+            "paused" if job.started.load(Ordering::Relaxed) => {
+                if !job.signal_parts("CONT") {
+                    drop(status);
+                    // No part took the signal, so nothing resumed:
+                    // stay paused instead of claiming `downloading`
+                    // for a process that is still stopped or gone.
+                    let message = "could not resume the paused download".to_string();
+                    if let Ok(mut slot) = job.error.lock() {
+                        *slot = Some(message.clone());
+                    }
+                    job.push_log(message);
+                    persist_queue(registry);
+                    return false;
+                }
+            }
+            "pausing" => {}
+            _ => return false,
+        }
+        job.paused.store(false, Ordering::Relaxed);
+        *status = resume;
+    }
     persist_queue(registry);
     true
 }
@@ -2976,7 +3149,10 @@ pub fn ytdlp_download_pause(id: u64) -> bool {
     pause_download(id)
 }
 
-/// Resumes a paused yt-dlp download. Returns whether it resumed.
+/// Resumes a paused or interrupted yt-dlp download, revalidating
+/// it like a fresh start and queueing it under the same slot cap
+/// and order. Returns whether it resumed; a refused resume stays
+/// paused with the reason in its snapshot error.
 #[cfg(not(ytdlp_standalone))]
 #[tauri::command]
 pub fn ytdlp_download_resume(id: u64) -> bool {
@@ -4006,6 +4182,213 @@ mod tests {
             fixture.status(paused) == "downloading"
         });
         fixture.finish(&videos, &jobs);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resumed_download_keeps_its_queue_place_behind_earlier_waiting() {
+        let fixture = QueueFixture::new("resume-order");
+        let (mut videos, mut jobs) = fixture.fill_slots();
+        let (first, _) = fixture.start("queued00001");
+        let (second, _) = fixture.start("queued00002");
+        videos.extend(["queued00001", "queued00002"]);
+        jobs.extend([first, second]);
+
+        // Paused then resumed while every slot is taken, the
+        // later download queues again behind the earlier one
+        // instead of jumping it or breaking the slot cap.
+        assert!(pause_in(&fixture.registry, second));
+        assert!(resume_in(&fixture.registry, second));
+        assert_eq!(fixture.status(second), "queued");
+        fixture.release(videos[0]);
+        fixture.wait_until("earlier queued starts first", |fixture| {
+            fixture.status(first) == "downloading"
+        });
+        assert_eq!(fixture.status(second), "queued");
+        assert!(!fixture.started_log().iter().any(|id| id == "queued00002"));
+
+        fixture.release(videos[1]);
+        fixture.wait_until("resumed download starts in turn", |fixture| {
+            fixture.status(second) == "downloading"
+        });
+        fixture.finish(&videos, &jobs);
+    }
+
+    #[test]
+    fn resume_continue_only_when_custom_args_do_not_decide() {
+        let request = video_request();
+        let mut args = build_download_args(&request, Path::new("/dl"), "tok").unwrap();
+        add_resume_continue(&request, &mut args);
+        assert!(args.iter().any(|arg| arg == "--continue"), "{args:?}");
+        // The URL stays last, as the playlist split expects.
+        assert!(args.last().unwrap().contains("watch?v="), "{args:?}");
+
+        // A custom argument that already decides the
+        // continue/part/overwrite behavior is respected, not
+        // overridden by the resume.
+        for custom in [
+            "--no-continue",
+            "-c",
+            "--no-part",
+            "--force-overwrites",
+            "--no-cont",
+        ] {
+            let request = DownloadRequest {
+                custom_args: vec![custom.to_string()],
+                ..video_request()
+            };
+            let mut args = build_download_args(&request, Path::new("/dl"), "tok").unwrap();
+            add_resume_continue(&request, &mut args);
+            assert!(
+                !args.iter().any(|arg| arg == "--continue"),
+                "{custom}: {args:?}"
+            );
+        }
+
+        // Subtitles write no partial media file to continue.
+        let request = DownloadRequest {
+            mode: "subtitles".to_string(),
+            ..video_request()
+        };
+        let mut args = build_download_args(&request, Path::new("/dl"), "tok").unwrap();
+        add_resume_continue(&request, &mut args);
+        assert!(!args.iter().any(|arg| arg == "--continue"), "{args:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resume_refuses_a_job_that_no_longer_validates() {
+        let registry = Registry::new();
+        let job = Arc::new(Job::new(1));
+        job.set_status("paused");
+        job.paused.store(true, Ordering::Relaxed);
+        *job.download_dir.lock().unwrap() = PathBuf::from("/dl");
+        *job.request.lock().unwrap() = Some(DownloadRequest {
+            custom_args: vec!["--exec".to_string(), "touch /tmp/pwned".to_string()],
+            ..video_request()
+        });
+        *job.executable.lock().unwrap() = Some(PathBuf::from("/bin/true"));
+        *job.launch.lock().unwrap() = Some(Launch {
+            executable: PathBuf::from("/bin/true"),
+            parts: vec![Vec::new()],
+            line_token: "old-token".to_string(),
+            notify: Arc::new(|_| {}),
+        });
+        *job.error.lock().unwrap() = Some(INTERRUPTED_ERROR.to_string());
+        registry.jobs.lock().unwrap().insert(1, Arc::clone(&job));
+        registry.order.lock().unwrap().push(1);
+
+        // The same request a fresh start refuses is refused at
+        // resume: still paused, with the start path's code and no
+        // path or token in the error.
+        assert!(!resume_in(&registry, 1));
+        let snapshot = job.snapshot();
+        assert_eq!(snapshot["status"], "paused", "{snapshot}");
+        let error = snapshot["error"].as_str().unwrap();
+        assert!(error.contains("unsupported-custom-argument"), "{error}");
+        assert!(!error.contains("/dl"), "{error}");
+        assert!(!error.contains("old-token"), "{error}");
+
+        // Once the request validates again, the same job resumes
+        // and runs to completion.
+        *job.request.lock().unwrap() = Some(video_request());
+        assert!(resume_in(&registry, 1));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while job.status() != "completed" {
+            assert!(Instant::now() < deadline, "resumed job never ran");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(job.snapshot()["error"], Value::Null);
+    }
+
+    #[test]
+    fn resume_of_a_stopped_process_that_takes_no_signal_stays_paused() {
+        let registry = Registry::new();
+        let make = |id: u64| {
+            let job = Arc::new(Job::new(id));
+            job.set_status("paused");
+            job.paused.store(true, Ordering::Relaxed);
+            job.started.store(true, Ordering::Relaxed);
+            registry.jobs.lock().unwrap().insert(id, Arc::clone(&job));
+            job
+        };
+        // Started and paused, but no process part exists to take
+        // the continue signal: not resumed, and it says so.
+        let gone = make(1);
+        assert!(!resume_in(&registry, 1));
+        assert_eq!(gone.status(), "paused");
+        assert_eq!(
+            gone.snapshot()["error"],
+            "could not resume the paused download"
+        );
+        // A cancelled download never resumes.
+        let cancelled = make(2);
+        cancelled.cancel.store(true, Ordering::Relaxed);
+        assert!(!resume_in(&registry, 2));
+        assert_eq!(cancelled.status(), "paused");
+        assert_eq!(cancelled.snapshot()["error"], Value::Null);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resumed_interrupted_job_continues_partial_and_sanitizes_error() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!(
+            "opentubex-resume-interrupted-{}-{}",
+            std::process::id(),
+            random_token()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let secret = "0123456789abcdef0123456789abcdef";
+        let script = dir.join("yt-dlp");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\n\
+                 printf '%s\\n' \"$*\" >> '{}/args.log'\n\
+                 echo \"ERROR: cannot write {}/title.mp4 token={secret}\" >&2\n\
+                 exit 1\n",
+                dir.display(),
+                dir.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // The partial file the interrupted download left behind.
+        std::fs::write(dir.join("title.mp4.part"), b"partial").unwrap();
+        let mut entry = queue_entry(3, "downloading", true);
+        entry["executable"] = serde_json::json!(script.to_string_lossy());
+        entry["downloadDir"] = serde_json::json!(dir.to_string_lossy());
+        let body = serde_json::json!({ "version": 1, "jobs": [entry] }).to_string();
+        std::fs::write(dir.join(QUEUE_FILE), body).unwrap();
+
+        let registry = Registry::new();
+        let notify: Notify = Arc::new(|_| {});
+        assert_eq!(restore_in(&registry, &dir, notify), 1);
+        let job = find_job(&registry, 3).unwrap();
+        assert_eq!(job.status(), "paused");
+        assert_eq!(job.snapshot()["error"], INTERRUPTED_ERROR);
+
+        assert!(resume_in(&registry, 3));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while job.status() != "failed" {
+            assert!(Instant::now() < deadline, "resumed job never ran");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        // yt-dlp was told to continue the partial file, the
+        // partial itself was left in place, and the failure
+        // error carries neither the folder nor the token.
+        let args = std::fs::read_to_string(dir.join("args.log")).unwrap();
+        assert!(args.contains(" --continue "), "{args}");
+        assert!(dir.join("title.mp4.part").exists());
+        let error = job.snapshot()["error"].as_str().unwrap().to_string();
+        assert!(error.contains("ERROR"), "{error}");
+        assert!(
+            !error.contains(&dir.to_string_lossy().to_string()),
+            "{error}"
+        );
+        assert!(!error.contains(secret), "{error}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -102,3 +102,12 @@ test('junk identities and PeerTube error fields do not count', async () => {
   const dm = await run.dailymotion('example');
   assert.deepEqual([dm.ok, dm.items], [false, 0]);
 });
+
+test('oversized answers fail closed, never parse truncated', async () => {
+  mockFetch([['api.media.ccc.de', 'x'.repeat(8 * 1024 * 1024 + 1)]]);
+  await assert.rejects(run.mediaccc('38c3'), /response too large/);
+
+  mockFetch([['soundcloud.com/', 'x'.repeat(2 * 1024 * 1024 + 1)]]);
+  await assert.rejects(run.soundcloud('example'),
+    /home page response too large/);
+});

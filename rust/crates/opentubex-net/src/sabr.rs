@@ -105,6 +105,22 @@ const MAX_UMP_METADATA_BYTES: usize = 1024 * 1024;
 /// allocate up to the whole response budget.
 const MAX_XTAGS_BYTES: usize = 256;
 
+/// `Number.MAX_SAFE_INTEGER`: timeline values past it lose integer
+/// precision in the bridge, so they name no usable position.
+const MAX_SAFE_INTEGER: i64 = 9_007_199_254_740_991;
+
+/// Largest encoded segment request `post_segment` will build. A real
+/// request is the token/config (64 KiB each at the UMP host), the
+/// playback cookie and echoed contexts (1 MiB budgets in the
+/// session), and small fields; the cap stops a hand-built request
+/// from being copied into an unbounded POST body.
+const MAX_SABR_REQUEST_BYTES: usize = 4 * 1024 * 1024;
+
+/// Most segment references one format may carry, measured or tiled:
+/// a reference list is expanded into the manifest, so its length is
+/// budgeted like the other server-supplied lists.
+const MAX_SEGMENT_REFERENCES: usize = 100_000;
+
 /// The only headers a SABR POST carries (`SabrSchemePlugin.js`
 /// request init). Anonymous by construction: no `Authorization`, no
 /// `Cookie`, nothing the bridge forwards in its own header map.
@@ -407,6 +423,60 @@ impl SegmentRequest {
         with_request_number(&self.server_abr_url, self.request_number)
     }
 
+    /// Reject a request whose fields would encode past
+    /// [`MAX_SABR_REQUEST_BYTES`], judged from the field lengths
+    /// before any of them is copied. List lengths share the UMP
+    /// metadata entry cap: the session never holds more contexts
+    /// than that, and the format lists are a handful in the source.
+    fn check_request_budget(&self) -> Result<(), Error> {
+        let lists = [
+            self.initialization_format_ids.len(),
+            self.buffered_ranges.len(),
+            self.sabr_contexts.len(),
+            self.unsent_sabr_context_types.len(),
+        ];
+        if lists.iter().any(|len| *len > MAX_UMP_METADATA_ENTRIES) {
+            return Err(Error::TooLarge);
+        }
+        let xtags = |format: &FormatId| format.xtags.as_ref().map_or(0, String::len);
+        let mut bytes = self
+            .po_token
+            .len()
+            .saturating_add(self.ustreamer_config.len())
+            .saturating_add(self.playback_cookie.as_ref().map_or(0, Vec::len))
+            .saturating_add(xtags(&self.audio_format))
+            .saturating_add(self.video_format.as_ref().map_or(0, xtags))
+            .saturating_add(self.caption_format.as_ref().map_or(0, xtags));
+        for format in &self.initialization_format_ids {
+            bytes = bytes.saturating_add(xtags(format));
+        }
+        for range in &self.buffered_ranges {
+            bytes = bytes.saturating_add(xtags(&range.format_id));
+        }
+        for context in &self.sabr_contexts {
+            bytes = bytes.saturating_add(context.value.len());
+        }
+        if let Some(info) = &self.client_info {
+            for value in [
+                &info.hl,
+                &info.device_make,
+                &info.device_model,
+                &info.client_version,
+                &info.os_name,
+                &info.os_version,
+            ] {
+                bytes = bytes.saturating_add(value.as_ref().map_or(0, String::len));
+            }
+        }
+        // Per-entry wire overhead (tags, lengths, fixed fields).
+        let entries: usize = lists.iter().sum();
+        bytes = bytes.saturating_add(entries.saturating_mul(32));
+        if bytes > MAX_SABR_REQUEST_BYTES {
+            return Err(Error::TooLarge);
+        }
+        Ok(())
+    }
+
     /// `VideoPlaybackAbrRequest` wire bytes.
     pub fn encode(&self) -> Vec<u8> {
         let mut client_abr_state = Vec::new();
@@ -623,10 +693,15 @@ impl SabrLiveHead {
             sequence_number.filter(|seq| (1..=9_007_199_254_740_991).contains(seq))?;
         // A negative head time names no place on the timeline,
         // the same class the media header rejects.
-        let time_ms = time_ms.filter(|time| *time >= 0)?;
+        let time_ms = time_ms.filter(|time| (0..=MAX_SAFE_INTEGER).contains(time))?;
         let ticks_to_ms = |ticks: Option<i64>, timescale: Option<i64>| match (ticks, timescale) {
             (Some(ticks), Some(timescale)) if ticks >= 0 && timescale > 0 => {
-                ticks as f64 * 1000.0 / timescale as f64
+                let ms = ticks as f64 * 1000.0 / timescale as f64;
+                if ms.is_finite() && ms <= MAX_SAFE_INTEGER as f64 {
+                    ms
+                } else {
+                    time_ms as f64
+                }
             }
             _ => time_ms as f64,
         };
@@ -769,6 +844,12 @@ impl SabrSession {
             .map(Vec::len)
             .fold(0usize, usize::saturating_add);
         let mut active: HashSet<i32> = self.active_context_types.iter().copied().collect();
+        // Types already in the ordered list, so reactivating a
+        // stopped type neither duplicates it nor needs a new slot.
+        // The list itself is rebuilt once after the loop: retaining
+        // it per sending-policy made one small response cost
+        // policies-times-active comparisons.
+        let mut ordered: HashSet<i32> = active.clone();
         for event in &response.context_events {
             match event {
                 SabrContextEvent::Update(update) => {
@@ -801,24 +882,27 @@ impl SabrSession {
                     // Activation applies even when KEEP_EXISTING
                     // retains the value, as in the source.
                     if update.send_by_default
-                        && self.active_context_types.len() < MAX_UMP_METADATA_ENTRIES
+                        && (ordered.contains(&update.context_type)
+                            || ordered.len() < MAX_UMP_METADATA_ENTRIES)
                         && active.insert(update.context_type)
                     {
+                        ordered.insert(update.context_type);
                         self.active_context_types.push(update.context_type);
                     }
                 }
                 SabrContextEvent::SendingPolicy(policy) => {
                     for context_type in &policy.start {
-                        if self.active_context_types.len() < MAX_UMP_METADATA_ENTRIES
+                        if (ordered.contains(context_type)
+                            || ordered.len() < MAX_UMP_METADATA_ENTRIES)
                             && active.insert(*context_type)
                         {
+                            ordered.insert(*context_type);
                             self.active_context_types.push(*context_type);
                         }
                     }
-                    let stop: HashSet<i32> = policy.stop.iter().copied().collect();
-                    self.active_context_types
-                        .retain(|context_type| !stop.contains(context_type));
-                    active.retain(|context_type| !stop.contains(context_type));
+                    for context_type in &policy.stop {
+                        active.remove(context_type);
+                    }
                     for context_type in &policy.discard {
                         // The source discards only the value; the
                         // type stays active, so a later update for
@@ -830,6 +914,17 @@ impl SabrSession {
                 }
             }
         }
+        // One rebuild: stopped types drop out, duplicates from a
+        // hand-built session collapse, and the entry cap holds for
+        // the stored list itself, not only for new activations.
+        // Keep the last occurrence: a stopped-then-restarted type
+        // sits where the restart put it, as in the source's Set.
+        let mut seen = HashSet::new();
+        self.active_context_types.reverse();
+        self.active_context_types
+            .retain(|context_type| active.contains(context_type) && seen.insert(*context_type));
+        self.active_context_types.reverse();
+        self.active_context_types.truncate(MAX_UMP_METADATA_ENTRIES);
     }
 
     /// `(contexts to send, types held back)` for the next request,
@@ -1038,8 +1133,12 @@ pub fn post_segment(
     transport: &dyn BytesTransport,
     request: &SegmentRequest,
 ) -> Result<BytesResponse, Error> {
+    // Validate before `url()` clones the query into pairs, and
+    // budget the body before `encode()` copies it.
+    validate_sabr_url(&request.server_abr_url)?;
     let url = request.url();
     validate_sabr_url(&url)?;
+    request.check_request_budget()?;
     let body = request.encode();
     let attempt = |target: &str| -> Result<BytesResponse, Error> {
         validate_sabr_url(target)?;
@@ -1139,7 +1238,7 @@ pub fn parse_ump_response(bytes: &[u8], wanted: &WantedSegment) -> Result<Parsed
                 // body of two-byte headers/protection/reload parts
                 // must not loop tens of millions of times inside
                 // the media cap. Real responses carry a handful.
-                charge_metadata(1, 0)?;
+                charge_metadata(1, payload.len())?;
                 if header.is_none() {
                     if let Some(candidate) = MediaHeader::decode(payload) {
                         if wanted
@@ -1155,11 +1254,13 @@ pub fn parse_ump_response(bytes: &[u8], wanted: &WantedSegment) -> Result<Parsed
                             // before any media is buffered for it.
                             // A negative start or duration is the
                             // same class: no timeline can place it.
-                            if candidate.start_ms < 0
-                                || candidate.duration_ms.is_some_and(|ms| ms < 0)
+                            if !(0..=MAX_SAFE_INTEGER).contains(&candidate.start_ms)
+                                || candidate
+                                    .duration_ms
+                                    .is_some_and(|ms| !(0..=MAX_SAFE_INTEGER).contains(&ms))
                             {
                                 return Err(Error::Protocol(
-                                    "segment start or duration is negative".into(),
+                                    "segment start or duration is out of range".into(),
                                 ));
                             }
                             match candidate.segment_length_bytes {
@@ -1229,11 +1330,11 @@ pub fn parse_ump_response(bytes: &[u8], wanted: &WantedSegment) -> Result<Parsed
                 }
             }
             part_id::NEXT_REQUEST_POLICY => {
-                // Charge the cookie's length from the slice before
-                // decode copies it: charging after the copy let an
-                // over-budget cookie allocate up to the response
-                // cap first.
-                charge_metadata(1, proto_bytes_field(payload, 7).map_or(0, <[u8]>::len))?;
+                // Charge the whole payload before decode scans and
+                // copies it: charging only the cookie after the
+                // copy let an over-budget part allocate and scan up
+                // to the response cap first.
+                charge_metadata(1, payload.len())?;
                 parsed.next_request_policy = Some(NextRequestPolicy::decode(payload));
             }
             part_id::SABR_REDIRECT => {
@@ -1242,13 +1343,12 @@ pub fn parse_ump_response(bytes: &[u8], wanted: &WantedSegment) -> Result<Parsed
                 // session apply step would have ignored. A later
                 // valid redirect still replaces an earlier one; an
                 // invalid one leaves the stored value untouched.
-                // Length is judged on the slice, before any copy,
-                // and charged whether or not the target passes:
-                // charging only stored redirects let a body of
-                // invalid ones allocate a fresh string per part
-                // outside the metadata budget.
+                // The payload is charged before any copy, whether
+                // or not the target passes: charging only stored
+                // redirects let a body of invalid ones allocate a
+                // fresh string per part outside the budget.
+                charge_metadata(1, payload.len())?;
                 let url = proto_bytes_field(payload, 1);
-                charge_metadata(1, url.map_or(0, |url| url.len().min(MAX_SABR_URL_BYTES)))?;
                 if let Some(url) = url
                     .filter(|url| url.len() <= MAX_SABR_URL_BYTES)
                     .map(|url| String::from_utf8_lossy(url).into_owned())
@@ -1282,21 +1382,26 @@ pub fn parse_ump_response(bytes: &[u8], wanted: &WantedSegment) -> Result<Parsed
                 });
             }
             part_id::STREAM_PROTECTION_STATUS => {
-                charge_metadata(1, 0)?;
+                charge_metadata(1, payload.len())?;
                 parsed.stream_protection_status =
                     proto_varint_field(payload, 1).and_then(proto_i32);
             }
             part_id::SABR_CONTEXT_UPDATE => {
-                // Same charge-before-copy as the playback cookie.
-                charge_metadata(1, proto_bytes_field(payload, 3).map_or(0, <[u8]>::len))?;
+                // Same charge-before-decode as the playback cookie.
+                charge_metadata(1, payload.len())?;
                 if let Some(update) = SabrContextUpdate::decode(payload) {
                     parsed.context_events.push(SabrContextEvent::Update(update));
                 }
             }
             part_id::SABR_CONTEXT_SENDING_POLICY => {
+                // Charge the payload before decoding it: a packed
+                // run of one-byte varints is scanned in full by the
+                // decode, so charging only the stored lists after
+                // it left that scan outside the budget.
+                charge_metadata(1, payload.len())?;
                 let policy = SabrContextSendingPolicy::decode(payload);
                 charge_metadata(
-                    1 + policy.start.len() + policy.stop.len() + policy.discard.len(),
+                    policy.start.len() + policy.stop.len() + policy.discard.len(),
                     0,
                 )?;
                 parsed
@@ -1543,6 +1648,9 @@ impl SabrFormat {
     /// neither source can pace the presentation.
     pub fn segment_references(&self, duration_ms: u64) -> Option<Vec<ManifestSegment>> {
         if !self.segments.is_empty() {
+            if self.segments.len() > MAX_SEGMENT_REFERENCES {
+                return None;
+            }
             let valid = self.segments.iter().all(ManifestSegment::is_valid)
                 && self.segments.windows(2).all(|pair| {
                     pair[1].start_ms >= pair[0].end_ms
@@ -1557,7 +1665,7 @@ impl SabrFormat {
         let step_ms = step_ms as u64;
         // A sub-millisecond or absurd duration must not allocate an
         // unbounded reference list; real SABR segments are seconds.
-        if duration_ms / step_ms > 100_000 {
+        if duration_ms / step_ms > MAX_SEGMENT_REFERENCES as u64 {
             return None;
         }
         let mut references = Vec::new();
@@ -1695,6 +1803,9 @@ impl InitIndex {
         init_range: ByteRange,
         index_range: ByteRange,
     ) -> Result<Self, Error> {
+        if raw.len() > MAX_SABR_RESPONSE_BYTES {
+            return Err(Error::TooLarge);
+        }
         let init_data = init_range
             .slice(raw)
             .ok_or_else(|| Error::Protocol("init range outside the init response".into()))?
@@ -1752,6 +1863,9 @@ impl InitIndex {
 /// starts; a Cluster or an unknown-size element before the Cues,
 /// or a Cues reaching past `raw`, is a protocol error.
 pub fn parse_init_index(raw: &[u8]) -> Result<InitIndex, Error> {
+    if raw.len() > MAX_SABR_RESPONSE_BYTES {
+        return Err(Error::TooLarge);
+    }
     if raw.starts_with(&EBML_HEADER_ID) {
         let (init_range, index_range) = webm_byte_ranges(raw)?;
         return InitIndex::from_ranges(raw, init_range, index_range);
@@ -1805,13 +1919,23 @@ fn mp4_box_header(raw: &[u8], offset: u64) -> Result<(u64, [u8; 4]), Error> {
     let start =
         usize::try_from(offset).map_err(|_| Error::Protocol("MP4 box offset overflow".into()))?;
     let header = raw
-        .get(start..start + 8)
+        .get(
+            start
+                ..start
+                    .checked_add(8)
+                    .ok_or_else(|| Error::Protocol("MP4 box offset overflow".into()))?,
+        )
         .ok_or_else(|| Error::Protocol("truncated MP4 box header".into()))?;
     let kind: [u8; 4] = header[4..8].try_into().unwrap();
     let size = u32::from_be_bytes(header[0..4].try_into().unwrap());
     let (size, header_size) = if size == 1 {
         let large = raw
-            .get(start + 8..start + 16)
+            .get(
+                start + 8
+                    ..start
+                        .checked_add(16)
+                        .ok_or_else(|| Error::Protocol("MP4 box offset overflow".into()))?,
+            )
             .ok_or_else(|| Error::Protocol("truncated MP4 largesize box header".into()))?;
         (u64::from_be_bytes(large.try_into().unwrap()), 16)
     } else {
@@ -1837,7 +1961,7 @@ struct Sidx {
 /// stream, so reference byte ranges are stream-absolute.
 fn parse_sidx(box_bytes: &[u8], sidx_offset: u64) -> Result<Sidx, Error> {
     let (box_size, _) = mp4_box_header(box_bytes, 0)?;
-    let header_size = if box_bytes[0..4] == [0, 0, 0, 1] {
+    let header_size = if box_bytes.get(..4) == Some(&[0, 0, 0, 1][..]) {
         16
     } else {
         8
@@ -1975,7 +2099,12 @@ fn ebml_element(raw: &[u8], offset: usize) -> Result<(EbmlElement<'_>, usize), E
         return Err(Error::Protocol("EBML element ID wider than 4 bytes".into()));
     }
     let id_bytes = raw
-        .get(offset..offset + id_len)
+        .get(
+            offset
+                ..offset
+                    .checked_add(id_len)
+                    .ok_or_else(|| Error::Protocol("EBML element offset overflow".into()))?,
+        )
         .ok_or_else(|| Error::Protocol("truncated EBML element".into()))?;
     let id = id_bytes
         .iter()
@@ -1983,7 +2112,12 @@ fn ebml_element(raw: &[u8], offset: usize) -> Result<(EbmlElement<'_>, usize), E
     let size_at = offset + id_len;
     let size_len = vint_len(size_at)?;
     let size_bytes = raw
-        .get(size_at..size_at + size_len)
+        .get(
+            size_at
+                ..size_at
+                    .checked_add(size_len)
+                    .ok_or_else(|| Error::Protocol("EBML element offset overflow".into()))?,
+        )
         .ok_or_else(|| Error::Protocol("truncated EBML element".into()))?;
     // An 8-byte size vint (the standard unknown-size Segment
     // header is `01 ff ff ff ff ff ff ff`) carries no value bits
@@ -1995,8 +2129,10 @@ fn ebml_element(raw: &[u8], offset: usize) -> Result<(EbmlElement<'_>, usize), E
         unknown &= *byte == 0xff;
         size = (size << 8) | u64::from(*byte);
     }
-    let data_offset = size_at + size_len;
-    let available = raw.len() - data_offset;
+    let data_offset = size_at
+        .checked_add(size_len)
+        .ok_or_else(|| Error::Protocol("EBML element offset overflow".into()))?;
+    let available = raw.len().saturating_sub(data_offset);
     let declared_size = if unknown { None } else { Some(size) };
     let data_len = declared_size.map_or(available, |size| {
         usize::try_from(size).unwrap_or(usize::MAX).min(available)
@@ -2155,7 +2291,9 @@ fn parse_webm_cues(
     index_data: &[u8],
 ) -> Result<WebmCues, Error> {
     let (segment_offset, timecode_scale_ns, duration_ticks) = webm_container(init_data)?;
-    let segment_offset = init_start + segment_offset as u64;
+    let segment_offset = init_start
+        .checked_add(segment_offset as u64)
+        .ok_or_else(|| Error::Protocol("WebM segment offset overflow".into()))?;
     let (cues, _) = ebml_element(index_data, 0)?;
     if cues.id != EBML_CUES_ID_VALUE {
         return Err(Error::Protocol("WebM Cues element missing".into()));
@@ -2164,7 +2302,7 @@ fn parse_webm_cues(
         if size > cues.data.len() as u64 {
             return Err(Error::Protocol(format!(
                 "truncated Cues element: need {} bytes, have {}",
-                cues.data_offset as u64 + size,
+                (cues.data_offset as u64).saturating_add(size),
                 index_data.len()
             )));
         }
@@ -2203,6 +2341,9 @@ fn parse_webm_cues(
         let cluster_offset = segment_offset
             .checked_add(relative_offset)
             .ok_or_else(|| Error::Protocol("WebM cue cluster offset overflow".into()))?;
+        if points.len() >= MAX_SEGMENT_REFERENCES {
+            return Err(Error::Protocol("too many WebM cue points".into()));
+        }
         points.push((ebml_uint(&cue_time)?, cluster_offset));
     }
     let to_ms = |ticks: f64| -> u64 {
@@ -2298,17 +2439,16 @@ pub fn dash_manifest(
     if server_abr_streaming_url.trim().is_empty() || options.segment_duration_ms == 0 {
         return None;
     }
-    let mut seen: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
     let mut groups: Vec<(&str, Vec<&SabrFormat>)> = Vec::new();
     for format in formats {
         if !format.is_audio() && !format.mime_type.starts_with("video/") {
             continue;
         }
         let id = format.format_id.to_string_id();
-        if seen.contains(&id) {
+        if !seen.insert(id) {
             continue;
         }
-        seen.push(id);
         match groups
             .iter_mut()
             .find(|(mime, _)| *mime == format.base_mime_type())
@@ -2346,8 +2486,11 @@ pub fn dash_manifest(
         ));
         for format in group {
             let id = format.format_id.to_string_id();
-            let segment_base =
-                format!("{}:{kind}?formatId={}", options.scheme, percent_encode(&id));
+            let segment_base = format!(
+                "{}:{kind}?formatId={}",
+                xml_escape(&options.scheme),
+                percent_encode(&id)
+            );
             let mut representation = format!(
                 "<Representation id=\"{}\" bandwidth=\"{}\"",
                 xml_escape(&id),
@@ -4552,7 +4695,7 @@ mod tests {
 
         // A UMP MediaHeader with a negative start or duration
         // (int64 fields 11/12) cannot be placed on a timeline.
-        for (field, value) in [(11, -1i64), (12, -5)] {
+        for (field, value) in [(11, -1i64), (12, -5), (11, MAX_SAFE_INTEGER + 1)] {
             let mut payload = Vec::new();
             put_varint_field(&mut payload, 1, 2);
             put_varint_field(&mut payload, 9, 2);
@@ -4565,8 +4708,64 @@ mod tests {
             body.extend(media_part(part_id::MEDIA_END, 2, b""));
             assert!(matches!(
                 parse_ump_response(&body, &wanted()),
-                Err(Error::Protocol(message)) if message.contains("negative")
+                Err(Error::Protocol(message)) if message.contains("out of range")
             ));
         }
+    }
+
+    #[test]
+    fn metadata_payload_padding_and_request_body_are_budgeted() {
+        // A policy/context part padded with a huge unknown field
+        // carries no copied value, but decoding scans it: the
+        // payload itself charges the metadata budget.
+        for part_type in [
+            part_id::NEXT_REQUEST_POLICY,
+            part_id::SABR_CONTEXT_UPDATE,
+            part_id::SABR_CONTEXT_SENDING_POLICY,
+            part_id::STREAM_PROTECTION_STATUS,
+        ] {
+            let mut payload = Vec::new();
+            put_bytes_field(&mut payload, 99, &vec![0; MAX_UMP_METADATA_BYTES + 1]);
+            let body = part(part_type, &payload);
+            assert_eq!(
+                parse_ump_response(&body, &wanted()),
+                Err(Error::TooLarge),
+                "part {part_type}"
+            );
+        }
+
+        // A hand-built request over the body budget is refused
+        // before the transport (and its encode copy) is reached.
+        let mut oversized = request();
+        oversized.po_token = vec![0; MAX_SABR_REQUEST_BYTES + 1];
+        let fake = FakeTransport {
+            response: BytesResponse {
+                status: 200,
+                body: Vec::new(),
+            },
+            seen: RefCell::new(Vec::new()),
+        };
+        assert_eq!(post_segment(&fake, &oversized), Err(Error::TooLarge));
+        assert!(fake.seen.borrow().is_empty());
+
+        // Stop-then-start in one response keeps Set order: the
+        // restarted type moves to the end, stopped types drop out.
+        let mut session = SabrSession::new("https://rr1---sn-abc.googlevideo.com/videoplayback");
+        let policy = |start: Vec<i32>, stop: Vec<i32>| {
+            SabrContextEvent::SendingPolicy(SabrContextSendingPolicy {
+                start,
+                stop,
+                discard: Vec::new(),
+            })
+        };
+        session.apply(&ParsedResponse {
+            context_events: vec![
+                policy((1..=10).collect(), Vec::new()),
+                policy(Vec::new(), (1..=5).collect()),
+                policy(vec![3], Vec::new()),
+            ],
+            ..ParsedResponse::default()
+        });
+        assert_eq!(session.active_context_types, vec![6, 7, 8, 9, 10, 3]);
     }
 }

@@ -108,14 +108,23 @@
 //! partition) has no `tray.rs` surface and stays unported.
 //!
 //! The power save blocker is one OS inhibitor held while at
-//! least one window asks for it (Electron starts one
+//! least one holder asks for it (Electron starts one
 //! `prevent-display-sleep` blocker per window; the observable
 //! effect is the same). Linux spawns `systemd-inhibit
 //! --what=idle`, Windows calls `SetThreadExecutionState`,
 //! macOS takes an IOKit display-sleep assertion. Other
 //! platforms return an error instead of faking it. A window
 //! that is destroyed releases its hold, like Electron's
-//! `stopPowerSaveBlockerForWindow` on close.
+//! `stopPowerSaveBlockerForWindow` on close. Casting holds
+//! it too, under its own holder labels
+//! (`REMOTE_CAST_POWER_SAVE_HOLDER` from `cast_discovery.rs`
+//! while a Google Cast/FCast session plays or buffers, and
+//! `DLNA_CAST_POWER_SAVE_HOLDER` for the DLNA slot in
+//! `lib.rs`), where Electron holds a separate
+//! `prevent-app-suspension` blocker per cast; the shared
+//! inhibitor also keeps the display awake, which is stronger
+//! than Electron's cast hold, never weaker. Releasing one
+//! holder never drops the inhibitor while another remains.
 //!
 //! Not ported: the media items (no media session reaches the
 //! shell yet), the new-window item (window creation is
@@ -1841,6 +1850,57 @@ pub fn power_save_stop(app: &tauri::AppHandle, label: &str) -> Result<(), String
     power_save_release(app, label).map(|_| ())
 }
 
+/// Holder label for the Google Cast/FCast sessions in
+/// `cast_discovery.rs`. Not a window label, so no renderer
+/// command (which holds under its own window label) can
+/// take or release the cast hold.
+pub const REMOTE_CAST_POWER_SAVE_HOLDER: &str = "cast:remote";
+
+/// Holder label for the DLNA cast slot in `lib.rs`, kept
+/// apart from the remote-cast holder so stopping one cast
+/// kind never releases the other's hold. The DLNA commands
+/// do not call `cast_power_save_sync` with it yet; that
+/// wiring is `lib.rs`'s.
+#[allow(dead_code)]
+pub const DLNA_CAST_POWER_SAVE_HOLDER: &str = "cast:dlna";
+
+/// Brings one cast holder in line with `wanted`: acquire
+/// while the cast plays, release on stop, destroy, or
+/// error. Idempotent both ways, like the acquire/release
+/// pair under it, so callers sync after every session
+/// transition instead of tracking edges themselves.
+///
+/// Cast commands run off the main thread (async commands
+/// and blocking threads), but the Windows inhibitor is
+/// per-thread execution state: acquiring on a blocking
+/// thread and releasing on another would leave the first
+/// thread's state set. The transition therefore runs on
+/// the main thread, the same thread the renderer power
+/// save commands use, and this blocks until it has run.
+/// Never call it from the main thread itself; it would
+/// wait for a closure that cannot run.
+pub fn cast_power_save_sync(
+    app: &tauri::AppHandle,
+    holder: &str,
+    wanted: bool,
+) -> Result<PowerSaveStatus, String> {
+    let holder = power_save_label(holder)?.to_string();
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let handle = app.clone();
+    app.run_on_main_thread(move || {
+        let result = if wanted {
+            power_save_acquire(&handle, &holder)
+        } else {
+            power_save_release(&handle, &holder)
+        };
+        let _ = sender.send(result);
+    })
+    .map_err(|error| error.to_string())?;
+    receiver
+        .recv()
+        .map_err(|_| "cast power save sync did not run".to_string())?
+}
+
 #[cfg(target_os = "linux")]
 fn start_inhibitor() -> Result<Inhibitor, String> {
     use std::process::{Command, Stdio};
@@ -2323,6 +2383,29 @@ mod tests {
         assert!(power_save_label("main").is_ok());
         assert!(power_save_label("").is_err());
         assert!(power_save_label("  ").is_err());
+    }
+
+    #[test]
+    fn cast_holders_are_not_windows_and_release_independently() {
+        // Neither cast holder is a window label, so a
+        // renderer holding under its window label can never
+        // release a cast hold, and the two cast kinds are
+        // distinct holders.
+        assert!(!renderer_window(REMOTE_CAST_POWER_SAVE_HOLDER));
+        assert!(!renderer_window(DLNA_CAST_POWER_SAVE_HOLDER));
+        assert_ne!(REMOTE_CAST_POWER_SAVE_HOLDER, DLNA_CAST_POWER_SAVE_HOLDER);
+        // A window, a remote cast, and a DLNA cast share one
+        // inhibitor; it goes only when the last one releases,
+        // in any order, and a repeat release leaks nothing.
+        let mut holders = PowerSaveHolders::default();
+        holders.acquire("main", false);
+        holders.acquire(REMOTE_CAST_POWER_SAVE_HOLDER, true);
+        holders.acquire(DLNA_CAST_POWER_SAVE_HOLDER, true);
+        assert!(!holders.release(REMOTE_CAST_POWER_SAVE_HOLDER));
+        assert!(!holders.release("main"));
+        assert!(holders.release(DLNA_CAST_POWER_SAVE_HOLDER));
+        assert!(holders.release(DLNA_CAST_POWER_SAVE_HOLDER));
+        assert_eq!(holders.status(false, None).holder_count(), 0);
     }
 
     #[test]

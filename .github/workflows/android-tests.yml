@@ -348,6 +348,7 @@ jobs:
       # Also after a timeout, to show which test was running.
       if: ${{ always() }}
       uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      timeout-minutes: 10
       with:
         name: android-test-reports-${{ matrix.shard }}
         path: |
@@ -360,6 +361,7 @@ jobs:
     - name: Upload flaky tests
       if: ${{ !cancelled() }}
       uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      timeout-minutes: 10
       with:
         name: android-flaky-${{ github.run_attempt }}-${{ matrix.shard }}
         path: ${{ runner.temp }}/android-flaky.json

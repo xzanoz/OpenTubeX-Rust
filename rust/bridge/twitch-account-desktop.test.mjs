@@ -177,11 +177,12 @@ function runSnippet () {
       return []
     }
   }
+  const listeners = {}
   const context = {
     console: { log () {} },
     document,
     location: { hash: '#/twitch' },
-    addEventListener () {},
+    addEventListener (name, handler) { listeners[name] = handler },
     setInterval: callback => { tick = callback; return 1 },
     clearInterval () {}
   }
@@ -189,7 +190,7 @@ function runSnippet () {
   vm.createContext(context)
   const greeting = vm.runInContext(snippet, context)
   return {
-    context, scene, greeting,
+    context, scene, greeting, listeners,
     tick: () => tick(),
     clickKind: kind => click({ target: button(kind) })
   }
@@ -354,4 +355,21 @@ test('skeleton claims no success the state did not bracket', () => {
   const alreadySkeleton = already.context.__twitchAccountDesktop
     .finish().recorderSnapshot
   assert.equal(alreadySkeleton.follow.status, 'already-following')
+})
+
+test('error flood and long error text are bounded', () => {
+  const { context, scene, tick, listeners } = runSnippet()
+  const report = context.__twitchAccountDesktop
+  for (let i = 0; i < 150; i++) {
+    listeners.error({ message: `boom ${i} ${'x'.repeat(1000)}`, type: 'error' })
+  }
+  assert.equal(report.errors.length, 100)
+  assert.equal(report.truncated, true)
+  assert.ok(report.errors.every(e => e.message.length <= 500))
+
+  Object.assign(scene, { chat: true, chatError: 'e'.repeat(1000) })
+  tick()
+  assert.equal(report.events.at(-1).chatError.length, 500)
+  assert.equal(report.passed, false)
+  report.finish()
 })

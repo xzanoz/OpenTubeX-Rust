@@ -31,6 +31,18 @@
 //! `stop_owner`, as `castIpc.js` does on `destroyed`) instead
 //! of leaving the protocol busy for every other window.
 //!
+//! While a session plays or buffers, this module also holds
+//! the shell power-save inhibitor under
+//! `tray::REMOTE_CAST_POWER_SAVE_HOLDER`, as the Electron
+//! sessions hold `prevent-app-suspension` (the machine relays
+//! the stream, so it must not sleep mid-cast). Every start,
+//! status, control, stop, and window-destroy path resyncs
+//! the hold from the host's current `power_save_wanted`
+//! after the session call, so pause, end, receiver error,
+//! stop, and destroy all release it and no path leaves a
+//! hold behind; a failed sync is retried on the next
+//! session call instead of being recorded as done.
+//!
 //! Only shell windows may ask (`main` / `window-<n>`, checked
 //! like the `po_token` commands), so the isolated mint window
 //! cannot probe the LAN. The browse itself is the mDNS query in
@@ -75,6 +87,7 @@ use std::sync::{mpsc, Mutex, OnceLock};
 use std::time::Duration;
 
 use serde_json::{json, Value};
+use tauri::Manager;
 
 use opentubex_core::chromecast_session::{CastControlValue, CastSource, CastStartRequest};
 
@@ -543,11 +556,79 @@ fn sanitize_session_reply(reply: Value) -> Value {
     Value::Object(clean)
 }
 
+/// The cast power-save hold as last successfully applied.
+/// Only transitions touch the inhibitor, so status polling
+/// does not dispatch to the main thread on every call; a
+/// failed transition is not recorded, so the next session
+/// call retries it instead of leaking or missing the hold.
+#[derive(Default)]
+#[cfg_attr(any(target_os = "android", target_os = "ios"), allow(dead_code))]
+struct CastHoldSync {
+    held: bool,
+}
+
+impl CastHoldSync {
+    /// The transition to apply for `wanted`, if it differs
+    /// from the hold already in force.
+    fn plan(&self, wanted: bool) -> Option<bool> {
+        (wanted != self.held).then_some(wanted)
+    }
+
+    fn record(&mut self, wanted: bool, applied: bool) {
+        if applied {
+            self.held = wanted;
+        }
+    }
+}
+
+#[cfg_attr(any(target_os = "android", target_os = "ios"), allow(dead_code))]
+fn cast_hold() -> &'static Mutex<CastHoldSync> {
+    static HOLD: OnceLock<Mutex<CastHoldSync>> = OnceLock::new();
+    HOLD.get_or_init(|| Mutex::new(CastHoldSync::default()))
+}
+
+/// Resyncs the cast power-save hold with the sessions as
+/// they stand now. The wanted state is re-read from the
+/// host under the sync lock, never taken from the caller's
+/// reply, so two session calls finishing out of order
+/// cannot leave a stale hold: the last sync always matches
+/// the host. A host lock that cannot be taken reads as
+/// nothing wanted, releasing rather than leaking. Runs on
+/// the caller's blocking thread; the inhibitor transition
+/// itself hops to the main thread in `tray`.
+fn sync_cast_power_save(app: &tauri::AppHandle) {
+    // No inhibitor exists on mobile (the tray blocker is
+    // desktop only); skipping keeps status polling from
+    // dispatching a transition that can only fail.
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    let _ = app;
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        let Ok(mut hold) = cast_hold().lock() else {
+            return;
+        };
+        let wanted = with_host(|host| host.power_save_wanted()).unwrap_or(false);
+        let Some(wanted) = hold.plan(wanted) else {
+            return;
+        };
+        let applied = crate::tray::cast_power_save_sync(
+            app,
+            crate::tray::REMOTE_CAST_POWER_SAVE_HOLDER,
+            wanted,
+        )
+        .is_ok();
+        hold.record(wanted, applied);
+    }
+}
+
 /// Runs one validated status/control/stop call against the
 /// host: admitted under [`MAX_SESSION_CALLS`], serialized on
 /// the host lock on a blocking thread, and answered with the
-/// sanitized reply.
+/// sanitized reply. The power-save hold resyncs after the
+/// call whatever it answered, so a pause, an ended or
+/// errored receiver, and a stop all release it.
 async fn run_session_call(
+    app: tauri::AppHandle,
     call: impl FnOnce(&mut PresentationHost) -> Value + Send + 'static,
     failure: &'static str,
 ) -> Result<Value, String> {
@@ -556,7 +637,9 @@ async fn run_session_call(
     };
     tauri::async_runtime::spawn_blocking(move || {
         let _guard = guard;
-        with_host(call)
+        let reply = with_host(call);
+        sync_cast_power_save(&app);
+        reply
     })
     .await
     .map_err(|_| failure.to_string())?
@@ -614,11 +697,17 @@ fn watch_window(window: &tauri::WebviewWindow, owner: u64) {
     if !claim_watch(&label) {
         return;
     }
+    let app = window.app_handle().clone();
     window.on_window_event(move |event| {
         if matches!(event, tauri::WindowEvent::Destroyed) {
             release_watch(&label);
+            let app = app.clone();
             std::thread::spawn(move || {
                 let _ = with_host(|host| host.stop_owner(owner));
+                // The destroyed window's sessions are stopped;
+                // release the hold unless another window's
+                // session still wants it.
+                sync_cast_power_save(&app);
             });
         }
     });
@@ -641,8 +730,14 @@ pub async fn remote_cast_start(
     let kind = parse_session_protocol(&protocol)?;
     let request = start_request(device_id, media_url, title)?;
     watch_window(&window, owner);
+    let app = window.app_handle().clone();
     tauri::async_runtime::spawn_blocking(move || {
-        with_host(|host| host.start(owner, kind, &request, &mut |_| {}))
+        let reply = with_host(|host| host.start(owner, kind, &request, &mut |_| {}));
+        // A started session takes the hold; a refused or
+        // failed start leaves it exactly as the surviving
+        // sessions want it.
+        sync_cast_power_save(&app);
+        reply
     })
     .await
     .map_err(|_| "cast start failed".to_string())?
@@ -660,6 +755,7 @@ pub async fn remote_cast_status(
     let kind = parse_session_protocol(&protocol)?;
     clean_cast_id(&cast_id)?;
     run_session_call(
+        window.app_handle().clone(),
         move |host| host.status(owner, kind, &cast_id),
         "cast status failed",
     )
@@ -682,6 +778,7 @@ pub async fn remote_cast_control(
     clean_cast_id(&cast_id)?;
     let value = control_request(&action, value)?;
     run_session_call(
+        window.app_handle().clone(),
         move |host| host.control(owner, kind, &cast_id, &action, value),
         "cast control failed",
     )
@@ -701,6 +798,7 @@ pub async fn remote_cast_stop(
     let kind = parse_session_protocol(&protocol)?;
     clean_cast_id(&cast_id)?;
     run_session_call(
+        window.app_handle().clone(),
         move |host| host.stop(owner, kind, &cast_id),
         "cast stop failed",
     )
@@ -1114,6 +1212,36 @@ mod tests {
         assert!(SessionCall::try_acquire().is_none());
         drop(guards);
         assert!(SessionCall::try_acquire().is_some());
+    }
+
+    #[test]
+    fn cast_hold_sync_applies_transitions_and_retries_failures() {
+        let mut hold = CastHoldSync::default();
+        // Nothing wanted, nothing held: no transition, so
+        // status polling stays off the main thread.
+        assert_eq!(hold.plan(false), None);
+        // Playing takes the hold once; repeats are no-ops.
+        assert_eq!(hold.plan(true), Some(true));
+        hold.record(true, true);
+        assert_eq!(hold.plan(true), None);
+        // Pause, end, error, stop, and destroy all read as
+        // not wanted and release it once.
+        assert_eq!(hold.plan(false), Some(false));
+        hold.record(false, true);
+        assert_eq!(hold.plan(false), None);
+        // A failed acquire is not recorded: the next session
+        // call retries it instead of casting without a hold.
+        assert_eq!(hold.plan(true), Some(true));
+        hold.record(true, false);
+        assert_eq!(hold.plan(true), Some(true));
+        hold.record(true, true);
+        // A failed release is not recorded either: the next
+        // call retries it instead of leaking the hold.
+        assert_eq!(hold.plan(false), Some(false));
+        hold.record(false, false);
+        assert_eq!(hold.plan(false), Some(false));
+        hold.record(false, true);
+        assert_eq!(hold.plan(false), None);
     }
 
     #[test]

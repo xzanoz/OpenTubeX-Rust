@@ -240,6 +240,7 @@ jobs:
     # Read by the Flaky Tests workflow.
     - name: Upload flaky tests
       if: ${{ !cancelled() }}
+      timeout-minutes: 10
       uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
       with:
         name: ios-flaky-${{ github.run_attempt }}-${{ matrix.device }}
@@ -247,10 +248,35 @@ jobs:
         if-no-files-found: ignore
         retention-days: 7
     - name: Hide the YouTube proxy's address in the test results
+      id: redact-proxy
       if: ${{ always() && steps.youtube_proxy.outcome == 'success' }}
-      run: node _scripts/github/redactProxyAddress.mjs ios/TestResults.xcresult ios/TestResults
+      env:
+        PROXY_HOST: ${{ vars.YOUTUBE_PROXY_HOST }}
+      run: |
+        node _scripts/github/redactProxyAddress.mjs ios/TestResults.xcresult ios/TestResults
+        # The tunnel report is uploaded with the results and its
+        # reason field can carry the proxy's answer/address, which
+        # the xcresult redaction above does not touch. Strip the
+        # proxy host and any ip=/remoteHost value from it too.
+        if [ -f ios/youtube-proxy-tunnels.jsonl ]; then
+          PROXY_HOST="$PROXY_HOST" python3 - <<'PY'
+        import os, re
+        path = "ios/youtube-proxy-tunnels.jsonl"
+        text = open(path).read()
+        host = os.environ.get("PROXY_HOST", "")
+        if host:
+            text = text.replace(host, "redacted")
+        text = re.sub(r'((?<![\w-])ip=|/ip/|remoteHost\\?":\\?")[0-9A-Fa-f.:%]+',
+                      r"\1redacted", text)
+        open(path, "w").write(text)
+        PY
+        fi
     - name: Preserve simulator test results
-      if: always()
+      # Never upload results the redaction step failed to clean:
+      # always() alone would ship the proxy address it exists to
+      # hide. Skipped redaction (no proxy run) still uploads.
+      if: ${{ always() && steps.redact-proxy.outcome != 'failure' && steps.redact-proxy.outcome != 'cancelled' }}
+      timeout-minutes: 10
       uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
       with:
         name: ios-${{ matrix.device }}-tests

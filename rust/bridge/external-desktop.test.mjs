@@ -316,3 +316,28 @@ test('secret-shaped text and hash queries never reach the report', () => {
   assert.ok(!json.includes('planted'), json)
   assert.deepEqual([done.passed, done.verdict], [false, 'manual-pending'])
 })
+
+test('error flood, long text, and junk dataset values are bounded', () => {
+  const { context, scene, tick, listeners } = runSnippet()
+  walkClean({ context, scene, tick })
+  const report = context.__externalDesktop
+  for (let i = 0; i < 150; i++) {
+    listeners.error({ message: `boom ${i} ${'x'.repeat(1000)}`, type: 'error' })
+  }
+  assert.equal(report.errors.length, 100)
+  assert.equal(report.truncated, true)
+  assert.ok(report.errors.every(e => e.message.length <= 500))
+
+  context.location.hash = '#/external-home?platform=rumble'
+  Object.assign(scene, {
+    cards: 3, heading: 'h'.repeat(1000), alert: null,
+    homeState: 'token=planted-state', empty: null
+  })
+  tick()
+  const manual = report.steps.at(-1)
+  assert.equal(manual.heading.length, 500)
+  assert.equal(manual.homeState, null)
+  assert.equal(manual.homeMode, 'home')
+  assert.ok(!JSON.stringify(report).includes('planted-state'))
+  report.finish()
+})

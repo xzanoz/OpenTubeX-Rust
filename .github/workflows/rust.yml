@@ -561,13 +561,15 @@ jobs:
   #     ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS,
   #     ANDROID_KEY_PASSWORD); none of that is wired yet, and
   #     the debug APK below does not use it.
-  #   iOS device/IPA: APPLE_DEVELOPMENT_TEAM (passed to the
-  #     build step below when set; overrides
+  #   iOS device/IPA: APPLE_DEVELOPMENT_TEAM (overrides
   #     bundle.iOS.developmentTeam, unset in
   #     tauri.conf.json) plus a signing certificate and
   #     provisioning profile, or APPLE_API_KEY + APPLE_API_ISSUER
   #     + APPLE_API_KEY_PATH for automatic management. The
-  #     simulator build below needs none of it.
+  #     simulator build below needs none of it, so no Apple
+  #     secret is passed to it at all: an unused team secret in
+  #     the build env could only leak into the generated
+  #     gen/apple project that this job uploads as an artifact.
   android:
     needs: [rust, web]
     runs-on: ubuntu-latest
@@ -1081,16 +1083,10 @@ jobs:
         id: build-ios
         working-directory: rust/shell
         timeout-minutes: 25
-        # Step-scoped, not GITHUB_ENV: only this build can use
-        # the team, so verify/upload steps never inherit it.
-        # Unset when empty, same reason as the shell job: an
-        # empty value is not the same as unset for the CLI.
-        env:
-          APPLE_DEVELOPMENT_TEAM: ${{ secrets.APPLE_DEVELOPMENT_TEAM }}
+        # No Apple secret in this step's env: --no-sign needs
+        # no team, certificate, or profile (see the mobile
+        # comment above the android job).
         run: |
-          if [ -z "${APPLE_DEVELOPMENT_TEAM:-}" ]; then
-            unset APPLE_DEVELOPMENT_TEAM
-          fi
           if [ ! -d gen/apple ]; then
             cargo tauri ios init
           fi
@@ -1225,7 +1221,15 @@ jobs:
                  -o -path 'rust/shell/gen/apple/.build' \
                  -o -path 'rust/shell/gen/apple/.tauri' \
                  -o -name xcuserdata \) -prune \
-              -o \( -type f -o -type l \) -print | sort > "$list" || true
+              -o \( -type f -o -type l \) \
+                 ! -name '*.p12' ! -name '*.p8' \
+                 ! -name '*.mobileprovision' \
+                 ! -name '*.provisionprofile' \
+                 ! -name '*.keystore' ! -name '*.jks' \
+                 ! -name '*.cer' ! -name '*.der' \
+                 ! -name '*.pem' ! -name '*.key' \
+                 ! -name '.env' ! -name '.env.*' \
+                 -print | sort > "$list" || true
             echo "gen/apple artifact files (byproducts excluded): $(wc -l < "$list")"
             cat "$list"
           else
@@ -1251,6 +1255,13 @@ jobs:
             !rust/shell/gen/apple/**/*.mobileprovision
             !rust/shell/gen/apple/**/*.provisionprofile
             !rust/shell/gen/apple/**/*.keystore
+            !rust/shell/gen/apple/**/*.jks
+            !rust/shell/gen/apple/**/*.cer
+            !rust/shell/gen/apple/**/*.der
+            !rust/shell/gen/apple/**/*.pem
+            !rust/shell/gen/apple/**/*.key
+            !rust/shell/gen/apple/**/.env
+            !rust/shell/gen/apple/**/.env.*
           include-hidden-files: true
           if-no-files-found: error
           retention-days: 14
@@ -1348,6 +1359,7 @@ jobs:
     steps:
       - name: Summarize job results and fail on any gap
         shell: bash
+        timeout-minutes: 5
         run: |
           set -uo pipefail
           fail=0

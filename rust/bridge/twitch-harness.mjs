@@ -159,7 +159,33 @@ const redact = (value) => String(value)
   .replace(/\b([\w-]*(?:api[-_ ]?key|client[-_ ]?id|user[-_ ]code|device[-_ ]code|secret[-_ ]key|private[-_ ]key|token|password|authorization|cookie|secret|session|credential))(["' :=]+(?:(?:is|was)["' :=]+)?)[^\s"',}]+/gi,
     '$1$2[redacted]')
 const redactText = (value) =>
-  typeof value === 'string' ? redact(value) : value
+  typeof value === 'string' ? redact(value.slice(0, 2000)).slice(0, 200) : value
+// Response bodies are read under a cap and refused past it, never
+// truncated into a parse (8 MiB, the shell's largest external
+// answer cap). Server free text kept in the report is bounded the
+// same way: sample fields and GraphQL messages at 200 chars,
+// at most 10 messages.
+const MAX_BODY_BYTES = 8 * 1024 * 1024
+async function readBounded (response) {
+  if (!response.body?.getReader) {
+    const text = await response.text()
+    return text.length > MAX_BODY_BYTES ? null : text
+  }
+  const reader = response.body.getReader()
+  const chunks = []
+  let total = 0
+  for (;;) {
+    const { done, value } = await reader.read()
+    if (done) break
+    total += value.length
+    if (total > MAX_BODY_BYTES) {
+      await reader.cancel().catch(() => {})
+      return null
+    }
+    chunks.push(value)
+  }
+  return Buffer.concat(chunks).toString('utf8')
+}
 const present = (obj, keys) => keys.filter((k) => obj?.[k] != null && obj[k] !== '')
 
 function summarize(name, data) {
@@ -242,7 +268,18 @@ async function run(request, fetchImpl = fetch) {
       credentials: 'omit',
       signal: AbortSignal.timeout(30000)
     })
-    const text = await response.text()
+    const text = await readBounded(response)
+    if (text === null) {
+      return {
+        name: request.name,
+        client: request.client,
+        httpStatus: response.status,
+        ms: Date.now() - started,
+        items: 0,
+        graphqlErrors: [],
+        error: 'response too large'
+      }
+    }
     let doc = null
     try {
       doc = JSON.parse(text)
@@ -267,7 +304,8 @@ async function run(request, fetchImpl = fetch) {
       graphqlErrors: !doc?.errors
         ? []
         : (Array.isArray(doc.errors) ? doc.errors : [doc.errors])
-            .map((e) => redact(e?.message ?? String(e))),
+            .slice(0, 10)
+            .map((e) => redactText(String(e?.message ?? e))),
       ...summary,
       data: doc?.data ?? null
     }

@@ -141,9 +141,43 @@
 //! Android keystore handling and checks release
 //! asset counts before publishing; no live run
 //! recorded, no item was re-audited and no P0
-//! status rose). Test counts, last known: web
-//! 469, net 168, bridge 89/89, bridge Twitch
-//! account tests 14/14; in CI run 51554573848
+//! status rose), `d4671ce` (documentation
+//! alignment only here: cast start/status/
+//! control/stop commands the picker invokes,
+//! bridge mint redirect/cookie refusal and
+//! header validation, the bridge UMP metadata
+//! budget, gate clean-load honesty, and CI
+//! tvos triggers with an iOS simulator floor;
+//! no live run recorded and no P0 status
+//! rose), `f824542` (documentation alignment
+//! only here: the pairing shell seam, cast
+//! destroy stop, bridge mint stream caps, the
+//! gate reset, Basic/`client_id` recorder
+//! redaction, and CI signing secrets withheld
+//! on pull-request runs; no live run recorded
+//! and no P0 status rose), and `8dd408b`
+//! (documentation alignment only here: cast
+//! control UI, FCast playback state, cast
+//! reply sanitizing, the manual-pending
+//! `desktop-session.sh --cast` checklist, and
+//! CI checkouts without persisted credentials;
+//! no receiver run recorded and no P0 status
+//! rose), plus this batch on top of `8dd408b`
+//! (external/Twitch bridge recorder and
+//! harness hardening only: capped response
+//! bodies refused past the cap, the Rumble
+//! harness cookie jar mirroring the Rust caps
+//! and Domain/Path/expiry scoping, bounded
+//! free text and error/sample lists, and
+//! `client_id` counted among the Twitch
+//! account recorder's dropped secrets; no
+//! desktop or live account run recorded and
+//! no P0 status rose). Test counts: bridge
+//! 123/123 in total, of which the external/
+//! Twitch recorder and harness tests are
+//! 52/52 (both run for this batch); web 469
+//! and net 168 are last known, not recounted
+//! here; in CI run 51554573848
 //! Conflicts, tvos, and web succeeded and the
 //! rest were still queued when last reported;
 //! queued is not a pass, and none of that closes
@@ -202,7 +236,7 @@
 //! proof (deep-link delivery, PO mint, SABR/UMP playback
 //! in a packaged shell, presentation transitions) is
 //! missing. The five live-proof P0 gates in
-//! `RUST-MIGRATION.md` all stay open at `4fa19d7`:
+//! `RUST-MIGRATION.md` all stay open at `8dd408b`:
 //! (1) a PO-token mint inside the packaged app, now
 //! blocked only by live proof, not by missing wiring;
 //! (2) YouTube/SABR playback end to end, sustained and
@@ -219,9 +253,10 @@
 //! load-more is wired in code for the non-Twitch and Twitch
 //! home/search routes (`f16d4bc`, Twitch at `9ac8078`), not yet proven
 //! live, so it closes none of the five
-//! P0 gates. Web 469 tests (net 168, bridge 89/89,
-//! bridge Twitch account tests 14/14, last
-//! known) and CI run 51554573848 (Conflicts,
+//! P0 gates. Web 469 tests (net 168 last
+//! known; bridge 123/123, external/Twitch
+//! recorder and harness 52/52) and CI run
+//! 51554573848 (Conflicts,
 //! tvos, and web succeeded, the rest still
 //! queued when last reported) close none of them.
 //! A headless-Chromium harness run did decode
@@ -475,16 +510,18 @@ pub const PARITY_AUDIT: &[ParityItem] = &[
                      held per window label and released when a \
                      window is destroyed. The renderer invokes \
                      power_save_blocker_start/stop on play/pause \
-                     (opentubex-web player.rs); no cast \
-                     prevent-app-suspension hold, and the \
-                     inhibitor is unproven on a real desktop.",
+                     (opentubex-web player.rs). Google Cast/FCast \
+                     sessions hold it under a cast holder label \
+                     while playing or buffering, synced after \
+                     every session call and on window destroy \
+                     (cast_discovery.rs); DLNA cast_start/cast_stop \
+                     in lib.rs hold/release under the DLNA cast \
+                     holder label; the inhibitor is unproven on \
+                     a real desktop.",
         status: ParityStatus::Partial,
         next_step: "P1: prove the inhibitor on Linux/Windows/\
-                    macOS desktops. P2: add the cast \
-                    prevent-app-suspension hold (DLNA in \
-                    castIpc.js; Chromecast/FCast managers also \
-                    receive powerSaveBlocker in index.js) as a \
-                    second holder kind, not a window label.",
+                    macOS desktops, including a real cast \
+                    session holding and releasing it.",
     },
     ParityItem {
         area: "Custom protocol handlers",
@@ -651,8 +688,9 @@ pub const PARITY_AUDIT: &[ParityItem] = &[
                    dlnaCast.js, chromecast.js, fcast.js).",
         shell_rust: "cast_discover/select_device/start/stop commands \
                      over the Rust cast code for DLNA, and the \
-                     watch cast menu invokes them; no \
-                     power-save hold (see blocker item). The \
+                     watch cast menu invokes them; DLNA and \
+                     Google Cast/FCast hold power-save while \
+                     casting (see blocker item). The \
                      Google Cast mDNS TXT parser in core \
                      (cast_mdns_txt.rs) is used by shell \
                      discovery, the shell registers \
@@ -936,7 +974,17 @@ pub const PARITY_AUDIT: &[ParityItem] = &[
                      by cursor (data.rs \
                      twitch_page_requests, app.rs \
                      load_more_external; 9ac8078), not yet \
-                     proven live.",
+                     proven live. The external/Twitch \
+                     bridge recorders and harnesses \
+                     bound their evidence (capped \
+                     response bodies refused past \
+                     the cap, Rumble cookie jar \
+                     mirroring the Rust caps and \
+                     scoping, bounded free text and \
+                     error/sample lists); harness \
+                     hardening only, still no \
+                     desktop render/playback or \
+                     live Twitch account run.",
         status: ParityStatus::Partial,
         next_step: "P1: prove one platform end to end in a \
                     desktop build first (Rumble: home/search, \
@@ -1206,7 +1254,7 @@ pub const NEXT_GAPS: &[(&str, &str, &str)] = &[
     ("P2", "Session, permissions, proxy, and request hooks",
      "No fixed user agent, CONSENT/SOCS cookies, webRequest header/CORS/error hooks, or spellchecker switch in rust/shell/src; permission mapping has no origin/directory flag."),
     ("P2", "Power save blocker",
-     "No cast prevent-app-suspension hold (Electron src/main/castIpc.js); shell cast commands in rust/shell/src/lib.rs take no inhibitor."),
+     "Cast power-save hold is wired in code for DLNA (lib.rs) and Google Cast/FCast (cast_discovery.rs) but unproven with a real receiver on a real desktop."),
     ("P2", "Tabs and windows",
      "No incognito window, closed-window restore, previews, multi-select, or tab sync in rust/shell/src."),
     ("P3", "Session, permissions, proxy, and request hooks",

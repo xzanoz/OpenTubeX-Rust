@@ -154,3 +154,13 @@ test('error payload beside items is an error, not a pass', async () => {
     ],
   );
 });
+
+test('oversized trending answer is an error, never a pass', async () => {
+  const fetchImpl = async () =>
+    new Response('x'.repeat(8 * 1024 * 1024 + 1));
+  const report = await runTrending(['peertube'], fetchImpl);
+  assert.equal(report.passed, false);
+  assert.deepEqual(
+    [report.results[0].ok, report.results[0].error],
+    [false, 'response too large']);
+});

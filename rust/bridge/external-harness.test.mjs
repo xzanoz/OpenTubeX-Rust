@@ -213,3 +213,64 @@ test('challenge, stream claim, and RPC error never read as ok', async () => {
   assert.equal(fourth.verdict.odysee.channelItems, 0)
   assert.ok(!JSON.stringify(fourth).includes('planted-server'))
 })
+
+test('cookie jar is capped and scoped; oversized body fails closed', async () => {
+  const seen = []
+  const fetchImpl = async (url, options = {}) => {
+    seen.push({ url, cookie: options.headers?.Cookie ?? null })
+    if (url.includes('/search/video') && !options.headers?.Cookie) {
+      const headers = new Headers({ location: url })
+      for (let i = 0; i < 55; i++) {
+        headers.append('set-cookie', `c${i}=v${i}; Path=/`)
+      }
+      headers.append('set-cookie', 'session=keep; Path=/')
+      headers.append('set-cookie', 'scoped=channel-only; Path=/c')
+      headers.append('set-cookie', 'evil=drop; Domain=evil.example.test; Path=/')
+      headers.append('set-cookie', 'gone=1; Path=/')
+      headers.append('set-cookie', 'gone=; Max-Age=0; Path=/')
+      headers.append('set-cookie', `huge=${'x'.repeat(5000)}; Path=/`)
+      return new Response('', { status: 302, headers })
+    }
+    if (url.includes('/search/video')) {
+      return new Response('<article class="video-item "><a href="/v1abc-x.html">' +
+        '<h3 class="video-item--title">X</h3></a><a href="/c/Example">E</a></article>',
+      { headers: { 'content-type': 'text/html' } })
+    }
+    if (url.endsWith('/c/Example')) {
+      return new Response('<rum-videos-grid><script>{"items":' +
+        '[{"object_type":"video","relative_url":"/v1abc-x.html"}]}' +
+        '</script></rum-videos-grid>',
+      { headers: { 'content-type': 'text/html' } })
+    }
+    if (url.includes('lighthouse')) return Response.json([])
+    return Response.json({ error: { message: 'no' } })
+  }
+  const report = await run(parseArgs([]), fetchImpl)
+  const searchCookie = seen.filter(c => c.url.includes('/search/video'))[1].cookie
+  const channelCookie = seen.find(c => c.url.endsWith('/c/Example')).cookie
+  // Path-scoped cookie stays off the search page, rides the channel.
+  assert.ok(!searchCookie.includes('scoped='))
+  assert.ok(channelCookie.includes('scoped=channel-only'))
+  for (const dropped of ['evil=', 'gone=', 'huge=']) {
+    assert.ok(!searchCookie.includes(dropped), dropped)
+    assert.ok(!channelCookie.includes(dropped), dropped)
+  }
+  assert.ok(searchCookie.split('; ').length <= 50)
+  const names = report.steps[0].cookieNames
+  assert.ok(names.length <= 50 && !names.includes('evil') &&
+    !names.includes('gone') && !names.includes('huge'))
+  assert.ok(!JSON.stringify(report).includes('channel-only'))
+
+  const oversized = async (url) => {
+    if (url.includes('rumble.com')) {
+      return new Response('x'.repeat(8 * 1024 * 1024 + 1),
+        { headers: { 'content-type': 'text/html' } })
+    }
+    if (url.includes('lighthouse')) return Response.json([])
+    return Response.json({ error: { message: 'no' } })
+  }
+  const big = await run(parseArgs([]), oversized)
+  assert.equal(big.steps[0].ok, false)
+  assert.equal(big.steps[0].error, 'response too large')
+  assert.equal(big.passed, false)
+})

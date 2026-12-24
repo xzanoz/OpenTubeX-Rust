@@ -218,10 +218,10 @@ use crate::screens::extra::{
     cast_control_args, cast_media_state_from_value, cast_protocols,
     channel_search_results_from_value, community_page_from_value, date_key, downloads_from_value,
     normalize_hashtag, normalize_timestamp_notes, normalize_trending_tab, select_dlna_source,
-    stats_from_value, videos_from_value, About, AboutInfo, CastControls, CastFormat,
-    CastMediaState, CastMenu, CastOption, CastProtocolState, ChannelCommunity, ChannelSearchPanel,
-    ChannelSearchResult, Download, Downloads, Hashtag, HashtagInfo, Popular, Post, PostInfo,
-    PostStatus, RemovedVideos, Stats, TimestampNotes, Trending,
+    stats_from_value, videos_from_value, watch_cast_power_save, About, AboutInfo, CastControls,
+    CastFormat, CastMediaState, CastMenu, CastOption, CastProtocolState, ChannelCommunity,
+    ChannelSearchPanel, ChannelSearchResult, Download, Downloads, Hashtag, HashtagInfo, Popular,
+    Post, PostInfo, PostStatus, RemovedVideos, Stats, TimestampNotes, Trending,
 };
 use crate::screens::home::{FeedStatus, Home, HomeRecommendations, Subscriptions};
 use crate::screens::library::{History, HistoryEntry, SubscribedChannels, UserPlaylists};
@@ -2362,7 +2362,10 @@ fn download_bulk_targets(downloads: &[Download], action: &str) -> Vec<i64> {
                     "queued" | "preparing" | "downloading" | "processing"
                 ) && !download.live
             }
-            "resume-all" => matches!(download.status.as_str(), "paused" | "pausing"),
+            "resume-all" => matches!(
+                download.status.as_str(),
+                "paused" | "pausing" | "interrupted"
+            ),
             "retry-all" => download.status == "failed",
             _ => false,
         })
@@ -9711,6 +9714,10 @@ fn render_destination(
                         };
                         let cast_states = RwSignal::new(cast_states_from_data(&snapshot));
                         let cast_error = RwSignal::new(String::new());
+                        // Hold the shell power-save blocker while
+                        // a cast session is live; released on
+                        // stop, disconnect, and unmount.
+                        watch_cast_power_save(cast_states, cast_error);
                         // Session ids of running Google Cast/FCast
                         // casts by protocol id, for their stop
                         // command; DLNA's slot needs none.

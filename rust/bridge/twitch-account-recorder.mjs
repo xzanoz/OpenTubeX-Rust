@@ -59,7 +59,7 @@ import { readFile, stat } from 'node:fs/promises'
 import { pathToFileURL } from 'node:url'
 
 const SECRET_KEY =
-  /token|secret|password|passwd|authorization|cookie|device[-_]?code|user[-_]?code|api[-_]?key|credential|session|bearer|private[-_]?key|one[-_]?time[-_]?code/i
+  /token|secret|password|passwd|authorization|cookie|device[-_]?code|user[-_]?code|api[-_]?key|client[-_]?id|credential|session|bearer|private[-_]?key|one[-_]?time[-_]?code/i
 const ID_PATTERN = /^[\w-]{1,64}$/
 const LOGIN_PATTERN = /^[A-Za-z0-9_]{1,25}$/
 const MAX_ITEMS = 1000

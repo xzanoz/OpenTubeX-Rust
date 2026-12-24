@@ -8,7 +8,7 @@
 // rest). Each step waits for the screen to settle (cards, empty,
 // or an error alert; 30 s at most) and records what rendered:
 // heading, card count, load-more presence, search box, and the
-// error or empty text verbatim. A platform that answers with a
+// error or empty text. A platform that answers with a
 // challenge or an error is recorded as exactly that, never
 // rounded up to rendered.
 //
@@ -26,7 +26,9 @@
 // hash to the same destinations the menu lands on and says so in
 // the report. It reads no token, cookie, or storage; free text
 // it keeps (heading, empty, alert, errors) is redacted for
-// anything token-shaped first, and hashes are recorded without
+// anything token-shaped first and bounded (500 chars; at most
+// 100 errors, 300 manual steps, 100 media entries, past which
+// truncated is set), and hashes are recorded without
 // their query string, which can name the item or carry a
 // credential. The verdict is always manual-pending: a human
 // closes the session, not this.
@@ -56,6 +58,7 @@
     verdict: 'manual-pending',
     menu: 'not-observed (human checklist: open "Platform lain" by hand)',
     walkComplete: false,
+    truncated: false,
     steps: [],
     media: [],
     errors: []
@@ -66,26 +69,26 @@
   // error or alert line must not smuggle a credential into the
   // evidence. Bearer/Basic first, so the authorization pattern
   // cannot eat the scheme word and leave the credential behind.
-  const redact = value => value == null ? null : value
+  const redact = value => value == null ? null : value.slice(0, 2000)
     .replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+/gi, '$1 [redacted]')
     .replace(/oauth:[A-Za-z0-9_-]+/gi, 'oauth:[redacted]')
     .replace(/\b([\w-]*(?:api[-_ ]?key|client[-_ ]?id|user[-_ ]code|device[-_ ]code|secret[-_ ]key|private[-_ ]key|token|password|authorization|cookie|secret|session|credential))(["' :=]+(?:(?:is|was)["' :=]+)?)[^\s"',}]+/gi,
-      '$1$2[redacted]')
+      '$1$2[redacted]').slice(0, 500)
+  // Errors are capped like every other kept list: a page error
+  // loop must not grow the evidence without bound.
+  const pushError = message => {
+    if (report.errors.length >= 100) { report.truncated = true; return }
+    report.errors.push({ t: at(), message: redact(message) })
+  }
   // Recorded hash is the path only; the full hash stays internal
   // for step matching, where the platform query matters.
   const recordedHash = hash => hash.split('?')[0]
 
-  addEventListener('error', e =>
-    report.errors.push({ t: at(), message: redact(String(e.message || e.type)) }))
+  addEventListener('error', e => pushError(String(e.message || e.type)))
   addEventListener('unhandledrejection', e =>
-    report.errors.push({
-      t: at(), message: redact(String(e.reason?.message || e.reason))
-    }))
+    pushError(String(e.reason?.message || e.reason)))
   document.addEventListener('securitypolicyviolation', e =>
-    report.errors.push({
-      t: at(),
-      message: redact(`CSP ${e.violatedDirective} ${e.blockedURI}`)
-    }))
+    pushError(`CSP ${e.violatedDirective} ${e.blockedURI}`))
 
   const text = selector =>
     redact(document.querySelector(selector)?.textContent.trim() || null)
@@ -98,8 +101,12 @@
         text('.twitchPage h2') || text('.externalMediaPage h2'),
       noAccountNote: (text('.platform-note') || '')
         .includes('Watching needs no account') || null,
-      homeState: home?.dataset.state ?? null,
-      homeMode: home?.dataset.mode ?? null,
+      // Dataset values are app enums; only that shape is kept,
+      // anything else is dropped rather than echoed.
+      homeState: /^[a-z][a-z-]{0,31}$/.test(home?.dataset.state ?? '')
+        ? home.dataset.state : null,
+      homeMode: /^[a-z][a-z-]{0,31}$/.test(home?.dataset.mode ?? '')
+        ? home.dataset.mode : null,
       cards: document.querySelectorAll('.externalItemCard').length,
       searchBox: Boolean(document.querySelector(
         '.externalHomeSearch input, .twitchSearch input')),
@@ -180,7 +187,8 @@
           embedFrame: false,
           playedSeconds: 0, alert: snap.alert
         }
-        report.media.push(media)
+        if (report.media.length < 100) report.media.push(media)
+        else report.truncated = true
         lastTime = null
       }
       media.alert = snap.alert
@@ -221,6 +229,7 @@
       if (signature !== lastSignature) {
         lastSignature = signature
         lastHash = snap.hash
+        if (report.steps.length >= 300) { report.truncated = true; return }
         report.steps.push({
           t: at(), platform: null, page: 'manual', timedOut: false,
           ...snap, hash: recordedHash(snap.hash),

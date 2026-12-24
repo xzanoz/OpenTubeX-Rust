@@ -57,6 +57,33 @@ import {
 
 const TIMEOUT_MS = 15_000;
 const HEADERS = { 'User-Agent': 'OpenTubeX', Accept: 'application/json' };
+// Bodies are read under a cap and refused past it, never truncated
+// into a parse: JSON answers and SoundCloud scripts at 8 MiB, the
+// SoundCloud home page at 2 MiB, mirroring rust/shell/src/
+// soundcloud.rs (MAX_RESOLVE_BYTES, MAX_SCRIPT_BYTES, MAX_HOME_BYTES).
+const MAX_BODY_BYTES = 8 * 1024 * 1024;
+const MAX_HOME_BYTES = 2 * 1024 * 1024;
+async function readBounded(response, cap = MAX_BODY_BYTES) {
+  if (!response.body?.getReader) {
+    const text = await response.text();
+    return text.length > cap ? null : text;
+  }
+  const reader = response.body.getReader();
+  const chunks = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.length;
+    if (total > cap) {
+      await reader.cancel().catch(() => {});
+      return null;
+    }
+    chunks.push(value);
+  }
+  return Buffer.concat(chunks).toString('utf8');
+}
+
 
 // The first-page request each external_home_* plan module names,
 // with the item list its parser reads. Page size 20 everywhere
@@ -193,7 +220,8 @@ async function scrapeSoundCloudClientId(fetchImpl) {
     signal: AbortSignal.timeout(TIMEOUT_MS),
   });
   if (!home.ok) throw new Error(`home page HTTP ${home.status}`);
-  const html = await home.text();
+  const html = await readBounded(home, MAX_HOME_BYTES);
+  if (html === null) throw new Error('home page response too large');
   const scripts = [];
   for (const match of html.matchAll(/<script[^>]*\ssrc="([^"]+)"/g)) {
     const url = match[1];
@@ -213,9 +241,9 @@ async function scrapeSoundCloudClientId(fetchImpl) {
         signal: AbortSignal.timeout(TIMEOUT_MS),
       });
       if (!script.ok) continue;
-      const found = (await script.text()).match(
-        /client_id\s*:\s*"([A-Za-z0-9]{32})"/,
-      );
+      const body = await readBounded(script);
+      if (body === null) continue;
+      const found = body.match(/client_id\s*:\s*"([A-Za-z0-9]{32})"/);
       if (found) return found[1];
     } catch {
       // A failed script is skipped, like the shell scrape.
@@ -237,7 +265,8 @@ export async function checkTrending(plan, fetchImpl = fetch) {
     body: plan.body ? JSON.stringify(plan.body) : undefined,
     signal: AbortSignal.timeout(TIMEOUT_MS),
   });
-  const text = await response.text();
+  const text = await readBounded(response);
+  if (text === null) throw new Error('response too large');
   let json = null;
   try {
     json = JSON.parse(text);
@@ -318,9 +347,12 @@ export async function runTrending(only = null, fetchImpl = fetch) {
         browserCheck: false,
         // Name and cause code only, as in external-harness.mjs:
         // a transport error can carry the request URL.
-        error: error.cause?.code || error.cause?.name
-          ? `${error.name} (${error.cause.code ?? error.cause.name})`
-          : error.name || 'Error',
+        error: error.message === 'response too large' ||
+            error.message === 'home page response too large'
+          ? error.message
+          : error.cause?.code || error.cause?.name
+            ? `${error.name} (${error.cause.code ?? error.cause.name})`
+            : error.name || 'Error',
       });
     }
   }

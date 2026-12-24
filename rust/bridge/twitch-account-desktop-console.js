@@ -14,8 +14,9 @@
 // whether the composer, redeem, and follow controls are enabled,
 // chat and reward counts, the follow toggle's pressed state, and
 // which of those controls the human clicked (by category, never
-// by label or value). Error and note text is kept, with anything
-// token-shaped redacted first. The hash is recorded without its
+// by label or value). Error and note text is kept bounded
+// (500 chars, at most 100 errors), with anything token-shaped
+// redacted first. The hash is recorded without its
 // query string. The verdict is always manual-pending: a human
 // closes the session, not this. Call
 // __twitchAccountDesktop.finish() at the end and save the printed
@@ -49,11 +50,15 @@
   // error line must not smuggle a credential into the evidence.
   // Bearer/Basic first: otherwise the authorization pattern eats
   // the scheme word and leaves the credential behind.
-  const redact = value => value == null ? null : value
+  const redact = value => value == null ? null : value.slice(0, 2000)
     .replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+/gi, '$1 [redacted]')
     .replace(/oauth:[A-Za-z0-9_-]+/gi, 'oauth:[redacted]')
     .replace(/\b([\w-]*(?:api[-_ ]?key|client[-_ ]?id|user[-_ ]code|device[-_ ]code|secret[-_ ]key|private[-_ ]key|token|password|authorization|cookie|secret|session|credential))(["' :=]+(?:(?:is|was)["' :=]+)?)[^\s"',}]+/gi,
-      '$1$2[redacted]')
+      '$1$2[redacted]').slice(0, 500)
+  const pushError = message => {
+    if (report.errors.length >= 100) { report.truncated = true; return }
+    report.errors.push({ t: at(), message: redact(message) })
+  }
   const text = selector =>
     redact(document.querySelector(selector)?.textContent.trim() || null)
   const present = selector => Boolean(document.querySelector(selector))
@@ -117,12 +122,9 @@
     }
   }, true)
 
-  addEventListener('error', e =>
-    report.errors.push({ t: at(), message: redact(String(e.message || e.type)) }))
+  addEventListener('error', e => pushError(String(e.message || e.type)))
   addEventListener('unhandledrejection', e =>
-    report.errors.push({
-      t: at(), message: redact(String(e.reason?.message || e.reason))
-    }))
+    pushError(String(e.reason?.message || e.reason)))
 
   let lastSignature = null
   const record = () => {

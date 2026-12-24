@@ -29,6 +29,11 @@ export function reportUrl (url) {
   } catch { return 'invalid-url' }
 }
 const redact = (value) => String(value)
+  // An error message can embed the fetched URL whole; its query
+  // or userinfo must not ride into the evidence (reportUrl
+  // already strips both from the recorded URLs).
+  .replace(/(https?:\/\/)[^\s/@]+@/gi, '$1[redacted]@')
+  .replace(/(https?:\/\/[^\s?#]+)\?[^\s]*/gi, '$1?[redacted]')
   .replace(/\bBearer\s+[A-Za-z0-9._-]+/gi, 'Bearer [redacted]')
   .replace(/oauth:[A-Za-z0-9_-]+/gi, 'oauth:[redacted]')
   .replace(/\b[\w-]*(token|password|authorization|cookie|secret|user_code|device_code|api_key|session|credential)(["' :=]+)[^\s"',}]+/gi,
@@ -65,7 +70,12 @@ export function median(values) {
 async function fetchBytes(url, fetchImpl, keepBody = false) {
   const start = performance.now()
   try {
-    const response = await fetchImpl(url, { cache: 'no-store' })
+    // A hung server must become a recorded failure, not a hung
+    // gate session: bound each fetch (page or asset) at 30s.
+    const response = await fetchImpl(url, {
+      cache: 'no-store',
+      signal: AbortSignal.timeout(30000)
+    })
     const headersMs = performance.now() - start
     const body = await response.arrayBuffer()
     return {

@@ -147,11 +147,13 @@ test('secret-shaped fields anywhere are dropped, never echoed', () => {
   snapshot.follow.follows[0].user_code = 'planted-f'
   snapshot.signIn.user.device_code = 'planted-g'
   snapshot.client_secret = { value: 'planted-h' }
+  snapshot.client_id = 'planted-h'
+  snapshot.follow.clientId = 'planted-i'
   snapshot.self = snapshot
   const report = recordTwitchAccountEvidence(snapshot)
   const text = JSON.stringify(report)
   assert.ok(!text.includes('planted-'), text)
-  assert.equal(report.secretsDropped, 8)
+  assert.equal(report.secretsDropped, 10)
   // Dropping secrets is not a veto: the evidence itself is clean.
   assert.equal(report.passed, true)
 

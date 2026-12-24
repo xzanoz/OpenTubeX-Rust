@@ -51,7 +51,16 @@
 //! followed watch-page redirect would hide the block flow above,
 //! a followed `/att/get` 307/308 would re-send the `eacrToken`
 //! body to an unchecked `Location`, and the caps bind while the
-//! body is read, not after it is fully in memory.
+//! body is read, not after it is fully in memory. The values
+//! carried onward are capped too (`ytConfig`, `context`, and the
+//! whole attestation object, on the page-derived and the
+//! caller-built path alike), so a hostile page or caller cannot
+//! make the `/att/get` POST body, the IPC result, or the mint
+//! input arbitrarily large through a sibling field no narrower
+//! cap names, and a caller timeout is clamped to
+//! [`MAX_TIMEOUT`] per request so one produce call (watch page
+//! plus `/att/get`) cannot hold a caller's single-flight slot
+//! for an unbounded budget.
 //!
 //! Shell entry: [`produce_raw_attestation_anonymous`] (or a kept
 //! [`anonymous_transport`] with [`produce_raw_attestation`]), then
@@ -73,6 +82,19 @@ pub const ATTESTATION_URL: &str =
 /// `REQUEST_TIMEOUT_MS` of `botGuardScript.js`.
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Longest per-request budget a caller may ask for. A produce
+/// call makes at most two requests, so this also bounds the
+/// whole call at twice this; a larger ask is clamped, not
+/// honored, because the shell holds its single-flight slot for
+/// the duration and a hung answer must not hold it for hours.
+pub const MAX_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The per-request budget actually used: the caller's, the
+/// default when none, never past [`MAX_TIMEOUT`].
+fn bounded_timeout(timeout: Option<Duration>) -> Duration {
+    timeout.unwrap_or(DEFAULT_TIMEOUT).min(MAX_TIMEOUT)
+}
+
 /// Longest watch page accepted. Real pages are one to two
 /// megabytes; the cap stops a broken or hostile answer from being
 /// scanned and copied without bound.
@@ -85,6 +107,18 @@ pub const MAX_ATTESTATION_BYTES: usize = 1024 * 1024;
 /// Longest `/att/get` answer accepted, same reasoning as
 /// [`MAX_ATTESTATION_BYTES`].
 pub const MAX_ATT_GET_BYTES: usize = 1024 * 1024;
+
+/// Longest `ytConfig` accepted, serialized. A real watch page's
+/// `ytcfg` is tens of kilobytes; without this cap the page cap
+/// alone would let it reach most of [`MAX_WATCH_PAGE_BYTES`]
+/// and ride onward into the mint and across IPC at that size.
+pub const MAX_YT_CONFIG_BYTES: usize = 1024 * 1024;
+
+/// Longest `context` accepted, serialized. A real
+/// `INNERTUBE_CONTEXT` is a few kilobytes, and this value is
+/// POSTed verbatim as the `/att/get` body, so its cap is also
+/// the bound on that request's amplification.
+pub const MAX_CONTEXT_BYTES: usize = 256 * 1024;
 
 /// Longest `eacrToken` (`initialAttestationData.T`) sent. Real
 /// values are far smaller; the cap keeps a forged raw value from
@@ -280,7 +314,7 @@ pub fn fetch_watch_attestation(
     );
     let request = Request::get(url)
         .header("Accept-Language", language)
-        .timeout(timeout.unwrap_or(DEFAULT_TIMEOUT))
+        .timeout(bounded_timeout(timeout))
         .manual_redirects()
         .max_body_bytes(MAX_WATCH_PAGE_BYTES);
     let response = transport
@@ -308,6 +342,11 @@ pub fn parse_watch_page(html: &str) -> Result<RawAttestation, Error> {
     }
     let yt_config_text =
         extract_ytcfg(html).ok_or_else(|| Error::Protocol("watch page has no ytcfg".into()))?;
+    // Judged on the text, before parsing copies it into a Value
+    // the mint and IPC would then carry at page size.
+    if yt_config_text.len() > MAX_YT_CONFIG_BYTES {
+        return Err(Error::TooLarge { what: "ytConfig" });
+    }
     let yt_config: Value = serde_json::from_str(yt_config_text)
         .map_err(|_| Error::Protocol("watch page ytcfg is not valid JSON".into()))?;
     if !yt_config.is_object() {
@@ -329,12 +368,18 @@ pub fn parse_watch_page(html: &str) -> Result<RawAttestation, Error> {
     }
     let initial_attestation_data = parse_loose_json(attestation_text)?;
     validate_attestation_shape(&initial_attestation_data)?;
-    Ok(RawAttestation {
+    let raw = RawAttestation {
         initial_attestation_data,
         yt_config,
         context,
         challenge_from_att_get: false,
-    })
+    };
+    // The loose parse can expand the attestation text (unquoted
+    // keys gain quotes) and `context` is only bounded by the
+    // `ytcfg` text cap above, so the carried sizes are judged
+    // here too, not only on the caller-built path.
+    validate_carried_sizes(&raw)?;
+    Ok(raw)
 }
 
 /// Complete a raw attestation whose challenge has no interpreter
@@ -356,9 +401,16 @@ pub fn resolve_attestation(
     validate_attestation_shape(&raw.initial_attestation_data)?;
     if let Some(url) = interpreter_url(&raw.initial_attestation_data)? {
         validate_interpreter_url(&url)?;
+        // The field-specific challenge caps first, so an oversized
+        // `program` is named as such; the carried sizes after.
         validate_challenge(&raw.initial_attestation_data["R"])?;
+        validate_carried_sizes(&raw)?;
         return Ok(raw);
     }
+    // Before any request: an oversized `context` must not become
+    // the `/att/get` POST body, and oversized carried values
+    // must not reach the mint through this path either.
+    validate_carried_sizes(&raw)?;
 
     let eacr_token = raw
         .initial_attestation_data
@@ -406,7 +458,7 @@ pub fn resolve_attestation(
         .header("Content-Type", "application/json")
         .header("X-Youtube-Client-Version", &client_version)
         .header("X-Youtube-Client-Name", "1")
-        .timeout(timeout.unwrap_or(DEFAULT_TIMEOUT))
+        .timeout(bounded_timeout(timeout))
         .manual_redirects()
         .max_body_bytes(MAX_ATT_GET_BYTES);
     if let Some(visitor_data) = &visitor_data {
@@ -442,6 +494,13 @@ pub fn resolve_attestation(
     })?;
     validate_interpreter_url(&url)?;
     validate_challenge(&initial["R"])?;
+    // The replaced `R` plus the surviving siblings can pass the
+    // whole-object cap even though each half was inside its own.
+    if !serialized_within(&initial, MAX_ATTESTATION_BYTES) {
+        return Err(Error::TooLarge {
+            what: "initialAttestationData",
+        });
+    }
     raw.initial_attestation_data = initial;
     raw.challenge_from_att_get = true;
     Ok(raw)
@@ -480,6 +539,53 @@ fn interpreter_url(initial: &Value) -> Result<Option<String>, Error> {
             "bgChallenge interpreterUrl is not a string".into(),
         )),
     }
+}
+
+/// Whether `value` serializes within `cap` bytes, judged by
+/// serializing into a counting writer that refuses past the cap
+/// instead of materializing the whole string to measure it. A
+/// `Value` serializes infallibly apart from the writer, so any
+/// error is the cap.
+fn serialized_within(value: &Value, cap: usize) -> bool {
+    struct CapWriter {
+        remaining: usize,
+    }
+    impl std::io::Write for CapWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            if buf.len() > self.remaining {
+                return Err(std::io::Error::from(std::io::ErrorKind::InvalidData));
+            }
+            self.remaining -= buf.len();
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    serde_json::to_writer(CapWriter { remaining: cap }, value).is_ok()
+}
+
+/// The carried values inside their serialized caps, on both the
+/// page-derived and caller-built paths: `ytConfig` and `context`
+/// ride into the mint (and `context` into the `/att/get` POST
+/// body), and the attestation object as a whole, not only its
+/// `program`, crosses to the mint, so a sibling field cannot
+/// smuggle size past the narrower caps.
+fn validate_carried_sizes(raw: &RawAttestation) -> Result<(), Error> {
+    for (value, cap, what) in [
+        (&raw.yt_config, MAX_YT_CONFIG_BYTES, "ytConfig"),
+        (&raw.context, MAX_CONTEXT_BYTES, "context"),
+        (
+            &raw.initial_attestation_data,
+            MAX_ATTESTATION_BYTES,
+            "initialAttestationData",
+        ),
+    ] {
+        if !serialized_within(value, cap) {
+            return Err(Error::TooLarge { what });
+        }
+    }
+    Ok(())
 }
 
 /// Visible ASCII only, no spaces: the shape every header value
@@ -1230,6 +1336,120 @@ mod tests {
             assert!(!error.to_string().contains("secret"), "{error}");
             assert!(transport.seen.borrow().is_empty());
         }
+    }
+
+    #[test]
+    fn carried_sizes_and_caller_timeout_are_bounded() {
+        // Page-derived: a `ytcfg` past its cap is refused on the
+        // text, and a `context` past its (smaller) cap is refused
+        // even inside a `ytcfg` that fits, so neither rides into
+        // the mint or the `/att/get` body at page size.
+        let page = format!(
+            "ytcfg.set({{\"pad\":\"{}\",\"INNERTUBE_CONTEXT\":{{}}}});",
+            "x".repeat(MAX_YT_CONFIG_BYTES)
+        );
+        assert_eq!(
+            parse_watch_page(&page),
+            Err(Error::TooLarge { what: "ytConfig" })
+        );
+        let page = format!(
+            concat!(
+                "ytcfg.set({{\"INNERTUBE_CONTEXT\":{{\"pad\":\"{}\"}}}});",
+                "window.ytAtN({{\"R\":{{\"bgChallenge\":{{}}}}}})"
+            ),
+            "x".repeat(MAX_CONTEXT_BYTES)
+        );
+        assert_eq!(
+            parse_watch_page(&page),
+            Err(Error::TooLarge { what: "context" })
+        );
+
+        // Caller-built: each carried value past its cap is
+        // refused before any request, including a sibling field
+        // of the attestation object no narrower cap names.
+        for (mutate, what) in [
+            (
+                (|raw: &mut RawAttestation| {
+                    raw.yt_config["pad"] = json!("x".repeat(MAX_YT_CONFIG_BYTES));
+                }) as fn(&mut RawAttestation),
+                "ytConfig",
+            ),
+            (
+                |raw: &mut RawAttestation| {
+                    raw.context["pad"] = json!("x".repeat(MAX_CONTEXT_BYTES));
+                },
+                "context",
+            ),
+            (
+                |raw: &mut RawAttestation| {
+                    raw.initial_attestation_data["pad"] = json!("x".repeat(MAX_ATTESTATION_BYTES));
+                },
+                "initialAttestationData",
+            ),
+        ] {
+            let mut raw = parse_watch_page(WATCH_PAGE_NO_INTERPRETER).unwrap();
+            mutate(&mut raw);
+            let transport = QueueTransport::ok(vec![]);
+            assert_eq!(
+                resolve_attestation(&transport, raw, None),
+                Err(Error::TooLarge { what })
+            );
+            assert!(transport.seen.borrow().is_empty());
+        }
+
+        // The `/att/get` answer plus surviving siblings is judged
+        // as the whole object the mint receives.
+        let mut raw = parse_watch_page(WATCH_PAGE_NO_INTERPRETER).unwrap();
+        raw.initial_attestation_data["pad"] = json!("x".repeat(MAX_ATTESTATION_BYTES / 2));
+        let answer = format!(
+            concat!(
+                "{{\"bgChallenge\":{{\"program\":\"{}\",\"globalName\":\"BgVm\",",
+                "\"interpreterUrl\":{{\"privateDoNotAccessOrElseTrustedResourceUrlWrappedValue\":",
+                "\"https://www.youtube.com/x.js\"}}}}}}"
+            ),
+            "p".repeat(MAX_ATTESTATION_BYTES / 2)
+        );
+        let transport = QueueTransport::ok(vec![&answer]);
+        assert_eq!(
+            resolve_attestation(&transport, raw, None),
+            Err(Error::TooLarge {
+                what: "initialAttestationData"
+            })
+        );
+
+        // A caller timeout past the ceiling is clamped on both
+        // requests; a smaller one is honored as asked.
+        let answer = concat!(
+            "{\"bgChallenge\":{\"program\":\"p\",\"globalName\":\"BgVm\",",
+            "\"interpreterUrl\":{\"privateDoNotAccessOrElseTrustedResourceUrlWrappedValue\":",
+            "\"https://www.youtube.com/x.js\"}}}"
+        );
+        let transport = QueueTransport::ok(vec![WATCH_PAGE_NO_INTERPRETER, answer]);
+        produce_raw_attestation(
+            &transport,
+            "dQw4w9WgXcQ",
+            "en",
+            Some(Duration::from_secs(3600)),
+        )
+        .unwrap();
+        let seen = transport.seen.borrow();
+        assert_eq!(seen.len(), 2);
+        assert!(seen
+            .iter()
+            .all(|request| request.timeout == Some(MAX_TIMEOUT)));
+        drop(seen);
+        let transport = QueueTransport::ok(vec![WATCH_PAGE]);
+        produce_raw_attestation(
+            &transport,
+            "dQw4w9WgXcQ",
+            "en",
+            Some(Duration::from_secs(5)),
+        )
+        .unwrap();
+        assert_eq!(
+            transport.seen.borrow()[0].timeout,
+            Some(Duration::from_secs(5))
+        );
     }
 
     #[test]

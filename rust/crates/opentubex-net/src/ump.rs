@@ -157,13 +157,14 @@ impl UmpHostRequest {
         let url = field("url")
             .and_then(Value::as_str)
             .filter(|url| !url.trim().is_empty())
-            .ok_or_else(|| Error::Protocol("UMP host request has no url".into()))?
-            .to_owned();
+            .ok_or_else(|| Error::Protocol("UMP host request has no url".into()))?;
         // The body POSTed there carries the PO token; the bridge
         // URL must be an https googlevideo endpoint before any
-        // session state is built on it.
-        validate_sabr_url(&url)
+        // session state is built on it. Judged on the borrowed
+        // string, so an oversized URL is never cloned first.
+        validate_sabr_url(url)
             .map_err(|_| Error::Protocol("UMP host request url is not a SABR endpoint".into()))?;
+        let url = url.to_owned();
         let format = parse_format(request.get("format"), request.get("formatId"))
             .ok_or_else(|| Error::Protocol("UMP host request has no format".into()))?;
         let uri = request
@@ -570,6 +571,54 @@ impl UmpHost {
         // an off-allowlist URL either.
         validate_sabr_url(&request.url)
             .map_err(|_| Error::Protocol("UMP host request url is not a SABR endpoint".into()))?;
+        // The same caps `from_bridge_json` applies, for hand-built
+        // requests: session bytes and bridge strings are cloned
+        // into every attempt, so an oversized one must not ride
+        // the whole session.
+        if request.po_token.len() > MAX_SESSION_BYTES
+            || request.ustreamer_config.len() > MAX_SESSION_BYTES
+        {
+            return Err(Error::Protocol(
+                "UMP host request session bytes are too large".into(),
+            ));
+        }
+        let xtags_too_long = |format: &FormatId| {
+            format
+                .xtags
+                .as_ref()
+                .is_some_and(|xtags| xtags.len() > MAX_BRIDGE_STRING_BYTES)
+        };
+        if xtags_too_long(&request.format)
+            || request.video_format.as_ref().is_some_and(xtags_too_long)
+            || self.audio_format.as_ref().is_some_and(xtags_too_long)
+            || self.video_format.as_ref().is_some_and(xtags_too_long)
+            || self.caption_format.as_ref().is_some_and(xtags_too_long)
+        {
+            return Err(Error::Protocol(
+                "UMP host request xtags are too large".into(),
+            ));
+        }
+        if let Some(info) = &request.client_info {
+            let too_long = [
+                &info.hl,
+                &info.device_make,
+                &info.device_model,
+                &info.client_version,
+                &info.os_name,
+                &info.os_version,
+            ]
+            .iter()
+            .any(|value| {
+                value
+                    .as_ref()
+                    .is_some_and(|value| value.len() > MAX_BRIDGE_STRING_BYTES)
+            });
+            if too_long {
+                return Err(Error::Protocol(
+                    "UMP host request client info is too large".into(),
+                ));
+            }
+        }
         let (audio_format, video_format) = self.pair(request)?;
         if self.session_source_url.as_deref() != Some(request.url.as_str()) {
             // A different stream URL is a different session; redirect
@@ -629,7 +678,11 @@ impl UmpHost {
             sticky_resolution: request
                 .resolution
                 .filter(|value| (0..=16_384).contains(value)),
-            playback_rate: self.playback_rate,
+            // A NaN/infinite/non-positive rate has no wire meaning;
+            // drop it instead of sending its bit pattern.
+            playback_rate: self
+                .playback_rate
+                .filter(|rate| rate.is_finite() && *rate > 0.0),
             enabled_track_types_bitfield: if self.caption_format.is_some() {
                 7
             } else if request.is_audio() {
@@ -639,10 +692,15 @@ impl UmpHost {
             },
             drc_enabled: request.drc_enabled,
             enable_voice_boost: request.enable_voice_boost,
-            viewport_width: self.viewport_width,
-            viewport_height: self.viewport_height.or(request
-                .resolution
-                .filter(|value| (0..=16_384).contains(value))),
+            viewport_width: self
+                .viewport_width
+                .filter(|value| (0..=16_384).contains(value)),
+            viewport_height: self
+                .viewport_height
+                .filter(|value| (0..=16_384).contains(value))
+                .or(request
+                    .resolution
+                    .filter(|value| (0..=16_384).contains(value))),
             po_token: request.po_token.clone(),
             playback_cookie: session.playback_cookie.clone(),
             client_info: request.client_info.clone(),
@@ -1368,5 +1426,31 @@ mod tests {
         assert_eq!(backoff_wait(-5), Duration::ZERO);
         assert_eq!(backoff_wait(250), Duration::from_millis(250));
         assert_eq!(backoff_wait(60_000), MAX_BACKOFF);
+    }
+
+    #[test]
+    fn hand_built_request_gets_the_bridge_caps() {
+        // Public fields bypass `from_bridge_json`; segment_request
+        // applies the same session-byte and string caps, and drops
+        // a non-finite playback rate / out-of-range viewport.
+        let mut request = UmpHostRequest::from_bridge_json(&bridge_request()).unwrap();
+        request.po_token = vec![0; MAX_SESSION_BYTES + 1];
+        let error = host().segment_request(&request).unwrap_err();
+        assert!(error.to_string().contains("too large"), "{error}");
+
+        let mut request = UmpHostRequest::from_bridge_json(&bridge_request()).unwrap();
+        request.format.xtags = Some("x".repeat(MAX_BRIDGE_STRING_BYTES + 1));
+        assert!(host().segment_request(&request).is_err());
+
+        let request = UmpHostRequest::from_bridge_json(&bridge_request()).unwrap();
+        let mut host = host();
+        host.playback_rate = Some(f32::NAN);
+        host.viewport_width = Some(-1);
+        host.viewport_height = Some(99_999);
+        let segment = host.segment_request(&request).unwrap();
+        assert_eq!(segment.playback_rate, None);
+        assert_eq!(segment.viewport_width, None);
+        // Falls back to the request resolution, as before.
+        assert_eq!(segment.viewport_height, Some(1080));
     }
 }

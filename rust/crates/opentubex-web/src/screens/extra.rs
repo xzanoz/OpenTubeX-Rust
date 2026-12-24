@@ -1217,10 +1217,11 @@ pub fn About(info: AboutInfo) -> impl IntoView {
 // cannot do. This section parses the records the shell supplies,
 // derives queue order, per-status actions and the row text (status,
 // activity, transfer speed/ETA as supplied strings, errors), reports
-// most choices through callbacks, and runs the log/open/remove-file
-// actions itself through the shell's `ytdlp_download_*` commands
-// (disabled, with a note, on the plain web build). Speed and ETA are
-// yt-dlp's own strings, never computed here.
+// most choices through callbacks, and runs the resume and
+// log/open/remove-file actions itself through the shell's
+// `ytdlp_download_*` commands (disabled, with a note, on the plain
+// web build). Speed and ETA are yt-dlp's own strings, never
+// computed here.
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct DownloadFile {
@@ -1382,11 +1383,23 @@ impl Download {
         matches!(self.status.as_str(), "paused" | "pausing")
     }
 
+    /// A pause, or a download the shell found interrupted (the app
+    /// stopped mid-transfer), can be resumed from its partial file.
+    pub fn is_resumable(&self) -> bool {
+        self.is_paused() || self.status == "interrupted"
+    }
+
     /// Statuses the row can still control (pause/resume/cancel).
     pub fn is_controllable(&self) -> bool {
         matches!(
             self.status.as_str(),
-            "queued" | "preparing" | "downloading" | "processing" | "pausing" | "paused"
+            "queued"
+                | "preparing"
+                | "downloading"
+                | "processing"
+                | "pausing"
+                | "paused"
+                | "interrupted"
         )
     }
 
@@ -1526,10 +1539,14 @@ pub enum DownloadSection {
 }
 
 /// Section membership from Downloads.vue: a started pause stays
-/// active, an unstarted one queues; anything not listed is finished.
+/// active, an unstarted one queues; an interrupted download was
+/// running, so it stays with the active rows until resumed or
+/// canceled. Anything not listed is finished.
 pub fn classify_download(download: &Download) -> DownloadSection {
     match download.status.as_str() {
-        "preparing" | "downloading" | "processing" | "pausing" => DownloadSection::Active,
+        "preparing" | "downloading" | "processing" | "pausing" | "interrupted" => {
+            DownloadSection::Active
+        }
         "paused" if download.started => DownloadSection::Active,
         "queued" | "paused" => DownloadSection::Queued,
         "cancelled" => DownloadSection::Canceled,
@@ -1808,10 +1825,7 @@ pub fn download_bulk_actions(downloads: &[Download]) -> Vec<&'static str> {
     }) {
         actions.push("pause-all");
     }
-    if downloads
-        .iter()
-        .any(|d| matches!(d.status.as_str(), "paused" | "pausing"))
-    {
+    if downloads.iter().any(|d| d.is_resumable()) {
         actions.push("resume-all");
     }
     if downloads.iter().any(|d| d.status == "failed") {
@@ -1865,7 +1879,7 @@ pub fn download_actions(
                 enabled: context.can_move_later,
             });
         }
-        if download.is_paused() {
+        if download.is_resumable() {
             actions.push(action("resume"));
         } else if download.is_recording() {
             actions.push(action("stop"));
@@ -1942,11 +1956,13 @@ pub fn download_move_icon_path(action_id: &str) -> Option<&'static str> {
 }
 
 /// Decorative icon beside a labeled download button: the move
-/// arrows plus the file actions this screen runs itself (log,
-/// open, remove-file) and their confirm/retry/cancel companions.
-/// `None` keeps the text label alone.
+/// arrows, resume (row and bulk), the file actions this screen
+/// runs itself (log, open, remove-file) and their
+/// confirm/retry/cancel companions. `None` keeps the text label
+/// alone.
 pub fn download_action_icon_path(action_id: &str) -> Option<&'static str> {
     match action_id {
+        "resume" | "resume-all" => Some("M5 3.5v9l8-4.5z"),
         "log" => Some("M4 2h5l3 3v9H4zM9 2v3h3M6.5 8h3M6.5 11h3"),
         "open" => {
             Some("M2 5a1 1 0 0 1 1-1h3l1.5 2H13a1 1 0 0 1 1 1v5a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1z")
@@ -1974,6 +1990,57 @@ pub fn download_file_command(action_id: &str, id: i64) -> Option<(&'static str, 
         _ => return None,
     };
     Some((command, serde_json::json!({ "id": id })))
+}
+
+/// The shell command resuming one paused or interrupted download,
+/// with the same `{"id": …}` argument the pause/cancel and file
+/// commands take. `None` for a row without a real id.
+pub fn download_resume_command(id: i64) -> Option<(&'static str, Value)> {
+    (id > 0).then(|| ("ytdlp_download_resume", serde_json::json!({ "id": id })))
+}
+
+/// What a `ytdlp_download_resume` reply means for the row, said
+/// honestly: the shell may only have queued the download behind
+/// others, so a bare confirmation never claims it is downloading.
+/// `Err` is the message for the row's error line (with its Retry
+/// button): no such download, or still paused/interrupted.
+pub fn download_resume_reply_text(reply: &Value) -> Result<String, String> {
+    match reply {
+        Value::Bool(false) | Value::Null => Err(tr(
+            "Downloads.No Such Download",
+            "The shell has no download with that id.",
+        )),
+        Value::Object(fields) => match fields.get("status").and_then(Value::as_str) {
+            Some("queued") => Ok(match fields.get("queuePosition").and_then(Value::as_i64) {
+                Some(position) if position > 0 => tr_format(
+                    "Downloads.Queued Position",
+                    "Queued, position {position}",
+                    &[("position", &position.to_string())],
+                ),
+                _ => tr("Downloads.Queued", "Queued"),
+            }),
+            Some("preparing") => Ok(tr("Downloads.Preparing", "Preparing")),
+            Some("downloading") => Ok(tr("Downloads.Downloading", "Downloading")),
+            Some("processing") => Ok(tr("Downloads.Processing", "Processing")),
+            Some("paused" | "pausing") => Err(tr(
+                "Downloads.Still Paused",
+                "The download is still paused.",
+            )),
+            Some("interrupted") => Err(tr(
+                "Downloads.Still Interrupted",
+                "The download is still interrupted.",
+            )),
+            _ => Ok(resume_requested_text()),
+        },
+        _ => Ok(resume_requested_text()),
+    }
+}
+
+fn resume_requested_text() -> String {
+    tr(
+        "Downloads.Resume Requested",
+        "Resume requested. It continues when a download slot is free.",
+    )
 }
 
 /// Log text from a `ytdlp_download_log` reply: the string itself,
@@ -2363,6 +2430,16 @@ pub fn download_status_text(download: &Download, queue_position: i64) -> String 
         Some(position) => format!("{text} • {position}"),
         None => text,
     };
+    // A stopped transfer keeps the progress it reached, so a paused
+    // or interrupted row says how far it got before Resume.
+    let with_percent = |download: &Download, text: String| {
+        let percent = download.progress_percent();
+        if percent > 0.0 && percent < 100.0 {
+            format!("{text} • {}", format_download_percent(percent))
+        } else {
+            text
+        }
+    };
     let activity = download_activity_text(download);
     if !activity.is_empty() {
         return with_position(activity);
@@ -2379,7 +2456,8 @@ pub fn download_status_text(download: &Download, queue_position: i64) -> String 
             )),
             _ => queued_position.unwrap_or_else(|| tr("Downloads.Queued", "Queued")),
         },
-        "paused" => with_position(tr("Downloads.Paused", "Paused")),
+        "paused" => with_position(with_percent(download, tr("Downloads.Paused", "Paused"))),
+        "interrupted" => with_percent(download, tr("Downloads.Interrupted", "Interrupted")),
         "pausing" => tr("Downloads.Pausing", "Pausing"),
         "downloading" => tr("Downloads.Downloading", "Downloading"),
         "preparing" => tr("Downloads.Preparing", "Preparing"),
@@ -2470,10 +2548,13 @@ pub fn download_error_message(error: &str) -> String {
 }
 
 /// The row's error line. A completed playlist download carries an
-/// error message when yt-dlp skipped videos, so it shows there too.
+/// error message when yt-dlp skipped videos, so it shows there too,
+/// and an interrupted download shows why it stopped.
 pub fn download_error_text(download: &Download) -> String {
     let skipped = download.status == "completed" && !download.error_message.is_empty();
-    if (download.status != "failed" && !skipped) || download.error_message.is_empty() {
+    if (!matches!(download.status.as_str(), "failed" | "interrupted") && !skipped)
+        || download.error_message.is_empty()
+    {
         return String::new();
     }
     match download.error_message.as_str() {
@@ -2721,16 +2802,17 @@ fn download_row(
             platform,
         },
     );
-    // Log/open/remove-file run here against the shell instead of
-    // the caller's callback, so the row owns their busy, error and
-    // confirm states. On the plain web build there is no shell:
-    // the buttons stay disabled and the page says why.
+    // Resume and log/open/remove-file run here against the shell
+    // instead of the caller's callback, so the row owns their busy,
+    // error and confirm states. On the plain web build there is no
+    // shell: the buttons stay disabled and the page says why.
     let shell = download_shell_available();
     let busy = RwSignal::new(None::<&'static str>);
     let failure = RwSignal::new(None::<(&'static str, String)>);
     let confirming_remove = RwSignal::new(false);
     let log_text = RwSignal::new(None::<String>);
     let removed = RwSignal::new(false);
+    let resumed = RwSignal::new(false);
     let file_status = RwSignal::new(String::new());
     let run_file_action = move |action_id: &'static str| {
         if busy.get_untracked().is_some() {
@@ -2773,6 +2855,35 @@ fn download_row(
                             file_status.set(tr("Downloads.File Removed", "File removed."));
                         }
                     },
+                }
+            }),
+        );
+    };
+    let run_resume = move || {
+        if busy.get_untracked().is_some() || resumed.get_untracked() {
+            return;
+        }
+        let Some((command, args)) = download_resume_command(id) else {
+            return;
+        };
+        busy.set(Some("resume"));
+        failure.set(None);
+        file_status.set(String::new());
+        invoke_shell_command(
+            command,
+            args,
+            Box::new(move |reply| {
+                busy.set(None);
+                match reply.and_then(|reply| download_resume_reply_text(&reply)) {
+                    // The row snapshot still says paused/interrupted
+                    // until the shell's next update, so the accepted
+                    // state shows as its own status line and Resume
+                    // stays disabled instead of offering a second run.
+                    Ok(text) => {
+                        resumed.set(true);
+                        file_status.set(text);
+                    }
+                    Err(message) => failure.set(Some(("resume", message))),
                 }
             }),
         );
@@ -2887,6 +2998,7 @@ fn download_row(
                     .into_iter()
                     .map(|action| {
                         let file_action = matches!(action.id, "log" | "open" | "remove-file");
+                        let shell_action = file_action || action.id == "resume";
                         let unavailable = tr(
                             "Downloads.File Actions Unavailable",
                             "Not available in the web build; this needs the desktop app.",
@@ -2895,21 +3007,33 @@ fn download_row(
                             <button
                                 type="button"
                                 class="downloadAction"
-                                title=if file_action && !shell {
+                                title=if shell_action && !shell {
                                     unavailable
                                 } else {
                                     String::new()
                                 }
                                 aria-busy=move || (busy.get() == Some(action.id)).to_string()
                                 disabled=move || {
-                                    if file_action {
+                                    if shell_action {
                                         !action.enabled
                                             || !shell
-                                            || download_file_command(action.id, id).is_none()
+                                            || (file_action
+                                                && download_file_command(action.id, id).is_none())
+                                            || (action.id == "resume"
+                                                && (download_resume_command(id).is_none()
+                                                    || resumed.get()))
                                             || busy.get().is_some()
                                             || (removed.get() && action.id != "log")
                                     } else {
-                                        !action.enabled || on_action.is_none()
+                                        !action.enabled
+                                            || on_action.is_none()
+                                            // A resumed row no longer waits
+                                            // in the queue, so it cannot move.
+                                            || (resumed.get()
+                                                && matches!(
+                                                    action.id,
+                                                    "move-earlier" | "move-later"
+                                                ))
                                     }
                                 }
                                 on:click=move |_| {
@@ -2918,6 +3042,8 @@ fn download_row(
                                         // inline under the row.
                                         failure.set(None);
                                         confirming_remove.set(true);
+                                    } else if action.id == "resume" {
+                                        run_resume();
                                     } else if file_action {
                                         run_file_action(action.id);
                                     } else if let Some(on_action) = on_action {
@@ -2987,6 +3113,8 @@ fn download_row(
                                         // confirms again first.
                                         failure.set(None);
                                         confirming_remove.set(true);
+                                    } else if action_id == "resume" {
+                                        run_resume();
                                     } else {
                                         run_file_action(action_id);
                                     }
@@ -3089,16 +3217,18 @@ pub fn Downloads(
             <h2>{tr("Settings.Download Settings.Download Settings", "Downloads")}</h2>
             <p>{tr_format("Downloads.Total Size", "Total Size: {size}", &[("size", &total)])}</p>
             {(!download_shell_available()
-                && downloads
-                    .iter()
-                    .any(|download| download.has_log || download.can_access_files(platform)))
+                && downloads.iter().any(|download| {
+                    download.has_log
+                        || download.can_access_files(platform)
+                        || download.is_resumable()
+                }))
             .then(|| {
                 view! {
                     <p class="downloadShellNote" role="status">
                         {tr(
                             "Downloads.File Actions Unavailable",
-                            "Show log, Show in Folder and Remove file need the desktop app \
-                             and are not available in the web build.",
+                            "Resume, Show log, Show in Folder and Remove file need the \
+                             desktop app and are not available in the web build.",
                         )}
                     </p>
                 }
@@ -3107,15 +3237,49 @@ pub fn Downloads(
                 {bulk
                     .into_iter()
                     .map(|action| {
+                        // Bulk resume fans out to the shell, so the
+                        // plain web build disables it like the row's.
+                        let shell_bulk = action == "resume-all";
+                        let icon = download_action_icon_path(action).map(|path| {
+                            view! {
+                                <svg
+                                    aria-hidden="true"
+                                    focusable="false"
+                                    width="16"
+                                    height="16"
+                                    viewBox="0 0 16 16"
+                                >
+                                    <path
+                                        d=path
+                                        fill="none"
+                                        stroke="currentColor"
+                                        stroke-width="1.6"
+                                        stroke-linecap="round"
+                                        stroke-linejoin="round"
+                                    />
+                                </svg>
+                            }
+                        });
                         view! {
                             <button
+                                title=if shell_bulk && !download_shell_available() {
+                                    tr(
+                                        "Downloads.File Actions Unavailable",
+                                        "Not available in the web build; this needs the \
+                                         desktop app.",
+                                    )
+                                } else {
+                                    String::new()
+                                }
                                 disabled=on_bulk.is_none()
+                                    || (shell_bulk && !download_shell_available())
                                 on:click=move |_| {
                                     if let Some(on_bulk) = on_bulk {
                                         on_bulk.run(action.to_owned());
                                     }
                                 }
                             >
+                                {icon}
                                 {download_action_label(action)}
                             </button>
                         }
@@ -3444,6 +3608,178 @@ pub fn cast_can_refresh(
     disposed: bool,
 ) -> bool {
     !loading && !disposed && (protocol == CastProtocol::Dlna || !casting)
+}
+
+/// Whether any protocol has a live cast session. A starting
+/// session (`busy`) does not count yet: the hold follows the
+/// session the shell confirmed, so a failed start never takes
+/// one, and a disconnect or error that clears `casting`
+/// releases it.
+pub fn cast_session_active(states: &[CastProtocolState]) -> bool {
+    states.iter().any(|state| state.casting)
+}
+
+/// The shell command for one cast power-save transition.
+pub fn cast_power_save_command(acquire: bool) -> &'static str {
+    if acquire {
+        "power_save_blocker_start"
+    } else {
+        "power_save_blocker_stop"
+    }
+}
+
+/// The renderer's cast power-save hold: while a cast session is
+/// live the machine relaying it must stay awake, the hold
+/// Electron's cast managers took with `prevent-app-suspension`
+/// (DLNA in `main/castIpc.js`, Google Cast/FCast in their
+/// sessions). This tracks what was asked of the shell so each
+/// transition invokes once: `sync` answers the command to send
+/// (`Some(true)` acquire, `Some(false)` release), `settle`
+/// records the shell's answer and answers the follow-up when
+/// the wanted state moved while the invoke was in flight (a
+/// stop during acquire releases as soon as the acquire lands;
+/// a restart during release re-acquires). A failed invoke is
+/// the caller's to show and never retries on its own, so a
+/// shell without the blocker (the plain web build, mobile)
+/// says so once instead of looping; the next cast toggle, or
+/// `release` on unmount, asks again. Releasing a hold this
+/// state never took answers `None`, so an idle watch page
+/// never drops the local player's own hold.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CastPowerSaveHold {
+    wanted: bool,
+    held: bool,
+    pending: Option<bool>,
+    refused: Option<bool>,
+}
+
+impl CastPowerSaveHold {
+    /// Whether the shell confirmed the hold is in force.
+    pub fn held(&self) -> bool {
+        self.held
+    }
+
+    /// Follows the cast session: acquire while one is live,
+    /// release when none is.
+    pub fn sync(&mut self, active: bool) -> Option<bool> {
+        self.wanted = active;
+        if self.refused == Some(active) {
+            return None;
+        }
+        self.refused = None;
+        if self.pending.is_some() || self.held == active {
+            return None;
+        }
+        self.pending = Some(active);
+        Some(active)
+    }
+
+    /// Records the shell's answer to a `sync` command; a
+    /// success that lands after the wanted state moved answers
+    /// the command that catches up.
+    pub fn settle(&mut self, requested: bool, ok: bool) -> Option<bool> {
+        if self.pending == Some(requested) {
+            self.pending = None;
+        }
+        if !ok {
+            self.refused = Some(requested);
+            return None;
+        }
+        self.held = requested;
+        if self.held != self.wanted {
+            return self.sync(self.wanted);
+        }
+        None
+    }
+
+    /// Unmount: want the hold gone, retrying a release the
+    /// shell refused earlier. An acquire still in flight
+    /// settles into its release through `settle`.
+    pub fn release(&mut self) -> Option<bool> {
+        self.refused = None;
+        self.sync(false)
+    }
+}
+
+/// Keeps the shell's power-save blocker held while a cast
+/// session is live on this watch page, releasing it when the
+/// session stops, disconnects, or errors out of `casting`,
+/// and on unmount. A refused hold is shown in the cast error
+/// line, never swallowed and never dressed up as held: on the
+/// plain web build the invoke itself answers that there is no
+/// shell, and a mobile shell answers that the blocker is
+/// desktop only. The shell keys its holder by window label,
+/// the same hold local playback takes, so this release can
+/// drop a hold playback still wants (and a pause can drop
+/// this one) until the shell grows a second holder kind.
+pub fn watch_cast_power_save(states: RwSignal<Vec<CastProtocolState>>, error: RwSignal<String>) {
+    use std::sync::{Arc, Mutex};
+
+    fn request(hold: &Arc<Mutex<CastPowerSaveHold>>, error: RwSignal<String>, acquire: bool) {
+        let hold = hold.clone();
+        invoke_shell_command(
+            cast_power_save_command(acquire),
+            serde_json::json!({}),
+            Box::new(move |reply| {
+                let next = hold
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .settle(acquire, reply.is_ok());
+                if let Err(message) = reply {
+                    let message = format!(
+                        "Cast power-save hold {}: {message}",
+                        if acquire {
+                            "unavailable"
+                        } else {
+                            "not released"
+                        }
+                    );
+                    // After unmount the error line is gone with
+                    // the page; the console still gets it.
+                    if error.try_set(message.clone()).is_none() {
+                        #[cfg(target_arch = "wasm32")]
+                        if let Some(console) = leptos::web_sys::window().and_then(|window| {
+                            use leptos::web_sys::js_sys::Reflect;
+                            use wasm_bindgen::JsValue;
+                            Reflect::get(&JsValue::from(window), &JsValue::from_str("console")).ok()
+                        }) {
+                            use leptos::web_sys::js_sys::{Function, Reflect};
+                            use wasm_bindgen::{JsCast, JsValue};
+                            if let Ok(log) = Reflect::get(&console, &JsValue::from_str("error"))
+                                .and_then(|log| log.dyn_into::<Function>())
+                            {
+                                let _ = log.call1(&console, &JsValue::from_str(&message));
+                            }
+                        }
+                        #[cfg(not(target_arch = "wasm32"))]
+                        let _ = message;
+                    }
+                }
+                if let Some(next) = next {
+                    request(&hold, error, next);
+                }
+            }),
+        );
+    }
+
+    let hold = Arc::new(Mutex::new(CastPowerSaveHold::default()));
+    let effect_hold = hold.clone();
+    Effect::new(move |_| {
+        let active = states.with(|states| cast_session_active(states));
+        let acquire = effect_hold
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .sync(active);
+        if let Some(acquire) = acquire {
+            request(&effect_hold, error, acquire);
+        }
+    });
+    on_cleanup(move || {
+        let acquire = hold.lock().unwrap_or_else(|e| e.into_inner()).release();
+        if let Some(acquire) = acquire {
+            request(&hold, error, acquire);
+        }
+    });
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -8247,12 +8583,16 @@ mod tests {
             "2": {"id": 2, "status": "paused", "started": true},
             "3": {"id": 3, "status": "paused"},
             "4": {"id": 4, "status": "cancelled"},
-            "5": {"id": 5, "status": "queued", "queuePosition": 0}
+            "5": {"id": 5, "status": "queued", "queuePosition": 0},
+            "6": {"id": 6, "status": "interrupted", "started": true}
         }));
-        assert_eq!(downloads[0].id, 5);
+        assert_eq!(downloads[0].id, 6);
         let sections = partition_downloads(&downloads);
-        assert_eq!(sections.active.len(), 1);
-        assert_eq!(sections.active[0].id, 2);
+        // The started pause and the interrupted download stay active.
+        assert_eq!(
+            sections.active.iter().map(|d| d.id).collect::<Vec<_>>(),
+            [6, 2]
+        );
         assert_eq!(
             sections.queued.iter().map(|d| d.id).collect::<Vec<_>>(),
             [5, 3]
@@ -8279,7 +8619,44 @@ mod tests {
         );
         assert_eq!(download_file_command("pause", 7), None);
         assert_eq!(download_file_command("log", 0), None);
-        // Every file-action button carries an icon beside its label.
+        // Resume invokes its shell command with the row id, and an
+        // id-less row never reaches the shell.
+        assert_eq!(
+            download_resume_command(7),
+            Some(("ytdlp_download_resume", json!({ "id": 7 })))
+        );
+        assert_eq!(download_resume_command(0), None);
+        // A bare confirmation does not claim the transfer restarted;
+        // a status reply reads as that status, queue place included.
+        assert_eq!(
+            download_resume_reply_text(&json!(true)),
+            Ok("Resume requested. It continues when a download slot is free.".to_owned())
+        );
+        assert_eq!(
+            download_resume_reply_text(&json!({ "status": "queued", "queuePosition": 3 })),
+            Ok("Queued, position 3".to_owned())
+        );
+        assert_eq!(
+            download_resume_reply_text(&json!({ "status": "queued" })),
+            Ok("Queued".to_owned())
+        );
+        assert_eq!(
+            download_resume_reply_text(&json!({ "status": "downloading" })),
+            Ok("Downloading".to_owned())
+        );
+        // No such download, or still stopped, is an error with Retry.
+        assert!(download_resume_reply_text(&json!(false)).is_err());
+        assert!(download_resume_reply_text(&Value::Null).is_err());
+        assert_eq!(
+            download_resume_reply_text(&json!({ "status": "paused" })),
+            Err("The download is still paused.".to_owned())
+        );
+        assert_eq!(
+            download_resume_reply_text(&json!({ "status": "interrupted" })),
+            Err("The download is still interrupted.".to_owned())
+        );
+        // Every file-action and resume button carries an icon beside
+        // its label.
         for action in [
             "log",
             "open",
@@ -8287,6 +8664,8 @@ mod tests {
             "retry-file",
             "confirm",
             "dismiss",
+            "resume",
+            "resume-all",
         ] {
             assert!(download_action_icon_path(action).is_some(), "{action}");
         }
@@ -8369,6 +8748,11 @@ mod tests {
             download_bulk_actions(&[missing, download(3, "failed"), download(4, "paused")]),
             ["resume-all", "retry-all", "clear-failed"]
         );
+        // An interrupted download alone also offers resume-all.
+        assert_eq!(
+            download_bulk_actions(&[download(6, "interrupted")]),
+            ["resume-all"]
+        );
         let mut live = download(5, "downloading");
         live.live = true;
         assert!(download_bulk_actions(&[live]).is_empty());
@@ -8413,6 +8797,16 @@ mod tests {
         let mut started_pause = download(1, "paused");
         started_pause.started = true;
         assert_eq!(action_ids(&started_pause, middle), ["resume", "cancel"]);
+        // An interrupted download resumes or cancels; it does not
+        // move in the queue it is no longer waiting in.
+        let mut interrupted = download(1, "interrupted");
+        interrupted.started = true;
+        assert_eq!(action_ids(&interrupted, middle), ["resume", "cancel"]);
+        interrupted.has_log = true;
+        assert_eq!(
+            action_ids(&interrupted, middle),
+            ["resume", "log", "cancel"]
+        );
         // A live recording stops instead of pausing; live but not
         // downloading offers neither.
         let mut live = download(1, "downloading");
@@ -8589,6 +8983,21 @@ mod tests {
         let mut started_pause = download(6, "paused");
         started_pause.started = true;
         assert_eq!(download_status_text(&started_pause, 2), "Paused");
+        // Stopped rows keep the progress they reached, and an
+        // interrupted row never claims a queue position.
+        let mut stopped = download(6, "paused");
+        stopped.percent = 42.04;
+        assert_eq!(
+            download_status_text(&stopped, 2),
+            "Paused • 42.0% • Queued, position 2"
+        );
+        stopped.status = "interrupted".to_owned();
+        stopped.started = true;
+        assert_eq!(download_status_text(&stopped, 2), "Interrupted • 42.0%");
+        assert_eq!(
+            download_status_text(&download(6, "interrupted"), 0),
+            "Interrupted"
+        );
         assert_eq!(
             download_status_text(&download(6, "downloading"), 2),
             "Downloading"
@@ -8681,6 +9090,13 @@ mod tests {
         assert!(has_skipped_playlist_videos(&done));
         assert_eq!(download_error_text(&done), "Some videos are unavailable");
         assert_eq!(download_error_text(&download(3, "paused")), "");
+        // An interrupted download shows why it stopped.
+        let mut interrupted = download(3, "interrupted");
+        interrupted.error_message = "DOWNLOAD_STOPPED_UNEXPECTEDLY".to_owned();
+        assert_eq!(
+            download_error_text(&interrupted),
+            "The download stopped unexpectedly."
+        );
 
         done.error_message = String::new();
         done.availability = "partial".to_owned();
@@ -9248,6 +9664,77 @@ mod tests {
         for action in ["play", "pause", "mute", "volume", "refresh"] {
             assert!(cast_picker_icon_path(action).is_some(), "{action} icon");
         }
+    }
+
+    #[test]
+    fn cast_power_save_hold_follows_the_session() {
+        let state = |busy, casting| CastProtocolState {
+            protocol: CastProtocol::Dlna,
+            busy,
+            casting,
+            loading: false,
+            options: Vec::new(),
+        };
+        // Only a confirmed session counts; starting or idle
+        // states never take the hold.
+        assert!(!cast_session_active(&[]));
+        assert!(!cast_session_active(&[state(true, false)]));
+        assert!(cast_session_active(&[
+            state(false, false),
+            state(false, true)
+        ]));
+        assert_eq!(cast_power_save_command(true), "power_save_blocker_start");
+        assert_eq!(cast_power_save_command(false), "power_save_blocker_stop");
+
+        let mut hold = CastPowerSaveHold::default();
+        // Idle and unmount without a hold ask nothing, so the
+        // local player's own hold is never dropped from here.
+        assert_eq!(hold.sync(false), None);
+        assert_eq!(hold.release(), None);
+        // Acquire once while casting; repeats ask nothing.
+        assert_eq!(hold.sync(true), Some(true));
+        assert_eq!(hold.sync(true), None);
+        assert!(!hold.held());
+        assert_eq!(hold.settle(true, true), None);
+        assert!(hold.held());
+        assert_eq!(hold.sync(true), None);
+        // Stop releases once.
+        assert_eq!(hold.sync(false), Some(false));
+        assert_eq!(hold.settle(false, true), None);
+        assert!(!hold.held());
+        assert_eq!(hold.release(), None);
+
+        // A refused acquire (plain web, mobile shell) is not
+        // held and does not retry until the session toggles.
+        assert_eq!(hold.sync(true), Some(true));
+        assert_eq!(hold.settle(true, false), None);
+        assert!(!hold.held());
+        assert_eq!(hold.sync(true), None);
+        assert_eq!(hold.sync(false), None);
+        assert_eq!(hold.sync(true), Some(true));
+        assert_eq!(hold.settle(true, true), None);
+        // A refused release stays held; unmount retries it.
+        assert_eq!(hold.sync(false), Some(false));
+        assert_eq!(hold.settle(false, false), None);
+        assert!(hold.held());
+        assert_eq!(hold.release(), Some(false));
+        assert_eq!(hold.settle(false, true), None);
+        assert!(!hold.held());
+
+        // Stop while the acquire is in flight: the landing
+        // acquire releases at once. Restart while the release
+        // is in flight re-acquires the same way.
+        assert_eq!(hold.sync(true), Some(true));
+        assert_eq!(hold.sync(false), None);
+        assert_eq!(hold.settle(true, true), Some(false));
+        assert_eq!(hold.sync(true), None);
+        assert_eq!(hold.settle(false, true), Some(true));
+        assert_eq!(hold.settle(true, true), None);
+        assert!(hold.held());
+        // Unmount with the hold in force releases it.
+        assert_eq!(hold.release(), Some(false));
+        assert_eq!(hold.settle(false, true), None);
+        assert!(!hold.held());
     }
 
     #[test]
