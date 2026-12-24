@@ -4645,28 +4645,32 @@ pub fn cast_picker_icon_path(action: &str) -> Option<&'static str> {
 /// found" (that wording waits for a finished search).
 #[component]
 pub fn CastMenu(
-    #[prop(default = Vec::new())] states: Vec<CastProtocolState>,
-    #[prop(default = String::new())] error: String,
+    // Signals, not snapshots: the caller updates DLNA/session
+    // state and its error line while this picker stays mounted,
+    // and a snapshot prop would force the caller to remount the
+    // picker on every such change, wiping the discovery rounds
+    // below (and stranding their in-flight replies).
+    #[prop(default = RwSignal::new(Vec::new()))] states: RwSignal<Vec<CastProtocolState>>,
+    #[prop(default = RwSignal::new(String::new()))] error: RwSignal<String>,
     #[prop(optional)] on_choose: Option<Callback<(String, String)>>,
 ) -> impl IntoView {
     // Same shell probe the download file actions use; its absence
     // is the plain web build.
     let shell_available = download_shell_available();
-    // This screen's Google Cast/FCast discovery rounds. Local to
-    // the picker, so a caller re-render with fresh DLNA states
-    // starts the remote list over; the receivers are remembered
-    // in the shell either way.
+    // This screen's Google Cast/FCast discovery rounds, local to
+    // the picker for as long as it stays mounted; the receivers
+    // are remembered in the shell either way.
     let discovered = RwSignal::new(Vec::<CastProtocolState>::new());
     let discovery_error = RwSignal::new(String::new());
     let searched = RwSignal::new(false);
-    let refresh_targets = cast_picker_refresh_targets(&states);
-    let can_refresh = refresh_targets
-        .iter()
-        .any(|protocol| *protocol != CastProtocol::Dlna || on_choose.is_some());
     let refresh = Callback::new(move |_: ()| {
         if discovered.get_untracked().iter().any(|state| state.loading) {
             return;
         }
+        // Targets from the caller's current states, not the ones
+        // at mount: a session that started (or stopped) since
+        // changes which protocols may refresh.
+        let refresh_targets = cast_picker_refresh_targets(&states.get_untracked());
         searched.set(true);
         discovery_error.set(String::new());
         for protocol in &refresh_targets {
@@ -4694,7 +4698,10 @@ pub fn CastMenu(
                 command,
                 args,
                 Box::new(move |reply| {
-                    discovered.update(|rounds| {
+                    // try_*: the picker may have unmounted while
+                    // the browse ran; its reply then has nowhere
+                    // to land and must not touch a disposed signal.
+                    let _ = discovered.try_update(|rounds| {
                         if let Some(state) =
                             rounds.iter_mut().find(|state| state.protocol == protocol)
                         {
@@ -4709,7 +4716,7 @@ pub fn CastMenu(
                         // empty list; both protocols failing
                         // keeps both messages.
                         let message = format!("{}: {message}", protocol.name());
-                        discovery_error.update(|error| {
+                        let _ = discovery_error.try_update(|error| {
                             if error.is_empty() {
                                 *error = message;
                             } else {
@@ -4748,17 +4755,22 @@ pub fn CastMenu(
         <section class="castMenu">
             <h3>{tr("Video.Player.Cast", "Cast")}</h3>
             {move || {
-                let combined = cast_picker_states(&states, &discovered.get());
+                let caller_states = states.get();
+                let caller_error = error.get();
+                let combined = cast_picker_states(&caller_states, &discovered.get());
                 let remote_error = discovery_error.get();
-                let shown_error = if error.is_empty() {
+                let shown_error = if caller_error.is_empty() {
                     remote_error.clone()
                 } else {
-                    error.clone()
+                    caller_error.clone()
                 };
                 let status = cast_picker_status(&combined, &shown_error, shell_available);
                 let rows = cast_device_rows(&combined);
                 let refreshing = combined.iter().any(|state| state.loading);
                 let starting = combined.iter().any(|state| state.busy);
+                let can_refresh = cast_picker_refresh_targets(&caller_states)
+                    .iter()
+                    .any(|protocol| *protocol != CastProtocol::Dlna || on_choose.is_some());
                 let retry = status == CastPickerStatus::Error && can_refresh;
                 if status == CastPickerStatus::Unavailable {
                     view! {
@@ -4797,8 +4809,8 @@ pub fn CastMenu(
                                         </p>
                                     }
                                 })}
-                            {(!error.is_empty())
-                                .then(|| view! { <p role="alert">{error.clone()}</p> })}
+                            {(!caller_error.is_empty())
+                                .then(|| view! { <p role="alert">{caller_error.clone()}</p> })}
                             {(!remote_error.is_empty())
                                 .then(|| view! { <p role="alert">{remote_error}</p> })}
                             {(status == CastPickerStatus::Empty && can_refresh)

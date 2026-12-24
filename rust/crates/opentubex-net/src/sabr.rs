@@ -1234,12 +1234,37 @@ pub fn fetch_segment(
 
 /// Parse one UMP response body, keeping the wanted segment's media.
 pub fn parse_ump_response(bytes: &[u8], wanted: &WantedSegment) -> Result<ParsedResponse, Error> {
+    parse_ump_response_inner(bytes, wanted, true)
+}
+
+/// Parse one UMP response body without copying the wanted
+/// segment's media: `media` still reports presence and the header
+/// fields, with empty `data`. For the UMP host, which returns the
+/// raw body for the bridge to extract from and only checks that
+/// the segment is there; copying it here would hold the segment
+/// twice (raw body plus copy) up to the response cap. Length,
+/// chunk, and completeness validation are unchanged.
+pub(crate) fn parse_ump_response_without_media_data(
+    bytes: &[u8],
+    wanted: &WantedSegment,
+) -> Result<ParsedResponse, Error> {
+    parse_ump_response_inner(bytes, wanted, false)
+}
+
+fn parse_ump_response_inner(
+    bytes: &[u8],
+    wanted: &WantedSegment,
+    retain_media_data: bool,
+) -> Result<ParsedResponse, Error> {
     if bytes.len() > MAX_SABR_RESPONSE_BYTES {
         return Err(Error::TooLarge);
     }
     let mut parsed = ParsedResponse::default();
     let mut header: Option<MediaHeader> = None;
     let mut media: Vec<u8> = Vec::new();
+    // Counted separately from `media.len()` so the no-copy parse
+    // validates the same lengths without retaining the bytes.
+    let mut media_len = 0usize;
     let mut media_chunks = 0usize;
     let mut complete = false;
     // Stored-entry and copied-byte budgets for non-media parts, so
@@ -1370,17 +1395,20 @@ pub fn parse_ump_response(bytes: &[u8], wanted: &WantedSegment) -> Result<Parsed
                         if let Some(expected) = selected.segment_length_bytes {
                             // Validated 0..=response cap at header
                             // selection, so the cast cannot wrap.
-                            if media.len() + data.len() > expected as usize {
+                            if media_len + data.len() > expected as usize {
                                 return Err(Error::Protocol(format!(
                                     "segment length mismatch: expected {expected}, received {}",
-                                    media.len() + data.len()
+                                    media_len + data.len()
                                 )));
                             }
                         }
-                        if data.len() > MAX_SABR_RESPONSE_BYTES - media.len() {
+                        if data.len() > MAX_SABR_RESPONSE_BYTES - media_len {
                             return Err(Error::TooLarge);
                         }
-                        media.extend_from_slice(data);
+                        if retain_media_data {
+                            media.extend_from_slice(data);
+                        }
+                        media_len += data.len();
                     }
                 }
             }
@@ -1561,19 +1589,18 @@ pub fn parse_ump_response(bytes: &[u8], wanted: &WantedSegment) -> Result<Parsed
             // edge media cut short beside a usable head is not an
             // error: the head is the answer, the partial media is
             // dropped. Without a head it stays IncompleteSegment.
-            if !media.is_empty() && parsed.live_head.is_none() {
+            if media_len > 0 && parsed.live_head.is_none() {
                 return Err(Error::IncompleteSegment);
             }
         } else {
             if let Some(expected) = selected.segment_length_bytes {
-                if media.len() as i64 != expected {
+                if media_len as i64 != expected {
                     return Err(Error::Protocol(format!(
-                        "segment length mismatch: expected {expected}, received {}",
-                        media.len()
+                        "segment length mismatch: expected {expected}, received {media_len}"
                     )));
                 }
             }
-            if !media.is_empty() {
+            if media_len > 0 {
                 parsed.media = Some(MediaSegment {
                     data: media,
                     sequence_number: selected.sequence_number,
@@ -3240,6 +3267,40 @@ mod tests {
         assert_eq!(media.start_ms, 10_000);
         assert_eq!(media.duration_ms, Some(5_000));
         assert_eq!(parsed.redirect_url, None);
+    }
+
+    #[test]
+    fn parse_without_media_data_keeps_presence_and_validation() {
+        // The UMP host returns the raw body and only checks the
+        // segment is there: the no-copy parse reports presence
+        // and header fields with empty data, and still judges
+        // the declared length and completeness from the counted
+        // bytes it did not retain.
+        let mut body = Vec::new();
+        body.extend(media_header(2, &wanted().format_id, 2, false, Some(5)));
+        body.extend(media_part(part_id::MEDIA, 2, b"aud"));
+        body.extend(media_part(part_id::MEDIA, 2, b"io"));
+        body.extend(media_part(part_id::MEDIA_END, 2, b""));
+        let parsed = parse_ump_response_without_media_data(&body, &wanted()).unwrap();
+        let media = parsed.media.unwrap();
+        assert!(media.data.is_empty());
+        assert_eq!(media.sequence_number, 2);
+        assert_eq!(media.start_ms, 10_000);
+
+        // Short of the declared length at MEDIA_END, and cut
+        // short without one: both still fail without the copy.
+        let mut short = Vec::new();
+        short.extend(media_header(2, &wanted().format_id, 2, false, Some(5)));
+        short.extend(media_part(part_id::MEDIA, 2, b"aud"));
+        assert!(matches!(
+            parse_ump_response_without_media_data(&short, &wanted()),
+            Err(Error::IncompleteSegment)
+        ));
+        short.extend(media_part(part_id::MEDIA_END, 2, b""));
+        assert!(matches!(
+            parse_ump_response_without_media_data(&short, &wanted()),
+            Err(Error::Protocol(_))
+        ));
     }
 
     #[test]

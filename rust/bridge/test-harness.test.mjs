@@ -226,6 +226,15 @@ test('no false pass: head metas, worker-src, external refs, stamp assets', () =>
   // from the asset list unchecked.
   assert.match(html, /dist index loads a cross-origin reference/)
   assert.match(html, /parsed\.pathname\.startsWith\(distPath\)/)
+  // Inline import('https://cdn.../x.js') is not a src/href
+  // attribute: the cross-origin loop must scan code references
+  // too, or a CDN bundle evades the dist check (the local filter
+  // below drops https: refs as links).
+  const loadRefs = html.slice(html.indexOf('const loadRefs = ['),
+    html.indexOf('for (const ref of loadRefs)'))
+  assert.ok(loadRefs.length > 0, 'loadRefs list present')
+  assert.match(loadRefs, /from\|import\|init\|importScripts/)
+  assert.match(loadRefs, /new\\s\+\(\?:URL\|Worker\)/)
   // Fetches bypass the HTTP cache and a redirect off the recorded
   // path fails: stale or swapped bytes cannot earn the pass.
   assert.match(html, /cache: 'no-store'/)

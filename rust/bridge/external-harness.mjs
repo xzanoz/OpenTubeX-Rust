@@ -104,7 +104,9 @@ export function parseArgs (argv) {
     else if (arg === '--rumble-query') config.rumbleQuery = take(arg)
     else if (arg === '--odysee-query') config.odyseeQuery = take(arg)
     else if (arg === '--odysee-channel') config.odyseeChannel = take(arg)
-    else throw new Error(`unknown option: ${arg}`)
+    // Never echo the argument: a pasted credential in place
+    // of an option must not reach the terminal or a log.
+    else throw new Error('unknown option')
   }
   if (!/^@[^\s/:]+(:[0-9a-fA-F]{1,40})?$/.test(config.odyseeChannel)) {
     throw new Error('--odysee-channel must look like @Name or @Name:prefix')
@@ -138,7 +140,22 @@ function errorText (error) {
 const redact = (value) => String(value)
   .replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+/gi, '$1 [redacted]')
   .replace(/oauth:[A-Za-z0-9_-]+/gi, 'oauth:[redacted]')
-  .replace(/\b([\w-]*(?:api[-_ ]?key|client[-_ ]?id|user[-_ ]code|device[-_ ]code|secret[-_ ]key|private[-_ ]key|token|password|authorization|cookie|secret|session|credential))(["' :=]+(?:(?:is|was)["' :=]+)?)[^\s"',}]+/gi,
+  // The shapes the shell redactor in desktop-session.sh
+  // already strips: a bare JWT, URL userinfo, an
+  // Authorization scheme other than Bearer/Basic (the
+  // pattern below would eat only the scheme word and leave
+  // the credential), a whole Cookie header (every pair,
+  // not only the first), and credential query parameters.
+  .replace(/\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/g,
+    '[redacted]')
+  .replace(/([A-Za-z][A-Za-z0-9+.-]*:\/\/)[^/@\s"]+@/g, '$1[redacted]@')
+  .replace(/\b(authorization["' ]*[:=]["' ]*)(?!(?:Bearer|Basic)\b)[^\s"',}]+(?:\s+[^\s"',}]+)?/gi,
+    '$1[redacted]')
+  .replace(/\b(cookie["' ]*[:=]["' ]*)[^\s";]+(?:;\s*[^\s";]+)*/gi,
+    '$1[redacted]')
+  .replace(/([?&](?:code|otp|sig|signature|auth|key)=)[^&\s"]+/gi,
+    '$1[redacted]')
+  .replace(/\b([\w-]*(?:api[-_ ]?key|client[-_ ]?id|user[-_ ]code|device[-_ ]code|secret[-_ ]key|private[-_ ]key|token|password|authorization|cookie|secret|session|credential|nonce))(["' :=]+(?:(?:is|was)["' :=]+)?)[^\s"',}]+/gi,
     '$1$2[redacted]')
 const headerText = (value) =>
   value == null ? null : redact(value).slice(0, 80)
@@ -423,6 +440,9 @@ async function odyseeRpc (fetchImpl, method, params) {
   // odysee_rpc_request in data.rs, verbatim shape.
   const response = await fetchImpl(`${ODYSEE_API_URL}?m=${method}`, {
     method: 'POST',
+    // Never follow a redirect to another host and read its
+    // answer as Odysee's; a 3xx is judged as the non-200 it is.
+    redirect: 'manual',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ jsonrpc: '2.0', method, params }),
     signal: AbortSignal.timeout(TIMEOUT_MS)
@@ -458,6 +478,7 @@ async function odyseeSteps (config, fetchImpl) {
   const searchStep = { step: 'odysee-search', ok: false, status: null, error: null }
   try {
     const response = await fetchImpl(`${ODYSEE_SEARCH_URL}?${params}`, {
+      redirect: 'manual',
       signal: AbortSignal.timeout(TIMEOUT_MS)
     })
     searchStep.status = response.status

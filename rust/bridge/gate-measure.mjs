@@ -70,10 +70,14 @@ function assetRefs(html) {
       .flatMap(match => match[1].includes('data:')
         ? []
         : match[1].split(',').map(c => c.trim().split(/\s+/)[0]).filter(Boolean)),
-    // Quoted code/style/wasm paths in any relative spelling
-    // (./, ../, bare, root-absolute), not only ./: missing one
-    // understates that build exactly like missing the wasm.
-    ...[...html.matchAll(/["']((?:\.\.?\/|\/)?[\w@][\w\-./@]*\.(?:m?js|css|wasm|json)(?:\?[^"']*)?)["']/gi)]
+    // Quoted code/style/wasm paths in any spelling (./, ../,
+    // bare, root-absolute, absolute, protocol-relative, backtick
+    // template literal), not only ./: a bundle loaded by inline
+    // import('https://cdn.../x.js') or import(`./chunk.js`) is
+    // not a src/href attribute, and missing it understates that
+    // build (and hides the cross-origin load) exactly like
+    // missing the wasm.
+    ...[...html.matchAll(/["'`]((?:(?:https?:)?\/\/[\w\-./@%~+:\[\]]+|(?:\.\.?\/|\/)?[\w@~][\w\-./@%~+]*)\.(?:m?js|css|wasm|json)(?:[?#][^"'`]*)?)["'`]/gi)]
       .map(match => match[1])
   ]
 }

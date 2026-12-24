@@ -65,6 +65,12 @@ tauri-plugin-notification = "2"
 # Rust-side use needs no capability entry, the JS guest bindings
 # would (`deep-link:default`).
 tauri-plugin-deep-link = "2"
+# HPKE pairing adapter (src/pairing.rs): RFC 9180 PSK mode,
+# DHKEM(X25519, HKDF-SHA256), HKDF-SHA256, AES-256-GCM, matching
+# the renderer's @hpke suite. No `getrandom` feature: the adapter
+# must draw all randomness from the handed EntropySource, so only
+# the *_with_rng entry points are compiled in.
+hpke = { version = "0.15", default-features = false, features = ["alloc", "x25519", "aes"] }
 
 # Tray is desktop-only: the feature stays out of mobile builds,
 # where src/tray.rs compiles to the notification helper alone.

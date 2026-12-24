@@ -13,7 +13,8 @@ import {
   checkChannelLoadMore,
   harnessOk,
   isValidCursor,
-  nextCursor
+  nextCursor,
+  runRequest
 } from './twitch-harness.mjs'
 
 const harness = join(dirname(fileURLToPath(import.meta.url)), 'twitch-harness.mjs')
@@ -49,6 +50,9 @@ test('clean load-more page is fetch tier only, passed stays false', async () => 
   const { url, options } = seen[0]
   assert.equal(url, 'https://gql.twitch.tv/gql')
   assert.equal(options.credentials, 'omit')
+  // A redirect is never followed with the GraphQL body and
+  // Client-ID header to another host.
+  assert.equal(options.redirect, 'manual')
   assert.deepEqual(Object.keys(options.headers).sort(), ['Client-ID', 'Content-Type'])
   const body = JSON.parse(options.body)
   assert.deepEqual(body.variables, { login: 'somechannel', cursor: 'prev-cursor' })
@@ -104,7 +108,11 @@ test('empty nodes and GraphQL errors are not a clean page', async () => {
     errors: [{ message: 'integrity check failed token=planted-value ' +
       'password is planted-pw client_id=planted-cid ' +
       'Authorization: Basic planted-basic api key: planted-key ' +
-      'token: is planted-tok secret key is planted-secret' }]
+      'token: is planted-tok secret key is planted-secret ' +
+      'Authorization: Token planted-auth Cookie: a=x; b=planted-cookie ' +
+      'https://user:planted-pass@example.invalid/?code=planted-code' +
+      '&key=planted-key&sig=planted-sig nonce=planted-nonce ' +
+      'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.planted-jwt' }]
   })
   const failed = await checkChannelLoadMore(
     'somechannel', 'prev', errored.fetchImpl)
@@ -162,6 +170,11 @@ test('verdict requires the channel route; bad arguments exit 2 offline', () => {
       { encoding: 'utf8' })
     assert.equal(run.status, 2, argv.join(' '))
   }
+  // A pasted credential in place of an option is never echoed.
+  const planted = spawnSync(process.execPath,
+    [harness, '--planted-secret'], { encoding: 'utf8' })
+  assert.equal(planted.status, 2)
+  assert.ok(!planted.stderr.includes('planted'))
   const dry = spawnSync(process.execPath,
     [harness, '--dry-run', '--login', 'somechannel'], { encoding: 'utf8' })
   assert.equal(dry.status, 0, dry.stderr)
@@ -184,4 +197,33 @@ test('oversized body and error floods are bounded, never ok', async () => {
   assert.equal(flooded.ok, false)
   assert.equal(flooded.graphqlErrors.length, 10)
   assert.ok(flooded.graphqlErrors.every(message => message.length <= 200))
+})
+
+test('non-scalar sample fields are dropped, never echoed', async () => {
+  // A broken or hostile answer can put an object in a title,
+  // login, or count slot; the report sample is scalars only.
+  const home = await runRequest(
+    { name: 'home-streams', client: 'tv', url: 'https://gql.twitch.tv/gql', headers: {}, body: {} },
+    async () => Response.json({ data: { streams: { edges: [{ node: {
+      id: '1',
+      title: { token: 'planted-title' },
+      viewersCount: { value: 'planted-count' },
+      broadcaster: { login: ['planted-login'] },
+      game: { displayName: 'Game' }
+    } }] } } }))
+  const { data: _homeData, ...homeReport } = home
+  assert.deepEqual(homeReport.sample,
+    { login: null, title: null, viewersCount: null, game: 'Game' })
+  assert.ok(!JSON.stringify(homeReport).includes('planted'))
+
+  const channel = await runRequest(
+    { name: 'channel:somechannel', client: 'tv', url: 'https://gql.twitch.tv/gql', headers: {}, body: {} },
+    async () => Response.json({ data: { user: {
+      login: 'somechannel',
+      followers: { totalCount: { value: 'planted-followers' } },
+      videos: { edges: [] }
+    } } }))
+  const { data: _channelData, ...channelReport } = channel
+  assert.equal(channelReport.followers, null)
+  assert.ok(!JSON.stringify(channelReport).includes('planted'))
 })

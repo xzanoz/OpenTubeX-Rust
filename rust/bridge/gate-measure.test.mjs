@@ -414,6 +414,28 @@ test('doubled slash is the same build; fragment stays out of errors', async () =
   assert.ok(!JSON.stringify(failed).includes('planted-frag'))
 })
 
+test('inline dynamic imports are measured or counted external', async () => {
+  // A bundle loaded by import('https://cdn...') is not a src/href
+  // attribute: it used to vanish from both the asset list and the
+  // external count, so a CDN-shipping build read as the lighter
+  // self-contained one with no externalWarning. Backtick and
+  // protocol-relative spellings vanished the same way.
+  const html = "<script type=module>import 'https://cdn.example/bundle.js';" +
+    "import(`./chunk.js`); import('//cdn2.example/style.css')</script>"
+  assert.deepEqual(assetUrls(html, 'http://127.0.0.1:9/app/'),
+    ['http://127.0.0.1:9/app/chunk.js'])
+  assert.equal(externalAssetCount(html, 'http://127.0.0.1:9/app/'), 2)
+  const report = await compareLoads({
+    newUrl: 'http://127.0.0.1:9/new/', oldUrl: 'http://127.0.0.1:9/old/',
+    runs: 1,
+    fetchImpl: async url => url.includes('chunk.js')
+      ? new Response('x') : htmlRes(html) })
+  assert.equal(report.passed, false)
+  assert.equal(report.new.runs[0].externalAssetCount, 2)
+  assert.equal(report.new.runs[0].assetCount, 1)
+  assert.match(report.externalWarning, /cross-origin assets/)
+})
+
 test('oversized body is a recorded failure, not an OOM', async () => {
   const chunk = new Uint8Array(1024 * 1024)
   const fetchImpl = async () => new Response(new ReadableStream({

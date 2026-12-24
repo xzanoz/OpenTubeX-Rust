@@ -53,7 +53,22 @@
   const redact = value => value == null ? null : value.slice(0, 2000)
     .replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+/gi, '$1 [redacted]')
     .replace(/oauth:[A-Za-z0-9_-]+/gi, 'oauth:[redacted]')
-    .replace(/\b([\w-]*(?:api[-_ ]?key|client[-_ ]?id|user[-_ ]code|device[-_ ]code|secret[-_ ]key|private[-_ ]key|token|password|authorization|cookie|secret|session|credential))(["' :=]+(?:(?:is|was)["' :=]+)?)[^\s"',}]+/gi,
+    // The shapes the shell redactor in desktop-session.sh
+    // already strips: a bare JWT, URL userinfo, an
+    // Authorization scheme other than Bearer/Basic (the
+    // pattern below would eat only the scheme word and leave
+    // the credential), a whole Cookie header (every pair,
+    // not only the first), and credential query parameters.
+    .replace(/\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/g,
+      '[redacted]')
+    .replace(/([A-Za-z][A-Za-z0-9+.-]*:\/\/)[^/@\s"]+@/g, '$1[redacted]@')
+    .replace(/\b(authorization["' ]*[:=]["' ]*)(?!(?:Bearer|Basic)\b)[^\s"',}]+(?:\s+[^\s"',}]+)?/gi,
+      '$1[redacted]')
+    .replace(/\b(cookie["' ]*[:=]["' ]*)[^\s";]+(?:;\s*[^\s";]+)*/gi,
+      '$1[redacted]')
+    .replace(/([?&](?:code|otp|sig|signature|auth|key)=)[^&\s"]+/gi,
+      '$1[redacted]')
+    .replace(/\b([\w-]*(?:api[-_ ]?key|client[-_ ]?id|user[-_ ]code|device[-_ ]code|secret[-_ ]key|private[-_ ]key|token|password|authorization|cookie|secret|session|credential|nonce))(["' :=]+(?:(?:is|was)["' :=]+)?)[^\s"',}]+/gi,
       '$1$2[redacted]').slice(0, 500)
   const pushError = message => {
     if (report.errors.length >= 100) { report.truncated = true; return }

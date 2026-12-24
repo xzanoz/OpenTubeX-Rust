@@ -156,10 +156,31 @@ const edges = (node) =>
 const redact = (value) => String(value)
   .replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+/gi, '$1 [redacted]')
   .replace(/oauth:[A-Za-z0-9_-]+/gi, 'oauth:[redacted]')
-  .replace(/\b([\w-]*(?:api[-_ ]?key|client[-_ ]?id|user[-_ ]code|device[-_ ]code|secret[-_ ]key|private[-_ ]key|token|password|authorization|cookie|secret|session|credential))(["' :=]+(?:(?:is|was)["' :=]+)?)[^\s"',}]+/gi,
+  // The shapes the shell redactor in desktop-session.sh
+  // already strips: a bare JWT, URL userinfo, an
+  // Authorization scheme other than Bearer/Basic (the
+  // pattern below would eat only the scheme word and leave
+  // the credential), a whole Cookie header (every pair,
+  // not only the first), and credential query parameters.
+  .replace(/\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/g,
+    '[redacted]')
+  .replace(/([A-Za-z][A-Za-z0-9+.-]*:\/\/)[^/@\s"]+@/g, '$1[redacted]@')
+  .replace(/\b(authorization["' ]*[:=]["' ]*)(?!(?:Bearer|Basic)\b)[^\s"',}]+(?:\s+[^\s"',}]+)?/gi,
+    '$1[redacted]')
+  .replace(/\b(cookie["' ]*[:=]["' ]*)[^\s";]+(?:;\s*[^\s";]+)*/gi,
+    '$1[redacted]')
+  .replace(/([?&](?:code|otp|sig|signature|auth|key)=)[^&\s"]+/gi,
+    '$1[redacted]')
+  .replace(/\b([\w-]*(?:api[-_ ]?key|client[-_ ]?id|user[-_ ]code|device[-_ ]code|secret[-_ ]key|private[-_ ]key|token|password|authorization|cookie|secret|session|credential|nonce))(["' :=]+(?:(?:is|was)["' :=]+)?)[^\s"',}]+/gi,
     '$1$2[redacted]')
+// Sample fields are scalars: a string is redacted, a finite
+// number kept, and anything else (an object or list a broken
+// or hostile answer put in a title/login/count slot, secret
+// fields and all) is dropped instead of echoed into the report.
 const redactText = (value) =>
-  typeof value === 'string' ? redact(value.slice(0, 2000)).slice(0, 200) : value
+  typeof value === 'string'
+    ? redact(value.slice(0, 2000)).slice(0, 200)
+    : Number.isFinite(value) ? value : null
 // Response bodies are read under a cap and refused past it, never
 // truncated into a parse (8 MiB, the shell's largest external
 // answer cap). Server free text kept in the report is bounded the
@@ -230,7 +251,9 @@ function summarize(name, data) {
         typeof user?.login === 'string' &&
         user.login.toLowerCase() === name.slice('channel:'.length).toLowerCase(),
       fields: present(user, ['id', 'login', 'displayName', 'profileImageURL', 'description']),
-      followers: user?.followers?.totalCount ?? null,
+      followers: Number.isFinite(user?.followers?.totalCount)
+        ? user.followers.totalCount
+        : null,
       live: user?.stream != null,
       videoFields: present(videos[0], ['id', 'title', 'publishedAt', 'lengthSeconds', 'viewCount']),
       sample: user && { login: user.login, displayName: user.displayName }
@@ -266,6 +289,10 @@ async function run(request, fetchImpl = fetch) {
       headers: request.headers,
       body: JSON.stringify(request.body),
       credentials: 'omit',
+      // Never follow a redirect: the GraphQL body and
+      // Client-ID header must not be replayed to another
+      // host, and its answer is not Twitch's evidence.
+      redirect: 'manual',
       signal: AbortSignal.timeout(30000)
     })
     const text = await readBounded(response)
@@ -324,6 +351,11 @@ async function run(request, fetchImpl = fetch) {
     }
   }
 }
+
+// Exported for the offline test: one request against a mock
+// fetch, report fields as main() prints them (data stripped
+// there, never printed).
+export { run as runRequest }
 
 // One anonymous load-more page. An invalid cursor never reaches
 // the network. passed stays false even on a clean page: this is
@@ -409,7 +441,9 @@ async function main () {
       }
       values[arg] = value
     } else {
-      console.error(`unknown option: ${arg}\n${usage}`)
+      // Never echo the argument: a pasted credential in
+      // place of an option must not reach a log.
+      console.error(`unknown option\n${usage}`)
       process.exit(2)
     }
   }

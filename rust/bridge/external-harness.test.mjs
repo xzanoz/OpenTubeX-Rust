@@ -17,6 +17,9 @@ test('parseArgs defaults and rejects bad input', () => {
   assert.equal(parseArgs([]).odyseeChannel, '@Odysee')
   assert.equal(parseArgs(['--json']).json, true)
   assert.throws(() => parseArgs(['--nope']), /unknown option/)
+  // A pasted credential in place of an option is never echoed.
+  assert.throws(() => parseArgs(['--planted-secret']),
+    (error) => !error.message.includes('planted'))
   assert.throws(() => parseArgs(['--odysee-channel', 'Odysee']), /@Name/)
   assert.throws(() => parseArgs(['--rumble-query', '  ']), /needs a value/)
 })
@@ -66,7 +69,7 @@ test('marker counting reads search and channel pages', () => {
 test('run keeps the Rumble cookie across the redirect and never prints it', async () => {
   const seen = []
   const fetchImpl = async (url, options = {}) => {
-    seen.push({ url, cookie: options.headers?.Cookie ?? null, body: options.body ?? null })
+    seen.push({ url, cookie: options.headers?.Cookie ?? null, body: options.body ?? null, redirect: options.redirect })
     if (url.includes('/search/video') && !options.headers?.Cookie) {
       return new Response('', {
         status: 302,
@@ -102,6 +105,9 @@ test('run keeps the Rumble cookie across the redirect and never prints it', asyn
   assert.ok(seen.some(call => call.cookie === 'session=secret-value'))
   assert.ok(!JSON.stringify(report).includes('secret-value'))
   assert.ok(!JSON.stringify(report).includes('planted-title'))
+  // No fetch follows a redirect to another host: Rumble hops
+  // are walked by hand, Odysee answers are read as sent.
+  assert.ok(seen.every(call => call.redirect === 'manual'))
   const rpc = seen.filter(call => call.body).map(call => JSON.parse(call.body).method)
   assert.deepEqual(rpc, ['resolve', 'claim_search'])
 })
@@ -190,7 +196,10 @@ test('challenge, stream claim, and RPC error never read as ok', async () => {
     if (url.includes('rumble.com')) {
       return new Response('', {
         status: 403,
-        headers: { server: 'token=planted-server' }
+        headers: { server: 'Authorization: Token planted-auth ' +
+          'Cookie: a=x; b=planted-cookie nonce=planted-nonce ' +
+          'https://user:planted-pass@example.invalid/?code=planted-code ' +
+          'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.planted-jwt' }
       })
     }
     if (url.includes('lighthouse')) {
@@ -211,7 +220,7 @@ test('challenge, stream claim, and RPC error never read as ok', async () => {
   assert.equal(fourth.verdict.odysee.resolveOk, true)
   assert.equal(fourth.verdict.odysee.channelPageOk, false)
   assert.equal(fourth.verdict.odysee.channelItems, 0)
-  assert.ok(!JSON.stringify(fourth).includes('planted-server'))
+  assert.ok(!JSON.stringify(fourth).includes('planted'))
 })
 
 test('cookie jar is capped and scoped; oversized body fails closed', async () => {

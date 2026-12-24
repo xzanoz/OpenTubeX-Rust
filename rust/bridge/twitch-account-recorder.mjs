@@ -186,7 +186,7 @@ const FAILURE_STATUSES = new Set([
 // Boolean claim fields: false (or the string 'false') under any
 // of these names contradicts a success status in the section.
 const CLAIM_FIELDS = new Set([
-  'ok', 'success', 'succeeded', 'passed', 'complete', 'completed',
+  'ok', 'success', 'succeeded', 'passed', 'verdict', 'complete', 'completed',
   'done', 'signedin', 'issignedin', 'loggedin', 'authenticated',
   'authorized', 'verified', 'confirmed', 'sent', 'redeemed',
   'following', 'isfollowing', 'followed', 'hasfollowed'
@@ -691,7 +691,12 @@ export function recordTwitchAccountEvidence (snapshot) {
     deepError(input) !== null ||
     (typeof input.verdict === 'string' &&
       !['account-half-passed', 'passed', 'ok', 'success']
-        .includes(input.verdict.toLowerCase()))
+        .includes(input.verdict.toLowerCase())) ||
+    // A snapshot that labels its own evidence anything but
+    // live (fixture, fetch, manual-pending) contradicts the
+    // live claim beside it, however clean the sections read.
+    (Object.prototype.hasOwnProperty.call(input, 'evidenceTier') &&
+      input.evidenceTier !== 'live')
   // The wrapper's own error fields veto too: the console
   // legitimately wraps the skeleton in passed false and
   // manual-pending, but a session that recorded page errors,

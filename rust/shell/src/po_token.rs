@@ -131,8 +131,9 @@
 //! silently attesting the direct IP. The bundle floor is not
 //! raised to 14, so pre-14 Macs keep running without a webview
 //! proxy. `incognito` is unsupported on
-//! Android (and a second isolated window is not a Tauri
-//! mobile shape, iOS included), so the renderer learns the
+//! Android, and Tauri's mobile multi-window is a visible
+//! scene/activity (iPad, Android 12L+ tablets), not a hidden
+//! isolated mint window, so the renderer learns the
 //! fallback up front from `po_token_status`
 //! (`supported: false`, code `po-token/unsupported-platform`,
 //! fallback `play-without-po-token`), mobile generate still
@@ -776,17 +777,19 @@ fn proxy_refusal(has_proxy: bool) -> Option<&'static str> {
 /// session, which is the one thing this module exists to
 /// avoid, so it is never offered as the fallback. Android
 /// WebView has no incognito mode at all (Tauri documents
-/// `incognito` as unsupported there); iOS has an incognito
-/// data store, but Tauri's mobile shape has no second
-/// isolated mint window to put it in, so neither platform
-/// gets an isolated session and neither attests anything.
+/// `incognito` as unsupported there), even where Android 12L+
+/// multi-window exists; iOS has an incognito data store, but
+/// its multi-window is a visible iPad scene and on iPhone a
+/// new scene replaces the app UI, so there is no hidden
+/// isolated mint window to put it in. Neither platform gets
+/// an isolated session and neither attests anything.
 fn mobile_mint_refusal_for(os: &str) -> &'static str {
     match os {
         "android" => {
             "po-token/unsupported-platform: Android WebView has no incognito mode, so no isolated mint session exists; play without a PO token"
         }
         "ios" => {
-            "po-token/unsupported-platform: no second isolated mint window exists in Tauri's iOS shape, so no isolated mint session exists; play without a PO token"
+            "po-token/unsupported-platform: Tauri iOS multi-window is a visible scene, not a hidden isolated mint window, so no isolated mint session exists; play without a PO token"
         }
         _ => {
             "po-token/unsupported-platform: no isolated mint window on this platform; play without a PO token"
@@ -2092,25 +2095,36 @@ pub async fn po_token_generate(
     proxy_url: Option<String>,
 ) -> Result<String, String> {
     require_renderer_window(&window)?;
-    let args = validate_generate(
-        video_id,
-        context,
-        initial_attestation_data,
-        yt_config,
-        bgutils_urls,
-        proxy_url,
-    )?;
-    // No isolated mint session exists on mobile; refuse at
-    // once instead of queueing behind a worker that can only
-    // refuse too. The renderer's fallback is tokenless
-    // playback (see `mobile_mint_refusal_for`).
+    // No isolated mint session exists on mobile; refuse before
+    // validating (or queueing) a payload that can never mint,
+    // so the coded refusal is what every mobile caller sees,
+    // not a validation error it might retry. The renderer's
+    // fallback is tokenless playback (see
+    // `mobile_mint_refusal_for`).
     #[cfg(any(target_os = "android", target_os = "ios"))]
     {
-        let _ = (&app, &state, &args);
+        let _ = (
+            app,
+            state,
+            video_id,
+            context,
+            initial_attestation_data,
+            yt_config,
+            bgutils_urls,
+            proxy_url,
+        );
         Err(mobile_mint_refusal().to_string())
     }
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {
+        let args = validate_generate(
+            video_id,
+            context,
+            initial_attestation_data,
+            yt_config,
+            bgutils_urls,
+            proxy_url,
+        )?;
         let (reply, receiver) = std::sync::mpsc::channel();
         state.enqueue(
             &app,
@@ -2135,21 +2149,33 @@ pub async fn po_token_mint_from_attestation(
     proxy_url: Option<String>,
 ) -> Result<Option<String>, String> {
     require_renderer_window(&window)?;
-    validate_video_id(&video_id)?;
-    let proxy_url = validate_proxy(proxy_url)?;
-    if !state.attested.load(Ordering::Relaxed) {
-        return Ok(None);
+    // Mobile never holds an attestation; resolve `null` at
+    // once instead of validating a proxy/video id for a mint
+    // that cannot run, so the tokenless fallback is the only
+    // mobile outcome.
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        let _ = (app, state, video_id, proxy_url);
+        Ok(None)
     }
-    let (reply, receiver) = std::sync::mpsc::channel();
-    state.enqueue(
-        &app,
-        Job::MintFromAttestation {
-            video_id,
-            proxy_url,
-            reply,
-        },
-    )?;
-    await_reply(receiver).await
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        validate_video_id(&video_id)?;
+        let proxy_url = validate_proxy(proxy_url)?;
+        if !state.attested.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
+        let (reply, receiver) = std::sync::mpsc::channel();
+        state.enqueue(
+            &app,
+            Job::MintFromAttestation {
+                video_id,
+                proxy_url,
+                reply,
+            },
+        )?;
+        await_reply(receiver).await
+    }
 }
 
 /// Discards the current attestation, queued so one still in
@@ -2166,9 +2192,20 @@ pub async fn po_token_discard_attestation(
     state: tauri::State<'_, PoTokenState>,
 ) -> Result<(), String> {
     require_renderer_window(&window)?;
-    let (reply, receiver) = std::sync::mpsc::channel();
-    state.enqueue(&app, Job::Discard { reply })?;
-    await_reply(receiver).await
+    // Mobile holds no attestation and never built the mint
+    // window, so there is nothing to discard; do not spawn
+    // the worker (or touch the cache) just to say so.
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        let _ = (app, state);
+        Ok(())
+    }
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        let (reply, receiver) = std::sync::mpsc::channel();
+        state.enqueue(&app, Job::Discard { reply })?;
+        await_reply(receiver).await
+    }
 }
 
 #[cfg(test)]

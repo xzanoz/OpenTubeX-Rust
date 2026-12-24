@@ -11,8 +11,10 @@ const CLIENT_ID = 'a'.repeat(32);
 
 function mockFetch(overrides = {}) {
   const seen = [];
-  const fetchImpl = async (url) => {
+  const seenOptions = [];
+  const fetchImpl = async (url, options = {}) => {
     seen.push(url);
+    seenOptions.push(options);
     if (url === 'https://soundcloud.com/') {
       return new Response(
         '<script src="https://a-v2.sndcdn.com/assets/app.js"></script>',
@@ -45,7 +47,7 @@ function mockFetch(overrides = {}) {
     }
     throw new Error(`unexpected request: ${new URL(url).host}`);
   };
-  return { fetchImpl, seen };
+  return { fetchImpl, seen, seenOptions };
 }
 
 test('parseArgs --only selects known platforms only', () => {
@@ -58,10 +60,15 @@ test('parseArgs --only selects known platforms only', () => {
   // An empty selection must not run zero platforms and exit 0.
   assert.throws(() => parseArgs(['--only', ',']), /needs a/);
   assert.throws(() => parseArgs(['--nope']), /unknown argument/);
+  // A pasted credential is never echoed back as a name.
+  assert.throws(() => parseArgs(['--only', 'planted-secret']),
+    (error) => !error.message.includes('planted'));
+  assert.throws(() => parseArgs(['--planted-secret']),
+    (error) => !error.message.includes('planted'));
 });
 
 test('clean fetches are fetch tier only, passed stays false', async () => {
-  const { fetchImpl, seen } = mockFetch();
+  const { fetchImpl, seen, seenOptions } = mockFetch();
   const report = await runTrending(
     ['soundcloud', 'peertube', 'rumble'],
     fetchImpl,
@@ -79,6 +86,9 @@ test('clean fetches are fetch tier only, passed stays false', async () => {
   assert.ok(report.results.every((r) => r.tier === 'fetch'));
   assert.ok(!JSON.stringify(report).includes(CLIENT_ID));
   assert.ok(seen.every((url) => !new URL(url).host.includes('youtube')));
+  // No fetch follows a redirect to another host, the
+  // SoundCloud scrape included.
+  assert.ok(seenOptions.every((options) => options.redirect === 'manual'));
 });
 
 test('Rumble challenge and PeerTube 400 are honest errors, not passes', async () => {

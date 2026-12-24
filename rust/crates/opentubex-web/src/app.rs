@@ -2067,8 +2067,9 @@ fn store_rss_feed_cache(entry: crate::persist::FeedCacheEntry) {
 
 /// Idle cast protocol states from the `castProtocols` setting
 /// (`googleCast` / `fcast` / `dlna`, Watch.vue's gate), in
-/// WatchCast order. No options: discovery is the shell's, so the
-/// menu shows the enabled protocols with refresh disabled.
+/// WatchCast order. No options yet: the picker fills Google
+/// Cast/FCast through `remote_cast_discover` and DLNA through
+/// this page's `cast_discover` handler when refresh is chosen.
 fn cast_states_from_data(data: &AppData) -> Vec<CastProtocolState> {
     let enabled: Vec<&str> = data
         .setting("castProtocols")
@@ -10117,18 +10118,22 @@ fn render_destination(
                                         go.run(Route::Watch { id: item.video_id });
                                     }),
                                 )}
-                                {move || {
-                                    let states = cast_states.get();
-                                    (!states.is_empty()).then(|| {
-                                        view! {
-                                            <CastMenu
-                                                states=states
-                                                error=cast_error.get()
-                                                on_choose=on_cast_choose
-                                            />
-                                        }
-                                    })
-                                }}
+                                // Mounted once with the signals
+                                // themselves: remounting on every
+                                // state/error change would wipe the
+                                // picker's own discovery rounds.
+                                // The enabled protocols are fixed
+                                // for this page, so the empty check
+                                // only needs the initial states.
+                                {(!cast_states.get_untracked().is_empty()).then(|| {
+                                    view! {
+                                        <CastMenu
+                                            states=cast_states
+                                            error=cast_error
+                                            on_choose=on_cast_choose
+                                        />
+                                    }
+                                })}
                                 {move || {
                                     cast_media.get().map(|(_, state)| {
                                         view! {

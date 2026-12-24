@@ -68,9 +68,9 @@ use std::time::Duration;
 use serde_json::Value;
 
 use crate::sabr::{
-    parse_ump_response, part_id, post_segment, read_ump_varint, validate_sabr_url,
-    write_ump_varint, BufferedRange, BytesTransport, ClientInfo, Error, FormatId, SabrLiveHead,
-    SabrSession, SegmentRequest, WantedSegment,
+    parse_ump_response_without_media_data, part_id, post_segment, read_ump_varint,
+    validate_sabr_url, write_ump_varint, BufferedRange, BytesTransport, ClientInfo, Error,
+    FormatId, SabrLiveHead, SabrSession, SegmentRequest, WantedSegment,
 };
 
 /// Attempts per segment request, handshake retries included (the
@@ -811,7 +811,10 @@ impl UmpHost {
                     status: response.status,
                 });
             }
-            let parsed = parse_ump_response(&response.body, &wanted)?;
+            // The raw body is what the bridge extracts from, so
+            // the parse must not also copy the segment out of it:
+            // only its presence is checked below.
+            let parsed = parse_ump_response_without_media_data(&response.body, &wanted)?;
             if let Some(session) = &mut self.session {
                 session.apply(&parsed);
             }

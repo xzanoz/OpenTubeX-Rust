@@ -1006,9 +1006,23 @@ document.getElementById('dist').addEventListener('click', async (event) => {
     // normalize them under dist/ instead of dropping them from
     // the asset list unchecked.
     const distPath = new URL(DIST, location.href).pathname
-    for (const ref of [...cleanHtml.matchAll(
-      /<(?:script|link|img|iframe|source|video|audio|embed|track|input)\b[^>]*?(?:src|href)\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s>]+))/gi)]
-      .map(m => m[1] ?? m[2] ?? m[3])) {
+    // Inline module code loads too: import('https://cdn.../x.js')
+    // is not a src/href attribute, so a tag-only loop missed it
+    // and the local-reference filter below drops https: refs as
+    // links. Under script-src 'self' it is blocked or hostile
+    // either way, so it fails the dist check like a CDN script tag.
+    const loadRefs = [
+      ...[...cleanHtml.matchAll(
+        /<(?:script|link|img|iframe|source|video|audio|embed|track|input)\b[^>]*?(?:src|href)\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s>]+))/gi)]
+        .map(m => m[1] ?? m[2] ?? m[3]),
+      ...[...cleanHtml.matchAll(
+        /\b(?:from|import|init|importScripts)\s*\(?\s*['"`]([^'"`]+)['"`]/g)]
+        .map(m => m[1]),
+      ...[...cleanHtml.matchAll(
+        /\bnew\s+(?:URL|Worker)\s*\(\s*['"`]([^'"`]+)['"`]/g)]
+        .map(m => m[1])
+    ]
+    for (const ref of loadRefs) {
       if (!/^(?:https?:)?\/\//i.test(ref)) continue
       let parsed
       try { parsed = new URL(ref, location.href) } catch { continue }

@@ -295,7 +295,11 @@ test('secret-shaped text and hash queries never reach the report', () => {
     cards: 3, heading: 'Results password is planted-pw client_id=planted-cid password=planted-u',
     alert: 'failed token=planted-s Authorization: Bearer planted-t ' +
       'Authorization: Basic planted-basic api key: planted-key ' +
-      'token: is planted-tok secret key is planted-secret'
+      'token: is planted-tok secret key is planted-secret ' +
+      'Authorization: Token planted-auth Cookie: a=x; b=planted-cookie ' +
+      'https://user:planted-pass@example.invalid/?code=planted-code' +
+      '&key=planted-key2&sig=planted-sig nonce=planted-nonce ' +
+      'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.planted-jwt'
   })
   tick()
   const manual = report.steps.at(-1)

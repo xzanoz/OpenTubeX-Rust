@@ -1,76 +1,62 @@
 //! Shell half of sync pairing: the OS entropy source, invite
-//! minting, and the HPKE adapter seam for
+//! minting, and the HPKE adapter for
 //! `opentubex_core::sync_pairing_transfer`, whose renderer
 //! caller (`screens/misc.rs`: `pairing_invite_code`,
 //! `pairing_receiver`, `pairing_seal`, `pairing_open`) is
 //! generic over the core `PairingHpke`/`EntropySource` traits.
-//! The renderer's `pairing_unavailable` in `app.rs` stays the
-//! honest outcome until this module gains a real adapter and
-//! the server exchange; nothing here claims pairing works.
 //!
 //! What is real: [`OsEntropy`] (the OS CSPRNG through
 //! `getrandom`, already a shell dependency for the casting
-//! proxy token) and [`create_invite`], which needs no HPKE.
-//! What is not: the HPKE suite itself (RFC 9180 PSK mode,
-//! DHKEM(X25519, HKDF-SHA256), HKDF-SHA256, AES-256-GCM).
-//! No crate in the shell tree provides it: there is no
-//! x25519/aes-gcm/hkdf/hpke crate in `Cargo.lock`, and `ring`
-//! (present transitively through rustls) only offers
-//! `agreement::EphemeralPrivateKey`, which generates from its
-//! own RNG and is consumed by `agree_ephemeral`. That breaks
-//! the core contract twice: an adapter must draw all
-//! randomness from the handed `EntropySource`, and
-//! `PairingHpke::open` takes the recipient key by reference.
-//! Hand-rolling X25519/AES-GCM here would be unaudited
-//! cryptography, so [`UnavailableHpke`] fails closed instead
-//! and [`pairing_handler`] refuses the exchange by name.
+//! proxy token), [`create_invite`], and [`ShellHpke`], the
+//! RFC 9180 PSK-mode suite the source runs (DHKEM(X25519,
+//! HKDF-SHA256), HKDF-SHA256, AES-256-GCM) through the `hpke`
+//! crate. The crate is built without its `getrandom` feature,
+//! so no entry point here can draw from a hidden RNG: the
+//! recipient key pair derives from 32 bytes of the handed
+//! [`EntropySource`] (RFC 9180 `DeriveKeyPair`, as the source
+//! test vector does) and sealing runs through
+//! `single_shot_seal_with_rng` over a wrapper of that same
+//! source. If any fill fails, the operation fails instead of
+//! sealing under weak randomness. Interop is proven offline
+//! against the published protocol v1 vector in
+//! `tests/unit/sync-server-pairing.test.mjs`: `VECTOR_PAYLOAD`
+//! opens to the fixture transfer under the IKM-derived
+//! recipient key, and a payload sealed here opens back under
+//! the same vector request.
 //!
-//! Crate evaluation (Context7, 24 Dec 2026): `rozbb/rust-hpke`
-//! (package `hpke` 0.15.3 at the indexed head) matches the
-//! suite on paper: it exports an `AesGcm256` AEAD,
-//! `setup_sender`/`setup_receiver`, and KEM
-//! `derive_keypair`/`gen_keypair_with_rng`, so PSK mode with
-//! DHKEM(X25519, HKDF-SHA256) needs no hand-rolled primitive
-//! and the recipient key can derive from 32 handed entropy
-//! bytes as core requires. It is not in `Cargo.lock` yet,
-//! though: adding it is a coordinator dependency step (fetch,
-//! lock update, CI build), and its exact 0.15 API surface
-//! (feature flags, the `rand_core` trait version its RNG
-//! bound names, the PSK bundle shape) must be verified
-//! against the fetched source at that point, not guessed
-//! here, or the adapter would be unverified cryptography
-//! wiring. That step is: add `hpke` (x25519 feature if
-//! gated), wrap the
-//! handed [`EntropySource`] as its RNG (fail the operation
-//! if any fill fails; never an OS RNG inside the adapter),
-//! derive the recipient key pair from 32 entropy bytes, and
-//! prove interop offline against the published protocol v1
-//! vector in `tests/unit/sync-server-pairing.test.mjs`
-//! (`VECTOR_PAYLOAD` opens to the fixture transfer under the
-//! IKM-derived recipient key; a sealed payload must open
-//! under the same vector request). Until then this module
-//! only hardens the seam: the private-key handle below is
-//! redacted and zeroized so the real adapter inherits a safe
-//! type instead of a bare byte array.
+//! What is not real yet: the sync-server exchange. The
+//! renderer's `pairing_unavailable` in `app.rs` stays the
+//! honest outcome until the shell can also register the
+//! session with the server, so [`pairing_handler`] still
+//! refuses the exchange by name and no Tauri command is
+//! exposed: an invite code carries the pairing secret, so it
+//! must not reach the renderer before that registration
+//! exists, and the exchange actions must not look wired while
+//! they refuse.
 //!
 //! Caller boundary: `lib.rs` registers `mod pairing;` (the
-//! coordinator's file, not edited here). No Tauri command is
-//! exposed yet: an invite code carries the pairing secret, so
-//! it must not reach the renderer before the shell can also
-//! register the session with the sync server, and the
-//! exchange actions must not look wired while they refuse.
+//! coordinator's file, not edited here).
 
+use hpke::rand_core::{Infallible, TryCryptoRng, TryRng};
+use hpke::{Deserializable, Kem as _, OpModeR, OpModeS, PskBundle, Serializable};
 use opentubex_core::sync_pairing_payload::{create_pairing_invite_payload, PairingInvite};
 use opentubex_core::sync_pairing_transfer::{create_pairing_invite, EntropySource, PairingHpke};
 use opentubex_core::sync_server_pairing::X25519_PUBLIC_KEY_BYTES;
 
+/// The one suite this adapter runs, named once so seal and
+/// open cannot drift apart: DHKEM(X25519, HKDF-SHA256),
+/// HKDF-SHA256, AES-256-GCM (identifiers 0x0020/0x0001/0x0002,
+/// PSK mode 0x01, as the core constants pin).
+type PairingKem = hpke::kem::X25519HkdfSha256;
+type PairingKdf = hpke::kdf::HkdfSha256;
+type PairingAead = hpke::aead::AesGcm256;
+
 /// Why the pairing exchange refuses, in words the renderer can
 /// show as-is. It names the missing piece instead of a generic
 /// failure, so a user (and the next worker) can tell this is a
-/// missing adapter, not a rejected code.
+/// missing server exchange, not a rejected code.
 pub const PAIRING_UNAVAILABLE: &str = "Pairing is not available in this build yet: \
-    it needs an HPKE adapter (DHKEM X25519, HKDF-SHA256, AES-256-GCM, PSK mode) \
-    and the sync-server exchange.";
+    it still needs the sync-server exchange.";
 
 /// The shell's CSPRNG: `getrandom::fill` is the OS source
 /// (BCryptGenRandom on Windows, where `/dev/urandom` does not
@@ -85,25 +71,20 @@ impl EntropySource for OsEntropy {
     }
 }
 
-/// The recipient private key a real adapter derives: the
-/// 32-byte DHKEM(X25519) scalar shape, kept opaque. It is
-/// deliberately not `Clone`/`Copy`, its `Debug` is redacted
-/// (the source keeps a non-extractable `CryptoKey`; a derived
-/// `Debug` on a byte array would print the secret into any
-/// log that formats a recipient), and dropping it overwrites
-/// the bytes. [`UnavailableHpke`] never produces a value; the
-/// constructor exists for the adapter that replaces it.
+/// The recipient private key the adapter derives: the
+/// serialized 32-byte DHKEM(X25519) scalar, kept opaque. It
+/// is deliberately not `Clone`/`Copy`, its `Debug` is
+/// redacted (the source keeps a non-extractable `CryptoKey`;
+/// a derived `Debug` on a byte array would print the secret
+/// into any log that formats a recipient), and dropping it
+/// overwrites the bytes.
 pub struct PairingPrivateKey([u8; X25519_PUBLIC_KEY_BYTES]);
 
 impl PairingPrivateKey {
-    // Used by the HPKE adapter once the crate lands (see the
-    // module docs); tests exercise it until then.
-    #[allow(dead_code)]
     pub(crate) fn from_bytes(bytes: [u8; X25519_PUBLIC_KEY_BYTES]) -> Self {
         Self(bytes)
     }
 
-    #[allow(dead_code)]
     pub(crate) fn as_bytes(&self) -> &[u8; X25519_PUBLIC_KEY_BYTES] {
         &self.0
     }
@@ -128,60 +109,143 @@ impl Drop for PairingPrivateKey {
     }
 }
 
-/// The HPKE adapter this build honestly has: none. Every
-/// operation returns `None` without consuming entropy, so the
-/// core transfer functions fail closed (`create_pairing_recipient`
-/// yields nothing, sealing is `Failed`, opening is the one
-/// unauthenticated-response error) instead of minting keys or
-/// ciphertext from a stand-in.
-pub struct UnavailableHpke;
+/// The handed [`EntropySource`] as the `hpke` crate's RNG.
+/// `rand_core` 0.10 wants an infallible `CryptoRng`, but the
+/// core source can fail, so a failed fill is recorded and the
+/// buffer zeroed; the caller checks `failed` and discards
+/// whatever the crate produced, so nothing is ever sealed or
+/// minted from a fill that did not happen.
+struct EntropyRng<'a> {
+    entropy: &'a mut dyn EntropySource,
+    failed: bool,
+}
 
-impl PairingHpke for UnavailableHpke {
+impl TryRng for EntropyRng<'_> {
+    type Error = Infallible;
+
+    fn try_next_u32(&mut self) -> Result<u32, Infallible> {
+        let mut bytes = [0u8; 4];
+        self.try_fill_bytes(&mut bytes)?;
+        Ok(u32::from_le_bytes(bytes))
+    }
+
+    fn try_next_u64(&mut self) -> Result<u64, Infallible> {
+        let mut bytes = [0u8; 8];
+        self.try_fill_bytes(&mut bytes)?;
+        Ok(u64::from_le_bytes(bytes))
+    }
+
+    fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), Infallible> {
+        if !self.entropy.fill(dest) {
+            self.failed = true;
+            dest.fill(0);
+        }
+        Ok(())
+    }
+}
+
+impl TryCryptoRng for EntropyRng<'_> {}
+
+fn to_array32(bytes: &[u8]) -> [u8; X25519_PUBLIC_KEY_BYTES] {
+    let mut out = [0u8; X25519_PUBLIC_KEY_BYTES];
+    out.copy_from_slice(bytes);
+    out
+}
+
+/// The shell's HPKE adapter: PSK mode only, every operation
+/// failing closed (`None`) on a bad key, a bad PSK bundle, an
+/// entropy failure, or a ciphertext that does not
+/// authenticate, exactly as the core trait expects.
+pub struct ShellHpke;
+
+impl PairingHpke for ShellHpke {
     type RecipientPrivateKey = PairingPrivateKey;
 
     fn generate_recipient_key_pair(
         &mut self,
-        _entropy: &mut dyn EntropySource,
+        entropy: &mut dyn EntropySource,
     ) -> Option<([u8; X25519_PUBLIC_KEY_BYTES], Self::RecipientPrivateKey)> {
-        None
+        let mut ikm = [0u8; X25519_PUBLIC_KEY_BYTES];
+        if !entropy.fill(&mut ikm) {
+            return None;
+        }
+        let (private_key, public_key) = PairingKem::derive_keypair(&ikm);
+        ikm.fill(0);
+        Some((
+            to_array32(&public_key.to_bytes()),
+            PairingPrivateKey::from_bytes(to_array32(&private_key.to_bytes())),
+        ))
     }
 
     fn seal(
         &mut self,
-        _entropy: &mut dyn EntropySource,
-        _recipient_public_key: &[u8; X25519_PUBLIC_KEY_BYTES],
-        _psk_id: &[u8],
-        _psk: &[u8],
-        _info: &[u8],
-        _additional_data: &[u8],
-        _plaintext: &[u8],
+        entropy: &mut dyn EntropySource,
+        recipient_public_key: &[u8; X25519_PUBLIC_KEY_BYTES],
+        psk_id: &[u8],
+        psk: &[u8],
+        info: &[u8],
+        additional_data: &[u8],
+        plaintext: &[u8],
     ) -> Option<([u8; X25519_PUBLIC_KEY_BYTES], Vec<u8>)> {
-        None
+        let public_key =
+            <PairingKem as hpke::Kem>::PublicKey::from_bytes(recipient_public_key).ok()?;
+        let mode = OpModeS::Psk(PskBundle::new(psk, psk_id).ok()?);
+        let mut rng = EntropyRng {
+            entropy,
+            failed: false,
+        };
+        let sealed = hpke::single_shot_seal_with_rng::<PairingAead, PairingKdf, PairingKem>(
+            &mode,
+            &public_key,
+            info,
+            plaintext,
+            additional_data,
+            &mut rng,
+        )
+        .ok()?;
+        if rng.failed {
+            return None;
+        }
+        let (encapsulated_key, ciphertext) = sealed;
+        Some((to_array32(&encapsulated_key.to_bytes()), ciphertext))
     }
 
     fn open(
         &mut self,
-        _recipient_key: &Self::RecipientPrivateKey,
-        _encapsulated_key: &[u8; X25519_PUBLIC_KEY_BYTES],
-        _psk_id: &[u8],
-        _psk: &[u8],
-        _info: &[u8],
-        _additional_data: &[u8],
-        _ciphertext: &[u8],
+        recipient_key: &Self::RecipientPrivateKey,
+        encapsulated_key: &[u8; X25519_PUBLIC_KEY_BYTES],
+        psk_id: &[u8],
+        psk: &[u8],
+        info: &[u8],
+        additional_data: &[u8],
+        ciphertext: &[u8],
     ) -> Option<Vec<u8>> {
-        None
+        let private_key =
+            <PairingKem as hpke::Kem>::PrivateKey::from_bytes(recipient_key.as_bytes()).ok()?;
+        let encapsulated_key =
+            <PairingKem as hpke::Kem>::EncappedKey::from_bytes(encapsulated_key).ok()?;
+        let mode = OpModeR::Psk(PskBundle::new(psk, psk_id).ok()?);
+        hpke::single_shot_open::<PairingAead, PairingKdf, PairingKem>(
+            &mode,
+            &private_key,
+            &encapsulated_key,
+            info,
+            ciphertext,
+            additional_data,
+        )
+        .ok()
     }
 }
 
 /// Mints an invite and its `opentubex-pairing-invite:` code
-/// from OS entropy: the one pairing step that needs no HPKE,
-/// mirroring the renderer's `pairing_invite_code` but with a
-/// native entropy source (the renderer's `BrowserEntropy`
-/// fails off wasm). `origin` must already be normalized and
-/// `account_id` a valid account id, or this returns `None`.
-/// The caller must register the session with the sync server
-/// before showing the code; until that exchange exists this
-/// stays shell-internal and is not a Tauri command.
+/// from OS entropy, mirroring the renderer's
+/// `pairing_invite_code` but with a native entropy source
+/// (the renderer's `BrowserEntropy` fails off wasm). `origin`
+/// must already be normalized and `account_id` a valid
+/// account id, or this returns `None`. The caller must
+/// register the session with the sync server before showing
+/// the code; until that exchange exists this stays
+/// shell-internal and is not a Tauri command.
 pub fn create_invite(origin: &str, account_id: &str) -> Option<(PairingInvite, String)> {
     let invite = create_pairing_invite(&mut OsEntropy, origin, account_id)?;
     let code = create_pairing_invite_payload(&invite)?;
@@ -191,8 +255,8 @@ pub fn create_invite(origin: &str, account_id: &str) -> Option<(PairingInvite, S
 /// The pairing exchange handler, by the renderer's legacy
 /// action ids (`createPairingCode` / `usePairingCode`, the
 /// `PairingAction::action_payload` spellings in `misc.rs`).
-/// Both need the HPKE adapter (recipient key pair, seal/open)
-/// plus the server exchange, so both refuse with
+/// The HPKE adapter is real now, but both actions also need
+/// the sync-server exchange, so both refuse with
 /// [`PAIRING_UNAVAILABLE`] rather than pending forever or
 /// pretending. Unknown actions refuse without echoing the
 /// input back.
@@ -207,45 +271,49 @@ pub fn pairing_handler(action: &str) -> Result<(), String> {
 mod tests {
     use super::*;
     use opentubex_core::sync_pairing_payload::{
-        bind_pairing_request_to_account, parse_pairing_invite_payload, PairingQrRequest,
+        bind_pairing_request_to_account, parse_pairing_invite_payload, BoundPairingQrRequest,
+        PairingQrRequest,
     };
     use opentubex_core::sync_pairing_transfer::{
         create_pairing_recipient, decrypt_pairing_key, encrypt_pairing_key, PairingPrivacyTransfer,
         PairingTransferError,
     };
+    use opentubex_core::sync_server_pairing::bytes_to_base64_url;
 
     const ORIGIN: &str = "https://sync.example.com";
     const ACCOUNT_ID: &str = "0198e2d4-8ad2-7f73-8d6e-4f076707ce25";
 
-    /// Counts fills, so a test can prove the unavailable
-    /// adapter draws no entropy on its way to refusing.
-    #[derive(Default)]
-    struct CountingEntropy {
-        fills: usize,
-    }
+    /// Fills with a fixed byte, so a test can prove the
+    /// adapter draws its randomness from the handed source.
+    struct FixedEntropy(u8);
 
-    impl EntropySource for CountingEntropy {
+    impl EntropySource for FixedEntropy {
         fn fill(&mut self, dest: &mut [u8]) -> bool {
-            self.fills += 1;
-            dest.fill(7);
+            dest.fill(self.0);
             true
         }
     }
 
-    fn bound_request() -> opentubex_core::sync_pairing_payload::BoundPairingQrRequest {
-        // Canonical base64url fields of the protocol sizes:
-        // 32-byte session/public key/secret (43 chars), 16-byte
-        // device id (22 chars). All `A` because the trailing
-        // character's unused low bits must be zero.
-        let request = PairingQrRequest {
-            origin: ORIGIN.to_owned(),
-            session_id: "A".repeat(43),
-            recipient_public_key: "A".repeat(43),
-            recipient_device_id: "A".repeat(22),
-            recipient_device_name: "Phone".to_owned(),
-            pairing_secret: "A".repeat(43),
-        };
-        bind_pairing_request_to_account(request, ACCOUNT_ID.to_owned()).expect("bound")
+    /// Fills 0, 1, 2, ... so the recipient key pair derives
+    /// from the protocol vector's IKM (`AAEC...Hh8`, the bytes
+    /// 0..32).
+    struct VectorEntropy;
+
+    impl EntropySource for VectorEntropy {
+        fn fill(&mut self, dest: &mut [u8]) -> bool {
+            for (index, byte) in dest.iter_mut().enumerate() {
+                *byte = index as u8;
+            }
+            true
+        }
+    }
+
+    struct FailingEntropy;
+
+    impl EntropySource for FailingEntropy {
+        fn fill(&mut self, _dest: &mut [u8]) -> bool {
+            false
+        }
     }
 
     fn transfer() -> PairingPrivacyTransfer {
@@ -258,6 +326,24 @@ mod tests {
             verification_code: "042731".to_owned(),
         }
     }
+
+    /// The published protocol v1 vector request from
+    /// `tests/unit/sync-server-pairing.test.mjs`, bound to the
+    /// fixture account.
+    fn vector_request() -> BoundPairingQrRequest {
+        let request = PairingQrRequest {
+            origin: ORIGIN.to_owned(),
+            session_id: "ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8".to_owned(),
+            recipient_public_key: "sfG4QN56MkGwJ0jPmwW3TcjF6EUSmHOIF712qo6-jCs".to_owned(),
+            recipient_device_id: "MDEyMzQ1Njc4OTo7PD0-Pw".to_owned(),
+            recipient_device_name: "Vector laptop".to_owned(),
+            pairing_secret: "oKGio6SlpqeoqaqrrK2ur7CxsrO0tba3uLm6u7y9vr8".to_owned(),
+        };
+        bind_pairing_request_to_account(request, ACCOUNT_ID.to_owned()).expect("bound")
+    }
+
+    const VECTOR_APPROVING_DEVICE_ID: &str = "QEFCQ0RFRkdISUpLTE1OTw";
+    const VECTOR_PAYLOAD: &str = "AXrwPfFZ4tdXUcGojrWp6HmI8Tjc51luvaOtfwuwSoc02gY_WD6GVfCyLGKwYSuknzs_H11knturZTqjsTJrRcQt8oshhSYeR5zmADfHjlxtUOUtbFjE4FXS_YonTthVfWHiloh8tvG4Azunpwg9xCbRkx_yUqT1hHt-x2LNH8YqrdE6i019RuzpbRiUhwqd6mURrvdyDl5nuDJz5GnrrYCE2J4yf74i0V-6Ji-_WLGK2NH_L8apZxPQoshh0sYNiddX75ZcxWVcbAYGLHYdxAZNKR4M9qciId_PomIm4Op2SCCw2NH98YqJ7jD6YDLzHXEpx3K2qFlwCL0IjqzbG5rQbXg6a62l";
 
     #[test]
     fn os_entropy_fills_from_the_os_source() {
@@ -279,38 +365,96 @@ mod tests {
     }
 
     #[test]
-    fn unavailable_hpke_fails_closed_through_the_core_transfer() {
-        let mut hpke = UnavailableHpke;
-        // No recipient key pair, and no entropy spent refusing.
-        let mut entropy = CountingEntropy::default();
-        assert!(create_pairing_recipient(&mut hpke, &mut entropy, "Phone", None, None).is_none());
-        assert_eq!(entropy.fills, 0);
-        // Sealing a valid transfer fails generically; opening
-        // anything is the one unauthenticated response, so a
-        // relay learns nothing about which check rejected it.
-        let bound = bound_request();
-        let approving_device_id = "A".repeat(22);
-        let mut entropy = CountingEntropy::default();
+    fn vector_payload_opens_under_the_ikm_derived_recipient_key() {
+        let mut hpke = ShellHpke;
+        // The vector IKM derives the vector recipient key pair,
+        // byte for byte as the JS suite's deriveKeyPair does.
+        let (public_key, recipient_key) = hpke
+            .generate_recipient_key_pair(&mut VectorEntropy)
+            .expect("key pair");
         assert_eq!(
-            encrypt_pairing_key(
-                &mut hpke,
-                &mut entropy,
-                &bound,
-                &approving_device_id,
-                &transfer(),
-            ),
-            Err(PairingTransferError::Failed)
+            bytes_to_base64_url(&public_key),
+            "sfG4QN56MkGwJ0jPmwW3TcjF6EUSmHOIF712qo6-jCs"
         );
-        assert_eq!(entropy.fills, 0);
+        // And the published payload opens to the fixture
+        // transfer through the core decrypt path.
         assert_eq!(
             decrypt_pairing_key(
                 &mut hpke,
-                &bound,
-                &approving_device_id,
-                &PairingPrivateKey::from_bytes([0u8; X25519_PUBLIC_KEY_BYTES]),
-                "AAAA",
+                &vector_request(),
+                VECTOR_APPROVING_DEVICE_ID,
+                &recipient_key,
+                VECTOR_PAYLOAD,
+            )
+            .ok(),
+            Some(transfer())
+        );
+    }
+
+    #[test]
+    fn sealed_payload_opens_back_under_the_vector_request() {
+        let mut hpke = ShellHpke;
+        let (_, recipient_key) = hpke
+            .generate_recipient_key_pair(&mut VectorEntropy)
+            .expect("key pair");
+        let payload = encrypt_pairing_key(
+            &mut hpke,
+            &mut FixedEntropy(7),
+            &vector_request(),
+            VECTOR_APPROVING_DEVICE_ID,
+            &transfer(),
+        )
+        .expect("sealed");
+        assert_eq!(
+            decrypt_pairing_key(
+                &mut hpke,
+                &vector_request(),
+                VECTOR_APPROVING_DEVICE_ID,
+                &recipient_key,
+                &payload,
+            )
+            .ok(),
+            Some(transfer())
+        );
+        // A relay response under a different pairing secret
+        // does not authenticate.
+        let mut forged = vector_request();
+        forged.request.pairing_secret = "C".repeat(43);
+        assert_eq!(
+            decrypt_pairing_key(
+                &mut hpke,
+                &forged,
+                VECTOR_APPROVING_DEVICE_ID,
+                &recipient_key,
+                &payload,
             ),
             Err(PairingTransferError::UnauthenticatedResponse)
+        );
+    }
+
+    #[test]
+    fn recipient_mints_through_the_core_transfer() {
+        let mut hpke = ShellHpke;
+        let recipient = create_pairing_recipient(&mut hpke, &mut OsEntropy, "Phone", None, None)
+            .expect("recipient");
+        assert_eq!(recipient.recipient_public_key.len(), 43);
+    }
+
+    #[test]
+    fn entropy_failure_fails_closed() {
+        let mut hpke = ShellHpke;
+        assert!(hpke
+            .generate_recipient_key_pair(&mut FailingEntropy)
+            .is_none());
+        assert_eq!(
+            encrypt_pairing_key(
+                &mut hpke,
+                &mut FailingEntropy,
+                &vector_request(),
+                VECTOR_APPROVING_DEVICE_ID,
+                &transfer(),
+            ),
+            Err(PairingTransferError::Failed)
         );
     }
 
@@ -347,11 +491,11 @@ mod tests {
 
     #[test]
     fn suite_identifiers_match_the_source_scheme() {
-        // The adapter the coordinator adds must instantiate
-        // exactly these RFC 9180 identifiers (the JS suite:
-        // DhkemX25519HkdfSha256, HkdfSha256, Aes256Gcm, PSK
-        // mode); a crate default of ChaCha20Poly1305 or base
-        // mode would silently break wire compatibility.
+        // The adapter must instantiate exactly these RFC 9180
+        // identifiers (the JS suite: DhkemX25519HkdfSha256,
+        // HkdfSha256, Aes256Gcm, PSK mode); a crate default of
+        // ChaCha20Poly1305 or base mode would silently break
+        // wire compatibility.
         use opentubex_core::sync_pairing_transfer::{
             HPKE_AEAD_ID, HPKE_KDF_ID, HPKE_KEM_ID, HPKE_MODE_PSK,
         };
@@ -359,5 +503,6 @@ mod tests {
         assert_eq!(HPKE_KDF_ID, 0x0001);
         assert_eq!(HPKE_AEAD_ID, 0x0002);
         assert_eq!(HPKE_MODE_PSK, 0x01);
+        assert_eq!(<PairingKem as hpke::Kem>::KEM_ID, HPKE_KEM_ID);
     }
 }

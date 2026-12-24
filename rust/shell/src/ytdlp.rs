@@ -1672,7 +1672,12 @@ fn prepare_temporary_folder(job: &Job, temp_dir: &Path) -> Result<PathBuf, ()> {
 /// Deletes the partial files of a download that will not
 /// continue. Only a validated temporary folder is removed, and
 /// only while it is still a real directory, never through a
-/// symbolic link. Ported from `discardTemporaryDownloadFolder`.
+/// symbolic link. A folder another live process owns (or a
+/// legacy folder changed within a day) is left to it, as in
+/// `find_reusable_temporary_folder`: a cancelled waiting
+/// download or a failed prepare can still record such a folder,
+/// and removing it would delete that process's partial files.
+/// Ported from `discardTemporaryDownloadFolder`.
 fn discard_temporary_folder(job: &Job, temp_dir: &Path) {
     let folder = job
         .temporary_folder
@@ -1684,6 +1689,8 @@ fn discard_temporary_folder(job: &Job, temp_dir: &Path) {
     };
     if is_temporary_download_folder_path(&folder, &job.download_dir(), temp_dir)
         && std::fs::symlink_metadata(&folder).is_ok_and(|metadata| metadata.is_dir())
+        && (temporary_folder_owner(&folder) == Some(Some(std::process::id()))
+            || !temporary_folder_in_use(&folder))
     {
         let _ = std::fs::remove_dir_all(&folder);
     }
@@ -5710,6 +5717,12 @@ mod tests {
         *job.temporary_folder.lock().unwrap() = Some(owned.clone());
         let fresh = prepare_temporary_folder(&job, &temp).unwrap();
         assert_ne!(fresh, owned);
+        assert!(owned.exists());
+        // Discarding a record that still names the other
+        // process's folder (a cancelled waiting download, a
+        // failed prepare) must not remove it either.
+        *job.temporary_folder.lock().unwrap() = Some(owned.clone());
+        discard_temporary_folder(&job, &temp);
         assert!(owned.exists());
         let _ = sleeper.kill();
         let _ = sleeper.wait();

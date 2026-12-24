@@ -217,6 +217,11 @@ const pathOf = (url) => {
 async function scrapeSoundCloudClientId(fetchImpl) {
   const home = await fetchImpl('https://soundcloud.com/', {
     headers: HEADERS,
+    // Redirects are never followed, as in
+    // external-platforms-harness.mjs: another host's answer
+    // is not this platform's evidence, and a bounce must not
+    // point the anonymous fetch at a local address.
+    redirect: 'manual',
     signal: AbortSignal.timeout(TIMEOUT_MS),
   });
   if (!home.ok) throw new Error(`home page HTTP ${home.status}`);
@@ -238,6 +243,7 @@ async function scrapeSoundCloudClientId(fetchImpl) {
     try {
       const script = await fetchImpl(url, {
         headers: HEADERS,
+        redirect: 'manual',
         signal: AbortSignal.timeout(TIMEOUT_MS),
       });
       if (!script.ok) continue;
@@ -262,6 +268,7 @@ export async function checkTrending(plan, fetchImpl = fetch) {
     headers: plan.body
       ? { ...HEADERS, 'Content-Type': 'application/json' }
       : { ...HEADERS, Accept: plan.accept ?? HEADERS.Accept },
+    redirect: 'manual',
     body: plan.body ? JSON.stringify(plan.body) : undefined,
     signal: AbortSignal.timeout(TIMEOUT_MS),
   });
@@ -319,10 +326,12 @@ export function parseArgs(argv) {
       const known = plans.map((plan) => plan.platform);
       for (const name of opts.only) {
         if (!known.includes(name)) {
-          throw new Error(`unknown platform: ${name} (known: ${known.join(', ')})`);
+          // Never echo the name: a pasted credential in
+          // place of a platform must not reach a log.
+          throw new Error(`unknown platform (known: ${known.join(', ')})`);
         }
       }
-    } else throw new Error(`unknown argument: ${arg}`);
+    } else throw new Error('unknown argument');
   }
   return opts;
 }

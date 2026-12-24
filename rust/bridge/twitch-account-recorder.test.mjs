@@ -709,6 +709,8 @@ test('a contradictory top-level claim vetoes four clean sections', () => {
     (s) => { s.error = 'session failed' },
     (s) => { s.passed = false },
     (s) => { s.verdict = 'manual-pending' },
+    (s) => { s.verdict = false },
+    (s) => { s.evidenceTier = 'fixture' },
     (s) => { s.state = 'signed-out' }
   ]) {
     const snapshot = complete({ live: true })

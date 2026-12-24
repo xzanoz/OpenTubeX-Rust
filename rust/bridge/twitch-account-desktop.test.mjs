@@ -249,7 +249,11 @@ test('recorder tracks sign-in/chat/redeem/follow state, no secrets', () => {
   tick()
 
   // An error line carrying credentials is redacted, not kept raw.
-  scene.chatError = 'failed Authorization: Bearer abc.def Authorization: Basic dXNlcjpwYXNz token=xyz password is hunter2 client_id=sekret8 api key: sekret13 token: is sekret9'
+  scene.chatError = 'failed Authorization: Bearer abc.def Authorization: Basic dXNlcjpwYXNz token=xyz password is hunter2 client_id=sekret8 api key: sekret13 token: is sekret9 Authorization: Token planted-auth ' +
+    'Cookie: a=x; b=planted-cookie nonce=planted-nonce ' +
+    'https://user:planted-pass@example.invalid/?code=planted-code' +
+    '&key=planted-key&sig=planted-sig ' +
+    'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.planted-jwt'
   tick()
 
   const done = report.finish()
@@ -269,6 +273,7 @@ test('recorder tracks sign-in/chat/redeem/follow state, no secrets', () => {
   assert.ok(!states.at(-1).chatError.includes('dXNlcjpwYXNz'))
   assert.ok(!states.at(-1).chatError.includes('sekret13'))
   assert.ok(!states.at(-1).chatError.includes('sekret9'))
+  assert.ok(!states.at(-1).chatError.includes('planted'))
   const json = JSON.stringify(done)
   for (const secret of [
     'SecretName', 'ABCD-EFGH', 'secret chat text', '12345', 'someone'
