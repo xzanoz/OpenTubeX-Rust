@@ -401,18 +401,27 @@
 //! lain" menu, yt.nazuaf.com not switched to the
 //! Rust build, the repository README not
 //! replaced, all five P0s stay open, and no P0
+//! status rose), and `1ef282db`
+//! (documentation label refresh only here, over
+//! the P0-hardening batches after `2cbab159`:
+//! mint, SABR, gate, recorder, pairing,
+//! downloads, cast, external, and CI pins, all
+//! code, harness, and CI configuration only; the
+//! iOS/tvOS structural gaps below are stated as
+//! they are, no item was re-audited, and no P0
 //! status rose).
 //! Test counts from the coordinator brief
-//! for `d54e7023`, not recounted here and not a
-//! count for `2cbab159`: web 476,
-//! net 202, and bridge 243/243 in total. No CI
-//! result for `2cbab159` is recorded here; in
+//! for `1ef282db`, not recounted here: web 476,
+//! net 204, and bridge 258/258 in total. The
+//! remote was still `c4f0d78` in that brief, and
+//! no CI result for `1ef282db` is recorded
+//! here; in
 //! the latest CI reported before `afb8d16`
 //! Conflicts, rust, web, and tvos succeeded
 //! and the rest were still running or queued
 //! when reported; running or queued is not a
 //! pass, that report is not a result for
-//! `2cbab159`, and none of that closes a P0
+//! `1ef282db`, and none of that closes a P0
 //! below.
 //!
 //! This module is documentation plus the pure decisions the wiring
@@ -468,7 +477,7 @@
 //! proof (deep-link delivery, PO mint, SABR/UMP playback
 //! in a packaged shell, presentation transitions) is
 //! missing. The five live-proof P0 gates in
-//! `RUST-MIGRATION.md` all five stay open at `2cbab159`:
+//! `RUST-MIGRATION.md` all five stay open at `1ef282db`:
 //! (1) a PO-token mint inside the packaged app,
 //! with live proof still missing;
 //! (2) YouTube/SABR playback end to end, sustained and
@@ -486,14 +495,13 @@
 //! home/search routes (`f16d4bc`, Twitch at `9ac8078`), not yet proven
 //! live, so it closes none of the five
 //! P0 gates. Coordinator brief counts for
-//! `d54e7023`, not recounted here and not a
-//! count for `2cbab159`: web 476 tests
-//! (net 202; bridge 243/243) close none of them.
-//! No CI result for `2cbab159` is recorded here;
+//! `1ef282db`, not recounted here: web 476 tests
+//! (net 204; bridge 258/258) close none of them.
+//! No CI result for `1ef282db` is recorded here;
 //! the latest CI reported before `afb8d16`
 //! (Conflicts, rust, web, and tvos succeeded, the
 //! rest still running or queued when reported) is
-//! not a result for `2cbab159` and closes none of
+//! not a result for `1ef282db` and closes none of
 //! them.
 //! A headless-Chromium harness run did decode
 //! real SABR segments (`currentTime` 2.398 s,
@@ -1355,12 +1363,17 @@ pub const PARITY_AUDIT: &[ParityItem] = &[
                      isolated mint window on either; since \
                      56d21cc the registered po_token_status \
                      command reports supported: false with \
-                     the play-without-po-token fallback, but \
-                     no renderer caller reads it yet), tray \
+                     the play-without-po-token fallback, and \
+                     the watch renderer calls it once and \
+                     gates minting on it), tray \
                      and app menu are \
                      desktop-only, and OS deep-link delivery is \
-                     unproven. tvOS has no Tauri target; the CI \
-                     tvos job builds nothing.",
+                     unproven. tvOS has no Tauri target at \
+                     all, so no Rust tvOS build exists to \
+                     test; the CI tvos job builds nothing \
+                     Rust-side and the Swift tvos/ app stays \
+                     authoritative until Zan decides \
+                     keep-native-or-drop.",
         status: ParityStatus::Partial,
         next_step: "P1: run the debug APK and simulator build on \
                     an emulator/simulator (then a device), prove \
@@ -1530,11 +1543,15 @@ pub const PARITY_AUDIT: &[ParityItem] = &[
 /// yt.nazuaf.com not switched to the Rust build,
 /// the repository README not replaced, all five
 /// P0s staying open, no item re-audited and no
-/// P0 status rose;
+/// P0 status rose, and at `1ef282db` for the
+/// documentation label refresh only here over
+/// the P0-hardening batches after `2cbab159`,
+/// with the iOS/tvOS structural gaps stated as
+/// they are, no item re-audited and no P0
+/// status rose;
 /// coordinator brief test counts for
-/// `d54e7023`, not recounted here and not a
-/// count for `2cbab159`: web 476,
-/// net 202, bridge 243/243,
+/// `1ef282db`, not recounted here: web 476,
+/// net 204, bridge 258/258,
 /// bridge Twitch account tests 14/14 last
 /// known; the
 /// SoundCloud/PeerTube/Rumble trending endpoint fixes
@@ -1543,12 +1560,13 @@ pub const PARITY_AUDIT: &[ParityItem] = &[
 /// proof claimed, and continuation load-more is
 /// wired in code for the non-Twitch home/search
 /// route and Twitch live/search, not yet proven live;
-/// no CI result for `2cbab159` is recorded here,
+/// no CI result for `1ef282db` is recorded here
+/// (remote still `c4f0d78` in the brief),
 /// and in the latest CI reported before
 /// `afb8d16` Conflicts, rust, web, and tvos
 /// succeeded and the rest were still running or
 /// queued when reported, which is not a pass for
-/// the rest and not a result for `2cbab159`); the
+/// the rest and not a result for `1ef282db`); the
 /// rest stand
 /// as last audited. Closed and therefore absent: the
 /// renderer PO-mint dispatch (opentubex-web
@@ -1584,7 +1602,7 @@ pub const PARITY_AUDIT: &[ParityItem] = &[
 /// Innertube P1, not as a P0 closure.
 pub const NEXT_GAPS: &[(&str, &str, &str)] = &[
     ("P0", "Innertube and SABR data path",
-     "The plain web has a fetch UMP transport (createWebSabrUmpRequest in rust/bridge/player-bridge.js, SabrUmpHost::Web in rust/crates/opentubex-web/src/player.rs), but its CORS path to googlevideo is unproven in a real browser and a rejected fetch has no runtime fallback to a direct or manifest source, so the player can fail outright on plain web; plain-web BotGuard would also run in the page, not an isolated session. Code only, audited at e6b57cce; no live plain-web or phone SABR run, so this gap stands."),
+     "The plain web has a fetch UMP transport (the sabrUmpRequest hook, createWebSabrUmpRequest in rust/bridge/player-bridge.js, SabrUmpHost::Web in rust/crates/opentubex-web/src/player.rs), but its CORS path to googlevideo is unproven in a real browser and a rejected fetch has no runtime fallback to a direct or manifest source, so the player can fail outright on plain web; plain-web BotGuard would also run in the page, not an isolated session. Code only, audited at e6b57cce; no live plain-web or phone SABR run, so this gap stands."),
     ("P1", "Session, permissions, proxy, and request hooks",
      "macOS proxy applies only on macOS 14+ (macos-proxy is default-on in rust/shell/Cargo.toml, gated helper in po_token.rs macos_proxy_supported_for/proxy_url_supported); below 14 windows log direct, and no real-Mac proof exists yet; proxy_enable/disable cannot retarget open windows (creation-time proxy_url only)."),
     ("P1", "Deep links (opentubex://)",
@@ -1598,7 +1616,7 @@ pub const NEXT_GAPS: &[(&str, &str, &str)] = &[
     ("P1", "External routes (Twitch and friends)",
      "External home/search and Twitch are wired code, not live proof (live-proof P0 gate 5): since e6e67a4 the non-Twitch platforms (SoundCloud, Bilibili, Dailymotion, PeerTube, media.ccc, Odysee, Rumble) load home and search through ExternalTarget::Home and screens/external_home.rs ExternalHomeScreen, planned and folded by external_home_requests/external_home_document in rust/crates/opentubex-web/src/data.rs, and since 5abca00 twitch_shell_state in app.rs supplies rewards and the sign-in/sign-out/send/redeem/follow callbacks as Some in the shell (rust/shell/src/twitch_account.rs, token never reaches the renderer; None and honest not-wired states on the plain web), with Twitch live chat reading anonymously over the IRC WebSocket (TwitchChatPanel in screens/external.rs); the SoundCloud/PeerTube/Rumble trending endpoints were fixed in code at 96dd1a3 (formatted at 4c6f27c) after the earlier live check failed on the old endpoints, with no new live or desktop proof claimed, and continuation load-more is wired in code for non-Twitch home/search (f16d4bc) and Twitch live/search at 9ac8078 (data.rs twitch_page_requests, app.rs load_more_external, TwitchScreen props), not yet proven live, so load-more closes none of the five live-proof P0 gates and gate 5 stays open; Rumble browser-check detection from the page head (net rumble_text.rs is_browser_check) and challenge/fetch user-agent alignment landed in code at de4e891, still not proven live; yet no platform has a recorded desktop home/search, open/challenge/play, or Twitch sign-in/send/redeem/follow run and embed/live playback is unproven there; the external recorder verdicts were hardened at 00a70cd and at 7ab1118 rust/bridge/twitch-account-recorder.mjs exists, an offline snapshot-to-verdict recorder for those account outcomes (passed only on complete live evidence, secrets counted never printed; bridge account tests last known 14/14), recorder harness only with no live proof, watching still needs no account, and gate 5 stays open; at 34f7282 twitch_account_validate is wired in the shell (rust/shell/src/twitch_account.rs) and called by the renderer (app.rs), with no live validation run recorded; at 6d04506 the account console chains into the recorder (desktop-session.sh --twitch-account runs it over the console snapshot skeleton), the shell stores a refresh token and refreshes once on a 401, and follows have one source of truth (account when signed in in the shell, local list otherwise), still with no live account run; at 10dd9ed Twitch follows sync with the account and at c5d898f pending follow/unfollow changes are resent (pendingFollows), code only with no live account run; at b9d836b the external harness and Twitch recorder verdicts were hardened further (claim-shaped error vetoes, linked identities counted once, flood pages counted as zero, normalized duplicate sections and conflicting user identity refused), and at 003f2ba the external and Twitch recorders decode encoded label spellings (numeric and separator entities, percent-encoded ASCII, backslash escapes, fullwidth and accented forms) before matching secret labels and failure claims, harness only with no live proof. (SoundCloud permalink, Odysee reference and playlist, and Bilibili series load through external_followup_requests in rust/crates/opentubex-web/src/data.rs; categories are Twitch-only in the original too.)"),
     ("P1", "Mobile (Android/iOS)",
-     "CI builds only (live-proof P0 gate 4): Android debug APK from the tracked rust/shell/gen/android project and unsigned iOS simulator app with gen/apple generated in-job on macOS, not yet committed (CI uploads the generated gen/apple project as a review artifact and queues the macOS shell leg and iOS job FIFO per ref with queue: max, .github/workflows/rust.yml; at e6e67a4 android succeeded and iOS and macOS were still pending, and a pending job is not a pass), no emulator/simulator/device run and no signed release; mobile window takes no session proxy, PO webview refuses Android and iOS and po_token_status reports the play-without-po-token fallback and the watch renderer now calls it once on mount and gates minting on it (rust/shell/src/po_token.rs), not yet proven on a device, deep-link delivery unproven, tvOS has no Tauri target. At 003f2ba the workflows that still had no concurrency group gained one (write/publish queue with queue: max and never cancel in progress; CodeQL and the Windows registry tests cancel only superseded pull request runs); CI configuration, not a green run or a device install."),
+     "CI builds only (live-proof P0 gate 4): Android debug APK from the tracked rust/shell/gen/android project and unsigned iOS simulator app with gen/apple generated in-job on macOS, not yet committed (CI uploads the generated gen/apple project as a review artifact and queues the macOS shell leg and iOS job FIFO per ref with queue: max, .github/workflows/rust.yml; at e6e67a4 android succeeded and iOS and macOS were still pending, and a pending job is not a pass), no emulator/simulator/device run and no signed release; mobile window takes no session proxy, PO webview refuses Android and iOS and po_token_status reports the play-without-po-token fallback and the watch renderer now calls it once on mount and gates minting on it (rust/shell/src/po_token.rs), not yet proven on a device, deep-link delivery unproven, tvOS has no Tauri target. At 003f2ba the workflows that still had no concurrency group gained one (write/publish queue with queue: max and never cancel in progress; CodeQL and the Windows registry tests cancel only superseded pull request runs); CI configuration, not a green run or a device install. Structural at 1ef282db: gen/apple is still generated in CI on macOS and not committed (unlike gen/android), the iOS build is unsigned simulator only with no signed IPA and no isolated mint window, and tvOS has no Tauri target at all, so there is no Rust tvOS build to install and Zan's keep-native-or-drop decision is still open; the Swift ios/ and tvos/ shells stay authoritative."),
     ("P2", "Downloads and yt-dlp",
      "The shell downloads queue is real in code (rust/shell/src/ytdlp.rs: start_download queues past 4 active, drain follows queuePosition, ytdlp_download_move changes start order) with shell log/open/remove-file commands the renderer invokes, and the downloads screen shows queued rank; unfinished jobs persist to yt-dlp-download-queue.json in the app data folder and restore after a restart (a job running at close returns paused as interrupted), and a paused or interrupted job resumes in code (a waiting job rebuilds its launch with yt-dlp --continue so a partial file resumes where that is safe, and a resume validation refuses stays paused), and partial files go to a per-job temporary folder in code (prepare_temporary_folder/add_temporary_paths in rust/shell/src/ytdlp.rs: --paths temp:<folder> beside the finished file, system-temp fallback, owner-marked, reused on restore, stale folders swept, only validated folders removed), and at 4175834 the queue file is size-capped, a symlinked queue file is replaced instead of followed, duplicate queue positions are renumbered, and a job paused before any pid exists pauses, and at b9d836b restore opens only regular files so a planted FIFO queue file or temporary-folder owner mark cannot hang startup, and at 003f2ba the shell snapshot carries the renderer row fields (errorMessage, hasLog, mode, videoId, playlistId, destinationCount) and the renderer merges live yt-dlp-download events plus an initial ytdlp_download_list into its carrier rows (apply_download_snapshot in rust/crates/opentubex-web/src/app.rs), so a restored queue shows current status and unknown jobs get their own row, but no desktop run proves the queue, the restore, the resume, the snapshot merge, or the temporary-folder reuse and cleanup."),
     ("P2", "Datastore and settings data",

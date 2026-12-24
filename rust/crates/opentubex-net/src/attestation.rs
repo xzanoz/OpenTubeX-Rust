@@ -616,6 +616,9 @@ fn header_safe(value: &str) -> bool {
 /// within the size cap may name it, with a real host and no
 /// userinfo, whitespace, control byte, or backslash a URL parser
 /// downstream might read differently than this check did.
+/// `googleapis.com` is not an interpreter host, matching the
+/// shell's pin: its storage hosts serve raw user-uploaded files,
+/// which is not Google's interpreter however the URL arrived.
 fn validate_interpreter_url(url: &str) -> Result<(), Error> {
     let authority = url
         .strip_prefix("https://")
@@ -629,7 +632,6 @@ fn validate_interpreter_url(url: &str) -> Result<(), Error> {
                     "youtube.com",
                     "youtube-nocookie.com",
                     "google.com",
-                    "googleapis.com",
                     "gstatic.com",
                 ]
                 .iter()
@@ -1357,13 +1359,17 @@ mod tests {
         assert_eq!(header(&seen[0], "X-Goog-Visitor-Id"), None);
 
         // The public interpreter_url refuses what resolve refuses:
-        // plain http, an empty host, and userinfo naming another
-        // authority than the one a reader sees.
+        // plain http, an empty host, userinfo naming another
+        // authority than the one a reader sees, and Google
+        // storage hosts serving raw user-uploaded files.
         for wrapped in [
             "http://www.youtube.com/x.js",
             "https:///x.js",
             "https://www.youtube.com@evil.example/x.js",
             "https://www.youtube.com\\@evil.example/x.js",
+            "https://storage.googleapis.com/bucket/x.js",
+            "https://bucket.storage.googleapis.com/x.js",
+            "https://firebasestorage.googleapis.com/v0/b/bucket/o/x.js?alt=media",
         ] {
             let mut raw = parse_watch_page(WATCH_PAGE_NO_INTERPRETER).unwrap();
             raw.initial_attestation_data["R"]["bgChallenge"]["interpreterUrl"] =

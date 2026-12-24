@@ -1154,12 +1154,20 @@ fn require_object(value: &Value, name: &str) -> Result<(), String> {
 /// so case and Unicode spellings cannot slip past. User-content
 /// domains (`googleusercontent.com`) are deliberately absent:
 /// code someone else uploaded is not Google's interpreter.
+/// `googleapis.com` is absent for the same reason: its storage
+/// hosts (`storage.googleapis.com`, a bucket's own
+/// `<bucket>.storage.googleapis.com`, `firebasestorage.googleapis.com`,
+/// the `www.googleapis.com` download endpoint) serve raw
+/// user-uploaded files with no redirect, so a renderer-chosen
+/// challenge naming one would run arbitrary uploaded code in
+/// the mint window. The GenerateIT API host
+/// (`jnn-pa.googleapis.com`) is unaffected: the bridge builds
+/// that URL itself, it never arrives as an interpreter URL.
 fn interpreter_host(host: &str) -> bool {
     [
         "youtube.com",
         "youtube-nocookie.com",
         "google.com",
-        "googleapis.com",
         "gstatic.com",
     ]
     .iter()
@@ -3273,6 +3281,18 @@ mod tests {
             serde_json::json!("//example.invalid/i.js"),
             serde_json::json!("https://www.youtube.com.example.invalid/i.js"),
             serde_json::json!("https://evilyoutube.com/i.js"),
+            // Google storage hosts serve raw user-uploaded files
+            // with no redirect for the bridge to refuse, so a
+            // challenge naming one is uploaded code, not the
+            // interpreter, in every spelling of that service.
+            serde_json::json!("https://storage.googleapis.com/bucket/i.js"),
+            serde_json::json!("https://bucket.storage.googleapis.com/i.js"),
+            serde_json::json!(
+                "https://firebasestorage.googleapis.com/v0/b/bucket/o/i.js?alt=media"
+            ),
+            serde_json::json!(
+                "https://www.googleapis.com/download/storage/v1/b/bucket/o/i.js?alt=media"
+            ),
             serde_json::json!("https://www.youtube.com:8443/i.js"),
             serde_json::json!("data:text/javascript,evil()"),
             serde_json::json!("https://user:secret@example.invalid/i.js"),

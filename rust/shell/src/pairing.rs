@@ -113,7 +113,11 @@
 //! failure after the claim keeps the claim (the source's
 //! `pairingApproval`), so retrying the same code re-sends
 //! the sealed payload instead of claiming an
-//! already-claimed session. One honest limit:
+//! already-claimed session; the kept claim is bound to
+//! the username, privacy key, and salt it was claimed
+//! under and to the session's expiry, so a retry after
+//! signing into another account (or past expiry) sends
+//! nothing, and cancelling drops the claim. One honest limit:
 //! the approver path is proven only against a fake
 //! transport offline, not against a live sync server.
 //! [`pairing_handler`] is the legacy synchronous entry
@@ -1458,8 +1462,18 @@ enum PairingFlow {
 
 /// A claimed approval awaiting its seal or its approve
 /// call. `token` is the fresh session token the claim
-/// minted for the new device; it is wiped on drop and
-/// never `Debug`-printed (the flow enum has no `Debug`).
+/// minted for the new device; it and the approver inputs
+/// the claim was made under are wiped on drop and never
+/// `Debug`-printed (the flow enum has no `Debug`). The
+/// inputs stay only so a retry can prove it is still the
+/// same signed-in account that claimed: a retry under a
+/// different username, privacy key, or salt would seal
+/// (or re-send) a transfer for the claimed account while
+/// the user believes they approve into the account now
+/// signed in, so it is refused instead. `expires_at_ms`
+/// is the claimed session's own expiry; a retry past it
+/// drops the kept claim and its secrets instead of
+/// sending an approve the server can only refuse.
 struct ApproverFlow {
     bound: BoundPairingQrRequest,
     approving_device_id: String,
@@ -1470,12 +1484,19 @@ struct ApproverFlow {
     /// approver showed stays the code inside.
     verification_code: String,
     token: String,
+    username: String,
+    privacy_key: String,
+    privacy_salt: String,
+    expires_at_ms: i64,
     encrypted_payload: Option<String>,
 }
 
 impl Drop for ApproverFlow {
     fn drop(&mut self) {
         wipe_string(&mut self.token);
+        wipe_string(&mut self.username);
+        wipe_string(&mut self.privacy_key);
+        wipe_string(&mut self.privacy_salt);
     }
 }
 
@@ -2333,6 +2354,30 @@ fn pairing_action_with<T: PairingTransport>(
                         "origin": origin,
                     }))
                 }
+                Some(PairingFlow::Approver(flow))
+                    if action == "cancelReceiverPairing"
+                        && origin
+                            .map(str::trim)
+                            .filter(|origin| !origin.is_empty())
+                            .is_none_or(|origin| origin == flow.bound.request.origin) =>
+                {
+                    // A kept claim can be dropped on cancel
+                    // (the source clears `pairingApproval`
+                    // when the prompt closes); there is no
+                    // recipient token here to delete the
+                    // claimed session with, so it expires on
+                    // the server unapproved. Without this a
+                    // claim whose account changed could
+                    // never be cleared except by starting an
+                    // unrelated flow.
+                    let origin = flow.bound.request.origin.clone();
+                    drop(flow);
+                    state.finish(None);
+                    Ok(serde_json::json!({
+                        "state": "cancelled",
+                        "origin": origin,
+                    }))
+                }
                 other => {
                     state.finish(other);
                     Err("No pairing code is waiting for confirmation.".to_owned())
@@ -2456,12 +2501,43 @@ fn pairing_action_with<T: PairingTransport>(
             let (mut approval, invite_account_id) = match replaced {
                 Some(PairingFlow::Approver(flow))
                     if flow.bound.request == request
-                        && flow.approving_device_id == approving_device_id
-                        && account_id
-                            .map(str::trim)
-                            .filter(|id| !id.is_empty())
-                            .is_none_or(|id| id == flow.bound.account_id) =>
+                        && flow.approving_device_id == approving_device_id =>
                 {
+                    // The kept claim is only reusable by the
+                    // account that claimed it. Past the
+                    // session's expiry it is dead: drop it
+                    // (and its secrets) instead of sending
+                    // an approve the server can only refuse.
+                    if now_ms() >= flow.expires_at_ms {
+                        state.finish(None);
+                        return Err("The pairing request changed on the sync server.".to_owned());
+                    }
+                    // A retry naming another account, or
+                    // carrying another username, privacy
+                    // key, or salt, is a different signed-in
+                    // account than the one that claimed:
+                    // approving would pair the new device
+                    // into the claimed account under the
+                    // other account's token, or seal the
+                    // other account's key beside the claimed
+                    // account's fresh token. Refuse without
+                    // sending, and keep the claim so signing
+                    // back in can still retry it (or cancel
+                    // drops it).
+                    if account_id
+                        .map(str::trim)
+                        .filter(|id| !id.is_empty())
+                        .is_some_and(|id| id != flow.bound.account_id)
+                        || flow.username != username
+                        || flow.privacy_key != privacy_key
+                        || flow.privacy_salt != privacy_salt
+                    {
+                        state.finish(Some(PairingFlow::Approver(flow)));
+                        return Err(
+                            "The signed-in sync account changed since this pairing was claimed. Sign back in to retry, or cancel pairing."
+                                .to_owned(),
+                        );
+                    }
                     (Some(flow), None)
                 }
                 other => {
@@ -2557,6 +2633,10 @@ fn pairing_action_with<T: PairingTransport>(
                             random_code.clone()
                         },
                         token: std::mem::take(&mut claim.jwt),
+                        username: username.to_owned(),
+                        privacy_key: privacy_key.to_owned(),
+                        privacy_salt: privacy_salt.to_owned(),
+                        expires_at_ms: claim.session.expires_at_ms,
                         encrypted_payload: None,
                     }));
                 }
@@ -2898,8 +2978,14 @@ fn inviter_poll<T: PairingTransport>(
 /// Approving a scanned code (`usePairingCode` with
 /// `invite: false`) additionally takes this device's
 /// `account_token`, `privacy_key`, `privacy_salt`, and
-/// `username`; they are wiped once the step returns and
-/// never echoed in a reply or error. The blocking
+/// `username`; the copies handed in here are wiped once
+/// the step returns and never echoed in a reply or
+/// error, though a claim kept after a failed seal or
+/// approve retains the username, key, and salt it was
+/// claimed under (never the account token) so a retry
+/// can prove it is still that account; cancelling, a
+/// retry past the session's expiry, or any replacing
+/// action drops and wipes them. The blocking
 /// exchange runs on `spawn_blocking`; the flow state (and
 /// the recipient private key in it) stays shell-side.
 #[tauri::command]
@@ -6087,6 +6173,131 @@ mod tests {
         assert_eq!(sent.len(), 3);
         assert_eq!(sent[2].0, "POST");
         assert!(sent[2].1.ends_with("/claim"), "{}", sent[2].1);
+    }
+
+    #[test]
+    fn approver_retry_refuses_a_changed_account_and_cancel_drops_the_claim() {
+        // Claim succeeds, approve is refused: the claim is
+        // kept. Retrying the same code after signing into
+        // another account (same shape, different privacy
+        // key) must not approve the claimed session under
+        // that account or seal its key beside the claimed
+        // account's fresh token: nothing is sent, no secret
+        // is echoed, and the claim survives for the account
+        // that made it. Cancelling then drops the claim, so
+        // the same code claims afresh instead of reusing it.
+        let state = PairingFlowState::default();
+        let fake = FlowTransport::default();
+        fake.queue(vec![
+            FlowResponse::Fixed(200, claim_body()),
+            FlowResponse::Fixed(500, "{}".to_owned()),
+        ]);
+        let code = qr_code();
+        flow_action_approver(
+            &state,
+            &fake,
+            "usePairingCode",
+            Some(&code),
+            Some(ORIGIN),
+            Some(false),
+            Some(ACCOUNT_ID),
+            approver_inputs(),
+        )
+        .expect_err("approve refused");
+        let changed = ApproverInputs {
+            privacy_key: Some("BAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8="),
+            ..approver_inputs()
+        };
+        let refused = flow_action_approver(
+            &state,
+            &fake,
+            "usePairingCode",
+            Some(&code),
+            Some(ORIGIN),
+            Some(false),
+            None,
+            changed,
+        )
+        .expect_err("changed account");
+        assert!(refused.contains("account changed"), "{refused}");
+        assert!(!refused.contains("BAECAwQF"), "{refused}");
+        assert_eq!(fake.sent().len(), 2);
+        // A cancel naming another origin leaves the claim
+        // untouched, as with the other flows.
+        flow_action(
+            &state,
+            &fake,
+            "cancelReceiverPairing",
+            None,
+            Some("https://other.example.com"),
+            None,
+            None,
+        )
+        .expect_err("wrong origin");
+        assert_eq!(fake.sent().len(), 2);
+        let cancelled = flow_action(
+            &state,
+            &fake,
+            "cancelReceiverPairing",
+            None,
+            Some(ORIGIN),
+            None,
+            None,
+        )
+        .expect("cancelled");
+        assert_eq!(cancelled["state"], "cancelled");
+        assert_eq!(fake.sent().len(), 2);
+        fake.queue(vec![
+            FlowResponse::Fixed(200, claim_body()),
+            FlowResponse::Fixed(204, String::new()),
+        ]);
+        flow_action_approver(
+            &state,
+            &fake,
+            "usePairingCode",
+            Some(&code),
+            Some(ORIGIN),
+            Some(false),
+            Some(ACCOUNT_ID),
+            approver_inputs(),
+        )
+        .expect("fresh claim approved");
+        let sent = fake.sent();
+        assert_eq!(sent.len(), 4);
+        assert!(sent[2].1.ends_with("/claim"), "{}", sent[2].1);
+        assert_eq!(sent[3].0, "PUT");
+
+        // A kept claim past its session expiry is dropped
+        // without sending, not held for a retry the server
+        // can only refuse.
+        let state = PairingFlowState::default();
+        let fake = FlowTransport::default();
+        let inputs = approver_inputs();
+        *state.inner.lock().expect("state") = Some(PairingFlow::Approver(Box::new(ApproverFlow {
+            bound: vector_request(),
+            approving_device_id: "MDEyMzQ1Njc4OTo7PD0-Pw".to_owned(),
+            verification_code: "123456".to_owned(),
+            token: "fresh.pairing.token".to_owned(),
+            username: inputs.username.expect("username").to_owned(),
+            privacy_key: inputs.privacy_key.expect("key").to_owned(),
+            privacy_salt: inputs.privacy_salt.expect("salt").to_owned(),
+            expires_at_ms: 1,
+            encrypted_payload: None,
+        })));
+        let refused = flow_action_approver(
+            &state,
+            &fake,
+            "usePairingCode",
+            Some(&code),
+            Some(ORIGIN),
+            Some(false),
+            Some(ACCOUNT_ID),
+            approver_inputs(),
+        )
+        .expect_err("expired claim");
+        assert!(refused.contains("changed on the sync server"), "{refused}");
+        assert!(fake.sent().is_empty());
+        assert!(state.inner.lock().expect("state").is_none());
     }
 
     #[test]

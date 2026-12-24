@@ -1334,3 +1334,94 @@ test('SVG xlink:href loads are counted, not clean', async () => {
   assert.match(report.externalWarning, /cross-origin/)
   assert.equal(report.verdict, 'measured-with-warnings-manual-pending')
 })
+
+test('worklet addModule loads are counted, not clean', async () => {
+  // Worklet.addModule(url) loads a module script like a worker,
+  // but named no import, worker, or element src: a bundle
+  // shipped only through audioWorklet/paintWorklet.addModule
+  // vanished from both totals under the clean verdict, in
+  // fetched and inline scripts, extensionless included, and
+  // its computed spellings counted as no dynamic load either.
+  // The bracket spelling and a bare extensionless inline
+  // address (a relative URL, not a bare specifier) evaded the
+  // same way.
+  const base = {
+    newUrl: 'http://127.0.0.1:9/new/', oldUrl: 'http://127.0.0.1:9/old/',
+    runs: 5, head: 'abcdef0' }
+  const shell = (extraHtml = '', js = 'x') => async url =>
+    url.endsWith('.wasm')
+      ? new Response('\0asm' + 'x'.repeat(70000),
+          { headers: { 'content-type': 'application/wasm' } })
+      : url.includes('app.js')
+        ? new Response(url.includes('/old/') ? 'y' : js)
+        : url.endsWith('/w')
+          ? new Response('z'.repeat(10))
+          : htmlRes('<script src="app.js"></script>' +
+              "<script>init('./app_bg.wasm')</script>" +
+              (url.includes('/new/') ? extraHtml : ''))
+  for (const [label, fetchImpl, field] of [
+    ['fetched audio worklet', shell('',
+      "ctx.audioWorklet.addModule('https://cdn.example/w.js')"),
+      'externalAssetCount'],
+    ['fetched paint worklet extensionless', shell('',
+      "CSS.paintWorklet.addModule('https://cdn.example/w')"),
+      'externalAssetCount'],
+    ['inline extensionless', shell(
+      "<script>ctx.audioWorklet.addModule('https://cdn.example/w')" +
+      '</script>'), 'externalAssetCount'],
+    ['handler extensionless', shell(
+      '<body onload="ctx.audioWorklet.addModule(' +
+      "'https://cdn.example/w')\">"), 'externalAssetCount'],
+    ['same-origin lazy', shell('',
+      "ctx.audioWorklet.addModule('./lazy-worklet.js')"),
+      'unmeasuredAssetCount'],
+    ['literal after comment', shell('',
+      "ctx.audioWorklet.addModule(/*c*/'./lazy-worklet.js')"),
+      'unmeasuredAssetCount'],
+    ['fetched bracket', shell('',
+      "ctx.audioWorklet['addModule']('https://cdn.example/w')"),
+      'externalAssetCount']
+  ]) {
+    const report = await compareLoads({ ...base, fetchImpl })
+    assert.equal(report.passed, false, label)
+    assert.equal(report.new.runs[0][field], 1, label)
+    assert.equal(report.new.runs[0].dynamicLoadCount, 0, label)
+    assert.equal(report.verdict,
+      'measured-with-warnings-manual-pending', label)
+  }
+  for (const [label, fetchImpl] of [
+    ['variable', shell('', 'ctx.audioWorklet.addModule(moduleUrl)')],
+    ['template', shell('',
+      'ctx.audioWorklet.addModule(`https://cdn.example/${name}`)')],
+    ['concat', shell('',
+      "ctx.audioWorklet.addModule('https://' + host)")],
+    ['bracket variable', shell('',
+      "ctx.audioWorklet['addModule'](moduleUrl)")]
+  ]) {
+    const report = await compareLoads({ ...base, fetchImpl })
+    assert.equal(report.passed, false, label)
+    assert.ok(report.new.runs[0].dynamicLoadCount >= 1, label)
+    assert.match(report.dynamicWarning, /computed address/, label)
+    assert.equal(report.verdict,
+      'measured-with-warnings-manual-pending', label)
+  }
+  // A worklet module that is the already-measured bundle adds
+  // no uncounted weight and stays clean.
+  const report = await compareLoads({ ...base, fetchImpl: shell('',
+    "ctx.audioWorklet.addModule('./app.js')") })
+  assert.equal(report.passed, false)
+  assert.equal(report.new.runs[0].externalAssetCount, 0)
+  assert.equal(report.new.runs[0].unmeasuredAssetCount, 0)
+  assert.equal(report.new.runs[0].dynamicLoadCount, 0)
+  assert.equal(report.verdict, 'measured-manual-pending')
+  // A bare extensionless inline address is a relative URL:
+  // measured as an asset (app.js, wasm, and w), not dropped
+  // as a bare specifier and not flagged unmeasured.
+  const bare = await compareLoads({ ...base, fetchImpl: shell(
+    "<script>ctx.audioWorklet.addModule('w')</script>") })
+  assert.equal(bare.new.runs[0].assetCount, 3)
+  assert.equal(bare.new.runs[0].externalAssetCount, 0)
+  assert.equal(bare.new.runs[0].unmeasuredAssetCount, 0)
+  assert.equal(bare.new.runs[0].dynamicLoadCount, 0)
+  assert.equal(bare.verdict, 'measured-manual-pending')
+})

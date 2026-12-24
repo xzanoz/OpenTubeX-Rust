@@ -76,8 +76,12 @@
 //   fail, exception, or false veto or scrub the same way, as
 //   do a short reversed label (yek, nip), a compound with one
 //   half reversed (nekotAccess, hasDeliaf), and a spaced
-//   leet or reversed spelling (t 0 k 3 n, d e l i a f), and
-//   a ROT13 spelling whole, spaced, separator-joined, or as
+//   leet or reversed spelling (t 0 k 3 n, d e l i a f), a
+//   leet spelling with 2 for z or | for l (auth0r12at10n,
+//   f41|ed), the compound labels and claim and failure
+//   words in full in either spelling (m4573rk3y,
+//   yekretsam, twj, result: 'gnitiawa', nidengis: false),
+//   and a ROT13 spelling whole, spaced, separator-joined, or as
 //   one half of a compound (gbxra, g b x r a, accessGbxra,
 //   chatSnvyrq, result: 'snvyrq'), an Atbash spelling
 //   the same ways (glpvm, g l p v m, accessGlpvm,
@@ -125,7 +129,7 @@ import { createReadStream } from 'node:fs'
 import { pathToFileURL } from 'node:url'
 
 const SECRET_KEY =
-  /token|secret|passkey|keystore|hmac|password|passwd|pass[-_]?word|passphrase|passcode|pincode|authorization|cookie|device[-_]?code|user[-_]?code|verification[-_]?code|auth[-_]?code|api[-_.]?key|client[-_.]?id|credential|session|bearer|private[-_.]?key|one[-_]?time[-_]?code|oauth|jwt|otp|totp|mfa|2fa|two[-_]?factor|csrf|xsrf|signature|signing|encryption[-_]?key|master[-_]?key|access[-_]?key|verifier|nonce|assertion|attestation|digest|proof|entropy|magic[-_]?link|signed[-_]?url|presigned|(?:reset|invite)[-_]?link|(?:confirmation|activation|login|security|recovery|backup|authentication)[-_]?code|(?:recovery|backup)[-_]?phrase|(?:stream|ssh|decryption|auth|login|recovery|backup|channel|device|user)[-_]?key|(?:channel|stream|redeem|gift|promo|invite|join|access)[-_]?code|(?:recovery|backup|master)[-_]?seed|webhook|dsn|(^|[-_])(?:auth|pass|pwd|pin|salt)($|[-_])/i
+  /token|secret|passkey|keystore|hmac|password|passwd|pass[-_]?word|passphrase|passcode|pincode|authorization|cookie|device[-_]?code|user[-_]?code|verification[-_]?code|auth[-_]?code|api[-_.]?key|client[-_.]?(?:id|key)|seed[-_]?code|credential|session|bearer|private[-_.]?key|one[-_]?time[-_]?code|oauth|jwt|otp|totp|mfa|2fa|two[-_]?factor|csrf|xsrf|signature|signing|encryption[-_]?key|master[-_]?key|access[-_]?key|verifier|nonce|assertion|attestation|digest|proof|entropy|magic[-_]?link|signed[-_]?url|presigned|(?:reset|invite)[-_]?link|(?:confirmation|activation|login|security|recovery|backup|authentication)[-_]?code|(?:recovery|backup|seed)[-_]?phrase|(?:stream|ssh|decryption|auth|login|recovery|backup|channel|device|user)[-_]?key|(?:channel|stream|redeem|gift|promo|invite|join|access)[-_]?code|(?:recovery|backup|master)[-_]?seed|webhook|dsn|(^|[-_])(?:auth|pass|pwd|pin|salt)($|[-_])/i
 // The short names a device-code snapshot actually uses (code,
 // passcode, pinCode, authValue, key, mfa, seed) at a word edge
 // or camel boundary, without matching author, monkey,
@@ -277,11 +281,39 @@ const LEET_WORDS = new Set(('token secret password passphrase passcode passwd ' 
   'notconnected notverified unverified loggedout notloggedin ' +
   'notauthenticated unauthenticated notallowed notapproved unapproved ' +
   'notdone notcompleted notvisible invisible disallowed notonline ' +
-  'notactive notvalid').split(' '))
+  'notactive notvalid ' +
+  // The compound labels and the claim and failure words in
+  // full: m4573rk3y, yekretsam, twj, and dwp are the
+  // masterkey, jwt, and pwd labels their plain spellings
+  // already scrub as, and gnitiawa, nidengis, and 3n4813d
+  // veto like awaiting, signedin, and enabled.
+  'keystore pincode usercode authcode onetimecode jwt masterkey ' +
+  'verifier assertion attestation digest proof magiclink signedurl ' +
+  'presigned resetlink invitelink confirmationcode activationcode ' +
+  'securitycode backupcode authenticationcode backupphrase sshkey ' +
+  'authkey backupkey userkey redeemcode giftcode promocode ' +
+  'invitecode joincode backupseed masterseed pwd done signedin ' +
+  'issignedin loggedin authenticated authorized sent redeemed ' +
+  'following isfollowing followed hasfollowed enabled active ready ' +
+  'connected online visible clickable allowed granted accepted ' +
+  'approved present exists found reachable working operational ' +
+  'healthy awaiting queued processing inprogress started attempted ' +
+  'notsent unsent unfollowed alreadysignedin codepending notwired ' +
+  'notredeemed notfollowed sendnotconfirmed notattempted ' +
+  'alreadyfollowing notfollowing liveincomplete notsuccess ' +
+  'nonsuccess notclickable notgranted notaccepted notpresent ' +
+  'notreachable notworking notoperational nothealthy notauthorized ' +
+  'notcomplete notsuccessful failing fails crashed crash broken ' +
+  'notavailable undelivered notdelivered unreachable halted stopped ' +
+  'interrupted missing empty none notconfirmed issimulated ' +
+  'problem fetch seedcode clientkey').split(' '))
 const LEET_COMPOUND = new RegExp([...LEET_WORDS]
   .filter((word) => word.length >= 5).join('|'))
-const LEET = { 0: 'o', 1: 'il', 3: 'e', 4: 'a', 5: 's', 6: 'g', 7: 't',
-  8: 'b', 9: 'g', '@': 'a', $: 's', '!': 'i', '+': 't', '€': 'e' }
+// 2 for z and | for i or l are leet spellings too:
+// auth0r12at10n and f41|ed name authorization and failed.
+const LEET = { 0: 'o', 1: 'il', 2: 'z', 3: 'e', 4: 'a', 5: 's', 6: 'g',
+  7: 't', 8: 'b', 9: 'g', '@': 'a', $: 's', '!': 'i', '+': 't',
+  '€': 'e', '|': 'il' }
 const rot13 = (word) => word.replace(/[a-z]/g, (ch) =>
   String.fromCharCode((ch.charCodeAt(0) - 84) % 26 + 97))
 const atbash = (word) => word.replace(/[a-z]/g, (ch) =>
@@ -322,7 +354,7 @@ const foldWord = (lower, exactOnly) => {
   if (lower.length < 2 || lower.length > 32 ||
       LEET_WORDS.has(lower)) return null
   const candidates = []
-  if (/[013456789@$!+€]/.test(lower)) {
+  if (/[0123456789@$!+€|]/.test(lower)) {
     candidates.push(...leetForms(lower))
   }
   // A short reversed word (yek, nip, liaf) is the label or
@@ -410,7 +442,7 @@ const foldLeetReversed = (value) => value
   // the label or failure it poses as, like the plain spaced
   // spelling collapseLabels already joins; a spaced run
   // joining to no known word (a b c, Top 10) stays as written.
-  .replace(/\b[A-Za-z0-9@$!+€](?:\s[A-Za-z0-9@$!+€]){2,}\b/g,
+  .replace(/\b[A-Za-z0-9@$!+€|](?:\s[A-Za-z0-9@$!+€|]){2,}\b/g,
     (match) => {
       const joined = match.replace(/\s/g, '').toLowerCase()
       return LEET_WORDS.has(joined)
@@ -421,10 +453,10 @@ const foldLeetReversed = (value) => value
   // nekot-ssecca) joins to the label it poses as; exact
   // joined forms only, so sign-in and channel-points keep
   // their spelling.
-  .replace(/\b[A-Za-z0-9@$!+€]+(?:[-_.][A-Za-z0-9@$!+€]+)+\b/g,
+  .replace(/\b[A-Za-z0-9@$!+€|]+(?:[-_.][A-Za-z0-9@$!+€|]+)+\b/g,
     (joined) => foldWord(
       joined.toLowerCase().replace(/[-_.]/g, ''), true) ?? joined)
-  .replace(/[!+]?[A-Za-z0-9@$€]+(?:[!+][A-Za-z0-9@$€]+)*/g,
+  .replace(/[!+]?[A-Za-z0-9@$€|]+(?:[!+][A-Za-z0-9@$€|]+)*/g,
     (token) => foldWord(token.toLowerCase(), false) ?? token)
 const stripInvisible = (value) => foldLeetReversed(
   foldLookalikes(decodeEscapes(
@@ -665,7 +697,7 @@ function scanSecrets (value) {
         // (tokenCount=, passwordLength=) names no value.
         const shapes = foldLeetReversed(collapseLabels(
           stripInvisible(entry.slice(0, 10_000)))).matchAll(
-          /\b(?:Bearer|Basic)(?:\s*[:\-/._|]\s*|\s+)([A-Za-z0-9._~+/=-]+)|oauth(?:[:\-/._|]|\s+)([A-Za-z0-9._~+/=-]+)|\b(eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)?)|\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|AIza[A-Za-z0-9_-]{35}|xox[baprs]-[A-Za-z0-9-]{10,}|sk_(?:live|test)_[A-Za-z0-9]{16,}|sk-[A-Za-z0-9_-]{20,}|live_\d+_[A-Za-z0-9_-]{8,})|-----BEGIN[^-]*-----([\s\S]*?)(?:-----END[^-]*-----|$)|[A-Za-z][A-Za-z0-9+.-]*:\/\/[^/\s":@]+:([^\s"@]+)@|\/(?:reset|invite|magic[-_]?link|verify|verification|confirm|confirmation|recovery|token|secret|webhook|auth|session|signed|presigned)\/([^\s/"'?&#]+)|[?&](?:code|otp|sig|signature|auth|key|token|access_token|refresh_token|api_key|client_secret|client_id|password|session|secret|hmac|salt|passkey|seed|mnemonic|webhook|dsn|hash|pin|csrf|xsrf|nonce|jwt|bearer|oauth|credential|two_factor|2fa|entropy|encryption|decryption)=([^&\s"]+)|\b(?:authorization|set[-_]?cookie|cookie)["']?\s*[:=]\s*"?([^\n\r]+)|\b(?:token|secret|api[-_ ]?key|client[-_ ]?id|password|session|auth|code|key|hash|hmac|salt|passkey|seed|mnemonic|webhook|dsn|pin|otp|csrf|nonce|jwt|bearer|oauth|credential|entropy)(?:%3d|%3a|&#61;?|&#x3d;?|&#58;?|&#x3a;?|&equals;?|&colon;?)([^\s&%"']+)|["']?\b(?:access[-_]?token|refresh[-_]?token|token|secret|api[-_.]?key|client[-_.]?secret|client[-_.]?id|password|passwd|passphrase|session[-_]?id|sessionid|device[-_]?code|verification[-_]?code|stream[-_.]?key|private[-_.]?key|secret[-_.]?key|nonce|csrf|xsrf|signature|credential|bearer|jwt|oauth|otp|totp|pin|code|key|auth|pass|seed|mnemonic|webhook|dsn|hash|hmac|passkey|salt|two[-_]?factor|2fa|entropy|encryption|decryption)["']?(?:\s+(?:->|=>)\s+|\s*[:=\-/._|#@+(\[{<>\u2236\u02d0\ua789]+\s*|[,;](?!\s))["']?([^\s"',}]+)|\b(?:token|secret|password|passphrase|streamkey|privatekey|apikey|clientsecret|clientid)(?:Value|Access|Client|Field|Data|Text|String|Material|Bytes|Content|Info|Detail|Entry|Item|Record|Hash|Digest|Key|Id|Code|Name)\s*[:=]\s*["']?([^\s"',}]+)|["']?\b(?:token|secret|password|passphrase|api[-_.]?key|stream[-_.]?key|private[-_.]?key|hmac|passkey|salt|code|key|auth|seed|mnemonic)["']?\s+["']?([^\s"',}]{12,}|[^\s"',}]*[0-9_-][^\s"',}]*)/gi)
+          /\b(?:Bearer|Basic)(?:\s*[:\-/._|]\s*|\s+)([A-Za-z0-9._~+/=-]+)|oauth(?:[:\-/._|]|\s+)([A-Za-z0-9._~+/=-]+)|\b(eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)?)|\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|AIza[A-Za-z0-9_-]{35}|xox[baprs]-[A-Za-z0-9-]{10,}|sk_(?:live|test)_[A-Za-z0-9]{16,}|sk-[A-Za-z0-9_-]{20,}|live_\d+_[A-Za-z0-9_-]{8,})|-----BEGIN[^-]*-----([\s\S]*?)(?:-----END[^-]*-----|$)|[A-Za-z][A-Za-z0-9+.-]*:\/\/[^/\s":@]+:([^\s"@]+)@|\/(?:reset|invite|magic[-_]?link|verify|verification|confirm|confirmation|recovery|token|secret|webhook|auth|session|signed|presigned)\/([^\s/"'?&#]+)|[?&](?:code|otp|sig|signature|auth|key|token|access_token|refresh_token|api_key|client_secret|client_id|password|session|secret|hmac|salt|passkey|seed|mnemonic|webhook|dsn|hash|pin|csrf|xsrf|nonce|jwt|bearer|oauth|credential|two_factor|2fa|entropy|encryption|decryption)=([^&\s"]+)|\b(?:authorization|set[-_]?cookie|cookie)["']?\s*[:=]\s*"?([^\n\r]+)|\b(?:token|secret|api[-_ ]?key|client[-_ ]?id|password|session|auth|code|key|hash|hmac|salt|passkey|seed|mnemonic|webhook|dsn|pin|otp|csrf|nonce|jwt|bearer|oauth|credential|entropy)(?:%3d|%3a|&#61;?|&#x3d;?|&#58;?|&#x3a;?|&equals;?|&colon;?)([^\s&%"']+)|["']?\b(?:access[-_]?token|refresh[-_]?token|token|secret|api[-_.]?key|client[-_.]?secret|client[-_.]?id|password|passwd|passphrase|session[-_]?id|sessionid|device[-_]?code|verification[-_]?code|stream[-_.]?key|private[-_.]?key|secret[-_.]?key|nonce|csrf|xsrf|signature|credential|bearer|jwt|oauth|otp|totp|pin|code|key|auth|pass|seed|mnemonic|webhook|dsn|hash|hmac|passkey|salt|two[-_]?factor|2fa|entropy|encryption|decryption|keystore|pin[-_]?code|user[-_]?code|auth[-_]?code|one[-_]?time[-_]?code|master[-_]?key|verifier|assertion|attestation|digest|proof|magic[-_]?link|signed[-_]?url|presigned|reset[-_]?link|invite[-_]?link|confirmation[-_]?code|activation[-_]?code|security[-_]?code|backup[-_]?code|authentication[-_]?code|backup[-_]?phrase|seed[-_]?phrase|seed[-_]?code|client[-_]?key|encryption[-_]?key|decryption[-_]?key|access[-_]?key|login[-_]?key|recovery[-_]?key|channel[-_]?key|device[-_]?key|ssh[-_]?key|auth[-_]?key|backup[-_]?key|user[-_]?key|channel[-_]?code|stream[-_]?code|access[-_]?code|redeem[-_]?code|gift[-_]?code|promo[-_]?code|invite[-_]?code|join[-_]?code|recovery[-_]?seed|backup[-_]?seed|master[-_]?seed|pwd)["']?(?:\s+(?:->|=>)\s+|\s*[:=\-/._|#@+(\[{<>\u2236\u02d0\ua789]+\s*|[,;](?!\s))["']?([^\s"',}]+)|\b(?:token|secret|password|passphrase|streamkey|privatekey|apikey|clientsecret|clientid)(?:Value|Access|Client|Field|Data|Text|String|Material|Bytes|Content|Info|Detail|Entry|Item|Record|Hash|Digest|Key|Id|Code|Name)\s*[:=]\s*["']?([^\s"',}]+)|["']?\b(?:token|secret|password|passphrase|api[-_.]?key|stream[-_.]?key|private[-_.]?key|hmac|passkey|salt|code|key|auth|seed|mnemonic)["']?\s+["']?([^\s"',}]{12,}|[^\s"',}]*[0-9_-][^\s"',}]*)/gi)
         let shaped = false
         for (const match of shapes) {
           shaped = true

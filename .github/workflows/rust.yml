@@ -149,6 +149,7 @@ jobs:
         timeout-minutes: 5
         run: node --test rust/bridge/*.test.mjs
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        id: toolchain
         timeout-minutes: 10
         with:
           toolchain: stable
@@ -156,7 +157,11 @@ jobs:
       # Only the Trunk binary was cached before, so the Leptos
       # release build recompiled every dependency each run. Own
       # prefix: stable artifacts must not mix with the rust
-      # job's pinned-1.85 target dir.
+      # job's pinned-1.85 target dir. The cachekey is the actual
+      # rustc version behind the floating stable label: without
+      # it, the first stable release to save this key stays an
+      # exact hit after stable moves, the save is skipped, and
+      # every run restores (and rebuilds) the old target.
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         timeout-minutes: 10
         with:
@@ -164,8 +169,8 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             rust/target
-          key: web-cargo-stable-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust/Cargo.lock') }}
-          restore-keys: web-cargo-stable-${{ runner.os }}-${{ runner.arch }}-
+          key: web-cargo-${{ steps.toolchain.outputs.cachekey }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust/Cargo.lock') }}
+          restore-keys: web-cargo-${{ steps.toolchain.outputs.cachekey }}-${{ runner.os }}-${{ runner.arch }}-
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         timeout-minutes: 10
         id: trunk-cache
@@ -173,10 +178,26 @@ jobs:
           path: ~/.cargo/bin/trunk
           # Arch in the key: a binary cached on one CPU must not
           # be an exact hit (and skip the install) on another.
-          key: trunk-0.22.3-${{ runner.os }}-${{ runner.arch }}
+          # The rustc cachekey too: a binary built by an older
+          # stable must not stay the exact hit forever.
+          key: trunk-0.22.3-${{ steps.toolchain.outputs.cachekey }}-${{ runner.os }}-${{ runner.arch }}
       - if: steps.trunk-cache.outputs.cache-hit != 'true'
         run: cargo install --locked trunk --version 0.22.3
         timeout-minutes: 15
+      # A restored binary is only trusted once it runs and names
+      # the pinned version; a corrupt or wrong-arch cache entry
+      # fails here instead of inside the Trunk build.
+      - name: Assert Trunk version
+        timeout-minutes: 5
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="$(trunk --version)"
+          echo "$version"
+          if [[ ! "$version" =~ (^|[^0-9])0\.22\.3([^0-9]|$) ]]; then
+            echo "Expected Trunk 0.22.3, got: $version" >&2
+            exit 1
+          fi
       - name: Build web dist with Trunk
         working-directory: rust/crates/opentubex-web
         # rust/rust-toolchain.toml pins 1.85 for the workspace job;
@@ -331,6 +352,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev libssl-dev build-essential
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        id: toolchain
         timeout-minutes: 10
         with:
           toolchain: stable
@@ -342,8 +364,8 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             rust/shell/target
-          key: shell-cargo-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust/shell/Cargo.lock') }}
-          restore-keys: shell-cargo-${{ runner.os }}-${{ runner.arch }}-
+          key: shell-cargo-${{ steps.toolchain.outputs.cachekey }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust/shell/Cargo.lock') }}
+          restore-keys: shell-cargo-${{ steps.toolchain.outputs.cachekey }}-${{ runner.os }}-${{ runner.arch }}-
       - run: cargo fmt --manifest-path rust/shell/Cargo.toml --check
         timeout-minutes: 5
       - name: Download real frontendDist from the web job
@@ -366,11 +388,27 @@ jobs:
           # ^2 floats, so a static key would pin the first cached
           # CLI forever; the shell lockfile changing (Tauri deps
           # bumped) forces a reinstall, and arch keeps an Intel
-          # binary from being an exact hit on Apple silicon.
-          key: tauri-cli-2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust/shell/Cargo.lock') }}
+          # binary from being an exact hit on Apple silicon. The
+          # rustc cachekey forces one too when stable moves, so
+          # the cached CLI is not built by a retired compiler.
+          key: tauri-cli-2-${{ steps.toolchain.outputs.cachekey }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust/shell/Cargo.lock') }}
       - if: steps.tauri-cli-cache.outputs.cache-hit != 'true'
         run: cargo install --locked tauri-cli --version "^2"
         timeout-minutes: 15
+      # Same rule as Trunk in the web job: a restored CLI binary
+      # must run and report a 2.x version before it is trusted
+      # to bundle, instead of failing inside the build.
+      - name: Assert Tauri CLI version
+        timeout-minutes: 5
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="$(cargo tauri --version)"
+          echo "$version"
+          if [[ ! "$version" =~ (^|[^0-9])2\.[0-9]+\.[0-9]+ ]]; then
+            echo "Expected Tauri CLI 2.x, got: $version" >&2
+            exit 1
+          fi
       # Explicit --bundles per OS, matching bundle.targets in
       # tauri.conf.json, so each runner only builds formats it
       # can produce. Updater artifacts are enabled only when a
@@ -629,6 +667,7 @@ jobs:
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        id: toolchain
         timeout-minutes: 10
         with:
           toolchain: stable
@@ -641,8 +680,8 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             rust/shell/target
-          key: android-cargo-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust/shell/Cargo.lock') }}
-          restore-keys: android-cargo-${{ runner.os }}-${{ runner.arch }}-
+          key: android-cargo-${{ steps.toolchain.outputs.cachekey }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust/shell/Cargo.lock') }}
+          restore-keys: android-cargo-${{ steps.toolchain.outputs.cachekey }}-${{ runner.os }}-${{ runner.arch }}-
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         timeout-minutes: 10
         with:
@@ -742,11 +781,27 @@ jobs:
           # ^2 floats, so a static key would pin the first cached
           # CLI forever; the shell lockfile changing (Tauri deps
           # bumped) forces a reinstall, and arch keeps an Intel
-          # binary from being an exact hit on Apple silicon.
-          key: tauri-cli-2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust/shell/Cargo.lock') }}
+          # binary from being an exact hit on Apple silicon. The
+          # rustc cachekey forces one too when stable moves, so
+          # the cached CLI is not built by a retired compiler.
+          key: tauri-cli-2-${{ steps.toolchain.outputs.cachekey }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust/shell/Cargo.lock') }}
       - if: steps.tauri-cli-cache.outputs.cache-hit != 'true'
         run: cargo install --locked tauri-cli --version "^2"
         timeout-minutes: 15
+      # Same rule as Trunk in the web job: a restored CLI binary
+      # must run and report a 2.x version before it is trusted
+      # to bundle, instead of failing inside the build.
+      - name: Assert Tauri CLI version
+        timeout-minutes: 5
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="$(cargo tauri --version)"
+          echo "$version"
+          if [[ ! "$version" =~ (^|[^0-9])2\.[0-9]+\.[0-9]+ ]]; then
+            echo "Expected Tauri CLI 2.x, got: $version" >&2
+            exit 1
+          fi
       # gen/android is committed, so CI builds that project as
       # checked in instead of re-rendering the template over
       # it; init runs only if the project is missing (it also
@@ -1037,6 +1092,7 @@ jobs:
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        id: toolchain
         timeout-minutes: 10
         with:
           toolchain: stable
@@ -1049,8 +1105,8 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             rust/shell/target
-          key: ios-cargo-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust/shell/Cargo.lock') }}
-          restore-keys: ios-cargo-${{ runner.os }}-${{ runner.arch }}-
+          key: ios-cargo-${{ steps.toolchain.outputs.cachekey }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust/shell/Cargo.lock') }}
+          restore-keys: ios-cargo-${{ steps.toolchain.outputs.cachekey }}-${{ runner.os }}-${{ runner.arch }}-
       - name: Download real frontendDist from the web job
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         timeout-minutes: 5
@@ -1071,11 +1127,27 @@ jobs:
           # ^2 floats, so a static key would pin the first cached
           # CLI forever; the shell lockfile changing (Tauri deps
           # bumped) forces a reinstall, and arch keeps an Intel
-          # binary from being an exact hit on Apple silicon.
-          key: tauri-cli-2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust/shell/Cargo.lock') }}
+          # binary from being an exact hit on Apple silicon. The
+          # rustc cachekey forces one too when stable moves, so
+          # the cached CLI is not built by a retired compiler.
+          key: tauri-cli-2-${{ steps.toolchain.outputs.cachekey }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust/shell/Cargo.lock') }}
       - if: steps.tauri-cli-cache.outputs.cache-hit != 'true'
         run: cargo install --locked tauri-cli --version "^2"
         timeout-minutes: 15
+      # Same rule as Trunk in the web job: a restored CLI binary
+      # must run and report a 2.x version before it is trusted
+      # to bundle, instead of failing inside the build.
+      - name: Assert Tauri CLI version
+        timeout-minutes: 5
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="$(cargo tauri --version)"
+          echo "$version"
+          if [[ ! "$version" =~ (^|[^0-9])2\.[0-9]+\.[0-9]+ ]]; then
+            echo "Expected Tauri CLI 2.x, got: $version" >&2
+            exit 1
+          fi
       # A simulator build needs an installed iOS runtime, not
       # just the iPhoneOS SDK; without one the Tauri CLI offers
       # to download the platform interactively, which in CI

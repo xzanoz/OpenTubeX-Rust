@@ -3331,6 +3331,13 @@ test('po-token: att/get challenge fetch, attestation reuse, remaining failures',
       'https://evilyoutube.com/interpreter.js',
       'https://youtube.com.example.invalid/interpreter.js',
       'https://storage.googleapis.com.evil.invalid/interpreter.js',
+      // Real storage/Firebase hosts serve user-uploaded files
+      // raw with no redirect; googleapis.com is not pinned, as
+      // in the shell and net pins.
+      'https://storage.googleapis.com/bucket/interpreter.js',
+      'https://bucket.storage.googleapis.com/interpreter.js',
+      'https://firebasestorage.googleapis.com/v0/b/bucket/o/interpreter.js?alt=media',
+      'https://www.googleapis.com/download/storage/v1/b/bucket/o/interpreter.js?alt=media',
       'https://www.googleusercontent.com/interpreter.js',
       'https://www.youtube.com:8443/interpreter.js']) {
       await rejectsWithCode(mintPoToken({

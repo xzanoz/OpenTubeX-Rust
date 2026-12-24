@@ -150,6 +150,15 @@ pub fn is_temporary_download_folder_name(
     download_folder: &str,
     temp_folder: &str,
 ) -> bool {
+    // The source checks a `basename`, which never holds a separator;
+    // a name with one could point the reuse/removal at another folder.
+    // An empty parent (a relative name, or an unset folder setting
+    // the caller failed to resolve) must match nothing either: it
+    // would equal an equally empty download/temp folder and aim the
+    // reuse/removal at the working directory.
+    if parent.is_empty() || name.contains(['/', '\\']) {
+        return false;
+    }
     (parent == download_folder && name.starts_with(&format!(".{TEMPORARY_FOLDER_PREFIX}")))
         || (parent == temp_folder && name.starts_with(TEMPORARY_FOLDER_PREFIX))
 }
@@ -167,11 +176,38 @@ pub fn legacy_temporary_folder_in_use(now_ms: f64, modified_ms: f64) -> bool {
 /// custom arguments cannot fake yt-dlp output paths.
 pub fn is_path_inside_folders(path: &str, folders: &[&str]) -> bool {
     folders.iter().any(|folder| {
-        let folder = folder.trim_end_matches('/');
-        path.len() > folder.len()
-            && path.starts_with(folder)
-            && path.as_bytes()[folder.len()] == b'/'
-            && !path[folder.len() + 1..].split('/').any(|part| part == "..")
+        // An empty folder (an unset setting the caller failed to
+        // resolve) must match nothing: as a prefix it would match
+        // every absolute path and defeat the gate. The root folder
+        // trims to empty too, so it is spelled out here.
+        let folder = match folder.trim_end_matches('/') {
+            "" if folder.starts_with('/') => "/",
+            trimmed => trimmed,
+        };
+        if folder.is_empty() || !path.starts_with(folder) {
+            return false;
+        }
+        let rest = &path[folder.len()..];
+        let rest = if folder == "/" {
+            rest
+        } else {
+            match rest.strip_prefix('/') {
+                Some(rest) => rest,
+                None => return false,
+            }
+        };
+        // Strictly inside: at least one real segment, and no `..`
+        // segment under either separator, so the folder itself
+        // (`/dl/`, `/dl/.`) and escapes (`/dl/..\x`) stay out.
+        let mut inside = false;
+        for part in rest.split(['/', '\\']) {
+            match part {
+                "" | "." => {}
+                ".." => return false,
+                _ => inside = true,
+            }
+        }
+        inside
     })
 }
 
@@ -281,6 +317,32 @@ mod tests {
             "/dl",
             "/tmp"
         ));
+        // A separator in the name could aim reuse/removal elsewhere.
+        assert!(!is_temporary_download_folder_name(
+            "/dl",
+            ".opentubex-download-1/../../else",
+            "/dl",
+            "/tmp"
+        ));
+        assert!(!is_temporary_download_folder_name(
+            "/tmp",
+            "opentubex-download-1\\..\\else",
+            "/dl",
+            "/tmp"
+        ));
+        // An empty parent matches no empty folder setting.
+        assert!(!is_temporary_download_folder_name(
+            "",
+            ".opentubex-download-1",
+            "",
+            "/tmp"
+        ));
+        assert!(!is_temporary_download_folder_name(
+            "",
+            "opentubex-download-1",
+            "/dl",
+            ""
+        ));
         assert!(legacy_temporary_folder_in_use(1000.0, 999.0));
         assert!(!legacy_temporary_folder_in_use(
             TEMPORARY_FOLDER_LEGACY_MAX_AGE_MS,
@@ -295,6 +357,18 @@ mod tests {
         assert!(!is_path_inside_folders("/dl2/file.mp4", &["/dl"]));
         assert!(!is_path_inside_folders("/dl/../etc/passwd", &["/dl"]));
         assert!(is_path_inside_folders("/tmp/x", &["/dl", "/tmp/"]));
+        // An empty folder matches nothing, not every absolute path.
+        assert!(!is_path_inside_folders("/etc/passwd", &[""]));
+        assert!(!is_path_inside_folders("/dl/file.mp4", &["", "/else"]));
+        // The folder itself is not strictly inside itself.
+        assert!(!is_path_inside_folders("/dl/", &["/dl"]));
+        assert!(!is_path_inside_folders("/dl/.", &["/dl"]));
+        assert!(!is_path_inside_folders("/", &["/"]));
+        // The root folder still holds every absolute path under it.
+        assert!(is_path_inside_folders("/etc/passwd", &["/"]));
+        // Backslash escapes stay out even before separator conversion.
+        assert!(!is_path_inside_folders("/dl/..\\etc\\passwd", &["/dl"]));
+        assert!(is_path_inside_folders("/dl/./file.mp4", &["/dl"]));
     }
 
     #[test]

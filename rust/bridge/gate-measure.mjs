@@ -265,11 +265,16 @@ function assetRefs(html) {
     // Load syntax inside an inline script (a worker, a service
     // worker, a created element's src) loads like the same code
     // in a fetched asset; only path/URL/file spellings count, a
-    // bare word is not an address.
+    // bare word is not an address. A worklet module address is
+    // a URL, not a bare specifier, so addModule('w') is the
+    // relative file w and counts even bare and extensionless,
+    // as it already did inside a fetched asset.
     ...scripts.flatMap(block => codeRefs(block, false)
       .filter(ref => !ref.includes('${') &&
         (/^(?:https?:)?\/\//i.test(ref) || ref.includes('/') ||
           /\.[a-z0-9]+(?:[?#].*)?$/i.test(ref)))),
+    ...scripts.flatMap(block => addModuleRefs(block)
+      .filter(ref => !ref.includes('${'))),
     // An import map is where a bare specifier gets its address:
     // {"imports":{"lit":"https://esm.sh/lit"}} names an
     // extensionless CDN load no import statement spells out, so
@@ -385,14 +390,30 @@ export function externalAssetCount(html, pageUrl) {
   return externalAssetUrls(html, pageUrl).size
 }
 
+// A worklet module loads like a worker script:
+// audioWorklet.addModule('https://cdn.example/worklet.js')
+// (paint/animation/layout worklets spell it the same) named
+// no import, worker, or element src, so a bundle shipped
+// only there vanished from both totals under the clean
+// verdict, extensionless and same-origin lazy alike. The
+// bracket spelling audioWorklet['addModule'](...) loads the
+// same module and vanished too.
+function addModuleRefs(text) {
+  return [...text.matchAll(new RegExp(
+    String.raw`(?:\baddModule|\[${GAP}["'\`]addModule["'\`]${GAP}\])` +
+    String.raw`${GAP}\(${GAP}["'\`]([^"'\`]+)["'\`]`,
+    'g'))].map(match => match[1])
+}
+
 // Load references named inside a fetched JS/CSS asset, not the
 // initial HTML: a tiny loader importing its bundle from a CDN, or
 // a lazy same-origin chunk, otherwise vanishes from both the byte
 // total and the external count, and that build reads as the
 // lighter self-contained one with a clean verdict. Only load
 // syntax counts (import/from/importScripts/new URL/new Worker,
-// fetch/XHR of a code asset, CSS @import/url()); a bare string that
-// merely looks like a path is not a load. fetch()/XHR of data stays
+// worklet addModule, fetch/XHR of a code asset, CSS
+// @import/url()); a bare string that merely looks like a path
+// is not a load. fetch()/XHR of data stays
 // unflagged: calling an API is app behavior, not build weight.
 function codeRefs(text, isCss) {
   const refs = []
@@ -418,6 +439,7 @@ function codeRefs(text, isCss) {
     'g'))) {
     refs.push(match[1])
   }
+  refs.push(...addModuleRefs(text))
   // A created element loads when its src/href/srcset/poster is
   // set: const s = document.createElement('script');
   // s.src = 'https://cdn.example/bundle' named no import and no
@@ -449,9 +471,10 @@ function codeRefs(text, isCss) {
 }
 
 // Computed load addresses in a script, inline or fetched: a
-// template/concatenated import, an import/worker/service-worker
-// registration from a variable, an element src/href/srcset/poster
-// assigned from a variable (the lazy-load spelling
+// template/concatenated import, an import/worker/service-worker/
+// worklet-module registration from a variable, an element
+// src/href/srcset/poster assigned from a variable (the
+// lazy-load spelling
 // img.src = img.dataset.src, or setAttribute('src', url)).
 // The same computed spellings in the other load APIs counted
 // for nothing: s.src = 'https://' + host, a template-literal
@@ -474,6 +497,8 @@ function countDynamicLoads(text) {
     String.raw`\b(?:import|importScripts)${GAP}\(${GAP}${computed}` +
     String.raw`|\bnew${GAP1}(?:Worker|SharedWorker)${GAP}\(${GAP}${computed}` +
     String.raw`|\bserviceWorker${GAP}\.${GAP}register${GAP}\(${GAP}${computed}` +
+    String.raw`|(?:\baddModule|\[${GAP}["'\`]addModule["'\`]${GAP}\])` +
+    String.raw`${GAP}\(${GAP}${computed}` +
     String.raw`|\bsetAttribute${GAP}\(${GAP}["'\`](?:src|href|srcset|poster)["'\`]${GAP},${GAP}${computed}`,
     'g'))].length
   const assignments = [...text.matchAll(new RegExp(
@@ -1063,7 +1088,7 @@ export async function compareLoads(
     ...(dynamicLoads ? {
       dynamicWarning: 'a build script (inline, handler, or fetched) ' +
         'loads through a computed address (template/concatenated ' +
-        'import, import/worker or element src/href from a ' +
+        'import, import/worker/worklet or element src/href from a ' +
         'variable; see ' +
         'dynamicLoadCount per run): that ' +
         'load names no file this script can count, so the total ' +

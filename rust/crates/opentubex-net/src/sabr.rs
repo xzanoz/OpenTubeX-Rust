@@ -1214,17 +1214,38 @@ impl SabrSession {
         // Ad breaks are recorded once by identifier and the
         // oldest evicted past the cap, the source's `Map` shape:
         // a break re-sent at its STOP event keeps its first
-        // start/duration and its place in the order. A hand-built
-        // session past the cap is cut to its newest breaks first,
-        // and an over-long identifier is never stored to echo.
-        // A hand-built break's times get the parser's bound too:
+        // start/duration and its place in the order. Breaks
+        // already stored get the same rule, replayed in order
+        // under the cap: a hand-built session carrying an invalid
+        // or duplicated break would otherwise echo it (or make
+        // every later POST refuse the request naming it) forever,
+        // since no response ever replaces the stored list, and
+        // cutting to the newest breaks before filtering would
+        // evict a valid break for an invalid or duplicated one
+        // that is then dropped anyway. The replay keeps at most
+        // the cap, so a hand-built list past it costs no clones.
+        // An over-long identifier is never stored to echo, and a
+        // hand-built break's times get the parser's bound too:
         // stored, a negative or past-safe-integer start/duration
         // would echo as an SSAP time at the i64 edge on every
         // later request.
-        if self.cuepoints.len() > MAX_REPORTED_CUEPOINTS {
-            let excess = self.cuepoints.len() - MAX_REPORTED_CUEPOINTS;
-            self.cuepoints.drain(..excess);
+        let mut stored: Vec<SabrCuepoint> = Vec::new();
+        for cuepoint in std::mem::take(&mut self.cuepoints) {
+            if cuepoint.identifier.len() > MAX_CUEPOINT_ID_BYTES
+                || !(0..=MAX_SAFE_INTEGER).contains(&cuepoint.start_time_ms)
+                || !(0..=MAX_SAFE_INTEGER).contains(&cuepoint.duration_ms)
+                || stored
+                    .iter()
+                    .any(|seen| seen.identifier == cuepoint.identifier)
+            {
+                continue;
+            }
+            stored.push(cuepoint);
+            if stored.len() > MAX_REPORTED_CUEPOINTS {
+                stored.remove(0);
+            }
         }
+        self.cuepoints = stored;
         for cuepoint in &response.cuepoints {
             if cuepoint.identifier.len() > MAX_CUEPOINT_ID_BYTES
                 || !(0..=MAX_SAFE_INTEGER).contains(&cuepoint.start_time_ms)
@@ -1586,7 +1607,15 @@ pub(crate) fn post_segment_reporting_backup(
     // request must not wrap them onto the wire either (a negative
     // player time encodes as a near-2^64 varint, itag 0 names no
     // format, a NaN rate sends its bit pattern).
-    let bad_format = |format: &FormatId| format.itag <= 0;
+    // An xtags past the parser's cap can never match a received
+    // header either; naming one only echoes it on every attempt.
+    let bad_format = |format: &FormatId| {
+        format.itag <= 0
+            || format
+                .xtags
+                .as_ref()
+                .is_some_and(|xtags| xtags.len() > MAX_XTAGS_BYTES)
+    };
     if bad_format(&request.audio_format)
         || request.video_format.as_ref().is_some_and(bad_format)
         || request.caption_format.as_ref().is_some_and(bad_format)
@@ -1604,10 +1633,13 @@ pub(crate) fn post_segment_reporting_backup(
         || request.viewport_height.is_some_and(|value| value < 0)
         || request.enabled_track_types_bitfield < 0
         || request.buffered_ranges.iter().any(|range| {
-            range.start_time_ms < 0
-                || range.duration_ms < 0
+            // The player-time timeline bound, not just its floor:
+            // a start/duration past the safe-integer range names
+            // no placeable buffered span, as with a cuepoint.
+            !(0..=MAX_SAFE_INTEGER).contains(&range.start_time_ms)
+                || !(0..=MAX_SAFE_INTEGER).contains(&range.duration_ms)
                 || range.start_segment_index < 0
-                || range.end_segment_index < 0
+                || range.end_segment_index < range.start_segment_index
         })
         // The parser bounds cuepoint times and identifier size
         // before a break is ever reported; a hand-built request
@@ -4915,6 +4947,19 @@ mod tests {
         bad.buffered_ranges[0].end_segment_index = -1;
         assert!(post_segment(&fake, &bad).is_err());
         let mut bad = request();
+        bad.buffered_ranges[0].start_time_ms = MAX_SAFE_INTEGER + 1;
+        assert!(post_segment(&fake, &bad).is_err());
+        let mut bad = request();
+        bad.buffered_ranges[0].duration_ms = i64::MAX;
+        assert!(post_segment(&fake, &bad).is_err());
+        let mut bad = request();
+        bad.buffered_ranges[0].start_segment_index = 5;
+        bad.buffered_ranges[0].end_segment_index = 4;
+        assert!(post_segment(&fake, &bad).is_err());
+        let mut bad = request();
+        bad.audio_format.xtags = Some("x".repeat(MAX_XTAGS_BYTES + 1));
+        assert!(post_segment(&fake, &bad).is_err());
+        let mut bad = request();
         bad.ssap_cuepoints = vec![SabrCuepoint {
             identifier: "ad-1".to_owned(),
             start_time_ms: -1,
@@ -7242,5 +7287,62 @@ mod tests {
             ..ParsedResponse::default()
         });
         assert!(session.cuepoints.is_empty());
+
+        // Breaks already stored get the same bound and
+        // once-by-identifier rule: an invalid or duplicated
+        // stored break is dropped on the next apply instead of
+        // echoing (or refusing every later POST) forever.
+        let mut session = SabrSession::new("https://rr1---sn-abc.googlevideo.com/x");
+        session.cuepoints = vec![
+            SabrCuepoint {
+                identifier: "neg".to_owned(),
+                start_time_ms: -1,
+                duration_ms: 60_000,
+            },
+            SabrCuepoint {
+                identifier: "ad-1".to_owned(),
+                start_time_ms: 0,
+                duration_ms: 60_000,
+            },
+            SabrCuepoint {
+                identifier: "ad-1".to_owned(),
+                start_time_ms: 5_000,
+                duration_ms: 60_000,
+            },
+        ];
+        session.apply(&ParsedResponse::default());
+        assert_eq!(session.cuepoints.len(), 1);
+        assert_eq!(session.cuepoints[0].start_time_ms, 0);
+
+        // Filtering runs under the cap, not after cutting to the
+        // newest breaks: a full stored list whose extra break is
+        // invalid, or a duplicate of the oldest, keeps every
+        // valid break and the first occurrence's start.
+        for extra in [
+            SabrCuepoint {
+                identifier: "neg".to_owned(),
+                start_time_ms: -1,
+                duration_ms: 60_000,
+            },
+            SabrCuepoint {
+                identifier: "ad-0".to_owned(),
+                start_time_ms: 5_000,
+                duration_ms: 60_000,
+            },
+        ] {
+            let mut session = SabrSession::new("https://rr1---sn-abc.googlevideo.com/x");
+            session.cuepoints = (0..MAX_REPORTED_CUEPOINTS)
+                .map(|index| SabrCuepoint {
+                    identifier: format!("ad-{index}"),
+                    start_time_ms: 0,
+                    duration_ms: 60_000,
+                })
+                .collect();
+            session.cuepoints.push(extra);
+            session.apply(&ParsedResponse::default());
+            assert_eq!(session.cuepoints.len(), MAX_REPORTED_CUEPOINTS);
+            assert_eq!(session.cuepoints[0].identifier, "ad-0");
+            assert_eq!(session.cuepoints[0].start_time_ms, 0);
+        }
     }
 }

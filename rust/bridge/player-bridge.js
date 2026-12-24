@@ -5012,7 +5012,10 @@ async function mintPoTokenInner(options = {}, deadline) {
   // credentials, non-default port, whitespace, or backslash a
   // URL parser might read differently. User-content domains
   // (googleusercontent.com) are deliberately absent, as in the
-  // shell. The URL itself never rides the error.
+  // shell, and so is googleapis.com: its storage/Firebase hosts
+  // serve raw user-uploaded files with no redirect, so a
+  // challenge naming one would run uploaded code, not Google's
+  // interpreter. The URL itself never rides the error.
   let parsedInterpreter
   try {
     parsedInterpreter = new URL(interpreterUrl)
@@ -5022,7 +5025,7 @@ async function mintPoTokenInner(options = {}, deadline) {
   const interpreterHost = parsedInterpreter?.hostname ?? ''
   if (!parsedInterpreter || parsedInterpreter.protocol !== 'https:' ||
       !['youtube.com', 'youtube-nocookie.com', 'google.com',
-        'googleapis.com', 'gstatic.com']
+        'gstatic.com']
         .some(domain => interpreterHost === domain ||
           interpreterHost.endsWith(`.${domain}`)) ||
       parsedInterpreter.port || parsedInterpreter.username ||

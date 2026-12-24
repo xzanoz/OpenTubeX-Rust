@@ -1984,6 +1984,87 @@ test('Caesar labels scrub; Caesar claims veto', () => {
   assert.equal(recordTwitchAccountEvidence(neighbours).passed, true)
 })
 
+test('compound leet and reversed labels scrub; compound claims veto', () => {
+  // The compound labels and the claim and failure words in
+  // full, in leet (2 for z, | for l) or reversed spelling,
+  // name the same credential or claim as their plain forms,
+  // which already scrubbed or vetoed.
+  for (const extra of [
+    { m4573rk3y: 'planted-secret-9' },
+    { yekretsam: 'planted-secret-9' },
+    { twj: 'planted-secret-9' },
+    { jw7: 'planted-secret-9' },
+    { dwp: 'planted-secret-9' },
+    { '84ckupc0d3': 'planted-secret-9' },
+    { edocpukcab: 'planted-secret-9' },
+    { auth0r12at10n: 'planted-secret-9' },
+    { 's|gning': 'planted-secret-9' },
+    { seedphrase: 'planted-secret-9' },
+    { '533dphr453': 'planted-secret-9' },
+    { k3y570r3: 'planted-secret-9' },
+    { erotsyek: 'planted-secret-9' },
+    { note: 'twj=planted-secret-9' },
+    // The same labels quoted in a note, and the seed-code
+    // and client-key labels in any spelling, collect the
+    // value the same way.
+    { note: 'masterkey=planted-secret-9' },
+    { note: 'm4573rk3y=planted-secret-9' },
+    { note: 'backup-code=planted-secret-9' },
+    { note: 'seedphrase=planted-secret-9' },
+    { note: 'dwp=planted-secret-9' },
+    { seedcode: 'planted-secret-9' },
+    { '533dc0d3': 'planted-secret-9' },
+    { clientkey: 'planted-secret-9' },
+    { yektneilc: 'planted-secret-9' }
+  ]) {
+    const snapshot = complete({ live: true, ...extra })
+    snapshot.chat.messages = [{ id: 'planted-secret-9' }]
+    const report = recordTwitchAccountEvidence(snapshot)
+    assert.deepEqual([report.passed, report.sections.chat.ids],
+      [false, []], JSON.stringify(extra))
+    assert.ok(!JSON.stringify(report).includes('planted-secret-9'),
+      JSON.stringify(extra))
+  }
+  for (const extra of [
+    { chat: { status: 'sent', messages: [{ id: 'msg-1' }],
+      result: 'gnitiawa' } },
+    { chat: { status: 'sent', messages: [{ id: 'msg-1' }],
+      result: '4w4171n6' } },
+    { chat: { status: 'sent', messages: [{ id: 'msg-1' }],
+      nidengis: false } },
+    { chat: { status: 'sent', messages: [{ id: 'msg-1' }],
+      '3n4813d': false } },
+    { chat: { status: 'sent', messages: [{ id: 'msg-1' }],
+      result: 'deueuq' } },
+    { chat: { status: 'sent', messages: [{ id: 'msg-1' }],
+      pr0813m: true } },
+    { chat: { status: 'sent', messages: [{ id: 'msg-1' }],
+      'f41|ed': true } },
+    { chat: { status: 'sent', messages: [{ id: 'msg-1' }],
+      result: 'un4u7h0r123d' } },
+    { chat: { status: 'sent', messages: [{ id: 'msg-1' }],
+      result: 'f37ch' } },
+    { chat: { status: 'sent', messages: [{ id: 'msg-1' }],
+      result: 'hctef' } }
+  ]) {
+    assert.equal(
+      recordTwitchAccountEvidence(complete({ live: true, ...extra }))
+        .passed,
+      false, JSON.stringify(extra))
+  }
+  // Ordinary numbers, a bare pipe, and words carrying a
+  // claim word inside a longer plain word keep their
+  // spelling: the clean snapshot still passes.
+  const neighbours = complete({
+    live: true,
+    note: 'a | b 2024 h264 presentation=keepme restarted=keepme',
+    presentation: 'keepme',
+    restarted: 'keepme',
+    chat: { status: 'sent', messages: [{ id: 'keepme' }] }
+  })
+  assert.equal(recordTwitchAccountEvidence(neighbours).passed, true)
+})
+
 test('negated claims veto like their positive form denied', () => {
   // notEnabled, unverified, and loggedOut true beside a
   // success status are enabled, verified, and signed-in

@@ -2632,6 +2632,32 @@ impl PairingState {
     }
 }
 
+/// Origin the Cancel button in the `Error` state sends, or
+/// `None` when no cancel is offered. An approver failure can
+/// leave a claimed session held in the shell for a retry, so
+/// cancelling must stay reachable from the error itself, not
+/// only from `Verify` / `Confirm`. `Error` carries no origin,
+/// so the panel remembers the origin of the approving request
+/// it last fired. After a remount that memory is gone; then
+/// only an error that itself tells the user to cancel pairing
+/// (the shell's changed-account refusal) offers the button,
+/// with an empty origin, which the shell reads as cancelling
+/// whichever flow it still holds. Other errors offer no
+/// cancel: there is no held claim to drop, and a cancel would
+/// only replace the real error with a nothing-to-cancel one.
+fn pairing_error_cancel_origin(
+    state: &PairingState,
+    approver_origin: Option<&str>,
+) -> Option<String> {
+    let PairingState::Error(message) = state else {
+        return None;
+    };
+    if let Some(origin) = approver_origin.filter(|origin| !origin.is_empty()) {
+        return Some(origin.to_owned());
+    }
+    message.contains("cancel pairing").then(String::new)
+}
+
 /// Longest pairing code a shell reply may carry. Real invite
 /// and QR codes are a few hundred characters; the cap only
 /// stops a broken or hostile reply from parking a huge string
@@ -3351,6 +3377,11 @@ pub fn Settings(
     // Editing the pasted code clears it, so a confirmation
     // can never approve a different code than the one shown.
     let (pairing_confirm, set_pairing_confirm) = signal(None::<(String, PairingCode)>);
+    // Origin of the approving request this panel last fired,
+    // so an approver `Error` (which carries no origin) can
+    // still offer Cancel for the claim the shell may hold.
+    // Cleared when another flow is fired instead.
+    let (pairing_approver_origin, set_pairing_approver_origin) = signal(None::<String>);
     let (theme_status, set_theme_status) = signal(String::new());
     // In-screen custom-theme editor draft, seeded on open.
     let (editor_open, set_editor_open) = signal(false);
@@ -4434,6 +4465,7 @@ pub fn Settings(
                                         // empty for the shell to
                                         // reject. The token and
                                         // privacy key never ride along.
+                                        set_pairing_approver_origin.set(None);
                                         let request = PairingAction::Create {
                                             device_name: name,
                                             origin: setting_text(
@@ -4498,6 +4530,7 @@ pub fn Settings(
                                         // for a connected device
                                         // to scan; no account
                                         // secret rides along.
+                                        set_pairing_approver_origin.set(None);
                                         let request = PairingAction::Receive {
                                             device_name: name,
                                             origin: setting_text(
@@ -4585,6 +4618,7 @@ pub fn Settings(
                                             }
                                             Ok(parsed) => {
                                                 set_pairing_confirm.set(None);
+                                                set_pairing_approver_origin.set(None);
                                                 if on_pairing.is_none() && on_action.is_none() {
                                                     set_pairing_status.set(format!(
                                                         "Valid pairing code for {}, but pairing is not wired in this build.",
@@ -4692,6 +4726,8 @@ pub fn Settings(
                                                             ));
                                                             return;
                                                         }
+                                                        set_pairing_approver_origin
+                                                            .set(Some(parsed.origin.clone()));
                                                         let current = defs.get_untracked();
                                                         // Approver fields stay
                                                         // None here; app.rs
@@ -4898,11 +4934,13 @@ pub fn Settings(
                                     else {
                                         return None;
                                     };
+                                    let approve_origin = origin.clone();
                                     Some(view! {
                                         <div class="settings-custom pairing-approval">
                                             <button
                                                 type="button"
                                                 on:click=move |_| {
+                                                    set_pairing_approver_origin.set(None);
                                                     let Ok(parsed) = parse_pairing_code(&code)
                                                     else {
                                                         pairing_state.set(PairingState::Error(
@@ -4927,6 +4965,8 @@ pub fn Settings(
                                                         );
                                                         return;
                                                     }
+                                                    set_pairing_approver_origin
+                                                        .set(Some(approve_origin.clone()));
                                                     let current = defs.get_untracked();
                                                     let request = pairing_use_action(
                                                         code.clone(),
@@ -4971,6 +5011,54 @@ pub fn Settings(
                                                     // source
                                                     // `releaseInvite`
                                                     // deletes it).
+                                                    if on_pairing.is_none()
+                                                        && on_action.is_none()
+                                                    {
+                                                        pairing_state.set(PairingState::Idle);
+                                                        set_pairing_status.set(
+                                                            "Pairing approval cancelled.".to_owned(),
+                                                        );
+                                                        return;
+                                                    }
+                                                    let request =
+                                                        PairingAction::CancelReceiver {
+                                                            origin: origin.clone(),
+                                                        };
+                                                    pairing_state
+                                                        .set(PairingState::pending(&request));
+                                                    set_pairing_status.set(String::new());
+                                                    if let Some(on_pairing) = on_pairing {
+                                                        on_pairing.run(request);
+                                                    } else if let Some(action) = on_action {
+                                                        action.run(request.action_payload());
+                                                    }
+                                                }
+                                            >
+                                                {tr("Global.Cancel", "Cancel")}
+                                            </button>
+                                        </div>
+                                    })
+                                }}
+                                {move || {
+                                    // Approver error: the shell
+                                    // may still hold the claimed
+                                    // session for a retry, and
+                                    // its changed-account error
+                                    // tells the user to cancel
+                                    // pairing, so Cancel stays
+                                    // reachable here with the
+                                    // same action Verify and
+                                    // Confirm send.
+                                    let origin = pairing_error_cancel_origin(
+                                        &pairing_state.get(),
+                                        pairing_approver_origin.get().as_deref(),
+                                    )?;
+                                    Some(view! {
+                                        <div class="settings-custom pairing-approval">
+                                            <button
+                                                type="button"
+                                                on:click=move |_| {
+                                                    set_pairing_approver_origin.set(None);
                                                     if on_pairing.is_none()
                                                         && on_action.is_none()
                                                     {
@@ -7516,6 +7604,50 @@ mod tests {
             assert!(!state.is_pending(), "{state:?}");
             assert_eq!(state.status_text().as_deref(), Some(text));
         }
+    }
+
+    #[test]
+    fn pairing_error_offers_cancel_only_for_a_held_approver_claim() {
+        // Approver failure with the origin this panel fired:
+        // Cancel sends that origin, as Verify / Confirm do.
+        let failed = PairingState::Error("The pairing approval could not be sealed.".to_owned());
+        assert_eq!(
+            pairing_error_cancel_origin(&failed, Some("https://sync.example.com")),
+            Some("https://sync.example.com".to_owned())
+        );
+        // After a remount the origin is forgotten; only the
+        // shell error that tells the user to cancel pairing
+        // still offers it, with the empty origin the shell
+        // reads as cancelling the flow it holds.
+        let changed = PairingState::Error(
+            "The signed-in sync account changed since this pairing was claimed. \
+             Sign back in to retry, or cancel pairing."
+                .to_owned(),
+        );
+        assert_eq!(
+            pairing_error_cancel_origin(&changed, None),
+            Some(String::new())
+        );
+        assert_eq!(
+            pairing_error_cancel_origin(&changed, Some("https://sync.example.com")),
+            Some("https://sync.example.com".to_owned())
+        );
+        // Other errors and non-error states offer no cancel.
+        assert_eq!(pairing_error_cancel_origin(&failed, None), None);
+        assert_eq!(pairing_error_cancel_origin(&failed, Some("")), None);
+        assert_eq!(
+            pairing_error_cancel_origin(&PairingState::Idle, Some("https://sync.example.com")),
+            None
+        );
+        assert_eq!(
+            pairing_error_cancel_origin(
+                &PairingState::Approved {
+                    comparison_code: None
+                },
+                Some("https://sync.example.com")
+            ),
+            None
+        );
     }
 
     #[test]
