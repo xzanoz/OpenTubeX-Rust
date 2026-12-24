@@ -79,9 +79,11 @@
 //   leet or reversed spelling (t 0 k 3 n, d e l i a f), and
 //   a ROT13 spelling whole, spaced, separator-joined, or as
 //   one half of a compound (gbxra, g b x r a, accessGbxra,
-//   chatSnvyrq, result: 'snvyrq'), and an Atbash spelling
+//   chatSnvyrq, result: 'snvyrq'), an Atbash spelling
 //   the same ways (glpvm, g l p v m, accessGlpvm,
-//   chatUzrovw, result: 'uzrovw').
+//   chatUzrovw, result: 'uzrovw'), and a Caesar shift by
+//   any amount the same ways (uplfo, u p l f o,
+//   accessUplfo, chatGbjmfe, result: 'gbjmfe').
 // - Input is bounded: the CLI reads the snapshot as a stream and
 //   refuses it over 2 MiB (a growing file or a device such as
 //   /dev/zero cannot slip past a size check), a section over
@@ -97,7 +99,7 @@
 //   that is a substring, a separator-free joining, or a
 //   base64 spelling of that secret, one embedding the whole
 //   secret between padding or separators, its reversal, or
-//   its ROT13 or Atbash spelling;
+//   its ROT13, Atbash, or Caesar-shifted spelling;
 //   a credential shape (Bearer/Basic/oauth, a JWT, a
 //   labelled or query value)
 //   sitting in a neutral field is collected the same way
@@ -284,6 +286,29 @@ const rot13 = (word) => word.replace(/[a-z]/g, (ch) =>
   String.fromCharCode((ch.charCodeAt(0) - 84) % 26 + 97))
 const atbash = (word) => word.replace(/[a-z]/g, (ch) =>
   String.fromCharCode(219 - ch.charCodeAt(0)))
+const caesar = (word, shift) => word.replace(/[a-z]/g, (ch) =>
+  String.fromCharCode((ch.charCodeAt(0) - 97 + shift) % 26 + 97))
+// A Caesar shift by any amount (uplfo, gbjmfe) names the
+// same label or failure as its plain form, ROT13 being
+// only the shift by thirteen. A shift keeps the gaps
+// between successive letters, so one signature lookup
+// finds the known word a spelling shifts to, instead of
+// trying every shift; no two known words share a
+// signature, and an ordinary word (author, video) shifts
+// to none of them.
+const caesarSignature = (word) => word.length + ':' +
+  [...word].slice(1).map((ch, i) =>
+    (ch.charCodeAt(0) - word.charCodeAt(i) + 26) % 26).join(',')
+const CAESAR = new Map()
+for (const word of LEET_WORDS) {
+  if (word.length >= 3 && !CAESAR.has(caesarSignature(word))) {
+    CAESAR.set(caesarSignature(word), word)
+  }
+}
+const caesarWord = (word) =>
+  /^[a-z]{3,}$/.test(word) && !LEET_WORDS.has(word)
+    ? CAESAR.get(caesarSignature(word)) ?? null
+    : null
 const leetForms = (word) => {
   let forms = ['']
   for (const ch of word) {
@@ -308,18 +333,27 @@ const foldWord = (lower, exactOnly) => {
     candidates.push(reversed, ...leetForms(reversed))
     // ROT13 (gbxra, snvyrq) likewise; three letters minimum
     // for the same reason ko stays unfolded (bx is not ok).
-    // Atbash (glpvm, uzrovw, pvb for key) the same way.
+    // Atbash (glpvm, uzrovw, pvb for key) the same way, and
+    // a Caesar shift by any other amount (uplfo, gbjmfe).
     candidates.push(rot13(lower), atbash(lower))
+    const shifted = caesarWord(lower)
+    if (shifted) candidates.push(shifted)
   }
   // The whole word first: drowssap is password backwards,
   // not a compound ending in a reversed pass.
   const exact = candidates.find((candidate) =>
     LEET_WORDS.has(candidate))
   if (exact) return exact
-  // A compound with one half reversed, ROT13, or Atbash
-  // (nekotAccess, accessNekot, hasDeliaf, yekValue,
-  // accessGbxra, xrlValue, accessGlpvm, pvbValue)
-  // names the same label or claim as its plain compound.
+  // A compound with one half reversed, ROT13, Atbash, or
+  // Caesar-shifted (nekotAccess, accessNekot, hasDeliaf,
+  // yekValue, accessGbxra, xrlValue, accessGlpvm,
+  // pvbValue, accessUplfo, uplfoValue) names the same
+  // label or claim as its plain compound. A Caesar half
+  // needs four letters: a three-letter half shifts to a
+  // short label by chance too often (the exc of
+  // exceptionMessage shifts to pin, which would fold the
+  // exception claim away), while a whole three-letter
+  // spelling (lfz) still folds.
   // Fold only when the transformed half is exactly a known
   // word, so author,
   // seedling, and nipple keep their spelling; a short label
@@ -335,7 +369,12 @@ const foldWord = (lower, exactOnly) => {
         [rot13(lower.slice(0, i)), lower.slice(i), true],
         [rot13(lower.slice(i)), lower.slice(0, i), false],
         [atbash(lower.slice(0, i)), lower.slice(i), true],
-        [atbash(lower.slice(i)), lower.slice(0, i), false]
+        [atbash(lower.slice(i)), lower.slice(0, i), false],
+        [i >= 4 ? caesarWord(lower.slice(0, i)) ?? '' : '',
+          lower.slice(i), true],
+        [lower.length - i >= 4
+          ? caesarWord(lower.slice(i)) ?? '' : '',
+          lower.slice(0, i), false]
       ]
       for (const [knownSide, rest, knownFirst] of sides) {
         if (knownSide.length < 3) continue
@@ -546,16 +585,22 @@ function scanSecrets (value) {
         values.add([...joined].reverse().join('')
           .slice(0, 64).toLowerCase())
       }
-      // A ROT13 or Atbash secret posing as an id is still
-      // that secret, readable with the alphabet shifted
-      // or flipped.
+      // A ROT13, Atbash, or Caesar-shifted secret posing
+      // as an id is still that secret, readable with the
+      // alphabet shifted or flipped.
       if (trimmed.length >= 4 && trimmed.length <= 64) {
         values.add(rot13(trimmed.toLowerCase()))
         values.add(atbash(trimmed.toLowerCase()))
+        for (let shift = 1; shift < 26; shift++) {
+          values.add(caesar(trimmed.toLowerCase(), shift))
+        }
       }
       if (joined.length >= 4) {
         values.add(rot13(joined.toLowerCase()).slice(0, 64))
         values.add(atbash(joined.toLowerCase()).slice(0, 64))
+        for (let shift = 1; shift < 26; shift++) {
+          values.add(caesar(joined.toLowerCase(), shift).slice(0, 64))
+        }
       }
       if (trimmed.length >= 8) {
         longs.push(trimmed.slice(0, 10_000).toLowerCase())

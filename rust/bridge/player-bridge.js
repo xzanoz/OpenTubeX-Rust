@@ -5096,8 +5096,14 @@ async function mintPoTokenInner(options = {}, deadline) {
   }
 
   const minter = await WebPoMinter.create({ integrityToken: response[0] }, webPoSignalOutput)
+  // Elapsed (response[2]) clamps at zero: a negative value would
+  // extend the kept attestation past the lifetime GenerateIT
+  // granted (3600 total, -86400 elapsed read as the capped full
+  // day), and a negative total with a more negative elapsed
+  // would keep an attestation that was never granted at all.
   const validForSecs = Math.min(PO_MAX_VALID_FOR_SECS,
-    Math.max(0, Number(response[1]) - (Number(response[2]) || 0)) || 0)
+    Math.max(0, Number(response[1]) -
+      Math.max(0, Number(response[2]) || 0)) || 0)
   const token = await minter.mintAsWebsafeString(videoId)
   if (!isPoToken(token)) {
     // A minter that yields nothing is not a live attestation; drop it

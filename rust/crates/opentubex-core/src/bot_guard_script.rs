@@ -216,7 +216,9 @@ pub fn po_token_valid_for_secs(total: f64, elapsed: Option<f64>) -> f64 {
 /// `now >= expiresAt` check ever trips. The caller still caps the
 /// lifetime when computing expiry.
 pub fn po_token_valid_for_secs_checked(total: f64, elapsed: Option<f64>) -> Option<f64> {
-    let valid = po_token_valid_for_secs(total, elapsed);
+    // A negative elapsed from a broken/hostile response must not
+    // inflate the lifetime past what was actually granted.
+    let valid = po_token_valid_for_secs(total, elapsed.map(|e| e.max(0.0)));
     (valid.is_finite() && valid > 0.0).then_some(valid)
 }
 
@@ -347,6 +349,11 @@ mod tests {
             Some(3480.0)
         );
         assert_eq!(po_token_valid_for_secs_checked(3600.0, None), Some(3600.0));
+        // Negative elapsed must not inflate the granted lifetime.
+        assert_eq!(
+            po_token_valid_for_secs_checked(3600.0, Some(-86_400.0)),
+            Some(3600.0)
+        );
         // Missing/non-numeric response elements, elapsed past total,
         // and infinities keep no attestation.
         for (total, elapsed) in [

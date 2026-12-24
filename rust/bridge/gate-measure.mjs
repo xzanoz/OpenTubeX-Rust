@@ -128,7 +128,7 @@ function inlineScripts(html) {
   for (const match of html.matchAll(
     /<script\b([^>]*)>([\s\S]*?)<\/script\s*>/gi)) {
     const attrs = match[1]
-    if (/(?:^|[\s/])src\s*=/i.test(attrs)) continue
+    if (/(?:^|[\s/])(?:src|xlink:href)\s*=/i.test(attrs)) continue
     const type = /(?:^|[\s/])type\s*=\s*(?:["']([^"']*)["']|([^\s>]+))/i
       .exec(attrs)
     const kind = (type?.[1] ?? type?.[2] ?? '').trim().toLowerCase()
@@ -177,7 +177,11 @@ function assetRefs(html) {
     // image, which load exactly like an <img>. The attribute
     // name needs a boundary: data-src/data-href load nothing,
     // and counting them let a data-src wasm satisfy the gate.
-    ...[...html.matchAll(/<(?:script|img|source|iframe|frame|portal|fencedframe|video|audio|embed|track|object|input|image|use|feimage|body|table|td|th)\b[^>]*?[\s/](?:src|href|poster|data|background)\s*=\s*(?:["']([^"']+)["']|([^\s>]+))/gi)]
+    // SVG loads also spell it xlink:href (script/image/use/
+    // feImage); the colon kept it outside the boundary above,
+    // so a CDN bundle named only there vanished from both
+    // totals under the clean verdict.
+    ...[...html.matchAll(/<(?:script|img|source|iframe|frame|portal|fencedframe|video|audio|embed|track|object|input|image|use|feimage|body|table|td|th)\b[^>]*?[\s/](?:src|(?:xlink:)?href|poster|data|background)\s*=\s*(?:["']([^"']+)["']|([^\s>]+))/gi)]
       .map(match => decodeEntities(match[1] ?? match[2])),
     // A <link> loads only for load rels: rel=canonical/alternate/
     // author name another document for crawlers and readers, and

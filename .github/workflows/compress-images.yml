@@ -34,6 +34,12 @@ jobs:
       - name: Setup Rust
         timeout-minutes: 10
         uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+        with:
+          # Pinned like Oxipng below: without this the action installs
+          # whatever stable is current in this write-permission job.
+          # 1.88.0 is Oxipng 10.2.1's rust-version, so it is the oldest
+          # toolchain that builds it; the repo's 1.85.0 would not.
+          toolchain: 1.88.0
 
       # Pinned like every action above: this job holds contents and
       # pull-requests write, so a floating tool release must not be

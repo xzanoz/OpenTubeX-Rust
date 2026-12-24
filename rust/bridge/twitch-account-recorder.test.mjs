@@ -1897,6 +1897,93 @@ test('Atbash labels scrub; Atbash claims veto', () => {
   assert.equal(recordTwitchAccountEvidence(neighbours).passed, true)
 })
 
+test('Caesar labels scrub; Caesar claims veto', () => {
+  // A Caesar shift by an amount other than thirteen names
+  // the same credential as its plain form (uplfo is token
+  // shifted by one), as a secret key and in a neutral
+  // field: whole, short, spaced, separator-joined, and as
+  // one half of a compound.
+  for (const extra of [
+    { uplfo: 'planted-secret-9' },
+    { qbttxpse: 'planted-secret-9' },
+    { lfz: 'planted-secret-9' },
+    { qjo: 'planted-secret-9' },
+    { 'bqj-lfz': 'planted-secret-9' },
+    { 'u-p-l-f-o': 'planted-secret-9' },
+    { accessUplfo: 'planted-secret-9' },
+    { bddfttToken: 'planted-secret-9' },
+    { uplfoValue: 'planted-secret-9' },
+    { note: 'uplfo=planted-secret-9' },
+    { note: 'tfdsfu=planted-secret-9' },
+    { note: 'cfbsfs planted-secret-9' },
+    { note: 'u p l f o = planted-secret-9' },
+    { note: 'accessUplfo=planted-secret-9' }
+  ]) {
+    const snapshot = complete({ live: true, ...extra })
+    snapshot.chat.messages = [{ id: 'planted-secret-9' }]
+    const report = recordTwitchAccountEvidence(snapshot)
+    assert.deepEqual([report.passed, report.sections.chat.ids],
+      [false, []], JSON.stringify(extra))
+    assert.ok(!JSON.stringify(report).includes('planted-secret-9'),
+      JSON.stringify(extra))
+  }
+  // The secret itself Caesar-shifted posing as an id or
+  // login is scrubbed the same way its ROT13 spelling
+  // already was, embedded joined form included.
+  for (const id of ['qmboufe-tfdsfu-9', 'xxqmboufetfdsfu9xx']) {
+    const byId = complete({ live: true, token: 'planted-secret-9' })
+    byId.chat.messages = [{ id }]
+    const report = recordTwitchAccountEvidence(byId)
+    assert.deepEqual([report.passed, report.sections.chat.ids],
+      [false, []], id)
+    assert.ok(!JSON.stringify(report).includes(id), id)
+  }
+  const byLogin = complete({ live: true, token: 'plantedsecret' })
+  byLogin.signIn.user.login = 'qmboufetfdsfu'
+  const loginReport = recordTwitchAccountEvidence(byLogin)
+  assert.equal(loginReport.sections.signIn.login, null)
+  assert.ok(!JSON.stringify(loginReport).includes('qmboufetfdsfu'))
+  // The same spelling on a failure claim vetoes beside
+  // clean sections, as a field name, a compound half, a
+  // spaced name, and a claim value.
+  for (const extra of [
+    { chat: { status: 'sent', messages: [{ id: 'msg-1' }],
+      fssps: 'boom' } },
+    { chat: { status: 'sent', messages: [{ id: 'msg-1' }],
+      gbjmfe: true } },
+    { chat: { status: 'sent', messages: [{ id: 'msg-1' }],
+      chatGbjmfe: true } },
+    { chat: { status: 'sent', messages: [{ id: 'msg-1' }],
+      ibtGbjmfe: true } },
+    { chat: { status: 'sent', messages: [{ id: 'msg-1' }],
+      'g b j m f e': true } },
+    { chat: { tubuvt: 'gbjmfe', messages: [{ id: 'msg-1' }] } },
+    { chat: { status: 'sent', messages: [{ id: 'msg-1' }],
+      ok: 'gbmtf' } },
+    { chat: { status: 'sent', messages: [{ id: 'msg-1' }],
+      result: 'gbjm' } },
+    { chat: { status: 'sent', messages: [{ id: 'msg-1' }],
+      kind: 'gjyuvsf' } }
+  ]) {
+    assert.equal(
+      recordTwitchAccountEvidence(complete({ live: true, ...extra }))
+        .passed,
+      false, JSON.stringify(extra))
+  }
+  // Ordinary words that shift to no known label or claim
+  // keep their spelling: the clean snapshot still passes,
+  // even with the kept value posing as the chat id.
+  const neighbours = complete({
+    live: true,
+    note: 'bar one fur gel over live video author=keepme ' +
+      'keyboard=keepme generated=keepme sign-in ' +
+      'channel-points',
+    authorship: 'keepme',
+    chat: { status: 'sent', messages: [{ id: 'keepme' }] }
+  })
+  assert.equal(recordTwitchAccountEvidence(neighbours).passed, true)
+})
+
 test('negated claims veto like their positive form denied', () => {
   // notEnabled, unverified, and loggedOut true beside a
   // success status are enabled, verified, and signed-in

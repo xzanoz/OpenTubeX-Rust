@@ -839,7 +839,16 @@ pub fn plan_cast_mux<'a>(
     CastMuxPlan::Mux {
         video_url: primary.url,
         audio_url: audio.url,
-        content_type: primary_kind.content_type,
+        // The declared tracks win over a mismatched container
+        // label, as for a single stream above: an `audio/mp4`
+        // label on a video-only stream must not make the mux
+        // output `audio/mp4`, which `cast_mux_ffmpeg_args`
+        // then refuses as an unsupported output type.
+        content_type: match primary_kind.container {
+            CastContainer::Mp4 => "video/mp4",
+            CastContainer::WebM => "video/webm",
+            CastContainer::Manifest(_) => primary_kind.content_type,
+        },
     }
 }
 
@@ -1031,6 +1040,32 @@ mod cast_mux_tests {
                 ..
             }
         ));
+        // A mismatched audio label on the video-only stream
+        // does not leak into the mux output type: the plan
+        // must stay consumable by `cast_mux_ffmpeg_args`.
+        let mislabeled = plan_cast_mux(
+            Some(stream(
+                "https://example.com/v.mp4",
+                "audio/mp4; codecs=\"avc1.640028\"",
+            )),
+            Some(audio),
+            true,
+        );
+        assert_eq!(
+            mislabeled,
+            CastMuxPlan::Mux {
+                video_url: "https://example.com/v.mp4",
+                audio_url: "https://example.com/a.m4a",
+                content_type: "video/mp4"
+            }
+        );
+        assert!(cast_mux_ffmpeg_args(
+            &mislabeled,
+            "http://127.0.0.1:41001/token/video.mp4",
+            "http://127.0.0.1:41002/token/video.mp4",
+            0.0
+        )
+        .is_ok());
     }
 
     #[test]

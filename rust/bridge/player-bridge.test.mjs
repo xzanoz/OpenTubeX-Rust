@@ -3582,6 +3582,16 @@ test('po-token: lifetime cap, oversized interpreter, discard during mint', async
     assert.equal(poTokenValidForSecs(), 86_400)
     discardAttestation()
 
+    // A negative elapsed (response[2]) must not extend the kept
+    // attestation past the granted lifetime: 3600 total with
+    // -86400 elapsed is one hour, not the capped full day.
+    globalThis.fetch = async url => url.includes('interpreter')
+      ? { ok: true, status: 200, text: async () => 'window.MockBgVm = {}' }
+      : { ok: true, status: 200, json: async () => ['integrity-token', 3600, -86_400] }
+    assert.equal(await mintPoToken(base), 'token-for-vid1')
+    assert.equal(poTokenValidForSecs(), 3600)
+    discardAttestation()
+
     let fetches = 0
     globalThis.fetch = async () => {
       fetches++

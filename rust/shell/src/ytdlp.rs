@@ -506,7 +506,9 @@ fn custom_args_have_positional(arguments: &[String]) -> bool {
 /// Whether a custom argument carries a credential in its value:
 /// a credential header added with `--add-header(s)` (not just
 /// `Authorization`/`Cookie`: `X-Api-Key`, `X-Auth-Token`, and
-/// their kin name the same secret), userinfo in a URL-valued
+/// their kin name the same secret, and an innocent name can
+/// still carry URL userinfo or an auth scheme as its value),
+/// userinfo in a URL-valued
 /// option (`--proxy`, `--geo-verification-proxy`, `--referer`,
 /// `--sponsorblock-api`), or a credential extractor argument
 /// (`youtube:po_token=...`, `visitor_data=...`). The denied
@@ -578,6 +580,41 @@ fn custom_args_have_credential(arguments: &[String]) -> bool {
                 })
             {
                 return true;
+            }
+            // The name is not the only place a credential
+            // rides: an innocent name can carry URL userinfo
+            // (`Referer: https://user:pass@host/`, scheme-
+            // relative too) or an auth scheme (`X-Test: Bearer
+            // ...`) as its value, and either would sit in the
+            // argument vector and the persisted queue like the
+            // denied options. An `@` in the path or query is
+            // not userinfo.
+            let header_value = value.split_once(':').map_or("", |(_, rest)| rest).trim();
+            let mut words = header_value.split_whitespace();
+            if words.next().is_some_and(|scheme| {
+                scheme.eq_ignore_ascii_case("bearer") || scheme.eq_ignore_ascii_case("basic")
+            }) && words.next().is_some()
+            {
+                return true;
+            }
+            let authorities = header_value
+                .match_indices("://")
+                .map(|(at, _)| &header_value[at + 3..])
+                .chain(header_value.strip_prefix("//"));
+            for authority in authorities {
+                let authority = authority
+                    .split(['/', '?', '#'])
+                    .next()
+                    .unwrap_or_default()
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or_default();
+                if authority
+                    .rsplit_once('@')
+                    .is_some_and(|(userinfo, _)| !userinfo.is_empty())
+                {
+                    return true;
+                }
             }
         } else if extractor {
             // `extractor:key=value;key=value`; only the keys
@@ -5024,6 +5061,14 @@ mod tests {
             vec!["--add-header", "X-Api-Key: secret"],
             vec!["--add-header", "X-Auth-Token: secret"],
             vec!["--add-header", "X-Test: 1\r\nCookie: session=secret"],
+            // An innocent header name does not make its value
+            // safe: URL userinfo and an auth scheme carry the
+            // same credential into the argument vector and the
+            // persisted queue as the denied options would.
+            vec!["--add-header", "Referer: https://user:pass@example.com/"],
+            vec!["--add-header", "Referer: //user:pass@example.com/"],
+            vec!["--add-header", "X-Test: Bearer secret"],
+            vec!["--add-headers=X-Test: Basic dXNlcjpwYXNz"],
             vec!["--proxy", "http://user:pass@127.0.0.1:8080"],
             vec!["--prox=socks5://user@127.0.0.1:1080"],
             vec!["--proxy", "//user:pass@127.0.0.1:8080"],
@@ -5054,6 +5099,12 @@ mod tests {
             vec!["--add-header", "X-Test: 1"],
             vec!["--add-header", "Author: someone"],
             vec!["--add-header", "Referer: https://example.com/"],
+            // An `@` in the path or query is not userinfo.
+            vec!["--add-header", "Referer: https://example.com/@user"],
+            vec![
+                "--add-header",
+                "Referer: https://example.com/watch?next=a@b",
+            ],
             vec!["--proxy", "https://127.0.0.1:8080"],
             vec!["--proxy", "socks5://[::1]:1080"],
             vec!["--referer", "https://example.com/watch"],

@@ -2700,6 +2700,19 @@ fn pairing_status_at<T: PairingTransport>(
             .consume_session(&flow.recipient.session_id, &flow.recipient.recipient_token)
             .map_err(exchange_error)?;
         consumed = true;
+        // The transfer must come from the approver the
+        // session record named: a consume answer naming
+        // another device is a payload swapped in between
+        // the poll and the consume (sealed by whoever saw
+        // the code, under their own account), not the
+        // approval this session recorded, so it is never
+        // opened. An approved record always names one
+        // (`parse_session_record` ties the two fields).
+        if session.approving_device_id.as_deref()
+            != Some(consumed_transfer.approving_device_id.as_str())
+        {
+            return Err("The pairing request changed on the sync server.".to_owned());
+        }
         let mut hpke = ShellHpke;
         let transfer = decrypt_pairing_key(
             &mut hpke,
@@ -5304,6 +5317,63 @@ mod tests {
         let gone = flow_status(&state, &fake).expect_err("flow cleared after consume");
         assert!(gone.contains("No pairing session"), "{gone}");
         assert_eq!(fake.requests().len(), sent_before);
+    }
+
+    #[test]
+    fn invite_recipient_refuses_a_swapped_approver() {
+        // The session record names one approving device,
+        // but the consume answer hands over a transfer
+        // sealed by another (whoever saw the code, under
+        // their own account: it would open, carry the
+        // comparison code, and verify). Pairing refuses
+        // before opening it, sends no verification
+        // request, and clears the spent flow.
+        let state = PairingFlowState::default();
+        let fake = FlowTransport::default();
+        let created = register_recipient(&state, &fake);
+        let comparison = created["comparisonCode"].as_str().expect("comparison");
+        let request =
+            parse_pairing_qr_payload(created["code"].as_str().expect("code")).expect("qr");
+        let bound = bind_pairing_request_to_account(request, ACCOUNT_ID.to_owned()).expect("bound");
+        let mut privacy = transfer();
+        privacy.verification_code = comparison.to_owned();
+        let swapped_approver = bytes_to_base64_url(&[9u8; 16]);
+        assert_ne!(swapped_approver, VECTOR_APPROVING_DEVICE_ID);
+        let payload = encrypt_pairing_key(
+            &mut ShellHpke,
+            &mut FixedEntropy(7),
+            &bound,
+            &swapped_approver,
+            &privacy,
+        )
+        .expect("sealed");
+        fake.queue(vec![
+            FlowResponse::Session(Some(ACCOUNT_ID.to_owned()), true),
+            FlowResponse::Fixed(
+                200,
+                serde_json::json!({
+                    "approving_device_id": swapped_approver,
+                    "encrypted_payload": payload,
+                })
+                .to_string(),
+            ),
+            FlowResponse::Fixed(200, manifest_body()),
+            FlowResponse::Fixed(
+                200,
+                serde_json::json!({ "revision": 1, "payload": collection_payload() }).to_string(),
+            ),
+        ]);
+        let sent_before = fake.requests().len();
+        let refused = flow_status(&state, &fake).expect_err("swapped approver");
+        assert!(refused.contains("changed on the sync server"), "{refused}");
+        assert!(!refused.contains(&privacy.key));
+        assert!(!refused.contains(&privacy.token));
+        // Only the poll and the consume went out; the
+        // verification answers stay queued, unsent to.
+        assert_eq!(fake.requests().len(), sent_before + 2);
+        let gone = flow_status(&state, &fake).expect_err("flow cleared after consume");
+        assert!(gone.contains("No pairing session"), "{gone}");
+        assert_eq!(fake.requests().len(), sent_before + 2);
     }
 
     /// Registers this device as a receiver showing its

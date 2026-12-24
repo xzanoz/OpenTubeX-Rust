@@ -1217,12 +1217,18 @@ impl SabrSession {
         // start/duration and its place in the order. A hand-built
         // session past the cap is cut to its newest breaks first,
         // and an over-long identifier is never stored to echo.
+        // A hand-built break's times get the parser's bound too:
+        // stored, a negative or past-safe-integer start/duration
+        // would echo as an SSAP time at the i64 edge on every
+        // later request.
         if self.cuepoints.len() > MAX_REPORTED_CUEPOINTS {
             let excess = self.cuepoints.len() - MAX_REPORTED_CUEPOINTS;
             self.cuepoints.drain(..excess);
         }
         for cuepoint in &response.cuepoints {
             if cuepoint.identifier.len() > MAX_CUEPOINT_ID_BYTES
+                || !(0..=MAX_SAFE_INTEGER).contains(&cuepoint.start_time_ms)
+                || !(0..=MAX_SAFE_INTEGER).contains(&cuepoint.duration_ms)
                 || self
                     .cuepoints
                     .iter()
@@ -1602,6 +1608,14 @@ pub(crate) fn post_segment_reporting_backup(
                 || range.duration_ms < 0
                 || range.start_segment_index < 0
                 || range.end_segment_index < 0
+        })
+        // The parser bounds cuepoint times and identifier size
+        // before a break is ever reported; a hand-built request
+        // naming one directly must not echo it past those bounds.
+        || request.ssap_cuepoints.iter().any(|cuepoint| {
+            cuepoint.identifier.len() > MAX_CUEPOINT_ID_BYTES
+                || !(0..=MAX_SAFE_INTEGER).contains(&cuepoint.start_time_ms)
+                || !(0..=MAX_SAFE_INTEGER).contains(&cuepoint.duration_ms)
         })
     {
         return (
@@ -4900,6 +4914,13 @@ mod tests {
         let mut bad = request();
         bad.buffered_ranges[0].end_segment_index = -1;
         assert!(post_segment(&fake, &bad).is_err());
+        let mut bad = request();
+        bad.ssap_cuepoints = vec![SabrCuepoint {
+            identifier: "ad-1".to_owned(),
+            start_time_ms: -1,
+            duration_ms: 60_000,
+        }];
+        assert!(post_segment(&fake, &bad).is_err());
         assert!(fake.seen.borrow().is_empty());
     }
 
@@ -7201,5 +7222,25 @@ mod tests {
                 parse_ump_response(&part(part_id::CUEPOINT_LIST, &payload), &wanted()).unwrap();
             assert!(parsed.cuepoints.is_empty(), "{payload:?}");
         }
+
+        // A hand-built break past the parser's time bound is not
+        // stored to echo either, as an over-long identifier is not.
+        let mut session = SabrSession::new("https://rr1---sn-abc.googlevideo.com/x");
+        session.apply(&ParsedResponse {
+            cuepoints: vec![
+                SabrCuepoint {
+                    identifier: "neg".to_owned(),
+                    start_time_ms: -1,
+                    duration_ms: 60_000,
+                },
+                SabrCuepoint {
+                    identifier: "huge".to_owned(),
+                    start_time_ms: 0,
+                    duration_ms: MAX_SAFE_INTEGER + 1,
+                },
+            ],
+            ..ParsedResponse::default()
+        });
+        assert!(session.cuepoints.is_empty());
     }
 }

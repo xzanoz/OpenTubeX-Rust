@@ -1293,3 +1293,44 @@ test('handler, comment-gap, bracket, and computed loads are caught', async () =>
     assert.equal(report.verdict, 'measured-manual-pending', label)
   }
 })
+
+test('SVG xlink:href loads are counted, not clean', async () => {
+  // xlink:href is how SVG script/image/use/feImage name their
+  // load; the colon kept it outside the src/href attribute
+  // boundary, so a CDN bundle named only there vanished from
+  // both totals under the clean verdict.
+  const page = 'http://127.0.0.1:9/app/'
+  assert.equal(externalAssetCount(
+    '<svg><script xlink:href="https://cdn.example/bundle.js">' +
+    '</script></svg>', page), 1)
+  assert.equal(externalAssetCount(
+    '<svg><image xlink:href="https://cdn.example/heavy.png">' +
+    '</image></svg>', page), 1)
+  assert.deepEqual(assetUrls(
+    '<svg><use xlink:href="./sprite.svg#icon"></use></svg>', page),
+    ['http://127.0.0.1:9/app/sprite.svg'])
+  // Lookalikes load nothing: a data- attribute and a link.
+  assert.equal(externalAssetCount(
+    '<svg><image data-xlink:href="https://cdn.example/x.png">' +
+    '</image><a xlink:href="https://cdn.example/page">x</a></svg>',
+    page), 0)
+  const report = await compareLoads({
+    newUrl: 'http://127.0.0.1:9/new/', oldUrl: 'http://127.0.0.1:9/old/',
+    runs: 5, head: 'abcdef0',
+    fetchImpl: async url => url.endsWith('.wasm')
+      ? new Response('\0asm' + 'x'.repeat(70000),
+          { headers: { 'content-type': 'application/wasm' } })
+      : url.includes('app.js')
+        ? new Response(url.includes('/old/') ? 'y' : 'x')
+        : htmlRes('<script src="app.js"></script>' +
+            "<script>init('./app_bg.wasm')</script>" +
+            (url.includes('/new/')
+              ? '<svg><script ' +
+                'xlink:href="https://cdn.example/bundle.js">' +
+                '</script></svg>'
+              : '')) })
+  assert.equal(report.passed, false)
+  assert.equal(report.new.runs[0].externalAssetCount, 1)
+  assert.match(report.externalWarning, /cross-origin/)
+  assert.equal(report.verdict, 'measured-with-warnings-manual-pending')
+})
