@@ -1143,8 +1143,13 @@ fn download_remove(
 /// `[{id, name, address}]`; an empty list means nothing answered,
 /// which is reported as-is.
 #[tauri::command]
-async fn cast_discover(window: tauri::WebviewWindow, state: tauri::State<'_, AppState>) -> Result<Vec<Value>, String> {
-    if !cast_discovery::renderer_window(window.label()) { return Err("unknown window".into()); }
+async fn cast_discover(
+    window: tauri::WebviewWindow,
+    state: tauri::State<'_, AppState>,
+) -> Result<Vec<Value>, String> {
+    if !cast_discovery::renderer_window(window.label()) {
+        return Err("unknown window".into());
+    }
     let cast_devices = Arc::clone(&state.cast_devices);
     let selected_cast_device = Arc::clone(&state.selected_cast_device);
     let active_cast = Arc::clone(&state.active_cast);
@@ -1315,7 +1320,9 @@ async fn cast_start(
     start_seconds: Option<f64>,
     duration_seconds: Option<f64>,
 ) -> Result<Value, String> {
-    if !cast_discovery::renderer_window(window.label()) { return Err("unknown window".into()); }
+    if !cast_discovery::renderer_window(window.label()) {
+        return Err("unknown window".into());
+    }
     let cast_devices = Arc::clone(&state.cast_devices);
     let active_cast = Arc::clone(&state.active_cast);
     native_media::parse_http_url(&media_url)?;
@@ -1468,7 +1475,9 @@ async fn cast_stop(
     app: tauri::AppHandle,
     state: tauri::State<'_, AppState>,
 ) -> Result<Value, String> {
-    if !cast_discovery::renderer_window(window.label()) { return Err("unknown window".into()); }
+    if !cast_discovery::renderer_window(window.label()) {
+        return Err("unknown window".into());
+    }
     let cast_devices = Arc::clone(&state.cast_devices);
     let active_cast = Arc::clone(&state.active_cast);
     let slot = {
