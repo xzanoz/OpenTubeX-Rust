@@ -22,7 +22,11 @@
 //! account: these commands only run for the account actions
 //! (chat send, reward redeem, follow) and the signed-in rewards
 //! panel, and every one of them refuses while signed out instead
-//! of asking Twitch anonymously.
+//! of asking Twitch anonymously. Only shell windows may ask
+//! (`main` / `window-<n>`, checked like the cast and `po_token`
+//! commands), so the isolated mint window, which runs remote
+//! BotGuard code, cannot spend points, send chat, follow, or
+//! sign out as the stored account if it ever reaches IPC.
 //!
 //! Storage: `<data_dir>/twitch-account.json`, the Electron
 //! `twitchAccount` secret setting's field shape (`accessToken`,
@@ -1681,6 +1685,25 @@ impl TwitchChatTransport for IrcChatTransport {
     }
 }
 
+/// Shell windows a renderer command may come from, mirroring
+/// `renderer_window` in `cast_discovery.rs`; the `po-token`
+/// mint window is not one. The numbered form must be canonical
+/// (no leading zeros), as there.
+#[cfg_attr(twitch_account_standalone, allow(dead_code))]
+fn check_renderer_window(label: &str) -> Result<(), String> {
+    let shell = label == "main"
+        || label.strip_prefix("window-").is_some_and(|n| {
+            !n.is_empty()
+                && n.bytes().all(|b| b.is_ascii_digit())
+                && (n == "0" || !n.starts_with('0'))
+        });
+    if shell {
+        Ok(())
+    } else {
+        Err("unknown window".to_string())
+    }
+}
+
 #[cfg(not(twitch_account_standalone))]
 async fn run_blocking<T: Send + 'static>(
     state: &TwitchAccountState,
@@ -1703,8 +1726,10 @@ async fn run_blocking<T: Send + 'static>(
 #[cfg(not(twitch_account_standalone))]
 #[tauri::command]
 pub async fn twitch_account_status(
+    window: tauri::WebviewWindow,
     state: tauri::State<'_, TwitchAccountState>,
 ) -> Result<Value, String> {
+    check_renderer_window(window.label())?;
     run_blocking(&state, |state| state.status()).await
 }
 
@@ -1712,8 +1737,10 @@ pub async fn twitch_account_status(
 #[cfg(not(twitch_account_standalone))]
 #[tauri::command]
 pub async fn twitch_account_sign_in_start(
+    window: tauri::WebviewWindow,
     state: tauri::State<'_, TwitchAccountState>,
 ) -> Result<Value, String> {
+    check_renderer_window(window.label())?;
     run_blocking(&state, |state| {
         state.sign_in_start(&UreqTransport, now_ms())
     })
@@ -1724,8 +1751,10 @@ pub async fn twitch_account_sign_in_start(
 #[cfg(not(twitch_account_standalone))]
 #[tauri::command]
 pub async fn twitch_account_sign_in_poll(
+    window: tauri::WebviewWindow,
     state: tauri::State<'_, TwitchAccountState>,
 ) -> Result<Value, String> {
+    check_renderer_window(window.label())?;
     run_blocking(&state, |state| state.sign_in_poll(&UreqTransport, now_ms())).await
 }
 
@@ -1733,8 +1762,10 @@ pub async fn twitch_account_sign_in_poll(
 #[cfg(not(twitch_account_standalone))]
 #[tauri::command]
 pub async fn twitch_account_sign_in_cancel(
+    window: tauri::WebviewWindow,
     state: tauri::State<'_, TwitchAccountState>,
 ) -> Result<bool, String> {
+    check_renderer_window(window.label())?;
     run_blocking(&state, |state| state.sign_in_cancel()).await
 }
 
@@ -1743,8 +1774,10 @@ pub async fn twitch_account_sign_in_cancel(
 #[cfg(not(twitch_account_standalone))]
 #[tauri::command]
 pub async fn twitch_account_validate(
+    window: tauri::WebviewWindow,
     state: tauri::State<'_, TwitchAccountState>,
 ) -> Result<Value, String> {
+    check_renderer_window(window.label())?;
     run_blocking(&state, |state| state.validate(&UreqTransport)).await
 }
 
@@ -1752,8 +1785,10 @@ pub async fn twitch_account_validate(
 #[cfg(not(twitch_account_standalone))]
 #[tauri::command]
 pub async fn twitch_account_sign_out(
+    window: tauri::WebviewWindow,
     state: tauri::State<'_, TwitchAccountState>,
 ) -> Result<Value, String> {
+    check_renderer_window(window.label())?;
     run_blocking(&state, |state| state.sign_out(&UreqTransport)).await
 }
 
@@ -1763,9 +1798,11 @@ pub async fn twitch_account_sign_out(
 #[cfg(not(twitch_account_standalone))]
 #[tauri::command]
 pub async fn twitch_channel_rewards(
+    window: tauri::WebviewWindow,
     state: tauri::State<'_, TwitchAccountState>,
     login: String,
 ) -> Result<Value, String> {
+    check_renderer_window(window.label())?;
     run_blocking(&state, move |state| {
         state.channel_rewards(&UreqTransport, &login)
     })
@@ -1777,10 +1814,12 @@ pub async fn twitch_channel_rewards(
 #[cfg(not(twitch_account_standalone))]
 #[tauri::command]
 pub async fn twitch_send_chat_message(
+    window: tauri::WebviewWindow,
     state: tauri::State<'_, TwitchAccountState>,
     login: String,
     message: String,
 ) -> Result<Value, String> {
+    check_renderer_window(window.label())?;
     run_blocking(&state, move |state| {
         state.send_chat_message(&IrcChatTransport, &login, &message)
     })
@@ -1792,10 +1831,12 @@ pub async fn twitch_send_chat_message(
 #[cfg(not(twitch_account_standalone))]
 #[tauri::command]
 pub async fn twitch_redeem_reward(
+    window: tauri::WebviewWindow,
     state: tauri::State<'_, TwitchAccountState>,
     login: String,
     reward_id: String,
 ) -> Result<Value, String> {
+    check_renderer_window(window.label())?;
     run_blocking(&state, move |state| {
         state.redeem_reward(&UreqTransport, &login, &reward_id)
     })
@@ -1808,10 +1849,12 @@ pub async fn twitch_redeem_reward(
 #[cfg(not(twitch_account_standalone))]
 #[tauri::command]
 pub async fn twitch_set_follow(
+    window: tauri::WebviewWindow,
     state: tauri::State<'_, TwitchAccountState>,
     login: String,
     follow: bool,
 ) -> Result<bool, String> {
+    check_renderer_window(window.label())?;
     run_blocking(&state, move |state| {
         state.set_follow(&UreqTransport, &login, follow)
     })
@@ -1825,8 +1868,10 @@ pub async fn twitch_set_follow(
 #[cfg(not(twitch_account_standalone))]
 #[tauri::command]
 pub async fn twitch_account_follows(
+    window: tauri::WebviewWindow,
     state: tauri::State<'_, TwitchAccountState>,
 ) -> Result<Value, String> {
+    check_renderer_window(window.label())?;
     run_blocking(&state, |state| state.account_follows(&UreqTransport)).await
 }
 
@@ -2797,5 +2842,22 @@ mod tests {
         canceller.join().unwrap();
         assert_eq!(state.status().unwrap()["pending"], Value::Null);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn only_shell_windows_may_ask() {
+        // The mint window runs remote BotGuard code; it must not
+        // reach the account actions (chat, redeem, follow,
+        // sign-out) even if it finds an IPC handle.
+        assert!(check_renderer_window("main").is_ok());
+        assert!(check_renderer_window("window-0").is_ok());
+        assert!(check_renderer_window("window-2").is_ok());
+        for label in ["po-token", "window-", "window-x", "window-01", ""] {
+            assert_eq!(
+                check_renderer_window(label).unwrap_err(),
+                "unknown window",
+                "{label}"
+            );
+        }
     }
 }

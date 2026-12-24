@@ -543,6 +543,60 @@ test('same-origin redirect to another path is flagged', async () => {
   } finally { server.close() }
 })
 
+test('loads named inside JS/CSS are flagged, not silently uncounted', async () => {
+  // A tiny loader importing its bundle from a CDN, plus a lazy
+  // same-origin chunk and a CSS url() font, used to vanish from
+  // both totals: the initial HTML named none of them, so the
+  // build read as the lighter self-contained one with the clean
+  // verdict. References to already-measured files and data
+  // fetch() calls are not loads of build weight and stay clean.
+  const fetchImpl = async url => {
+    if (url.endsWith('.wasm')) {
+      return new Response('\0asm' + 'x'.repeat(96),
+        { headers: { 'content-type': 'application/wasm' } })
+    }
+    if (url.endsWith('app.js')) {
+      return new Response(
+        "import 'https://cdn.example/bundle.js';" +
+        "import('./lazy-chunk.js');" +
+        "import('./app_bg.wasm');" +
+        "fetch('https://api.example/search?q=lofi')")
+    }
+    if (url.endsWith('style.css')) {
+      return new Response('@font-face{src:url(./font.woff2)}' +
+        '@import "https://cdn.example/theme.css";')
+    }
+    return htmlRes('<script src="app.js"></script>' +
+      '<link href="style.css">' +
+      "<script>init('./app_bg.wasm')</script>")
+  }
+  const report = await compareLoads({
+    newUrl: 'http://127.0.0.1:9/new/', oldUrl: 'http://127.0.0.1:9/old/',
+    runs: 5, head: 'abcdef0', fetchImpl })
+  assert.equal(report.passed, false)
+  assert.equal(report.verdict, 'measured-with-warnings-manual-pending')
+  assert.equal(report.new.runs[0].externalAssetCount, 2)
+  assert.equal(report.new.runs[0].unmeasuredAssetCount, 2)
+  assert.match(report.externalWarning, /cross-origin assets/)
+  assert.match(report.unmeasuredWarning, /not in its total/)
+  // The same shape with no hidden loads keeps the clean verdict:
+  // the scan flags loads, not the mere presence of JS/CSS.
+  const clean = await compareLoads({
+    newUrl: 'http://127.0.0.1:9/new/', oldUrl: 'http://127.0.0.1:9/old/',
+    runs: 5, head: 'abcdef0',
+    fetchImpl: async url => url.endsWith('.wasm')
+      ? new Response('\0asm' + 'x'.repeat(96),
+          { headers: { 'content-type': 'application/wasm' } })
+      : url.endsWith('app.js')
+        ? new Response("import('./app_bg.wasm')")
+        : htmlRes('<script src="app.js"></script>' +
+            "<script>init('./app_bg.wasm')</script>") })
+  assert.equal(clean.passed, false)
+  assert.equal(clean.verdict, 'measured-manual-pending')
+  assert.equal(clean.new.runs[0].unmeasuredAssetCount, 0)
+  assert.equal(clean.unmeasuredWarning, undefined)
+})
+
 test('oversized body without a reader is a recorded failure', async () => {
   const fetchImpl = async url => ({
     status: 200, url, body: null,

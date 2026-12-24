@@ -29,11 +29,17 @@
 //! (`main` / `window-<n>`), so the minting window cannot invoke
 //! them itself even if an ACL entry ever lets it reach IPC.
 //!
-//! The re-mint loop is bounded in the core: `generate` runs
-//! `mint_attested_po_token`, at most three attempts while the
-//! token is pending attestation, each retry discarding the
-//! attestation first. A failed first mint propagates, as in
-//! Electron; there is no unbounded shell-side retry.
+//! The re-mint loop lives in the bridge: its `mintPoToken`
+//! retries a token pending attestation up to three BotGuard
+//! runs under one deadline, so `generate` attests at most once
+//! per call and accepts that result as final. Wrapping it in
+//! the core's `mint_attested_po_token` as well composed the
+//! two loops into up to nine BotGuard runs per generate. The
+//! one shell-side retry left is a pending token minted from
+//! the live attestation, which no BotGuard run produced yet:
+//! it earns one fresh attest, and a failed attest keeps the
+//! pending token, as in Electron. A failed first mint with
+//! nothing pending propagates; there is no other retry.
 //!
 //! On top of that, the host timer re-mints before the attestation
 //! expires (the source only discarded at expiry), so the next
@@ -157,7 +163,7 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, SyncSender, TrySendErr
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use opentubex_core::attested_po_token::{is_attested_po_token, mint_attested_po_token};
+use opentubex_core::attested_po_token::is_attested_po_token;
 use opentubex_core::po_token_generator as policy;
 use serde_json::Value;
 
@@ -422,6 +428,34 @@ fn mint_plan(
         MintPlan::DiscardAndResolveNull
     } else {
         MintPlan::Mint
+    }
+}
+
+/// What one generate does with the live attestation's answer,
+/// decided purely. `live_attested` is whether minting from the
+/// held attestation produced a token, and whether that token
+/// is attested. A fresh attest is final either way: the
+/// bridge's `mintPoToken` already retries a pending token up
+/// to three BotGuard runs under one deadline, so re-attesting
+/// its result here would multiply those runs. Only a pending
+/// token from the live attestation, which no BotGuard run
+/// produced yet, earns the one fresh attest, keeping the
+/// pending token if that attest fails.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GeneratePlan {
+    /// Attested token in hand; no BotGuard run.
+    Live,
+    /// Nothing usable held; attest once.
+    Attest,
+    /// Pending token held; attest once, keep it on failure.
+    AttestKeepingPending,
+}
+
+fn generate_plan(live_attested: Option<bool>) -> GeneratePlan {
+    match live_attested {
+        Some(true) => GeneratePlan::Live,
+        Some(false) => GeneratePlan::AttestKeepingPending,
+        None => GeneratePlan::Attest,
     }
 }
 
@@ -1634,12 +1668,21 @@ struct Host {
 }
 
 impl Host {
-    /// `generatePoToken`: attested-token attempts around one mint,
-    /// which reuses the live attestation when it can and runs
-    /// BotGuard when it cannot.
+    /// `generatePoToken`: reuses the live attestation when it
+    /// can and runs BotGuard when it cannot, at most one
+    /// attest per call (see [`generate_plan`]).
     fn generate(&mut self, args: &GenerateArgs) -> Result<String, String> {
         self.first_time = false;
-        let result = mint_attested_po_token(|| self.mint_once(args));
+        let live = self.mint_from_live(&args.video_id, args.proxy_url.as_deref());
+        let result = match generate_plan(live.as_deref().map(is_attested_po_token)) {
+            GeneratePlan::Live => Ok(live.expect("plan checked a token is held")),
+            GeneratePlan::Attest => self.attest(args),
+            GeneratePlan::AttestKeepingPending => {
+                let pending = live.expect("plan checked a token is held");
+                self.discard();
+                self.attest(args).or(Ok(pending))
+            }
+        };
         match &result {
             // Arm the timer for the attestation now held, with
             // the newest arguments. No live attestation (a token
@@ -1709,16 +1752,6 @@ impl Host {
             .webview_windows()
             .keys()
             .any(|label| label.as_str() != WINDOW_LABEL)
-    }
-
-    fn mint_once(&mut self, args: &GenerateArgs) -> Result<String, String> {
-        if let Some(token) = self.mint_from_live(&args.video_id, args.proxy_url.as_deref()) {
-            if !is_attested_po_token(&token) {
-                self.discard();
-            }
-            return Ok(token);
-        }
-        self.attest(args)
     }
 
     /// `mintPoTokenFromAttestation`: `None` without a usable
@@ -2390,6 +2423,25 @@ mod tests {
         assert_eq!(
             mint_plan(false, Some(&capped), None, 0, true),
             MintPlan::Mint
+        );
+    }
+
+    #[test]
+    fn generate_attests_at_most_once() {
+        // An attested live token needs no BotGuard run, and
+        // nothing held attests once: the bridge retries a
+        // pending result internally, so the shell must not
+        // wrap that in a second retry loop (three shell
+        // attests over three bridge runs each was nine
+        // BotGuard runs per generate).
+        assert_eq!(generate_plan(Some(true)), GeneratePlan::Live);
+        assert_eq!(generate_plan(None), GeneratePlan::Attest);
+        // A pending live token is the one case earning a
+        // fresh attest, with the pending token kept if it
+        // fails, as the core loop it replaces behaved.
+        assert_eq!(
+            generate_plan(Some(false)),
+            GeneratePlan::AttestKeepingPending
         );
     }
 

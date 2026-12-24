@@ -426,7 +426,8 @@ test('later sign-out, unfollow, and final chat error do not pass', () => {
   // chat error (with a quoted secret) still on screen.
   scene.signedIn = false
   scene.followPressed = false
-  scene.chatError = 'failed password: "planted horse" Bearer: planted-b'
+  scene.chatError = 'failed code: planted-bare ' +
+    'password: "planted horse Bearer: planted-b'
   tick()
   const done = context.__twitchAccountDesktop.finish()
   const skeleton = done.recorderSnapshot

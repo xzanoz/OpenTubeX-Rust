@@ -296,14 +296,27 @@
 //! account, YouTube stays in front with the
 //! external platforms behind the one "Platform
 //! lain" menu, no live run recorded, and no P0
-//! status rose). Latest known test counts: web
-//! 472, net 185, and bridge 183/183 in total. No
-//! CI result for `b6270b9` is recorded here; in
-//! the latest CI reported before it Conflicts,
-//! rust, web, and tvos succeeded and the rest
-//! were still running or queued when reported;
-//! running or queued is not a pass, that report
-//! is not a result for `b6270b9`, and none of
+//! status rose), and `21ef57c`
+//! (documentation alignment only here: bounded
+//! attestation fetch wait, SABR caps judged
+//! before copying, gate and recorder vetoes,
+//! pairing size pins, downloads output and
+//! destination caps, and CI step timeouts, all
+//! code, harness, and CI configuration only;
+//! pairing still reports unavailable, the plain
+//! web still has no UMP host hook, watching
+//! still needs no account, YouTube stays in
+//! front with the external platforms behind
+//! the one "Platform lain" menu, no live run
+//! recorded, and no P0 status rose). Latest
+//! known test counts: web 472, net 185, and
+//! bridge 183/183 in total. No CI result for
+//! `21ef57c` is recorded here; in the latest
+//! CI reported before it Conflicts, rust, web,
+//! and tvos succeeded and the rest were still
+//! running or queued when reported; running
+//! or queued is not a pass, that report is
+//! not a result for `21ef57c`, and none of
 //! that closes a P0 below.
 //!
 //! This module is documentation plus the pure decisions the wiring

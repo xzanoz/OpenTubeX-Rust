@@ -305,8 +305,9 @@ test('nested Odysee errors, flood grids, quoted secrets fail closed', async () =
     if (url.includes('rumble.com/search')) {
       return new Response(
         '<article class="video-item "><a href="/v1abc-x.html"></a>' +
-        '<h3 class="video-item--title">password: "planted horse" ' +
-        'Bearer: planted-bearer</h3><a href="/c/Example">E</a></article>',
+        '<h3 class="video-item--title">code: planted-bare ' +
+        'password: "planted horse Bearer: planted-bearer</h3>' +
+        '<a href="/c/Example">E</a></article>',
         { headers: { 'content-type': 'text/html' } })
     }
     if (url.includes('rumble.com/c/Example')) {

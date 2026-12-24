@@ -30,7 +30,9 @@
 //! parents is never reused or removed. On restore, temporary
 //! folders no unfinished job keeps are removed unless a live
 //! process owns them (or, for folders from versions without an
-//! owner mark, they changed within a day). The free-space check
+//! owner mark, they changed within a day), examining at most
+//! `MAX_STALE_SCAN_FOLDERS` matching folders per parent so a
+//! planted crowd of them cannot delay startup without bound. The free-space check
 //! the source runs before spawning is not ported. The queue itself
 //! persists: every unfinished job is
 //! written to `yt-dlp-download-queue.json` in the app data folder
@@ -115,6 +117,20 @@ const TEMPORARY_FOLDER_OWNER_FILE: &str = ".opentubex-owner";
 /// Folders without an owner mark (older versions) count as in use
 /// while they changed within this long.
 const TEMPORARY_FOLDER_LEGACY_MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
+/// Matching folders examined per parent in one stale-folder
+/// scan at restore. A shared temporary folder can hold any
+/// number of planted `opentubex-download-*` folders, and each
+/// one costs an owner read and a process probe; past the cap
+/// the rest wait for the next launch instead of delaying this
+/// one without bound. Real leftovers are bounded by the queue
+/// cap per instance, far under this.
+const MAX_STALE_SCAN_FOLDERS: usize = 256;
+/// A cookie file larger than this is not copied or merged; the
+/// shared file is used as-is, as when the copy cannot be made.
+/// Real Netscape cookie files are kilobytes; the cap keeps a
+/// corrupt or planted file (read once per parallel part, and
+/// again on release) from being loaded without bound.
+const MAX_COOKIE_FILE_BYTES: u64 = 4 * 1024 * 1024;
 
 /// Where yt-dlp gets signed-in cookies, as in
 /// `pushYtDlpPlaybackAuthenticationArguments`: a Netscape cookie
@@ -786,21 +802,48 @@ pub fn find_on_path(binary_name: &str, path_var: Option<&std::ffi::OsStr>) -> Op
 #[allow(dead_code)] // parity API, wired by a later settings command
 pub fn binary_version(executable: &Path) -> Option<String> {
     let mut child = spawn(executable, &["--version".to_string()]).ok()?;
+    // Drain both pipes while waiting, keeping only the first
+    // bytes: reading after exit deadlocks once a chatty binary
+    // fills a pipe buffer (it blocks writing, we block waiting),
+    // and an unbounded read would load whatever it prints.
+    fn drain(pipe: Option<impl std::io::Read + Send + 'static>) -> std::thread::JoinHandle<String> {
+        std::thread::spawn(move || {
+            let mut kept: Vec<u8> = Vec::new();
+            if let Some(mut pipe) = pipe {
+                let mut chunk = [0u8; 4096];
+                loop {
+                    match pipe.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(read) => {
+                            let room = 4096usize.saturating_sub(kept.len());
+                            kept.extend_from_slice(&chunk[..read.min(room)]);
+                        }
+                    }
+                }
+            }
+            String::from_utf8_lossy(&kept).into_owned()
+        })
+    }
+    let stdout = drain(child.stdout.take());
+    let stderr = drain(child.stderr.take());
     let deadline = Instant::now() + Duration::from_secs(60);
-    loop {
+    let success = loop {
         match child.try_wait() {
-            Ok(Some(status)) if status.success() => break,
-            Ok(Some(_)) | Err(_) => return None,
+            Ok(Some(status)) => break status.success(),
+            Err(_) => break false,
             Ok(None) if Instant::now() >= deadline => {
                 let _ = child.kill();
-                return None;
+                let _ = child.wait();
+                break false;
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(25)),
         }
+    };
+    let output = stdout.join().unwrap_or_default();
+    let _ = stderr.join();
+    if !success {
+        return None;
     }
-    let mut output = String::new();
-    use std::io::Read;
-    child.stdout.take()?.read_to_string(&mut output).ok()?;
     let version = output.trim().to_string();
     (!version.is_empty()).then_some(version)
 }
@@ -811,6 +854,9 @@ const COOKIE_HEADER: &str = "# Netscape HTTP Cookie File";
 /// state yt-dlp keeps when it saves, from `parseCookies`.
 fn parse_cookies(text: &str) -> Vec<(String, String, String)> {
     let mut cookies: Vec<(String, String, String)> = Vec::new();
+    // Key to slot, so a file with many cookies stays linear
+    // instead of rescanning every earlier cookie per line.
+    let mut slots: HashMap<String, usize> = HashMap::new();
     for line in text.lines() {
         if line.starts_with('#') && !line.starts_with("#HttpOnly_") {
             continue;
@@ -826,12 +872,15 @@ fn parse_cookies(text: &str) -> Vec<(String, String, String)> {
         let key = format!("{}\t{}\t{}", fields[0], fields[2], fields[5]);
         let expires = fields[4].parse::<f64>().map(|v| v as i64).unwrap_or(0);
         let state = format!("{}\t{expires}\t{}", fields[3], fields[6]);
-        match cookies.iter_mut().find(|(existing, _, _)| *existing == key) {
-            Some(slot) => {
-                slot.1 = line.to_string();
-                slot.2 = state;
+        match slots.get(&key) {
+            Some(&index) => {
+                cookies[index].1 = line.to_string();
+                cookies[index].2 = state;
             }
-            None => cookies.push((key, line.to_string(), state)),
+            None => {
+                slots.insert(key.clone(), cookies.len());
+                cookies.push((key, line.to_string(), state));
+            }
         }
     }
     cookies
@@ -845,25 +894,36 @@ pub fn merge_cookies(base: &str, result: &str, current: &str) -> Option<String> 
     if !result.starts_with(COOKIE_HEADER) || !result.ends_with('\n') {
         return None;
     }
-    let before = parse_cookies(base);
+    // Key lookups by map, not rescan: with tens of thousands of
+    // cookies a linear find per result cookie is quadratic.
+    let before: HashMap<String, String> = parse_cookies(base)
+        .into_iter()
+        .map(|(key, _, state)| (key, state))
+        .collect();
     let mut merged = parse_cookies(current);
+    let mut slots: HashMap<String, usize> = merged
+        .iter()
+        .enumerate()
+        .map(|(index, (key, _, _))| (key.clone(), index))
+        .collect();
     let mut changed = false;
     for (key, line, state) in parse_cookies(result) {
-        let unchanged = |cookies: &[(String, String, String)]| {
-            cookies
-                .iter()
-                .find(|(existing, _, _)| *existing == key)
-                .is_some_and(|(_, _, existing)| *existing == state)
-        };
-        if unchanged(&before) || unchanged(&merged) {
+        if before.get(&key) == Some(&state)
+            || slots
+                .get(&key)
+                .is_some_and(|&index| merged[index].2 == state)
+        {
             continue;
         }
-        match merged.iter_mut().find(|(existing, _, _)| *existing == key) {
-            Some(slot) => {
-                slot.1 = line;
-                slot.2 = state;
+        match slots.get(&key) {
+            Some(&index) => {
+                merged[index].1 = line;
+                merged[index].2 = state;
             }
-            None => merged.push((key, line, state)),
+            None => {
+                slots.insert(key.clone(), merged.len());
+                merged.push((key, line, state));
+            }
         }
         changed = true;
     }
@@ -875,6 +935,27 @@ pub fn merge_cookies(base: &str, result: &str, current: &str) -> Option<String> 
         }
         text
     })
+}
+
+/// Reads a cookie file under `MAX_COOKIE_FILE_BYTES`. Only a
+/// regular file is opened: a FIFO in its place would block the
+/// worker until a writer appears, like the owner-mark and
+/// queue-file plants. The read itself is capped, so a file
+/// grown between the stat and the read is not loaded whole.
+fn read_cookie_file(path: &Path) -> Option<String> {
+    use std::io::Read;
+    if !std::fs::metadata(path)
+        .is_ok_and(|metadata| metadata.is_file() && metadata.len() <= MAX_COOKIE_FILE_BYTES)
+    {
+        return None;
+    }
+    let mut text = String::new();
+    std::fs::File::open(path)
+        .ok()?
+        .take(MAX_COOKIE_FILE_BYTES + 1)
+        .read_to_string(&mut text)
+        .ok()?;
+    (text.len() as u64 <= MAX_COOKIE_FILE_BYTES).then_some(text)
 }
 
 /// A private copy of the shared cookie file for one process;
@@ -892,12 +973,14 @@ pub struct CookieCheckout {
 impl CookieCheckout {
     /// Rewrites the last `--cookies` value in `args` to a private
     /// copy. `None` (args untouched) when there is no cookie file,
-    /// it cannot be read (yt-dlp reports that), or the copy cannot
-    /// be made (the shared file is used as before).
+    /// it cannot be read, is not a regular file, or is past
+    /// `MAX_COOKIE_FILE_BYTES` (yt-dlp reports or reads it
+    /// itself), or the copy cannot be made (the shared file is
+    /// used as before).
     pub fn checkout(args: &mut [String]) -> Option<Self> {
         let index = args.iter().rposition(|arg| arg == "--cookies")?;
         let shared = PathBuf::from(args.get(index + 1)?);
-        let base = std::fs::read_to_string(&shared).ok()?;
+        let base = read_cookie_file(&shared)?;
         let directory = std::env::temp_dir().join(format!(
             "opentubex-cookies-{}-{}",
             std::process::id(),
@@ -932,9 +1015,11 @@ impl CookieCheckout {
             return;
         }
         self.released = true;
-        let merged = std::fs::read_to_string(&self.copy)
-            .ok()
-            .zip(std::fs::read_to_string(&self.shared).ok())
+        // An oversized or non-regular copy or shared file skips
+        // the merge (the shared file keeps its cookies) instead
+        // of loading or blocking on it; cleanup still runs.
+        let merged = read_cookie_file(&self.copy)
+            .zip(read_cookie_file(&self.shared))
             .and_then(|(result, current)| merge_cookies(&self.base, &result, &current));
         if let Some(merged) = merged {
             let _ = replace_file(&self.shared, &merged);
@@ -1811,6 +1896,9 @@ fn remove_stale_temporary_folders(download_dirs: &[PathBuf], temp_dir: &Path, ke
         let Ok(entries) = std::fs::read_dir(parent) else {
             continue;
         };
+        // Bounded per parent (see `MAX_STALE_SCAN_FOLDERS`):
+        // folders past the cap are left for the next launch.
+        let mut examined = 0;
         for entry in entries.flatten() {
             // Symbolic links are not directories here, so their
             // targets stay untouched.
@@ -1818,6 +1906,10 @@ fn remove_stale_temporary_folders(download_dirs: &[PathBuf], temp_dir: &Path, ke
                 || !entry.file_name().to_string_lossy().starts_with(&prefix)
             {
                 continue;
+            }
+            examined += 1;
+            if examined > MAX_STALE_SCAN_FOLDERS {
+                break;
             }
             let folder = entry.path();
             if kept.contains(&folder)
@@ -2870,12 +2962,15 @@ fn spawn_launch(registry: &Arc<Registry>, job: &Arc<Job>, launch: Launch) {
                 (launch.notify)(job.snapshot());
             }
         }
+        // Finished jobs leave the persisted queue first, so
+        // closing the app from here cannot restore one as
+        // interrupted and download it again; a crash before the
+        // discard below leaves a folder the stale scan removes.
+        persist_queue(&registry);
         // The run is over either way, so its partial files go;
         // only a queued, paused, or interrupted download keeps
         // them, and those never reach this thread.
         discard_temporary_folder(&job, &std::env::temp_dir());
-        // Finished jobs leave the persisted queue.
-        persist_queue(&registry);
         drain_queue(&registry);
     });
 }
@@ -4428,6 +4523,12 @@ mod tests {
         assert_eq!(merge_cookies(base, base, current), None);
         assert_eq!(merge_cookies(base, result.trim_end(), current), None);
         assert_eq!(merge_cookies(base, "garbage\n", current), None);
+        // Duplicate keys keep the last line, in first-seen order.
+        let dup = "# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t100\tA\tfirst\n.youtube.com\tTRUE\t/\tTRUE\t200\tA\tlast\n";
+        let merged = merge_cookies(base, dup, current).unwrap();
+        assert!(merged.contains("\tA\tlast\n"));
+        assert!(!merged.contains("\tA\tfirst\n"));
+        assert!(merged.find("\tA\tlast\n") < merged.find("\tB\tother\n"));
     }
 
     #[test]
@@ -4466,6 +4567,60 @@ mod tests {
         ];
         assert!(CookieCheckout::checkout(&mut missing).is_none());
         assert_eq!(missing[1], "/nonexistent/cookies.txt");
+        // Oversized: not copied or merged, args untouched, so
+        // yt-dlp reads the shared file itself.
+        let oversized = dir.join("oversized.txt");
+        std::fs::write(&oversized, vec![b'x'; MAX_COOKIE_FILE_BYTES as usize + 1]).unwrap();
+        let mut big = vec![
+            "--cookies".to_string(),
+            oversized.to_string_lossy().into_owned(),
+        ];
+        assert!(CookieCheckout::checkout(&mut big).is_none());
+        assert_eq!(big[1], oversized.to_string_lossy());
+        // A FIFO in the cookie file's place must not block the
+        // worker opening it.
+        #[cfg(unix)]
+        {
+            let fifo = dir.join("fifo.txt");
+            assert!(Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success());
+            let mut planted = vec!["--cookies".to_string(), fifo.to_string_lossy().into_owned()];
+            assert!(CookieCheckout::checkout(&mut planted).is_none());
+            assert_eq!(planted[1], fifo.to_string_lossy());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A binary that floods both pipes past their buffers still
+    /// reports its version instead of deadlocking against the
+    /// wait, and only the first bytes are kept.
+    #[cfg(unix)]
+    #[test]
+    fn binary_version_drains_chatty_output() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!(
+            "opentubex-ytdlp-version-{}-{}",
+            std::process::id(),
+            random_token()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("yt-dlp");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\n\
+             echo 2026.01.01\n\
+             head -c 200000 /dev/zero | tr '\\0' x\n\
+             head -c 200000 /dev/zero | tr '\\0' y >&2\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let version = binary_version(&script).expect("version");
+        assert!(version.starts_with("2026.01.01"), "{version}");
+        assert!(version.len() <= 4096);
+        assert_eq!(binary_version(Path::new("/nonexistent/yt-dlp")), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -5883,9 +6038,21 @@ mod tests {
             .mode()
             & 0o777;
         assert_eq!(mode, 0o600);
-        let saved = read_queue_file(&dir.join(QUEUE_FILE)).unwrap();
-        let saved_ids: Vec<u64> = saved.iter().map(|job| job.id).collect();
-        assert_eq!(saved_ids, [2, 3]);
+        // The worker persists after marking the job completed,
+        // so wait for the file to catch up instead of racing it.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let saved = read_queue_file(&dir.join(QUEUE_FILE)).unwrap();
+            let saved_ids: Vec<u64> = saved.iter().map(|job| job.id).collect();
+            if saved_ids == [2, 3] {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "queue file never dropped the finished job: {saved_ids:?}"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
 
         // Resuming the interrupted job restarts it for real.
         assert!(resume_in(&registry, 3));
@@ -6176,6 +6343,32 @@ mod tests {
             assert!(folder.join("partial").exists(), "{}", folder.display());
         }
         assert!(target.join("file").exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stale_scan_examines_at_most_the_cap_per_parent() {
+        let root = temporary_test_root("stale-cap");
+        let downloads = root.join("downloads");
+        let temp = root.join("temp");
+        std::fs::create_dir_all(&downloads).unwrap();
+        std::fs::create_dir_all(&temp).unwrap();
+        // A dead owner, so every examined folder is removed;
+        // the ones past the cap wait for the next launch
+        // instead of delaying this restore without bound.
+        let mut exited = Command::new("true").spawn().unwrap();
+        let dead = exited.id().to_string();
+        exited.wait().unwrap();
+        let total = MAX_STALE_SCAN_FOLDERS + 8;
+        for index in 0..total {
+            let folder = temp.join(format!("opentubex-download-{index}"));
+            std::fs::create_dir_all(&folder).unwrap();
+            std::fs::write(folder.join(TEMPORARY_FOLDER_OWNER_FILE), &dead).unwrap();
+        }
+        remove_stale_temporary_folders(&[downloads], &temp, &[]);
+        let remaining = std::fs::read_dir(&temp).unwrap().count();
+        assert_eq!(remaining, total - MAX_STALE_SCAN_FOLDERS);
         let _ = std::fs::remove_dir_all(&root);
     }
 

@@ -140,6 +140,15 @@ function scanSecrets (value) {
         values.add(trimmed.slice(0, 64).toLowerCase())
         values.add(trimmed.slice(0, 25).toLowerCase())
       }
+      // A passphrase's words are the secret too: one word of
+      // it posing as an id or login is scrubbed, not echoed
+      // as the whole phrase's harmless-looking fragment.
+      for (const word of trimmed.slice(0, 10_000)
+        .split(/[^A-Za-z0-9_-]+/)) {
+        if (word.length >= 4 && word.length <= 64) {
+          values.add(word.toLowerCase())
+        }
+      }
     } else if (typeof entry === 'number' ||
         typeof entry === 'boolean') {
       values.add(String(entry))
@@ -753,52 +762,102 @@ export function recordTwitchAccountEvidence (snapshot) {
   // legitimately wraps the skeleton in passed false and
   // manual-pending, but a session that recorded page errors,
   // or an error/failure claim beside the skeleton, is not a
-  // clean pass however complete the skeleton reads. Only the
-  // wrapper's top level is read; its event log is not.
-  const wrapperClaim = hasWrapper && !ambiguousWrapper &&
-    Object.entries(snapshot).some(([key, value]) => {
-      if (key === 'recorderSnapshot') return false
-      const name = key.toLowerCase().replace(/[-_]/g, '')
-      const present = Array.isArray(value)
-        ? value.length > 0 : Boolean(value)
-      return ((name.startsWith('err') ||
-          name.startsWith('failure') || name.startsWith('exception')) &&
-          present && name !== 'errorfree' &&
-          !((name === 'errorcount' || name === 'errorscount') &&
-            Number(value) === 0)) ||
-        // A wrapper labelling its own evidence fixture/fetch,
-        // truncated, or not-ok contradicts the live skeleton
-        // inside it. passed/verdict are exempt: the console
-        // legitimately wraps the skeleton in passed false and
-        // manual-pending.
-        (name === 'evidencetier' && value !== 'live') ||
-        // The console wrapper's own verdict is manual-pending;
-        // a wrapper claiming failed/error beside a complete
-        // skeleton contradicts the pass it wraps.
-        (name === 'verdict' && typeof value === 'string' &&
-          value.toLowerCase() !== 'manual-pending') ||
-        ((name === 'result' || name === 'outcome') &&
-          typeof value === 'string' &&
-          FAILURE_STATUSES.has(value.toLowerCase()
-            .replace(/[^a-z0-9]+/g, '-')
-            .replace(/^-|-$/g, ''))) ||
-        (FAILURE_FIELDS.has(name) &&
-          (value === true || value === 1 ||
-            (typeof value === 'string' &&
-              ['true', 'yes', 'on', '1'].includes(
-                value.trim().toLowerCase())))) ||
-        (CLAIM_FIELDS.has(name) && name !== 'passed' &&
-          name !== 'verdict' &&
-          (value === false || value === 0 ||
-            (typeof value === 'string' &&
-              ['false', 'no', 'off', '0'].includes(
-                value.trim().toLowerCase())))) ||
-        ((name === 'status' || name === 'state') &&
-          typeof value === 'string' &&
-          FAILURE_STATUSES.has(value.toLowerCase()
-            .replace(/[^a-z0-9]+/g, '-')
-            .replace(/^-|-$/g, '')))
-    })
+  // clean pass however complete the skeleton reads. The
+  // claim may sit nested in a session object beside the
+  // skeleton, not only at the wrapper's top level; the
+  // passed/verdict exemption is the top level's alone.
+  const wrapperEntryVeto = (key, value, top) => {
+    const name = key.toLowerCase().replace(/[-_]/g, '')
+    const present = Array.isArray(value)
+      ? value.length > 0 : Boolean(value)
+    return ((name.startsWith('err') ||
+        name.startsWith('failure') || name.startsWith('exception')) &&
+        present && name !== 'errorfree' &&
+        !((name === 'errorcount' || name === 'errorscount') &&
+          Number(value) === 0)) ||
+      // A wrapper labelling its own evidence fixture/fetch,
+      // truncated, or not-ok contradicts the live skeleton
+      // inside it. passed/verdict are exempt at the top
+      // level only: the console legitimately wraps the
+      // skeleton in passed false and manual-pending.
+      (name === 'evidencetier' && value !== 'live') ||
+      (name === 'verdict' && typeof value === 'string' &&
+        value.toLowerCase() !== (top ? 'manual-pending' : 'passed')) ||
+      ((name === 'result' || name === 'outcome') &&
+        typeof value === 'string' &&
+        FAILURE_STATUSES.has(value.toLowerCase()
+          .replace(/[^a-z0-9]+/g, '-')
+          .replace(/^-|-$/g, ''))) ||
+      (FAILURE_FIELDS.has(name) &&
+        (value === true || value === 1 ||
+          (typeof value === 'string' &&
+            ['true', 'yes', 'on', '1'].includes(
+              value.trim().toLowerCase())))) ||
+      (CLAIM_FIELDS.has(name) &&
+        !(top && (name === 'passed' || name === 'verdict')) &&
+        (value === false || value === 0 ||
+          (typeof value === 'string' &&
+            ['false', 'no', 'off', '0'].includes(
+              value.trim().toLowerCase())))) ||
+      ((name === 'status' || name === 'state') &&
+        typeof value === 'string' &&
+        FAILURE_STATUSES.has(value.toLowerCase()
+          .replace(/[^a-z0-9]+/g, '-')
+          .replace(/^-|-$/g, '')))
+  }
+  const wrapperClaim = (() => {
+    if (!hasWrapper || ambiguousWrapper) return false
+    // Nested beside the skeleton, budgeted like the other
+    // scans: past the budget the wrapper is unscanned and
+    // the verdict fails closed. The event and click logs
+    // are read below, not as claim fields: an early
+    // signed-out or unpressed state is the session's
+    // history, not its ending.
+    const seen = new WeakSet()
+    const stack = [[snapshot, true]]
+    let budget = 100_000
+    while (stack.length > 0) {
+      const [current, top] = stack.pop()
+      if (!current || typeof current !== 'object' ||
+          seen.has(current)) continue
+      seen.add(current)
+      for (const [key, value] of Object.entries(current)) {
+        if (budget-- <= 0) return true
+        if (top && (key === 'recorderSnapshot' ||
+            key === 'events' || key === 'clicks')) continue
+        if (wrapperEntryVeto(key, value, top)) return true
+        if (value && typeof value === 'object') {
+          stack.push([value, false])
+        }
+      }
+    }
+    // The event log is the session the skeleton claims to
+    // summarize: its last account state must be signed in,
+    // its last follow state pressed, and no chat error may
+    // still stand at the end. A skeleton hand-edited past
+    // a signed-out, unpressed, or errored ending does not
+    // pass on the wrapper that recorded that ending.
+    const events = Array.isArray(snapshot.events)
+      ? snapshot.events.filter(isObject)
+      : []
+    if (events.length === 0) return false
+    let accountOk = false
+    let followOk = false
+    let chatError = null
+    for (const event of events) {
+      if (event.signedIn === true) accountOk = true
+      else if (event.signedOut === true ||
+          event.signInCodePending === true ||
+          event.signInNotWired === true) accountOk = false
+      if (typeof event.followPressed === 'boolean') {
+        followOk = event.followPressed
+      }
+      if (Object.prototype.hasOwnProperty.call(event, 'chatError')) {
+        chatError = event.chatError
+      }
+    }
+    return !accountOk || !followOk || Boolean(chatError)
+  })()
   // Complete live evidence is the only pass: a fixture snapshot,
   // a live snapshot missing its capture time, any section not
   // ok, or a secret scan that ran out of budget before it could

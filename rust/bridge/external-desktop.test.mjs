@@ -299,7 +299,11 @@ test('secret-shaped text and hash queries never reach the report', () => {
       'Authorization: Token planted-auth Cookie: a=x; b=planted-cookie ' +
       'https://user:planted-pass@example.invalid/?code=planted-code' +
       '&key=planted-key2&sig=planted-sig nonce=planted-nonce ' +
-      'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.planted-jwt'
+      'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.planted-jwt ' +
+      'code: planted-bare key: planted-barekey auth: planted-bareauth ' +
+      'pass: planted-barepass one-time code planted-otp ' +
+      'recovery phrase planted-rp1 planted-rp2 ' +
+      'password: "planted-q1 planted-q2'
   })
   tick()
   const manual = report.steps.at(-1)

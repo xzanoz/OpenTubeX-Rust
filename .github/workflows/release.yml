@@ -267,13 +267,25 @@ jobs:
         ANDROID_WASM_FROM_SOURCE: '1'
         ANDROID_RELEASE_KEYSTORE_BASE64: ${{ secrets.ANDROID_RELEASE_KEYSTORE_BASE64 }}
         ANDROID_RELEASE_STORE_PASSWORD: ${{ secrets.ANDROID_RELEASE_KEYSTORE_PASSWORD }}
-        ANDROID_RELEASE_KEYSTORE: ${{ github.workspace }}/android/release.keystore
+        ANDROID_RELEASE_KEYSTORE: ${{ runner.temp }}/release.keystore
       run: |
         set -euo pipefail
         if [[ -z "$ANDROID_RELEASE_KEYSTORE_BASE64" || -z "$ANDROID_RELEASE_STORE_PASSWORD" ]]; then
           echo "Android release signing secrets are not configured." >&2
           exit 1
         fi
+        # Gradle reads the version code recorded by Create Draft Release, as
+        # F-Droid's rebuild does. Stable promotion must update a nightly built
+        # from the same commit.
+        expected_code="$(( $(git rev-list --count HEAD) * 2 + 1 ))"
+        if ! grep --quiet --line-regexp "versionCode=${expected_code}" android/app/version.properties; then
+          echo "android/app/version.properties must contain versionCode=${expected_code}." >&2
+          exit 1
+        fi
+        # Sync before decoding the keystore below: it runs Node
+        # dependency scripts and needs no signing material, so the
+        # private key should not exist on disk while it runs.
+        pnpm run capacitor:sync:android
         # Remove the decoded private key even when a later command
         # in this step fails; a plain rm after the builds would be
         # skipped on failure, and no later step needs the keystore.
@@ -285,15 +297,6 @@ jobs:
         # Gradle needs only the keystore path and the store password;
         # do not pass the encoded private key to its subprocesses.
         unset ANDROID_RELEASE_KEYSTORE_BASE64
-        # Gradle reads the version code recorded by Create Draft Release, as
-        # F-Droid's rebuild does. Stable promotion must update a nightly built
-        # from the same commit.
-        expected_code="$(( $(git rev-list --count HEAD) * 2 + 1 ))"
-        if ! grep --quiet --line-regexp "versionCode=${expected_code}" android/app/version.properties; then
-          echo "android/app/version.properties must contain versionCode=${expected_code}." >&2
-          exit 1
-        fi
-        pnpm run capacitor:sync:android
         ./android/gradlew --project-dir android :app:assembleRelease -PsplitApks
         python3 _scripts/android/apks.py android/app/build/outputs/apk/release android-apks --release --wasm-dir build/android-wasm/out
         # Lite APKs omit yt-dlp and FFmpeg for devices with little storage.

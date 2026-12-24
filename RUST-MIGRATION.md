@@ -6,9 +6,9 @@ be reviewed on its own. Phase 1 (this branch) is only the foundation plus the
 first ported module; the application still runs the existing JavaScript/Vue
 code unchanged.
 
-## Status snapshot (2026-12-24, HEAD `b6270b9`)
+## Status snapshot (2026-12-24, HEAD `21ef57c`)
 
-This is a phase report, not "full Rust done". As of HEAD `b6270b9`
+This is a phase report, not "full Rust done". As of HEAD `21ef57c`
 (2026-12-24): logic and wiring keep moving, but no P0 below is closed.
 SABR decode is proven only as a short headless-Chromium run
 (`currentTime` 2.398 s, `playbackProven: true`,
@@ -377,16 +377,40 @@ account run is recorded, watching still needs no
 account, YouTube stays in front with the external
 platforms behind the one "Platform lain" menu, and
 all five P0s below stay open; no P0 status rises.
+At `21ef57c` the proof paths were hardened further,
+in code, harness, and CI configuration only: the
+attestation fetch wait is bounded (45 seconds, fixed
+error text, the fetch itself not cancelled), SABR
+caps are judged before copying (format id, mime
+type, manifest scheme and format count, session
+metadata entries and bytes, bridge URI and session
+base64 length), gate and recorder vetoes tightened
+further, pairing plaintext, ciphertext, and
+additional-data sizes are pinned to the encrypted
+payload cap and scanned codes redact in `Debug`,
+downloads output lines and persisted destinations
+are capped and restore runs once under concurrency,
+and CI steps gain `timeout-minutes` bounds with
+emulator and simulator jobs named as not device
+runs. Pairing still reports unavailable (no Tauri
+command, no sync-server exchange), the plain web
+still has no UMP host hook, and no live mint, SABR,
+phone, device, downloads, pairing, external
+desktop, or Twitch account run is recorded,
+watching still needs no account, YouTube stays in
+front with the external platforms behind the one
+"Platform lain" menu, and all five P0s below stay
+open; no P0 status rises.
 Latest known test counts: web 472, net 185, and
 bridge 183/183 in total; storage 91 is last known,
 not recounted here. Rising test counts close logic
-regressions, not P0s. No CI result for `b6270b9` is
+regressions, not P0s. No CI result for `21ef57c` is
 recorded here. The latest CI reported before it had
 Conflicts, rust, web, and tvos succeeded and the rest
 still running or queued when reported, so nothing
 else is claimed green here; running or queued is
 not a pass, and that report is not a result for
-`b6270b9`. The tvos success is the existing Swift
+`21ef57c`. The tvos success is the existing Swift
 workflow, not a Rust tvOS build.
 
 - **Pure logic (phase 2): ported in code, not the shipped
@@ -508,7 +532,7 @@ workflow, not a Rust tvOS build.
 
 ### Remaining gates
 
-Open P0s at HEAD `b6270b9`, in impact order; all five stay open, none is closed:
+Open P0s at HEAD `21ef57c`, in impact order; all five stay open, none is closed:
 
 External trending live check (once, anonymous, 24 Dec 2026,
 `rust/bridge/external-trending-live.mjs`): Odysee, Dailymotion,

@@ -122,7 +122,7 @@ export function assetUrls(html, pageUrl) {
 // same-origin only), but silently dropping them lets a build
 // that ships its bundle from a CDN read as the lighter build.
 // Count them so the report can flag the understatement.
-export function externalAssetCount(html, pageUrl) {
+function externalAssetUrls(html, pageUrl) {
   const urls = new Set()
   for (const ref of assetRefs(html)) {
     let url
@@ -132,7 +132,44 @@ export function externalAssetCount(html, pageUrl) {
     url.hash = ''
     urls.add(url.href)
   }
-  return urls.size
+  return urls
+}
+
+export function externalAssetCount(html, pageUrl) {
+  return externalAssetUrls(html, pageUrl).size
+}
+
+// Load references named inside a fetched JS/CSS asset, not the
+// initial HTML: a tiny loader importing its bundle from a CDN, or
+// a lazy same-origin chunk, otherwise vanishes from both the byte
+// total and the external count, and that build reads as the
+// lighter self-contained one with a clean verdict. Only load
+// syntax counts (import/from/importScripts/new URL/new Worker,
+// fetch of a code asset, CSS @import/url()); a bare string that
+// merely looks like a path is not a load. fetch() of data stays
+// unflagged: calling an API is app behavior, not build weight.
+function codeRefs(text, isCss) {
+  const refs = []
+  if (isCss) {
+    for (const match of text.matchAll(
+      /@import\s+(?:url\(\s*)?["']?([^"')\s]+)/gi)) refs.push(match[1])
+    for (const match of text.matchAll(
+      /url\(\s*["']?([^"')]+)["']?\s*\)/gi)) refs.push(match[1].trim())
+    return refs
+  }
+  for (const match of text.matchAll(
+    /\b(?:from|import|importScripts)\s*\(?\s*["'`]([^"'`]+)["'`]/g)) {
+    refs.push(match[1])
+  }
+  for (const match of text.matchAll(
+    /\bnew\s+(?:URL|Worker)\s*\(\s*["'`]([^"'`]+)["'`]/g)) {
+    refs.push(match[1])
+  }
+  for (const match of text.matchAll(
+    /\bfetch\s*\(\s*["'`]([^"'`]+\.(?:m?js|css|wasm|json)(?:[?#][^"'`]*)?)["'`]/g)) {
+    refs.push(match[1])
+  }
+  return refs
 }
 
 export function median(values) {
@@ -240,11 +277,14 @@ export async function measureOnce(pageUrl, fetchImpl = fetch) {
   const failures = page.status === 200 && !page.error ? [] : [page]
   let assets = []
   let assetsTruncated = false
-  let externalAssets = 0
+  const externalUrls = new Set()
+  const unmeasuredUrls = new Set()
   let baseHref = false
   if (page.status === 200 && !page.error) {
     const html = new TextDecoder().decode(page.body)
-    externalAssets = externalAssetCount(html, page.finalUrl)
+    for (const url of externalAssetUrls(html, page.finalUrl)) {
+      externalUrls.add(url)
+    }
     // A <base> retargets every relative reference; resolving
     // them against the page URL then measures the wrong files.
     baseHref = /<base\b[^>]*\bhref\s*=/i.test(html)
@@ -256,9 +296,38 @@ export async function measureOnce(pageUrl, fetchImpl = fetch) {
       .filter(url => url !== page.finalUrl)
     const results = []
     let next = 0
+    // Measured identity is origin + pathname: a lazy reference to
+    // an already-measured file under a query spelling is counted
+    // already, not an unmeasured asset.
+    const measured = new Set([page.finalUrl, ...queue]
+      .map(url => { const u = new URL(url); return u.origin + u.pathname }))
     await Promise.all(Array.from(
       { length: Math.min(CONCURRENCY, queue.length) }, async () => {
-        while (next < queue.length) results.push(await fetchBytes(queue[next++], fetchImpl))
+        while (next < queue.length) {
+          const url = queue[next++]
+          const isCode = /\.(?:m?js|css)$/i.test(new URL(url).pathname)
+          const asset = await fetchBytes(url, fetchImpl, isCode)
+          if (isCode && asset.body?.byteLength) {
+            const text = new TextDecoder().decode(asset.body)
+            for (const ref of codeRefs(
+              text, /\.css$/i.test(new URL(url).pathname))) {
+              let parsed
+              try { parsed = new URL(ref, url) } catch { continue }
+              if (!/^https?:$/.test(parsed.protocol)) continue
+              parsed.hash = ''
+              if (parsed.origin !== new URL(page.finalUrl).origin) {
+                externalUrls.add(parsed.href)
+              } else if (!measured.has(parsed.origin + parsed.pathname)) {
+                unmeasuredUrls.add(parsed.href)
+              }
+            }
+          }
+          // The body was kept only for the scan above; retaining
+          // every JS/CSS body until the report is built would
+          // hold the whole build in memory for nothing.
+          delete asset.body
+          results.push(asset)
+        }
       }))
     assets = results.sort((a, b) => a.url.localeCompare(b.url))
     // A 200 is not the asset: an SPA fallback answers a missing
@@ -305,7 +374,11 @@ export async function measureOnce(pageUrl, fetchImpl = fetch) {
       ...assets.map(asset =>
         `${reportUrl(asset.url)} ${asset.sha256 ?? 'fetch-failed'}`)
     ].join('\n'))),
-    externalAssetCount: externalAssets,
+    externalAssetCount: externalUrls.size,
+    // Same-origin load references named inside fetched JS/CSS
+    // that the initial HTML never named (lazy chunks, CSS
+    // url() fonts/images): their bytes are not in the total.
+    unmeasuredAssetCount: unmeasuredUrls.size,
     baseHref,
     // Assets that redirected (another origin, or another path on
     // this origin) were counted at their target's bytes under the
@@ -422,6 +495,8 @@ export async function compareLoads(
       run.redirectedAssetCount > 0))
   const externalAssets = ['new', 'old'].some(label =>
     summary[label].runs.some(run => run.externalAssetCount > 0))
+  const unmeasuredAssets = ['new', 'old'].some(label =>
+    summary[label].runs.some(run => run.unmeasuredAssetCount > 0))
   const baseHref = ['new', 'old'].some(label =>
     summary[label].runs.some(run => run.baseHref))
   const anyFailures = summary.new.failures.length > 0 ||
@@ -446,8 +521,8 @@ export async function compareLoads(
   // different-origin pair is the normal runbook shape and stays
   // in its warning field without renaming the verdict.
   const hasWarnings = sameBuild || contentChanged || redirected ||
-    externalAssets || baseHref || assetIssue || newNoWasm ||
-    tooFewRuns || !head
+    externalAssets || unmeasuredAssets || baseHref || assetIssue ||
+    newNoWasm || tooFewRuns || !head
   return {
     schemaVersion: 1,
     kind: 'opentubex-gate-load-comparison',
@@ -461,7 +536,8 @@ export async function compareLoads(
         : 'measured-manual-pending',
     caveat: 'Node fetch from this machine: HTML + same-origin assets ' +
       'named in the initial HTML only (lazy chunks, fonts, and CSS ' +
-      'url() assets are not counted), decoded bytes (fetch ' +
+      'url() assets named inside fetched JS/CSS are flagged as ' +
+      'unmeasured, not counted), decoded bytes (fetch ' +
       'decompresses, so this is not wire size), no rendering/WASM ' +
       'compile/phone radio. Compare medians only when both builds ' +
       'were served the same way; the phone session still decides.',
@@ -487,6 +563,13 @@ export async function compareLoads(
         'are not counted in its byte total (see ' +
         'externalAssetCount per run): its total understates it ' +
         'against a self-contained build'
+    } : {}),
+    ...(unmeasuredAssets ? {
+      unmeasuredWarning: 'a build names same-origin load ' +
+        'references inside its fetched JS/CSS that the initial ' +
+        'HTML never named (lazy chunks, CSS url() assets; see ' +
+        'unmeasuredAssetCount per run): their bytes are not in ' +
+        'its total, so the total understates that build'
     } : {}),
     ...(baseHref ? {
       baseWarning: 'a build ships a <base href>: relative ' +

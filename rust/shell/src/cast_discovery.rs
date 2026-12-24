@@ -71,7 +71,7 @@
 //! already enforces), and a cast id must be short and
 //! whitespace-free; anything else is refused before it can
 //! queue behind the host lock. At most
-//! [`MAX_SESSION_CALLS`] status/control/stop calls may be in
+//! [`MAX_SESSION_CALLS`] start/status/control/stop calls may be in
 //! flight or queued at once, so a renderer flooding them
 //! cannot pile up blocking threads behind a slow receiver
 //! and delay another window's stop. Outbound, a session reply
@@ -428,8 +428,8 @@ fn clean_cast_id(cast_id: &str) -> Result<(), String> {
     }
 }
 
-/// Most status/control/stop calls in flight or queued behind
-/// the host lock at once. The UI runs one at a time; this
+/// Most start/status/control/stop calls in flight or queued
+/// behind the host lock at once. The UI runs one at a time; this
 /// leaves headroom for both protocols and windows while
 /// bounding the blocking threads a flooding renderer can
 /// stack up behind a receiver that takes seconds to answer.
@@ -768,9 +768,17 @@ pub async fn remote_cast_start(
     let owner = owner_id(window.label()).ok_or_else(|| "unknown window".to_string())?;
     let kind = parse_session_protocol(&protocol)?;
     let request = start_request(device_id, media_url, title)?;
+    // Starts queue behind the host lock like the other session
+    // calls, so they share their cap: a flooding renderer must
+    // not stack unbounded blocking threads (each holding its
+    // media URL) behind a slow receiver.
+    let Some(guard) = SessionCall::try_acquire() else {
+        return Err("cast session busy".to_string());
+    };
     watch_window(&window, owner);
     let app = window.app_handle().clone();
     tauri::async_runtime::spawn_blocking(move || {
+        let _guard = guard;
         let reply = with_host(|host| host.start(owner, kind, &request, &mut |_| {}));
         // A started session takes the hold; a refused or
         // failed start leaves it exactly as the surviving

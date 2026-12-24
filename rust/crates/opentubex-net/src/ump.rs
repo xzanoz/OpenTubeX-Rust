@@ -918,6 +918,28 @@ impl UmpHost {
             if protection_status == Some(3) {
                 return Err(Error::InvalidPoToken);
             }
+            // A recorded SABR error is terminal, not a handshake:
+            // the session state beside it is applied above (the
+            // redirect/policy a retry would have echoed), a
+            // segment or head in the same answer already
+            // delivered, and re-POSTing would only repeat the
+            // error. A head retained from an earlier handshake
+            // answer still answers instead of being lost to it.
+            if let Some(error) = &parsed.sabr_error {
+                if let Some((head, ump)) = last_head.take() {
+                    return Ok(UmpHostResponse {
+                        ump,
+                        attempts: attempt,
+                        stream_protection_status: protection_status,
+                        live_head: Some(head),
+                        signal: UmpHostSignal::LiveHead,
+                    });
+                }
+                return Err(Error::Sabr {
+                    kind: error.kind.clone(),
+                    code: error.code,
+                });
+            }
             // Handshake answer (redirect, policy, context update, or
             // an empty segment): session state is applied above, so
             // the next attempt echoes it.
@@ -1295,7 +1317,7 @@ mod tests {
         // retried and not a transport error. The raw answer must
         // reach the bridge so it can emit `sabr:reload-player`.
         let mut reload = Vec::new();
-        encode_ump_part(&mut reload, part_id::RELOAD_PLAYER_RESPONSE, &[8, 1]);
+        encode_ump_part(&mut reload, part_id::RELOAD_PLAYER_RESPONSE, &[10, 0]);
         let media = segment_ump(248, 1_700_000_000_000, 1, false, &[21]);
         // A segment in the same answer as the reload still rides
         // along raw. (Reload first: parts after MEDIA_END are
@@ -1379,7 +1401,7 @@ mod tests {
         // response cap) until the caller reloads, cloned on
         // every repeat. Only the reload part is retained.
         let mut reload = Vec::new();
-        encode_ump_part(&mut reload, part_id::RELOAD_PLAYER_RESPONSE, &[8, 1]);
+        encode_ump_part(&mut reload, part_id::RELOAD_PLAYER_RESPONSE, &[10, 0]);
         let mut both = reload.clone();
         both.extend(segment_ump(
             248,
@@ -1390,11 +1412,13 @@ mod tests {
         ));
         // A reload part framing past the latch cap is dropped
         // whole; the structured signal still latches.
+        let mut oversized_payload = Vec::new();
+        bytes_field(&mut oversized_payload, 2, &vec![0; MAX_RELOAD_LATCH_BYTES]);
         let mut oversized = Vec::new();
         encode_ump_part(
             &mut oversized,
             part_id::RELOAD_PLAYER_RESPONSE,
-            &vec![0; MAX_RELOAD_LATCH_BYTES],
+            &oversized_payload,
         );
         let transport = QueueTransport::new(vec![both.clone(), oversized.clone()]);
         let mut host = host();
@@ -1415,6 +1439,60 @@ mod tests {
         assert_eq!(response.signal, UmpHostSignal::ReloadPlayer);
         assert_eq!(response.attempts, 0);
         assert_eq!(transport.seen.borrow().len(), 2);
+    }
+
+    #[test]
+    fn sabr_error_is_terminal_after_session_state_applies() {
+        // Redirect plus error: the error is reported after one
+        // POST, not retried as a handshake, and the redirect the
+        // answer carried is the session URL the next request
+        // uses, as the source mutates its stream state on part.
+        let mut error = Vec::new();
+        bytes_field(&mut error, 1, b"INVALID_ARGUMENT");
+        varint_field(&mut error, 2, 7);
+        let mut redirect = Vec::new();
+        bytes_field(
+            &mut redirect,
+            1,
+            b"https://rr2---sn-def.googlevideo.com/videoplayback?cpn=redirected",
+        );
+        let mut body = Vec::new();
+        encode_ump_part(&mut body, part_id::SABR_REDIRECT, &redirect);
+        encode_ump_part(&mut body, part_id::SABR_ERROR, &error);
+        let segment = segment_ump(248, 1_700_000_000_000, 1, false, &[21]);
+        let transport = QueueTransport::new(vec![body, segment]);
+        let mut ump_host = host();
+        assert_eq!(
+            ump_host.handle(&transport, &bridge_request()),
+            Err(Error::Sabr {
+                kind: "INVALID_ARGUMENT".to_owned(),
+                code: 7
+            })
+        );
+        assert_eq!(transport.seen.borrow().len(), 1);
+        assert_eq!(
+            ump_host.session().unwrap().url,
+            "https://rr2---sn-def.googlevideo.com/videoplayback?cpn=redirected"
+        );
+        let response = ump_host.handle(&transport, &bridge_request()).unwrap();
+        assert_eq!(response.signal, UmpHostSignal::Segment);
+        assert!(
+            transport.seen.borrow()[1]
+                .0
+                .starts_with("https://rr2---sn-def.googlevideo.com/"),
+            "{}",
+            transport.seen.borrow()[1].0
+        );
+
+        // A segment in the same answer as the error delivers.
+        let mut body = Vec::new();
+        encode_ump_part(&mut body, part_id::SABR_ERROR, &error);
+        body.extend(segment_ump(248, 1_700_000_000_000, 1, false, &[21]));
+        let transport = QueueTransport::new(vec![body]);
+        let mut fresh_host = host();
+        let response = fresh_host.handle(&transport, &bridge_request()).unwrap();
+        assert_eq!(response.signal, UmpHostSignal::Segment);
+        assert_eq!(response.attempts, 1);
     }
 
     /// One `LIVE_METADATA` part alone, the bridge test's

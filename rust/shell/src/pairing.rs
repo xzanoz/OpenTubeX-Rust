@@ -24,29 +24,50 @@
 //! recipient key, and a payload sealed here opens back under
 //! the same vector request.
 //!
-//! What is not real yet: the sync-server exchange. The
-//! renderer's `pairing_unavailable` in `app.rs` stays the
-//! honest outcome until the shell can also register the
-//! session with the server, so [`pairing_handler`] still
-//! refuses the exchange by name and no Tauri command is
-//! exposed: an invite code carries the pairing secret, so it
-//! must not reach the renderer before that registration
-//! exists, and the exchange actions must not look wired while
-//! they refuse. Next step, in order: register the session
-//! with the sync server from the shell, wire the relay
-//! exchange through [`ShellHpke`], and only then expose a
-//! Tauri command; the HPKE adapter itself needs no further
-//! step, it is proven against the vector above.
+//! The sync-server exchange is real too: [`PairingClient`]
+//! mirrors the pairing methods of the source
+//! `SyncServerClient` (`src/renderer/helpers/sync-server.js`)
+//! over `ureq` — capabilities, create/get/claim/approve/
+//! consume/cancel on `/v1/pairing` — with every input and
+//! session record validated through core before it is sent
+//! or trusted, no redirects, a 60-second timeout, and a
+//! capped response body. It is stricter than the source in
+//! one place: the origin must already be a normalized HTTPS
+//! pairing origin, where the source client also accepts an
+//! HTTP LAN server; the recipient token and the account
+//! token must not cross a plaintext hop from this shell.
+//!
+//! What is not real yet: the wiring. The renderer's
+//! `pairing_unavailable` in `app.rs` stays the honest
+//! outcome until a Tauri command owns the flow state
+//! (recipient private key, invite, privacy transfer) and
+//! drives [`PairingClient`] plus [`ShellHpke`] through it,
+//! so [`pairing_handler`] still refuses the exchange by
+//! name and no Tauri command is exposed: an invite code
+//! carries the pairing secret, so it must not reach the
+//! renderer before that state exists, and the exchange
+//! actions must not look wired while they refuse. Next
+//! step: that command and its state, in `lib.rs` and the
+//! renderer, which are outside this module.
 //!
 //! Caller boundary: `lib.rs` registers `mod pairing;` (the
 //! coordinator's file, not edited here).
 
 use hpke::rand_core::{Infallible, TryCryptoRng, TryRng};
 use hpke::{Deserializable, Kem as _, OpModeR, OpModeS, PskBundle, Serializable};
-use opentubex_core::sync_pairing_payload::{create_pairing_invite_payload, PairingInvite};
-use opentubex_core::sync_pairing_transfer::{create_pairing_invite, EntropySource, PairingHpke};
+use opentubex_core::sync_pairing_payload::{
+    create_pairing_invite_payload, is_valid_pairing_qr_request, BoundPairingQrRequest,
+    PairingInvite, PairingQrRequest,
+};
+use opentubex_core::sync_pairing_transfer::{
+    create_pairing_invite, EntropySource, PairingHpke, PairingRecipient,
+};
 use opentubex_core::sync_server_pairing::{
-    HPKE_INFO, MAX_ENCRYPTED_PAYLOAD_BYTES, PAIRING_SECRET_BYTES, X25519_PUBLIC_KEY_BYTES,
+    base64_url_to_bytes, has_exact_fields, is_canonical_base64_url, is_normalized_pairing_origin,
+    is_valid_account_id, is_valid_token, pairing_session_matches_request, parse_encrypted_payload,
+    PairingRequest, PairingSession, DEVICE_ID_BYTES, HPKE_INFO, MAX_ENCRYPTED_PAYLOAD_BYTES,
+    PAIRING_PROTOCOL_VERSION, PAIRING_SECRET_BYTES, RECIPIENT_TOKEN_BYTES, SESSION_FIELDS,
+    SESSION_ID_BYTES, X25519_PUBLIC_KEY_BYTES,
 };
 
 /// The one suite this adapter runs, named once so seal and
@@ -76,7 +97,7 @@ const PSK_ID_BYTES: usize = 43;
 /// failure, so a user (and the next worker) can tell this is a
 /// missing server exchange, not a rejected code.
 pub const PAIRING_UNAVAILABLE: &str = "Pairing is not available in this build yet: \
-    it still needs the sync-server exchange.";
+    it still needs its shell command.";
 
 /// The shell's CSPRNG: `getrandom::fill` is the OS source
 /// (BCryptGenRandom on Windows, where `/dev/urandom` does not
@@ -350,11 +371,585 @@ pub fn create_invite(origin: &str, account_id: &str) -> Option<(PairingInvite, S
     Some((invite, code))
 }
 
+/// Why one exchange step failed. `Http` keeps the status
+/// because the flow branches on it (404 while polling an
+/// invite, 409 when another device used it); the rest carry
+/// no server text, so nothing a server sends can reach a log
+/// or the renderer through an error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PairingExchangeError {
+    /// An input failed core validation; nothing was sent.
+    InvalidInput,
+    /// The server does not offer key pairing.
+    Unsupported,
+    Http(u16),
+    /// DNS, TLS, timeout, or a redirect (the source client
+    /// sets `redirect: 'error'`).
+    Transport,
+    /// A 2xx body that is not the record the source reads.
+    InvalidResponse,
+}
+
+/// One exchange request, as the transport sends it. Header
+/// values and the body carry tokens and sealed payloads, so
+/// `Debug` shows only the method, URL, and sizes.
+pub struct PairingHttpRequest {
+    pub method: &'static str,
+    pub url: String,
+    pub headers: Vec<(String, String)>,
+    pub body: Option<String>,
+}
+
+impl std::fmt::Debug for PairingHttpRequest {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("PairingHttpRequest")
+            .field("method", &self.method)
+            .field("url", &self.url)
+            .field("headers", &self.headers.len())
+            .field("body_bytes", &self.body.as_ref().map_or(0, String::len))
+            .finish()
+    }
+}
+
+/// One exchange response. The body can carry a sealed
+/// payload, so `Debug` shows only status and size.
+pub struct PairingHttpResponse {
+    pub status: u16,
+    pub body: String,
+}
+
+impl std::fmt::Debug for PairingHttpResponse {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("PairingHttpResponse")
+            .field("status", &self.status)
+            .field("body_bytes", &self.body.len())
+            .finish()
+    }
+}
+
+/// The HTTP hop under [`PairingClient`], so tests pin the
+/// exact wire shape against a fake and the shell keeps one
+/// real implementation ([`UreqPairingTransport`]).
+pub trait PairingTransport {
+    fn send(
+        &mut self,
+        request: &PairingHttpRequest,
+    ) -> Result<PairingHttpResponse, PairingExchangeError>;
+}
+
+/// The real transport: `ureq` with rustls, no redirects, no
+/// environment proxy, the source client's 60-second
+/// timeout, and a response cap far above the largest record
+/// (a consume body is a few hundred bytes) so a hostile or
+/// broken server cannot make the shell buffer without
+/// bound.
+pub struct UreqPairingTransport;
+
+const MAX_EXCHANGE_RESPONSE_BYTES: usize = 64 * 1024;
+
+impl PairingTransport for UreqPairingTransport {
+    fn send(
+        &mut self,
+        request: &PairingHttpRequest,
+    ) -> Result<PairingHttpResponse, PairingExchangeError> {
+        use std::io::Read as _;
+        let config = ureq::Agent::config_builder()
+            .max_redirects(0)
+            .http_status_as_error(false)
+            .proxy(None)
+            .timeout_global(Some(std::time::Duration::from_secs(60)))
+            .build();
+        let agent = ureq::Agent::new_with_config(config);
+        fn with_headers<B>(
+            mut builder: ureq::RequestBuilder<B>,
+            headers: &[(String, String)],
+        ) -> ureq::RequestBuilder<B> {
+            for (name, value) in headers {
+                builder = builder.header(name, value);
+            }
+            builder
+        }
+        // `ureq` splits builders by body presence, so each
+        // method dispatches whole; a bodyless POST (consume)
+        // sends an empty body, as the source's fetch does.
+        let body = request.body.as_deref().unwrap_or("");
+        let response = match request.method {
+            "GET" => with_headers(agent.get(&request.url), &request.headers).call(),
+            "POST" => with_headers(agent.post(&request.url), &request.headers).send(body),
+            "PUT" => with_headers(agent.put(&request.url), &request.headers).send(body),
+            "DELETE" => with_headers(agent.delete(&request.url), &request.headers).call(),
+            _ => return Err(PairingExchangeError::InvalidInput),
+        }
+        .map_err(|_| PairingExchangeError::Transport)?;
+        let status = response.status().as_u16();
+        if (300..400).contains(&status) {
+            return Err(PairingExchangeError::Transport);
+        }
+        let mut bytes = Vec::new();
+        response
+            .into_body()
+            .into_reader()
+            .take(MAX_EXCHANGE_RESPONSE_BYTES as u64 + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|_| PairingExchangeError::Transport)?;
+        if bytes.len() > MAX_EXCHANGE_RESPONSE_BYTES {
+            return Err(PairingExchangeError::InvalidResponse);
+        }
+        Ok(PairingHttpResponse {
+            status,
+            body: String::from_utf8(bytes).map_err(|_| PairingExchangeError::InvalidResponse)?,
+        })
+    }
+}
+
+/// A session record as the server returns it, owned. The
+/// shape is core's `SESSION_FIELDS` exactly; parsing
+/// rejects anything else before the flow compares it
+/// against its request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PairingSessionRecord {
+    pub id: String,
+    pub account_id: Option<String>,
+    pub recipient_public_key: String,
+    pub recipient_device_id: String,
+    pub recipient_device_name: String,
+    pub approving_device_id: Option<String>,
+    pub expires_at_ms: i64,
+    pub approved: bool,
+}
+
+impl PairingSessionRecord {
+    fn as_core<'a>(&'a self, keys: &'a [&'a str]) -> PairingSession<'a> {
+        PairingSession {
+            keys,
+            version: PAIRING_PROTOCOL_VERSION,
+            id: &self.id,
+            account_id: self.account_id.as_deref(),
+            recipient_public_key: &self.recipient_public_key,
+            recipient_device_id: &self.recipient_device_id,
+            recipient_device_name: &self.recipient_device_name,
+            approving_device_id: self.approving_device_id.as_deref(),
+            expires_at_ms: self.expires_at_ms,
+            approved: self.approved,
+        }
+    }
+
+    /// The source's `pairingSessionMatchesRequest` against a
+    /// bound request: every echoed field agrees, the
+    /// approval state is the expected one, and the session
+    /// has not expired at `now_ms`.
+    pub fn matches_bound_request(
+        &self,
+        bound: &BoundPairingQrRequest,
+        approved: bool,
+        now_ms: i64,
+    ) -> bool {
+        let request = PairingRequest {
+            session_id: &bound.request.session_id,
+            account_id: Some(&bound.account_id),
+            recipient_public_key: &bound.request.recipient_public_key,
+            recipient_device_id: &bound.request.recipient_device_id,
+            recipient_device_name: &bound.request.recipient_device_name,
+        };
+        pairing_session_matches_request(&self.as_core(SESSION_FIELDS), &request, approved, now_ms)
+    }
+
+    /// The same check for a session no account has claimed
+    /// yet (the invite poll and the create echo).
+    pub fn matches_unclaimed_request(
+        &self,
+        request: &PairingQrRequest,
+        approved: bool,
+        now_ms: i64,
+    ) -> bool {
+        let request = PairingRequest {
+            session_id: &request.session_id,
+            account_id: None,
+            recipient_public_key: &request.recipient_public_key,
+            recipient_device_id: &request.recipient_device_id,
+            recipient_device_name: &request.recipient_device_name,
+        };
+        pairing_session_matches_request(&self.as_core(SESSION_FIELDS), &request, approved, now_ms)
+    }
+}
+
+/// What `consume` returns: who approved, and the sealed
+/// transfer [`decrypt_pairing_key`] opens. The payload is
+/// validated as framed wire bytes here; authentication is
+/// HPKE's, in core.
+///
+/// [`decrypt_pairing_key`]: opentubex_core::sync_pairing_transfer::decrypt_pairing_key
+#[derive(Clone, PartialEq, Eq)]
+pub struct PairingConsume {
+    pub approving_device_id: String,
+    pub encrypted_payload: String,
+}
+
+impl std::fmt::Debug for PairingConsume {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("PairingConsume")
+            .field("approving_device_id", &self.approving_device_id)
+            .field("encrypted_payload", &"[redacted]")
+            .finish()
+    }
+}
+
+fn parse_session_record(value: &serde_json::Value) -> Option<PairingSessionRecord> {
+    let object = value.as_object()?;
+    let keys: Vec<&str> = object.keys().map(String::as_str).collect();
+    if !has_exact_fields(&keys, SESSION_FIELDS)
+        || object.get("version")?.as_u64() != Some(PAIRING_PROTOCOL_VERSION as u64)
+    {
+        return None;
+    }
+    let text = |name: &str| object.get(name)?.as_str().map(str::to_owned);
+    let nullable_text = |name: &str| match object.get(name)? {
+        serde_json::Value::Null => Some(None),
+        serde_json::Value::String(value) => Some(Some(value.clone())),
+        _ => None,
+    };
+    let record = PairingSessionRecord {
+        id: text("id")?,
+        account_id: nullable_text("account_id")?,
+        recipient_public_key: text("recipient_public_key")?,
+        recipient_device_id: text("recipient_device_id")?,
+        recipient_device_name: text("recipient_device_name")?,
+        approving_device_id: nullable_text("approving_device_id")?,
+        // The source requires a safe integer; core compares
+        // it against `Date.now()` milliseconds.
+        expires_at_ms: object
+            .get("expires_at")?
+            .as_i64()
+            .filter(|expires| (0..=9_007_199_254_740_991).contains(expires))?,
+        approved: object.get("approved")?.as_bool()?,
+    };
+    let name_ok = !record.recipient_device_name.is_empty()
+        && record.recipient_device_name.trim() == record.recipient_device_name
+        && !record
+            .recipient_device_name
+            .chars()
+            .any(|character| character.is_control());
+    (is_canonical_base64_url(&record.id, SESSION_ID_BYTES)
+        && record.account_id.as_deref().is_none_or(is_valid_account_id)
+        && is_canonical_base64_url(&record.recipient_public_key, X25519_PUBLIC_KEY_BYTES)
+        && is_canonical_base64_url(&record.recipient_device_id, DEVICE_ID_BYTES)
+        && name_ok
+        && record
+            .approving_device_id
+            .as_deref()
+            .is_none_or(|id| is_canonical_base64_url(id, DEVICE_ID_BYTES))
+        && record.approved == record.approving_device_id.is_some())
+    .then_some(record)
+}
+
+fn is_framed_payload(payload: &str) -> bool {
+    base64_url_to_bytes(payload, None)
+        .is_some_and(|framed| parse_encrypted_payload(&framed).is_some())
+}
+
+/// The pairing exchange with one sync server, mirroring the
+/// source client's pairing methods. `account_token` is the
+/// connected device's session token (claim and approve
+/// need it); the receiving and inviting polls authenticate
+/// with the recipient token instead, per call, as in the
+/// source. The token never reaches `Debug`.
+pub struct PairingClient<T: PairingTransport = UreqPairingTransport> {
+    origin: String,
+    account_token: Option<String>,
+    transport: T,
+}
+
+impl<T: PairingTransport> std::fmt::Debug for PairingClient<T> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("PairingClient")
+            .field("origin", &self.origin)
+            .field(
+                "account_token",
+                &self.account_token.as_ref().map(|_| "[redacted]"),
+            )
+            .finish_non_exhaustive()
+    }
+}
+
+impl PairingClient {
+    /// `origin` must already be a normalized HTTPS pairing
+    /// origin (the form a QR/invite payload carries); an
+    /// account token, when given, must be a valid session
+    /// token. Anything else constructs nothing.
+    pub fn new(origin: &str, account_token: Option<&str>) -> Option<Self> {
+        Self::with_transport(origin, account_token, UreqPairingTransport)
+    }
+}
+
+impl<T: PairingTransport> PairingClient<T> {
+    pub fn with_transport(origin: &str, account_token: Option<&str>, transport: T) -> Option<Self> {
+        if !is_normalized_pairing_origin(origin)
+            || account_token.is_some_and(|token| !is_valid_token(token))
+        {
+            return None;
+        }
+        Some(Self {
+            origin: origin.to_owned(),
+            account_token: account_token.map(str::to_owned),
+            transport,
+        })
+    }
+
+    fn send(
+        &mut self,
+        method: &'static str,
+        path: &str,
+        recipient_token: Option<&str>,
+        body: Option<serde_json::Value>,
+    ) -> Result<serde_json::Value, PairingExchangeError> {
+        let mut headers = vec![
+            ("Accept".to_owned(), "application/json".to_owned()),
+            (
+                "OpenTubeX-Client-Version".to_owned(),
+                env!("CARGO_PKG_VERSION").to_owned(),
+            ),
+        ];
+        if body.is_some() {
+            headers.push(("Content-Type".to_owned(), "application/json".to_owned()));
+        }
+        if let Some(token) = &self.account_token {
+            headers.push(("Authorization".to_owned(), token.clone()));
+        }
+        if let Some(token) = recipient_token {
+            headers.push(("X-Pairing-Token".to_owned(), token.to_owned()));
+        }
+        let response = self.transport.send(&PairingHttpRequest {
+            method,
+            url: format!("{}{path}", self.origin),
+            headers,
+            body: body.map(|body| body.to_string()),
+        })?;
+        if !(200..300).contains(&response.status) {
+            return Err(PairingExchangeError::Http(response.status));
+        }
+        if response.body.is_empty() {
+            return Ok(serde_json::Value::Null);
+        }
+        // The source returns a non-JSON 2xx body as text
+        // (a plain "OK" health answer), which the capability
+        // gate then reads as no capabilities; record parsers
+        // reject it as not an object.
+        Ok(serde_json::from_str(&response.body)
+            .unwrap_or_else(|_| serde_json::Value::String(response.body)))
+    }
+
+    /// The source's capability gate before receiving:
+    /// `key_pairing` and `encrypted_sync` exactly `1`, and
+    /// an encrypted-sync server without `live_sync` is
+    /// unsupported outright (`getCapabilities`).
+    pub fn supports_pairing(&mut self) -> Result<(), PairingExchangeError> {
+        let health = self.send("GET", "/health", None, None)?;
+        let capabilities = health
+            .get("capabilities")
+            .and_then(serde_json::Value::as_object);
+        let flag = |name: &str| {
+            capabilities
+                .and_then(|capabilities| capabilities.get(name))
+                .and_then(serde_json::Value::as_i64)
+        };
+        if flag("encrypted_sync") == Some(1) && flag("live_sync") != Some(1) {
+            return Err(PairingExchangeError::Unsupported);
+        }
+        if flag("key_pairing") == Some(1) && flag("encrypted_sync") == Some(1) {
+            Ok(())
+        } else {
+            Err(PairingExchangeError::Unsupported)
+        }
+    }
+
+    /// Registers the recipient's key (`createPairingSession`).
+    /// Only the token hash crosses; the pairing secret and
+    /// the recipient token stay on this device.
+    pub fn create_session<K>(
+        &mut self,
+        recipient: &PairingRecipient<K>,
+    ) -> Result<PairingSessionRecord, PairingExchangeError> {
+        let request = PairingQrRequest {
+            origin: self.origin.clone(),
+            session_id: recipient.session_id.clone(),
+            recipient_public_key: recipient.recipient_public_key.clone(),
+            recipient_device_id: recipient.recipient_device_id.clone(),
+            recipient_device_name: recipient.recipient_device_name.clone(),
+            pairing_secret: recipient.pairing_secret.clone(),
+        };
+        if !is_valid_pairing_qr_request(&request)
+            || !is_canonical_base64_url(&recipient.recipient_token_hash, RECIPIENT_TOKEN_BYTES)
+        {
+            return Err(PairingExchangeError::InvalidInput);
+        }
+        let session = self.send(
+            "POST",
+            "/v1/pairing",
+            None,
+            Some(serde_json::json!({
+                "version": PAIRING_PROTOCOL_VERSION,
+                "id": recipient.session_id,
+                "recipient_public_key": recipient.recipient_public_key,
+                "recipient_device_id": recipient.recipient_device_id,
+                "recipient_device_name": recipient.recipient_device_name,
+                "recipient_token_hash": recipient.recipient_token_hash,
+            })),
+        )?;
+        parse_session_record(&session).ok_or(PairingExchangeError::InvalidResponse)
+    }
+
+    /// Polls a session (`getPairingSession`): 404 is the
+    /// invite poll's "not registered yet", kept as
+    /// [`PairingExchangeError::Http`].
+    pub fn get_session(
+        &mut self,
+        session_id: &str,
+        recipient_token: &str,
+    ) -> Result<PairingSessionRecord, PairingExchangeError> {
+        if !is_canonical_base64_url(session_id, SESSION_ID_BYTES)
+            || !is_canonical_base64_url(recipient_token, RECIPIENT_TOKEN_BYTES)
+        {
+            return Err(PairingExchangeError::InvalidInput);
+        }
+        let session = self.send(
+            "GET",
+            &format!("/v1/pairing/{session_id}"),
+            Some(recipient_token),
+            None,
+        )?;
+        parse_session_record(&session).ok_or(PairingExchangeError::InvalidResponse)
+    }
+
+    /// Claims a scanned request for this account
+    /// (`claimPairingSession`); the returned session is what
+    /// the approval binds to. The request must name this
+    /// client's origin, so a code for another server is
+    /// never claimed here.
+    pub fn claim_session(
+        &mut self,
+        request: &PairingQrRequest,
+        encrypted_device_info: &str,
+    ) -> Result<PairingSessionRecord, PairingExchangeError> {
+        if self.account_token.is_none()
+            || request.origin != self.origin
+            || !is_valid_pairing_qr_request(request)
+            || encrypted_device_info.is_empty()
+            || encrypted_device_info.len() > 4096
+            || encrypted_device_info.chars().any(char::is_control)
+        {
+            return Err(PairingExchangeError::InvalidInput);
+        }
+        let claim = self.send(
+            "POST",
+            &format!("/v1/pairing/{}/claim", request.session_id),
+            None,
+            Some(serde_json::json!({
+                "version": PAIRING_PROTOCOL_VERSION,
+                "recipient_public_key": request.recipient_public_key,
+                "recipient_device_id": request.recipient_device_id,
+                "recipient_device_name": request.recipient_device_name,
+                "encrypted_device_info": encrypted_device_info,
+            })),
+        )?;
+        claim
+            .get("session")
+            .and_then(parse_session_record)
+            .ok_or(PairingExchangeError::InvalidResponse)
+    }
+
+    /// Approves with the sealed transfer
+    /// (`approvePairingSession`). The payload must already
+    /// be framed wire bytes; sealing is core's.
+    pub fn approve_session(
+        &mut self,
+        session_id: &str,
+        approving_device_id: &str,
+        encrypted_payload: &str,
+    ) -> Result<(), PairingExchangeError> {
+        if self.account_token.is_none()
+            || !is_canonical_base64_url(session_id, SESSION_ID_BYTES)
+            || !is_canonical_base64_url(approving_device_id, DEVICE_ID_BYTES)
+            || !is_framed_payload(encrypted_payload)
+        {
+            return Err(PairingExchangeError::InvalidInput);
+        }
+        self.send(
+            "PUT",
+            &format!("/v1/pairing/{session_id}"),
+            None,
+            Some(serde_json::json!({
+                "approving_device_id": approving_device_id,
+                "encrypted_payload": encrypted_payload,
+            })),
+        )?;
+        Ok(())
+    }
+
+    /// Takes the sealed transfer once (`consumePairingSession`).
+    pub fn consume_session(
+        &mut self,
+        session_id: &str,
+        recipient_token: &str,
+    ) -> Result<PairingConsume, PairingExchangeError> {
+        if !is_canonical_base64_url(session_id, SESSION_ID_BYTES)
+            || !is_canonical_base64_url(recipient_token, RECIPIENT_TOKEN_BYTES)
+        {
+            return Err(PairingExchangeError::InvalidInput);
+        }
+        let transfer = self.send(
+            "POST",
+            &format!("/v1/pairing/{session_id}/consume"),
+            Some(recipient_token),
+            None,
+        )?;
+        let approving_device_id = transfer
+            .get("approving_device_id")
+            .and_then(serde_json::Value::as_str)
+            .filter(|id| is_canonical_base64_url(id, DEVICE_ID_BYTES))
+            .ok_or(PairingExchangeError::InvalidResponse)?;
+        let encrypted_payload = transfer
+            .get("encrypted_payload")
+            .and_then(serde_json::Value::as_str)
+            .filter(|payload| is_framed_payload(payload))
+            .ok_or(PairingExchangeError::InvalidResponse)?;
+        Ok(PairingConsume {
+            approving_device_id: approving_device_id.to_owned(),
+            encrypted_payload: encrypted_payload.to_owned(),
+        })
+    }
+
+    /// Deletes an unapproved session (`cancelPairingSession`)
+    /// so it cannot be approved after the prompt closes.
+    pub fn cancel_session(
+        &mut self,
+        session_id: &str,
+        recipient_token: &str,
+    ) -> Result<(), PairingExchangeError> {
+        if !is_canonical_base64_url(session_id, SESSION_ID_BYTES)
+            || !is_canonical_base64_url(recipient_token, RECIPIENT_TOKEN_BYTES)
+        {
+            return Err(PairingExchangeError::InvalidInput);
+        }
+        self.send(
+            "DELETE",
+            &format!("/v1/pairing/{session_id}"),
+            Some(recipient_token),
+            None,
+        )?;
+        Ok(())
+    }
+}
+
 /// The pairing exchange handler, by the renderer's legacy
 /// action ids (`createPairingCode` / `usePairingCode`, the
 /// `PairingAction::action_payload` spellings in `misc.rs`).
-/// The HPKE adapter is real now, but both actions also need
-/// the sync-server exchange, so both refuse with
+/// The HPKE adapter and the exchange client are real now,
+/// but both actions also need the command and flow state
+/// that drive them, so both refuse with
 /// [`PAIRING_UNAVAILABLE`] rather than pending forever or
 /// pretending. Unknown actions refuse without echoing the
 /// input back.
@@ -951,6 +1546,273 @@ mod tests {
         let shown = format!("{key:?}");
         assert_eq!(shown, "PairingPrivateKey([redacted])");
         assert!(!shown.contains("171"));
+    }
+
+    /// Records every request and answers from a queue, so a
+    /// test pins the wire shape the source client sends
+    /// without a server.
+    #[derive(Default)]
+    struct FakeTransport {
+        requests: Vec<PairingHttpRequest>,
+        responses: std::collections::VecDeque<PairingHttpResponse>,
+    }
+
+    impl PairingTransport for FakeTransport {
+        fn send(
+            &mut self,
+            request: &PairingHttpRequest,
+        ) -> Result<PairingHttpResponse, PairingExchangeError> {
+            self.requests.push(PairingHttpRequest {
+                method: request.method,
+                url: request.url.clone(),
+                headers: request.headers.clone(),
+                body: request.body.clone(),
+            });
+            self.responses
+                .pop_front()
+                .ok_or(PairingExchangeError::Transport)
+        }
+    }
+
+    fn session_json(account_id: Option<&str>, approved: bool) -> String {
+        serde_json::json!({
+            "version": 1,
+            "id": "ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8",
+            "account_id": account_id,
+            "recipient_public_key": "sfG4QN56MkGwJ0jPmwW3TcjF6EUSmHOIF712qo6-jCs",
+            "recipient_device_id": "MDEyMzQ1Njc4OTo7PD0-Pw",
+            "recipient_device_name": "Vector laptop",
+            "approving_device_id": approved.then_some(VECTOR_APPROVING_DEVICE_ID),
+            "expires_at": 2_000_000,
+            "approved": approved,
+        })
+        .to_string()
+    }
+
+    fn exchange_client(responses: Vec<(u16, String)>) -> PairingClient<FakeTransport> {
+        PairingClient::with_transport(
+            ORIGIN,
+            Some("header.payload.signature"),
+            FakeTransport {
+                requests: Vec::new(),
+                responses: responses
+                    .into_iter()
+                    .map(|(status, body)| PairingHttpResponse { status, body })
+                    .collect(),
+            },
+        )
+        .expect("client")
+    }
+
+    #[test]
+    fn exchange_sends_the_source_wire_shape() {
+        let mut client = exchange_client(vec![
+            (
+                200,
+                r#"{"capabilities":{"key_pairing":1,"encrypted_sync":1,"live_sync":1}}"#.to_owned(),
+            ),
+            (201, session_json(None, false)),
+            (200, session_json(None, false)),
+            (
+                200,
+                format!(r#"{{"session":{}}}"#, session_json(Some(ACCOUNT_ID), false)),
+            ),
+            (200, String::new()),
+            (
+                200,
+                serde_json::json!({
+                    "approving_device_id": VECTOR_APPROVING_DEVICE_ID,
+                    "encrypted_payload": VECTOR_PAYLOAD,
+                })
+                .to_string(),
+            ),
+            (204, String::new()),
+        ]);
+        let mut hpke = ShellHpke;
+        let recipient = create_pairing_recipient(
+            &mut hpke,
+            &mut VectorEntropy,
+            "Vector laptop",
+            Some("MDEyMzQ1Njc4OTo7PD0-Pw"),
+            Some(&PairingInvite {
+                origin: ORIGIN.to_owned(),
+                session_id: "ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8".to_owned(),
+                pairing_secret: "oKGio6SlpqeoqaqrrK2ur7CxsrO0tba3uLm6u7y9vr8".to_owned(),
+                recipient_token: "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8".to_owned(),
+                account_id: ACCOUNT_ID.to_owned(),
+            }),
+        )
+        .expect("recipient");
+        client.supports_pairing().expect("capabilities");
+        let created = client.create_session(&recipient).expect("created");
+        let request = vector_request().request;
+        assert!(created.matches_unclaimed_request(&request, false, 1_000));
+        client
+            .get_session(&request.session_id, &recipient.recipient_token)
+            .expect("polled");
+        let claimed = client
+            .claim_session(&request, r#"{"version":1}"#)
+            .expect("claimed");
+        assert!(claimed.matches_bound_request(&vector_request(), false, 1_000));
+        client
+            .approve_session(
+                &request.session_id,
+                VECTOR_APPROVING_DEVICE_ID,
+                VECTOR_PAYLOAD,
+            )
+            .expect("approved");
+        let consumed = client
+            .consume_session(&request.session_id, &recipient.recipient_token)
+            .expect("consumed");
+        assert_eq!(consumed.encrypted_payload, VECTOR_PAYLOAD);
+        client
+            .cancel_session(&request.session_id, &recipient.recipient_token)
+            .expect("cancelled");
+
+        let sent: Vec<(&str, &str)> = client
+            .transport
+            .requests
+            .iter()
+            .map(|request| (request.method, request.url.as_str()))
+            .collect();
+        assert_eq!(
+            sent,
+            [
+                ("GET", "https://sync.example.com/health"),
+                ("POST", "https://sync.example.com/v1/pairing"),
+                (
+                    "GET",
+                    "https://sync.example.com/v1/pairing/ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8"
+                ),
+                (
+                    "POST",
+                    "https://sync.example.com/v1/pairing/ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8/claim"
+                ),
+                (
+                    "PUT",
+                    "https://sync.example.com/v1/pairing/ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8"
+                ),
+                (
+                    "POST",
+                    "https://sync.example.com/v1/pairing/ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8/consume"
+                ),
+                (
+                    "DELETE",
+                    "https://sync.example.com/v1/pairing/ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8"
+                ),
+            ]
+        );
+        let header = |index: usize, name: &str| {
+            client.transport.requests[index]
+                .headers
+                .iter()
+                .find(|(header, _)| header == name)
+                .map(|(_, value)| value.as_str())
+        };
+        // The recipient token rides only the poll/consume/
+        // cancel calls; the account token only claim/approve
+        // (and, harmlessly, the rest of this client's calls,
+        // as the source sends its token on every request).
+        assert_eq!(
+            header(2, "X-Pairing-Token"),
+            Some(recipient.recipient_token.as_str())
+        );
+        assert_eq!(header(1, "X-Pairing-Token"), None);
+        assert_eq!(header(3, "Authorization"), Some("header.payload.signature"));
+        let create_body: serde_json::Value =
+            serde_json::from_str(client.transport.requests[1].body.as_deref().expect("body"))
+                .expect("json");
+        assert_eq!(
+            create_body["recipient_token_hash"],
+            recipient.recipient_token_hash
+        );
+        assert!(create_body.get("pairing_secret").is_none());
+        assert!(create_body.get("recipient_token").is_none());
+        // Secrets stay out of Debug.
+        assert!(!format!("{client:?}").contains("header.payload.signature"));
+        assert!(!format!("{:?}", client.transport.requests[3]).contains("header.payload"));
+    }
+
+    #[test]
+    fn exchange_keeps_status_and_rejects_bad_records() {
+        // 404/409 reach the flow as statuses, as in the source.
+        let mut client = exchange_client(vec![(404, "{}".to_owned())]);
+        assert_eq!(
+            client.get_session(
+                "ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8",
+                "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
+            ),
+            Err(PairingExchangeError::Http(404))
+        );
+        // An extra field, an approved session with no
+        // approver, and a fractional expiry are not records.
+        for body in [
+            session_json(None, false).replacen('}', r#","extra":1}"#, 1),
+            session_json(None, true).replace(VECTOR_APPROVING_DEVICE_ID, "short"),
+            session_json(None, false).replace("2000000", "2000000.5"),
+            session_json(Some("not-an-account"), false),
+        ] {
+            let mut client = exchange_client(vec![(200, body)]);
+            assert_eq!(
+                client.get_session(
+                    "ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8",
+                    "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
+                ),
+                Err(PairingExchangeError::InvalidResponse)
+            );
+        }
+        // Unsupported capabilities, including encrypted sync
+        // without live sync.
+        for body in [
+            r#"{"capabilities":{"key_pairing":0,"encrypted_sync":1,"live_sync":1}}"#,
+            r#"{"capabilities":{"key_pairing":1,"encrypted_sync":1}}"#,
+            "OK",
+        ] {
+            let mut client = exchange_client(vec![(200, body.to_owned())]);
+            assert_eq!(
+                client.supports_pairing(),
+                Err(PairingExchangeError::Unsupported)
+            );
+        }
+    }
+
+    #[test]
+    fn exchange_validates_before_sending() {
+        // A plaintext or unnormalized origin constructs no
+        // client; the source's HTTP LAN server is refused
+        // here so tokens never cross a plaintext hop.
+        assert!(PairingClient::new("http://192.168.1.2:8080", None).is_none());
+        assert!(PairingClient::new("https://sync.example.com/", None).is_none());
+        assert!(PairingClient::new(ORIGIN, Some("bad token")).is_none());
+        let mut client = exchange_client(vec![]);
+        let request = vector_request().request;
+        assert_eq!(
+            client.get_session("short", "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8"),
+            Err(PairingExchangeError::InvalidInput)
+        );
+        assert_eq!(
+            client.cancel_session(&request.session_id, "short"),
+            Err(PairingExchangeError::InvalidInput)
+        );
+        assert_eq!(
+            client.approve_session(&request.session_id, VECTOR_APPROVING_DEVICE_ID, "short"),
+            Err(PairingExchangeError::InvalidInput)
+        );
+        let mut foreign = request.clone();
+        foreign.origin = "https://other.example.com".to_owned();
+        assert_eq!(
+            client.claim_session(&foreign, "{}"),
+            Err(PairingExchangeError::InvalidInput)
+        );
+        assert!(client.transport.requests.is_empty());
+        // Claim and approve need the account token.
+        let mut anonymous =
+            PairingClient::with_transport(ORIGIN, None, FakeTransport::default()).expect("client");
+        assert_eq!(
+            anonymous.claim_session(&request, "{}"),
+            Err(PairingExchangeError::InvalidInput)
+        );
+        assert!(anonymous.transport.requests.is_empty());
     }
 
     #[test]

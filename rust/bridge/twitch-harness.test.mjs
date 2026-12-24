@@ -112,7 +112,9 @@ test('empty nodes and GraphQL errors are not a clean page', async () => {
       'Authorization: Token planted-auth Cookie: a=x; b=planted-cookie ' +
       'https://user:planted-pass@example.invalid/?code=planted-code' +
       '&key=planted-key&sig=planted-sig nonce=planted-nonce ' +
-      'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.planted-jwt' }]
+      'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.planted-jwt ' +
+      'code: planted-bare seed phrase planted-sp1 planted-sp2 ' +
+      'password: "planted-q1 planted-q2' }]
   })
   const failed = await checkChannelLoadMore(
     'somechannel', 'prev', errored.fetchImpl)

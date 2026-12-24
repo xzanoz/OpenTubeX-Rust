@@ -969,3 +969,47 @@ test('result claims, junk ids, and wrapper verdicts veto the pass', () => {
   })
   assert.equal(wrapped.passed, false)
 })
+
+test('wrapper ending and nested claims veto; phrase words scrub', () => {
+  const wrap = (extra) => ({
+    passed: false, verdict: 'manual-pending', errors: [],
+    ...extra, recorderSnapshot: complete({ live: true })
+  })
+  // A failure claim nested beside the skeleton, not only at
+  // the wrapper's top level, contradicts the pass.
+  for (const extra of [
+    { session: { error: 'boom' } },
+    { session: { passed: false } },
+    // The event log's ending is the session: signed back
+    // out, unfollowed, never followed, or a chat error
+    // still standing each veto a hand-completed skeleton.
+    { events: [
+      { signedIn: true, followPressed: true, chatError: null },
+      { signedOut: true, followPressed: true, chatError: null }] },
+    { events: [
+      { signedIn: true, followPressed: true, chatError: null },
+      { signedIn: true, followPressed: false, chatError: null }] },
+    { events: [{ signedIn: true, chatError: null }] },
+    { events: [
+      { signedIn: true, followPressed: true, chatError: 'failed' }] }
+  ]) {
+    assert.equal(recordTwitchAccountEvidence(wrap(extra)).passed,
+      false, JSON.stringify(extra))
+  }
+  // History is not the ending: signed out and unpressed
+  // before signing in and following still passes.
+  assert.equal(recordTwitchAccountEvidence(wrap({
+    events: [
+      { signedOut: true, followPressed: false, chatError: 'x' },
+      { signedIn: true, followPressed: true, chatError: null }]
+  })).passed, true)
+
+  // One word of a passphrase posing as a message id is that
+  // secret's fragment: scrubbed, and the section not ok.
+  const phrase = complete({ live: true, password: 'hunter2 correct horse' })
+  phrase.chat.messages = [{ id: 'hunter2' }]
+  const scrubbed = recordTwitchAccountEvidence(phrase)
+  assert.deepEqual(
+    [scrubbed.passed, scrubbed.sections.chat.ids], [false, []])
+  assert.ok(!JSON.stringify(scrubbed).includes('hunter2'))
+})

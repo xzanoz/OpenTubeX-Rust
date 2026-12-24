@@ -41,6 +41,7 @@ jobs:
     name: Prepare E2E tests
     if: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository || github.head_ref != 'l10n_development' }}
     runs-on: ubuntu-latest
+    timeout-minutes: 90
 
     outputs:
       matrix: ${{ steps.shards.outputs.matrix }}
@@ -90,6 +91,7 @@ jobs:
         path: ${{ steps.cache_dir.outputs.cache_dir }}
 
     - run: pnpm run ci
+      timeout-minutes: 30
       shell: bash
 
     - name: Create E2E shard matrix
@@ -144,9 +146,11 @@ jobs:
       shell: bash
 
     - run: pnpm run test:e2e:pack
+      timeout-minutes: 45
       shell: bash
 
     - name: Upload E2E build
+      timeout-minutes: 10
       uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
       with:
         name: dist-e2e
@@ -161,6 +165,11 @@ jobs:
     if: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository || github.head_ref != 'l10n_development' }}
     needs: prepare-e2e
     runs-on: ubuntu-latest
+    # Generous against the shard plan (100 tests, 60s each, one
+    # retry) so a slow-but-legit shard is not killed; the step
+    # timeout on Run E2E tests fires first, leaving room for the
+    # report uploads a job-level kill would skip.
+    timeout-minutes: 240
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.prepare-e2e.outputs.matrix) }}
@@ -214,6 +223,7 @@ jobs:
         path: ${{ steps.cache_dir.outputs.cache_dir }}
 
     - run: pnpm run ci
+      timeout-minutes: 30
       shell: bash
 
     - name: Get Electron version
@@ -239,6 +249,7 @@ jobs:
         path: dist-e2e
 
     - name: Install Chromium for browser integration tests
+      timeout-minutes: 20
       if: ${{ matrix.project == 'browser' }}
       # The Ubuntu archive check in apt-update.sh keeps the system dependencies
       # installable on runner images whose apt sources lack it.
@@ -250,11 +261,13 @@ jobs:
     # These browser module checks use node:test and are not discovered by
     # Playwright or the unit-test glob. Run them explicitly on every PR.
     - name: Test mobile storage and list performance
+      timeout-minutes: 20
       if: ${{ matrix.project == 'browser' }}
       run: pnpm run test:mobile-performance
       shell: bash
 
     - name: Start sync server
+      timeout-minutes: 10
       if: ${{ matrix.project == 'network' }}
       run: docker compose -f e2e/sync-server/compose.yml up -d --wait --pull always
       shell: bash
@@ -266,6 +279,7 @@ jobs:
       id: youtube_proxy
       if: ${{ matrix.project == 'network' && github.ref == 'refs/heads/development' }}
       continue-on-error: true
+      timeout-minutes: 10
       uses: tailscale/github-action@064b10558093f38325e838ddea35486bdc6b1d5c # v4.4.0
       with:
         oauth-client-id: ${{ vars.TS_OAUTH_CLIENT_ID }}
@@ -295,6 +309,7 @@ jobs:
     # PRs run only changed network tests. The repeat shards rerun changed
     # offline tests without retries, so a new flaky test fails its PR.
     - name: Run E2E tests
+      timeout-minutes: 180
       env:
         PROJECTS: ${{ matrix.projects }}
         E2E_XVFB: '1'
@@ -340,11 +355,13 @@ jobs:
       shell: bash
 
     - name: Stop sync server
+      timeout-minutes: 5
       if: ${{ always() && matrix.project == 'network' }}
       run: docker compose -f e2e/sync-server/compose.yml down -v
       shell: bash
 
     - name: Hide the YouTube proxy's address in the report
+      timeout-minutes: 5
       if: ${{ !cancelled() && steps.youtube_proxy_check.outputs.proxy != '' }}
       run: node _scripts/github/redactProxyAddress.mjs e2e/report e2e/results
       shell: bash
@@ -352,6 +369,7 @@ jobs:
     # Upload on flaky-but-green runs too, so first-attempt failures
     # (e.g. YouTube bot checks before the fixture fallback) can be inspected.
     - name: Upload Playwright report
+      timeout-minutes: 10
       if: ${{ !cancelled() }}
       uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
       with:
@@ -368,6 +386,7 @@ jobs:
 
     # Read by the Flaky Tests workflow.
     - name: Upload flaky tests
+      timeout-minutes: 10
       if: ${{ !cancelled() }}
       uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
       with:
@@ -381,8 +400,11 @@ jobs:
     if: ${{ always() && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository || github.head_ref != 'l10n_development') }}
     needs: e2e-shard
     runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
     steps:
     - name: Check E2E shards
+      timeout-minutes: 5
       env:
         SHARD_RESULT: ${{ needs.e2e-shard.result }}
       run: test "$SHARD_RESULT" = success

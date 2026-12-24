@@ -671,6 +671,82 @@ impl fmt::Debug for NextRequestPolicy {
     }
 }
 
+/// One `SABR_ERROR` part, decoded. It rides in
+/// [`ParsedResponse`] instead of failing the parse: the source
+/// records the error and still delivers a segment or live head
+/// the same answer completed, and the session state around it
+/// (redirect, policy, contexts) is applied before the error is
+/// reported. `kind` is only ever the short identifier shape the
+/// server sends, or `"unknown"`; arbitrary server text is never
+/// echoed into an error or a log.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SabrErrorPart {
+    pub kind: String,
+    pub code: i32,
+}
+
+impl SabrErrorPart {
+    /// `None` on malformed protobuf framing, a known field with
+    /// a foreign wire type, or a code past i32: a failed
+    /// `decodePart` skips the part whole in the source, so a
+    /// corrupt error part neither kills a segment the rest of
+    /// the response carries nor aliases a real error code.
+    fn decode(bytes: &[u8]) -> Option<Self> {
+        let mut kind: &[u8] = b"";
+        let mut code = 0;
+        for field in ProtoFields::new(bytes) {
+            match field.ok()? {
+                (1, ProtoValue::Bytes(value)) => kind = value,
+                (2, ProtoValue::Varint(value)) => code = proto_i32(value)?,
+                (1 | 2, _) => return None,
+                _ => {}
+            }
+        }
+        let kind = if !kind.is_empty()
+            && kind.len() <= 64
+            && kind
+                .iter()
+                .all(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'-')
+        {
+            String::from_utf8_lossy(kind).into_owned()
+        } else {
+            "unknown".to_owned()
+        };
+        Some(Self { kind, code })
+    }
+}
+
+/// Whether a `RELOAD_PLAYER_RESPONSE` payload decodes as
+/// `ReloadPlaybackContext` (field 1, the `ReloadPlaybackParams`
+/// message whose field 1 is the token string). A malformed part
+/// is skipped whole, as a failed `decodePart` is in the source:
+/// framing garbage must not reset the session and latch a player
+/// reload the server never framed. The token itself is not kept.
+fn reload_payload_decodes(bytes: &[u8]) -> bool {
+    for field in ProtoFields::new(bytes) {
+        match field {
+            Ok((1, ProtoValue::Bytes(params))) => {
+                for inner in ProtoFields::new(params) {
+                    match inner {
+                        Ok((1, ProtoValue::Bytes(token))) => {
+                            if std::str::from_utf8(token).is_err() {
+                                return false;
+                            }
+                        }
+                        Ok((1, _)) => return false,
+                        Ok(_) => {}
+                        Err(()) => return false,
+                    }
+                }
+            }
+            Ok((1, _)) => return false,
+            Ok(_) => {}
+            Err(()) => return false,
+        }
+    }
+    true
+}
+
 /// One `SABR_CONTEXT_UPDATE` part.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SabrContextUpdate {
@@ -796,6 +872,12 @@ pub struct ParsedResponse {
     /// [`Error::InvalidPoToken`] when no media came with it).
     pub stream_protection_status: Option<i32>,
     pub context_events: Vec<SabrContextEvent>,
+    /// The last decodable `SABR_ERROR` part, if any. Reported
+    /// as [`Error::Sabr`] by [`fetch_segment`] and the UMP host
+    /// only when the answer carried no segment, live head, or
+    /// reload signal to deliver instead, and a refused PO token
+    /// (status 3) outranks it, as in the source.
+    pub sabr_error: Option<SabrErrorPart>,
     pub reload_player: bool,
     /// Raw `CUEPOINT_LIST` payloads; ad-break parsing is the
     /// caller's (`parseSabrCuepoints` in the source).
@@ -826,6 +908,10 @@ impl fmt::Debug for ParsedResponse {
             .field("next_request_policy", &self.next_request_policy)
             .field("stream_protection_status", &self.stream_protection_status)
             .field("context_events", &self.context_events.len())
+            .field(
+                "sabr_error_code",
+                &self.sabr_error.as_ref().map(|error| error.code),
+            )
             .field("reload_player", &self.reload_player)
             .field("cuepoint_lists", &self.cuepoint_lists.len())
             .field(
@@ -1265,12 +1351,20 @@ pub fn fetch_segment(
     let parsed = parse_ump_response(&response.body, wanted)?;
     // A usable live head is an answer in its own right: status 3
     // beside it is reported in the response for the caller to mint
-    // a fresh token, not an error that swallows the head.
-    if parsed.media.is_none()
-        && parsed.live_head.is_none()
-        && parsed.stream_protection_status == Some(3)
-    {
-        return Err(Error::InvalidPoToken);
+    // a fresh token, not an error that swallows the head. The
+    // source's precedence for the terminal answers: segment,
+    // head, and reload deliver; then a refused PO token; then
+    // the SABR error the answer recorded.
+    if parsed.media.is_none() && parsed.live_head.is_none() && !parsed.reload_player {
+        if parsed.stream_protection_status == Some(3) {
+            return Err(Error::InvalidPoToken);
+        }
+        if let Some(error) = &parsed.sabr_error {
+            return Err(Error::Sabr {
+                kind: error.kind.clone(),
+                code: error.code,
+            });
+        }
     }
     Ok(parsed)
 }
@@ -1532,27 +1626,16 @@ fn parse_ump_response_inner(
                 // the last kind/code fields scans the whole
                 // payload, so the scan stays inside the budget.
                 charge_metadata(1, payload.len())?;
-                // The type string is server input echoed in the
-                // error: keep only the short identifier shape the
-                // server actually sends, never arbitrary text, and
-                // judge the slice before copying it.
-                let kind = proto_bytes_field(payload, 1).unwrap_or_default();
-                let kind = if !kind.is_empty()
-                    && kind.len() <= 64
-                    && kind
-                        .iter()
-                        .all(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'-')
-                {
-                    String::from_utf8_lossy(kind).into_owned()
-                } else {
-                    "unknown".to_owned()
-                };
-                return Err(Error::Sabr {
-                    kind,
-                    code: proto_varint_field(payload, 2)
-                        .and_then(proto_i32)
-                        .unwrap_or_default(),
-                });
+                // Recorded, not returned: the source keeps
+                // reading after an error part, delivers a segment
+                // or head the same answer completes, and applies
+                // the session state around it before reporting
+                // the error. A later decodable error replaces an
+                // earlier one; a malformed one is skipped whole
+                // and leaves the earlier error standing.
+                if let Some(error) = SabrErrorPart::decode(payload) {
+                    parsed.sabr_error = Some(error);
+                }
             }
             part_id::STREAM_PROTECTION_STATUS => {
                 charge_metadata(1, payload.len())?;
@@ -1599,7 +1682,13 @@ fn parse_ump_response_inner(
             }
             part_id::RELOAD_PLAYER_RESPONSE => {
                 charge_metadata(1, 0)?;
-                parsed.reload_player = true;
+                // Only a payload that decodes as
+                // ReloadPlaybackContext signals the reload; the
+                // framing scan copies nothing and each byte is
+                // walked once, so the entry charge bounds it.
+                if reload_payload_decodes(payload) {
+                    parsed.reload_player = true;
+                }
             }
             part_id::CUEPOINT_LIST => {
                 charge_metadata(1, payload.len())?;
@@ -1632,7 +1721,11 @@ fn parse_ump_response_inner(
             // edge media cut short beside a usable head is not an
             // error: the head is the answer, the partial media is
             // dropped. Without a head it stays IncompleteSegment.
-            if media_len > 0 && parsed.live_head.is_none() {
+            // A recorded SABR error outranks the incomplete
+            // segment, as in the source: the partial media is
+            // dropped and the error is the answer the caller
+            // reports, with the session state beside it intact.
+            if media_len > 0 && parsed.live_head.is_none() && parsed.sabr_error.is_none() {
                 return Err(Error::IncompleteSegment);
             }
         } else {
@@ -3633,17 +3726,134 @@ mod tests {
     }
 
     #[test]
-    fn sabr_error_part_is_an_error() {
+    fn sabr_error_part_is_recorded_not_returned() {
         let mut payload = Vec::new();
         put_bytes_field(&mut payload, 1, b"INVALID_ARGUMENT");
         put_varint_field(&mut payload, 2, 7);
+        let parsed = parse_ump_response(&part(part_id::SABR_ERROR, &payload), &wanted()).unwrap();
         assert_eq!(
-            parse_ump_response(&part(part_id::SABR_ERROR, &payload), &wanted()),
+            parsed.sabr_error,
+            Some(SabrErrorPart {
+                kind: "INVALID_ARGUMENT".to_owned(),
+                code: 7
+            })
+        );
+        assert_eq!(parsed.media, None);
+    }
+
+    #[test]
+    fn sabr_error_precedence_and_malformed_terminal_parts() {
+        let error_part = |kind: &[u8], code: u64| {
+            let mut payload = Vec::new();
+            put_bytes_field(&mut payload, 1, kind);
+            put_varint_field(&mut payload, 2, code);
+            part(part_id::SABR_ERROR, &payload)
+        };
+
+        // A segment the same answer completes delivers despite
+        // the error recorded beside it, as in the source.
+        let mut body = error_part(b"INVALID_ARGUMENT", 7);
+        body.extend(media_header(1, &wanted().format_id, 2, false, Some(3)));
+        body.extend(media_part(part_id::MEDIA, 1, b"aud"));
+        body.extend(media_part(part_id::MEDIA_END, 1, b""));
+        let parsed = parse_ump_response(&body, &wanted()).unwrap();
+        assert_eq!(parsed.media.unwrap().data, b"aud");
+        assert_eq!(parsed.sabr_error.unwrap().code, 7);
+        let fake = FakeTransport {
+            response: BytesResponse { status: 200, body },
+            seen: RefCell::new(Vec::new()),
+        };
+        assert!(fetch_segment(&fake, &request(), &wanted())
+            .unwrap()
+            .media
+            .is_some());
+
+        // Session state around the error survives for the caller
+        // to apply before reporting it.
+        let mut body = Vec::new();
+        let mut redirect = Vec::new();
+        put_bytes_field(
+            &mut redirect,
+            1,
+            b"https://rr2---sn-def.googlevideo.com/videoplayback?sabr=2",
+        );
+        body.extend(part(part_id::SABR_REDIRECT, &redirect));
+        body.extend(error_part(b"INVALID_ARGUMENT", 7));
+        let parsed = parse_ump_response(&body, &wanted()).unwrap();
+        assert!(parsed.redirect_url.is_some());
+        assert!(parsed.sabr_error.is_some());
+
+        // Partial media beside an error reports the error, not
+        // the incomplete segment.
+        let mut body = media_header(1, &wanted().format_id, 2, false, Some(3));
+        body.extend(media_part(part_id::MEDIA, 1, b"au"));
+        body.extend(error_part(b"INVALID_ARGUMENT", 7));
+        let parsed = parse_ump_response(&body, &wanted()).unwrap();
+        assert_eq!(parsed.media, None);
+        let fake = FakeTransport {
+            response: BytesResponse { status: 200, body },
+            seen: RefCell::new(Vec::new()),
+        };
+        assert_eq!(
+            fetch_segment(&fake, &request(), &wanted()),
             Err(Error::Sabr {
                 kind: "INVALID_ARGUMENT".to_owned(),
                 code: 7
             })
         );
+
+        // A refused PO token outranks the recorded error.
+        let mut protection = Vec::new();
+        put_varint_field(&mut protection, 1, 3);
+        let mut body = part(part_id::STREAM_PROTECTION_STATUS, &protection);
+        body.extend(error_part(b"INVALID_ARGUMENT", 7));
+        let fake = FakeTransport {
+            response: BytesResponse { status: 200, body },
+            seen: RefCell::new(Vec::new()),
+        };
+        assert_eq!(
+            fetch_segment(&fake, &request(), &wanted()),
+            Err(Error::InvalidPoToken)
+        );
+
+        // Malformed error parts are skipped whole: truncated
+        // framing, a known field with a foreign wire type, and
+        // a code past i32 that must not alias a real one.
+        let mut overflow = Vec::new();
+        put_bytes_field(&mut overflow, 1, b"INVALID_ARGUMENT");
+        put_varint_field(&mut overflow, 2, (1u64 << 32) + 7);
+        for payload in [&[0x0a, 0x05, b'a'][..], &[8, 1][..], &overflow[..]] {
+            let parsed =
+                parse_ump_response(&part(part_id::SABR_ERROR, payload), &wanted()).unwrap();
+            assert_eq!(parsed.sabr_error, None, "{payload:?}");
+        }
+
+        // The same for reload: only a payload decoding as
+        // ReloadPlaybackContext (params message, token string)
+        // signals it; framing garbage resets nothing.
+        let mut params = Vec::new();
+        put_bytes_field(&mut params, 1, b"token");
+        let mut valid = Vec::new();
+        put_bytes_field(&mut valid, 1, &params);
+        for (payload, reload) in [
+            (&valid[..], true),
+            (&[][..], true),
+            (&[8, 1][..], false),
+            (&[0x0a, 0x05, 0x0a][..], false),
+        ] {
+            let parsed =
+                parse_ump_response(&part(part_id::RELOAD_PLAYER_RESPONSE, payload), &wanted())
+                    .unwrap();
+            assert_eq!(parsed.reload_player, reload, "{payload:?}");
+        }
+        let mut bad_token = Vec::new();
+        put_bytes_field(&mut bad_token, 1, &[0xff]);
+        let mut payload = Vec::new();
+        put_bytes_field(&mut payload, 1, &bad_token);
+        let parsed =
+            parse_ump_response(&part(part_id::RELOAD_PLAYER_RESPONSE, &payload), &wanted())
+                .unwrap();
+        assert!(!parsed.reload_player);
     }
 
     type SeenRequest = (String, Vec<(String, String)>, Vec<u8>);
@@ -4410,7 +4620,7 @@ mod tests {
         body.extend(part(part_id::SABR_CONTEXT_SENDING_POLICY, &sending));
         body.extend(part(part_id::CUEPOINT_LIST, &[1, 2, 3]));
         body.extend(part(part_id::LIVE_METADATA, &[24, 100, 32, 1]));
-        body.extend(part(part_id::RELOAD_PLAYER_RESPONSE, &[8, 1]));
+        body.extend(part(part_id::RELOAD_PLAYER_RESPONSE, &[10, 0]));
         body.extend(part(999, b"unknown"));
         body.extend(media_header(2, &wanted().format_id, 2, false, Some(5)));
         body.extend(media_part(part_id::MEDIA, 2, b"audio"));
@@ -4656,16 +4866,15 @@ mod tests {
         let mut payload = Vec::new();
         put_bytes_field(&mut payload, 1, b"secret token\nforged log line");
         put_varint_field(&mut payload, 2, 7);
-        let error =
-            parse_ump_response(&part(part_id::SABR_ERROR, &payload), &wanted()).unwrap_err();
+        let parsed = parse_ump_response(&part(part_id::SABR_ERROR, &payload), &wanted()).unwrap();
         assert_eq!(
-            error,
-            Error::Sabr {
+            parsed.sabr_error,
+            Some(SabrErrorPart {
                 kind: "unknown".to_owned(),
                 code: 7
-            }
+            })
         );
-        assert!(!error.to_string().contains("secret"));
+        assert!(!format!("{parsed:?}").contains("secret"));
 
         let mut req = request();
         req.server_abr_url =
