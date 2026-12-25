@@ -13,7 +13,9 @@
 use leptos::prelude::*;
 use serde_json::Value;
 
+use crate::components::video_card::VideoCard;
 use crate::i18n::{tr, tr_count, tr_format, ACTIVE_LOCALES};
+use crate::model::VideoItem;
 use crate::screens::sabr_status::SabrStatusIndicator;
 
 // ---------------------------------------------------------------- helpers
@@ -5279,6 +5281,21 @@ pub fn Settings(
 
 // ------------------------------------------------------------------ search
 
+/// Widest `url` in a thumbnails array, or empty.
+fn video_thumbnail(doc: &Value, key: &str) -> String {
+    doc.get(key)
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| item.get("url").and_then(Value::as_str))
+                .max_by_key(|url| url.len())
+                .unwrap_or_default()
+                .to_owned()
+        })
+        .unwrap_or_default()
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SearchKind {
     Video,
@@ -5292,6 +5309,11 @@ pub struct SearchResultItem {
     pub id: String,
     pub title: String,
     pub subtitle: String,
+    /// Full card data for video results, so search renders the
+    /// same thumbnail card as Trending instead of a bare row.
+    pub video: Option<VideoItem>,
+    /// Channel avatar / playlist cover when the document has one.
+    pub thumbnail_url: String,
 }
 
 impl SearchResultItem {
@@ -5316,11 +5338,35 @@ impl SearchResultItem {
         if title.is_empty() {
             title = text(doc, "author");
         }
+        let video = (kind == SearchKind::Video).then(|| {
+            let mut video = VideoItem::from_value(doc);
+            if video.video_id.is_empty() {
+                video.video_id = id.trim().to_owned();
+            }
+            if video.title.is_empty() {
+                video.title = title.trim().to_owned();
+            }
+            video
+        });
+        let thumbnail_url = match kind {
+            SearchKind::Channel => video_thumbnail(doc, "authorThumbnails"),
+            SearchKind::Playlist => {
+                let cover = text(doc, "playlistThumbnail");
+                if cover.is_empty() {
+                    video_thumbnail(doc, "videos")
+                } else {
+                    cover
+                }
+            }
+            SearchKind::Video => String::new(),
+        };
         Self {
             kind,
             id: id.trim().to_owned(),
             title: title.trim().to_owned(),
             subtitle: text(doc, "author").trim().to_owned(),
+            video,
+            thumbnail_url,
         }
     }
 }
@@ -5389,10 +5435,13 @@ pub fn SearchResults(
                 view! { <p class="empty" role="status">{tr("CommandPalette.No Results", "No matching results")}</p> }.into_any()
             } else {
                 view! {
-                    <ul>
+                    <div class="search-result-list">
                         {items
                             .into_iter()
                             .map(|item| {
+                                if let Some(video) = item.video.clone() {
+                                    return view! { <VideoCard video=video/> }.into_any();
+                                }
                                 let opened = item.clone();
                                 let subtitle = (!item.subtitle.is_empty()
                                     && item.subtitle != item.title)
@@ -5402,30 +5451,57 @@ pub fn SearchResults(
                                     SearchKind::Channel => "channel",
                                     SearchKind::Playlist => "playlist",
                                 };
+                                let initial = item
+                                    .title
+                                    .chars()
+                                    .next()
+                                    .map(|c| c.to_uppercase().to_string())
+                                    .unwrap_or_else(|| "?".to_owned());
+                                let thumb = if item.thumbnail_url.is_empty() {
+                                    view! {
+                                        <span class="search-result-thumb search-result-initial" aria-hidden="true">
+                                            {initial}
+                                        </span>
+                                    }
+                                        .into_any()
+                                } else {
+                                    view! {
+                                        <img
+                                            class="search-result-thumb"
+                                            src=item.thumbnail_url.clone()
+                                            alt=""
+                                            loading="lazy"
+                                            decoding="async"
+                                        />
+                                    }
+                                        .into_any()
+                                };
                                 view! {
-                                    <li>
-                                        <button
-                                            type="button"
-                                            class="search-result"
-                                            data-kind=kind
-                                            on:click=move |_| {
-                                                if let Some(on_open) = on_open {
-                                                    on_open.run(opened.clone());
-                                                }
+                                    <button
+                                        type="button"
+                                        class="search-result"
+                                        data-kind=kind
+                                        on:click=move |_| {
+                                            if let Some(on_open) = on_open {
+                                                on_open.run(opened.clone());
                                             }
-                                        >
+                                        }
+                                    >
+                                        {thumb}
+                                        <span class="info">
                                             <span class="result-title">{item.title}</span>
                                             {subtitle.map(|subtitle| {
                                                 view! {
                                                     <span class="result-subtitle">{subtitle}</span>
                                                 }
                                             })}
-                                        </button>
-                                    </li>
+                                        </span>
+                                    </button>
                                 }
+                                    .into_any()
                             })
                             .collect_view()}
-                    </ul>
+                    </div>
                 }
                     .into_any()
             }}
