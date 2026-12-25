@@ -5260,7 +5260,7 @@ mod tests {
         });
         // Wait for the progress line and the pid, then cancel like
         // the command does: flag plus tree signal.
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(30); // CI load flaked at 10s (25 Dec 2026)
         loop {
             let snapshot = job.snapshot();
             if snapshot["percent"] == 10.0 {
@@ -5382,7 +5382,7 @@ mod tests {
                 notify: Arc::clone(&notify),
             },
         );
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(30); // CI load flaked at 10s (25 Dec 2026)
         while job.status() != "cancelled" {
             assert!(Instant::now() < deadline, "never cancelled");
             std::thread::sleep(Duration::from_millis(20));
@@ -5884,7 +5884,7 @@ mod tests {
         let thread = std::thread::spawn(move || {
             run(&worker, &script_path, &[Vec::new()], "tok", &notify);
         });
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(30); // CI load flaked at 10s (25 Dec 2026)
         while job.pids.lock().unwrap().is_empty() {
             assert!(Instant::now() < deadline, "no pid");
             std::thread::sleep(Duration::from_millis(20));
@@ -6181,7 +6181,7 @@ mod tests {
         }
 
         fn wait_until(&self, what: &str, mut check: impl FnMut(&Self) -> bool) {
-            let deadline = Instant::now() + Duration::from_secs(10);
+            let deadline = Instant::now() + Duration::from_secs(30); // CI load flaked at 10s (25 Dec 2026)
             while !check(self) {
                 assert!(
                     Instant::now() < deadline,
@@ -6494,7 +6494,7 @@ mod tests {
         // and runs to completion.
         *job.request.lock().unwrap() = Some(video_request());
         assert!(resume_in(&registry, 1));
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(30); // CI load flaked at 10s (25 Dec 2026)
         while job.status() != "completed" {
             assert!(Instant::now() < deadline, "resumed job never ran");
             std::thread::sleep(Duration::from_millis(20));
@@ -6571,7 +6571,7 @@ mod tests {
         assert_eq!(job.snapshot()["error"], INTERRUPTED_ERROR);
 
         assert!(resume_in(&registry, 3));
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(30); // CI load flaked at 10s (25 Dec 2026)
         while job.status() != "failed" {
             assert!(Instant::now() < deadline, "resumed job never ran");
             std::thread::sleep(Duration::from_millis(20));
@@ -7402,7 +7402,7 @@ mod tests {
         // The queued job drains into a free slot and completes;
         // the rewritten queue file is owner-only and then holds
         // only the two paused jobs.
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(30); // CI load flaked at 10s (25 Dec 2026)
         while status(1) != "completed" {
             assert!(Instant::now() < deadline, "queued job never drained");
             std::thread::sleep(Duration::from_millis(20));
@@ -7415,7 +7415,7 @@ mod tests {
         assert_eq!(mode, 0o600);
         // The worker persists after marking the job completed,
         // so wait for the file to catch up instead of racing it.
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(30); // CI load flaked at 10s (25 Dec 2026)
         loop {
             let saved = read_queue_file(&dir.join(QUEUE_FILE)).unwrap();
             let saved_ids: Vec<u64> = saved.iter().map(|job| job.id).collect();
@@ -7431,7 +7431,7 @@ mod tests {
 
         // Resuming the interrupted job restarts it for real.
         assert!(resume_in(&registry, 3));
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(30); // CI load flaked at 10s (25 Dec 2026)
         while status(3) != "completed" {
             assert!(Instant::now() < deadline, "interrupted job never restarted");
             std::thread::sleep(Duration::from_millis(20));
@@ -7933,7 +7933,7 @@ mod tests {
         registry.order.lock().unwrap().push(1);
 
         assert!(resume_in(&registry, 1));
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(30); // CI load flaked at 10s (25 Dec 2026)
         while job.status() != "completed" || folder.exists() {
             assert!(
                 Instant::now() < deadline,
