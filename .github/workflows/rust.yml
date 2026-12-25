@@ -307,21 +307,15 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - os: ubuntu-latest
-            bundles: deb,appimage
-          - os: windows-latest
-            bundles: nsis,msi
-          - os: macos-latest
-            bundles: app,dmg
+        # macOS runners never allocated on this account: queued
+        # legs are cancelled by GitHub after ~15 minutes
+        # (25 Dec 2026, repeated runs), and a cancelled leg
+        # fails the whole run even with continue-on-error.
+        # So the macOS leg runs on manual dispatch only,
+        # where a queue wait is a deliberate choice; push and
+        # PR runs are not macOS coverage.
+        os: ${{ github.event_name == 'workflow_dispatch' && fromJSON('["ubuntu-latest", "windows-latest", "macos-latest"]') || fromJSON('["ubuntu-latest", "windows-latest"]') }}
     runs-on: ${{ matrix.os }}
-    # macOS runners never allocated on this account: queued
-    # legs are cancelled by GitHub after ~15 minutes (25 Dec
-    # 2026, three runs), failing every push for a queue, not
-    # code. Best-effort: the leg still runs when a runner
-    # appears, and the status job reports its real outcome;
-    # a cancelled macOS leg is not macOS coverage.
-    continue-on-error: ${{ matrix.os == 'macos-latest' }}
     # No job concurrency group: the shared macOS FIFO group
     # left the macOS leg and ios pending until GitHub
     # cancelled them in queue (25 Dec 2026 runs), which
@@ -469,7 +463,7 @@ jobs:
           else
             echo "updater artifacts: skipped (no signing key or empty pubkey)"
           fi
-          cargo tauri build --bundles ${{ matrix.bundles }} "${extra[@]}"
+          cargo tauri build --bundles ${{ matrix.os == 'ubuntu-latest' && 'deb,appimage' || matrix.os == 'windows-latest' && 'nsis,msi' || 'app,dmg' }} "${extra[@]}"
       # The opentubex:// claim comes from plugins.deep-link in
       # tauri.conf.json: the Tauri CLI parses the desktop entry
       # itself (a malformed value fails the bundle above) and the
@@ -1079,16 +1073,13 @@ jobs:
 
   ios:
     needs: [rust, web]
-    # Push and manual dispatch only, like ios.yml on push: on
-    # pull requests this job would only queue against the
-    # shell macOS leg for the same scarce runners. Skipped on
-    # a PR is reported as skipped by the status job, never as
-    # passed. On push and dispatch it is a hard gate.
-    if: github.event_name != 'pull_request'
+    # Manual dispatch only: macOS runners never allocated
+    # on this account and queued jobs are cancelled after
+    # ~15 minutes, failing every push (25 Dec 2026).
+    # Skipped on push/PR is reported as skipped by the
+    # status job, never as passed.
+    if: github.event_name == 'workflow_dispatch'
     runs-on: macos-latest
-    # Best-effort for the same macOS runner queue as the
-    # shell macOS leg; status reports the real outcome.
-    continue-on-error: true
     # No concurrency group (see the shell job): the shared
     # macOS FIFO group got queued jobs cancelled.
     env:
@@ -1533,7 +1524,7 @@ jobs:
             case "$2" in
               success) ;;
               skipped)
-                if [ "$1" = "ios" ] && [ "$EVENT_NAME" = "pull_request" ]; then
+                if [ "$1" = "ios" ] && [ "$EVENT_NAME" != "workflow_dispatch" ]; then
                   echo "ios skipped on $EVENT_NAME: expected, not iOS coverage" >> "$GITHUB_STEP_SUMMARY"
                 else
                   echo "::error::$1 was skipped"
@@ -1548,26 +1539,9 @@ jobs:
           }
           check rust "$RUST_RESULT"
           check web "$WEB_RESULT"
-          # macOS legs are best-effort: GitHub cancels them in
-          # queue after ~15 minutes with no runner allocated,
-          # reported here as abandoned/cancelled. That is not
-          # coverage and not a code failure; a real ubuntu or
-          # windows shell failure still fails the run itself.
-          check_best_effort() {
-            echo "| $1 | $2 |" >> "$GITHUB_STEP_SUMMARY"
-            case "$2" in
-              success) ;;
-              abandoned|cancelled)
-                echo "::warning::$1 $2: no macOS runner allocated, not coverage" ;;
-              *)
-                echo "::error::$1 result: $2"
-                fail=1
-                ;;
-            esac
-          }
-          check_best_effort shell "$SHELL_RESULT"
+          check shell "$SHELL_RESULT"
           check android "$ANDROID_RESULT"
-          check_best_effort ios "$IOS_RESULT"
+          check ios "$IOS_RESULT"
           check tvos "$TVOS_RESULT"
           echo "macOS shell leg and ios have no concurrency group; runner allocation queues them, and a superseded pull-request run is cancelled whole by workflow concurrency by design. Evidence artifacts, only when their jobs above succeeded: opentubex-shell-Linux, opentubex-shell-Windows, opentubex-shell-macOS, opentubex-shell-android-debug, opentubex-shell-ios-simulator (7 days each), opentubex-gen-apple-generated (14 days); a skipped iOS job on a pull request uploaded neither iOS artifact. A pending or cancelled macOS/iOS job produced no evidence and is not a pass, and an artifact alone is not an install; the Android emulator and iOS simulator steps in their jobs are the install evidence, and neither is a device run." >> "$GITHUB_STEP_SUMMARY"
           echo "Desktop shell not covered by a green run: the macOS leg builds on macos-latest (Apple silicon), so it is an arm64 .app/.dmg only, with no Intel or universal build, and signing/notarization happen only on push/manual runs when the Apple secrets are set (pull-request bundles are unsigned by design); no leg installs or launches the app." >> "$GITHUB_STEP_SUMMARY"
