@@ -3624,6 +3624,27 @@ fn handle_second_instance(app: &tauri::AppHandle, args: &[String]) {
     }
 }
 
+/// OS-delivered deep link (macOS/mobile): the new-window
+/// setting opens a window on macOS like second-instance does;
+/// mobile has the one window and stays in main.
+#[cfg(any(target_os = "macos", target_os = "android", target_os = "ios"))]
+fn deliver_os_deep_link(app: &tauri::AppHandle, action: parity_audit::LaunchAction) {
+    use parity_audit::LaunchAction;
+    match action {
+        LaunchAction::OpenInExisting(url) => deliver_deep_link(app, "main", url),
+        LaunchAction::OpenInNewWindow(url) => {
+            #[cfg(target_os = "macos")]
+            match open_app_window(app, "index.html") {
+                Ok(label) => deliver_deep_link(app, &label, url),
+                Err(_) => deliver_deep_link(app, "main", url),
+            }
+            #[cfg(not(target_os = "macos"))]
+            deliver_deep_link(app, "main", url);
+        }
+        _ => {}
+    }
+}
+
 /// Takes the calling window's queued deep link, if any. The
 /// renderer calls this once on startup; later links arrive as
 /// `deep-link` events. Taking clears the queue entry.
@@ -3832,30 +3853,25 @@ pub fn run() {
                 app.deep_link().on_open_url(move |event| {
                     for url in event.urls() {
                         let args = vec![url.to_string()];
-                        match parity_audit::classify_launch_args(
-                            &args,
-                            open_deep_links_in_new_window(&handle),
-                        ) {
-                            parity_audit::LaunchAction::OpenInExisting(url)
-                            | parity_audit::LaunchAction::OpenInNewWindow(url) => {
-                                deliver_deep_link(&handle, "main", url)
-                            }
-                            _ => {}
-                        }
+                        deliver_os_deep_link(
+                            &handle,
+                            parity_audit::classify_launch_args(
+                                &args,
+                                open_deep_links_in_new_window(&handle),
+                            ),
+                        );
                     }
                 });
                 if let Ok(Some(urls)) = app.deep_link().get_current() {
                     for url in urls {
                         let args = vec![url.to_string()];
-                        if let parity_audit::LaunchAction::OpenInExisting(url)
-                        | parity_audit::LaunchAction::OpenInNewWindow(url) =
+                        deliver_os_deep_link(
+                            app.handle(),
                             parity_audit::classify_launch_args(
                                 &args,
                                 open_deep_links_in_new_window(app.handle()),
-                            )
-                        {
-                            deliver_deep_link(app.handle(), "main", url);
-                        }
+                            ),
+                        );
                     }
                 }
             }
