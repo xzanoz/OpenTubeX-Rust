@@ -184,6 +184,9 @@ pub struct FeedCacheEntry {
     pub seen: Vec<String>,
     pub etag: Option<String>,
     pub last_modified: Option<String>,
+    /// Fetch time of `items`, epoch ms; 0 = unknown (stored
+    /// before timestamps existed), never fresh.
+    pub fetched_at_ms: i64,
 }
 
 thread_local! {
@@ -243,6 +246,7 @@ fn sanitize_feed_cache(entries: Vec<FeedCacheEntry>) -> Vec<FeedCacheEntry> {
         entry.seen = seen;
         entry.etag = sanitize_validator(entry.etag);
         entry.last_modified = sanitize_validator(entry.last_modified);
+        entry.fetched_at_ms = entry.fetched_at_ms.max(0);
         kept.push(entry);
     }
     kept
@@ -266,6 +270,9 @@ fn feed_cache_values(trim_items: bool) -> Vec<Value> {
             }
             if let Some(last_modified) = &entry.last_modified {
                 doc["lastModified"] = json!(last_modified);
+            }
+            if entry.fetched_at_ms > 0 {
+                doc["fetchedAt"] = json!(entry.fetched_at_ms);
             }
             doc
         })
@@ -565,6 +572,7 @@ pub fn decode(raw: &str) -> LoadOutcome {
                             .get("lastModified")
                             .and_then(Value::as_str)
                             .map(str::to_owned),
+                        fetched_at_ms: doc.get("fetchedAt").and_then(Value::as_i64).unwrap_or(0),
                     })
                 })
                 .collect(),
@@ -1087,6 +1095,7 @@ mod tests {
                 seen: vec!["a".into(), "a".into(), "b".into()],
                 etag: Some("  \"abc\" ".into()),
                 last_modified: Some("Wed, 23 Dec 2026 00:00:00 GMT".into()),
+                fetched_at_ms: 1_700_000_000_000,
             },
             // Not a feed-cache id, a duplicate, and a blank
             // validator: dropped or cleaned, never stored raw.
@@ -1118,6 +1127,7 @@ mod tests {
             Some("Wed, 23 Dec 2026 00:00:00 GMT")
         );
         assert_eq!(cache[0].items[0]["id"], json!("a"));
+        assert_eq!(cache[0].fetched_at_ms, 1_700_000_000_000);
         assert_eq!(cache[1].etag, None);
         // Quota retry drops refetchable items, keeps seen and
         // validators so the next refresh stays conditional.
@@ -1125,6 +1135,10 @@ mod tests {
         assert_eq!(trimmed["feedCache"][0]["items"], json!([]));
         assert_eq!(trimmed["feedCache"][0]["seen"], json!(["a", "b"]));
         assert_eq!(trimmed["feedCache"][0]["etag"], json!("\"abc\""));
+        assert_eq!(
+            trimmed["feedCache"][0]["fetchedAt"],
+            json!(1_700_000_000_000i64)
+        );
     }
 
     #[test]

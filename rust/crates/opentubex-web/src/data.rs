@@ -8841,9 +8841,7 @@ pub fn bilibili_command_outcome(
 /// `platform:<…>`), the response validators for a conditional
 /// refresh, and when the answer was fetched. This is the data
 /// side only: [`crate::persist::FeedCacheEntry`] is the stored
-/// shape (it has no `fetched_at_ms` yet, so converting back
-/// through it loses the timestamp and the entry revalidates),
-/// and the shell owns the actual request. Validator rules match
+/// shape, and the shell owns the actual request. Validator rules match
 /// `opentubex-net`'s `FeedValidators` and persist's sanitizer:
 /// blank, overlong, or control-character values drop rather
 /// than being sent.
@@ -9018,8 +9016,7 @@ impl FeedCache {
         ))
     }
 
-    /// The stored shape persist writes today; `fetched_at_ms`
-    /// has no field there yet and does not survive the trip.
+    /// The stored shape persist writes.
     pub fn to_persist_entry(&self) -> crate::persist::FeedCacheEntry {
         crate::persist::FeedCacheEntry {
             id: self.id.clone(),
@@ -9027,19 +9024,19 @@ impl FeedCache {
             seen: self.seen.clone(),
             etag: self.etag.clone(),
             last_modified: self.last_modified.clone(),
+            fetched_at_ms: self.fetched_at_ms,
         }
     }
 
-    /// An entry restored from persist, with the fetch time the
-    /// caller still knows (0 when it does not).
-    pub fn from_persist_entry(entry: crate::persist::FeedCacheEntry, fetched_at_ms: i64) -> Self {
+    /// An entry restored from persist, fetch time included.
+    pub fn from_persist_entry(entry: crate::persist::FeedCacheEntry) -> Self {
         Self::new(
             entry.id,
             entry.items,
             entry.seen,
             entry.etag,
             entry.last_modified,
-            fetched_at_ms,
+            entry.fetched_at_ms,
         )
     }
 }
@@ -13323,12 +13320,15 @@ mod tests {
         // Non-feed documents are not cache entries.
         assert_eq!(FeedCache::from_value(&json!({ "_id": "rss:" })), None);
         assert_eq!(FeedCache::from_value(&json!({ "_id": "profiles:1" })), None);
-        // The persist entry shape carries everything but the
-        // timestamp.
+        // The persist entry shape carries everything, timestamp
+        // included.
         let entry = cached.to_persist_entry();
         assert_eq!(entry.id, cached.id);
         assert_eq!(entry.etag, cached.etag);
-        assert_eq!(FeedCache::from_persist_entry(entry, 0).fetched_at_ms, 0);
+        assert_eq!(
+            FeedCache::from_persist_entry(entry).fetched_at_ms,
+            cached.fetched_at_ms
+        );
     }
 
     #[test]

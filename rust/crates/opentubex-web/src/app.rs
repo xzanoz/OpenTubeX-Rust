@@ -9216,12 +9216,11 @@ fn fetch_rss_feed(
     done: Box<dyn FnOnce(Result<Value, String>)>,
 ) {
     // The persisted feed cache is the validator store: the
-    // entry for this feed URL, restored with unknown fetch
-    // time (persist keeps no timestamp), so it revalidates.
+    // entry for this feed URL, fetch time included.
     let cached = crate::persist::feed_cache()
         .into_iter()
         .find(|entry| entry.id == rss_cache_id(&url))
-        .map(|entry| FeedCache::from_persist_entry(entry, 0));
+        .map(FeedCache::from_persist_entry);
     if in_tauri_shell() {
         let args = rss_shell_args(&url, instance.as_deref(), &channel_id, cached.as_ref());
         invoke_shell(
@@ -13504,7 +13503,7 @@ mod tests {
         assert_eq!(entry.etag.as_deref(), Some("\"v1\""));
 
         // The next refresh sends both validators back.
-        let cached = FeedCache::from_persist_entry(entry.clone(), 0);
+        let cached = FeedCache::from_persist_entry(entry.clone());
         assert_eq!(
             rss_conditional_headers(Some(&cached)),
             [
@@ -13573,16 +13572,14 @@ mod tests {
     #[test]
     fn rss_shell_refresh_args_and_outcome_match_the_command() {
         let url = "https://inv.example/feed/playlist/UULFabc";
-        let cached = FeedCache::from_persist_entry(
-            crate::persist::FeedCacheEntry {
-                id: format!("rss:{url}"),
-                items: vec![json!({"videoId": "v1", "title": "Old"})],
-                seen: vec!["v1".to_owned()],
-                etag: Some("\"v1\"".to_owned()),
-                last_modified: Some("Wed, 23 Dec 2026 00:00:00 GMT".to_owned()),
-            },
-            0,
-        );
+        let cached = FeedCache::from_persist_entry(crate::persist::FeedCacheEntry {
+            id: format!("rss:{url}"),
+            items: vec![json!({"videoId": "v1", "title": "Old"})],
+            seen: vec!["v1".to_owned()],
+            etag: Some("\"v1\"".to_owned()),
+            last_modified: Some("Wed, 23 Dec 2026 00:00:00 GMT".to_owned()),
+            fetched_at_ms: 0,
+        });
 
         // Invoke arguments are camelCase, name the instance the
         // feed must sit under, and carry the cached validators.
