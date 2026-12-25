@@ -402,24 +402,59 @@ fn percent_decode(value: &str) -> String {
 }
 
 fn escape_xml(value: &str) -> String {
-    value
-        .replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&apos;")
+    let mut out = String::with_capacity(value.len());
+    for c in value.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            '\t' => out.push_str("&#9;"),
+            '\n' => out.push_str("&#10;"),
+            '\r' => out.push_str("&#13;"),
+            // XML 1.0 forbids these even as character references.
+            '\u{0}'..='\u{8}'
+            | '\u{b}'
+            | '\u{c}'
+            | '\u{e}'..='\u{1f}'
+            | '\u{fffe}'
+            | '\u{ffff}' => out.push('\u{fffd}'),
+            _ => out.push(c),
+        }
+    }
+    out
 }
 
 /// Write a subscription list that other apps can import. The feeds are
-/// wrapped in one outline named `title`.
+/// wrapped in one outline named `title`, grouped by their folders.
 pub fn build_opml(title: &str, feeds: &[OpmlFeed]) -> String {
     let mut outlines = String::new();
+    // Folder outlines currently open inside the wrapper.
+    let mut open: Vec<&str> = Vec::new();
     for feed in feeds {
+        let common = open
+            .iter()
+            .zip(&feed.folders)
+            .take_while(|(a, b)| **a == b.as_str())
+            .count();
+        for _ in common..open.len() {
+            outlines.push_str("</outline>");
+        }
+        open.truncate(common);
+        for folder in &feed.folders[common..] {
+            let name = escape_xml(folder);
+            outlines.push_str(&format!("<outline text=\"{name}\" title=\"{name}\">"));
+            open.push(folder);
+        }
         let name = escape_xml(feed.title.as_deref().unwrap_or_default());
         outlines.push_str(&format!(
             "<outline text=\"{name}\" title=\"{name}\" type=\"rss\" xmlUrl=\"{}\"/>",
             escape_xml(&feed.xml_url)
         ));
+    }
+    for _ in &open {
+        outlines.push_str("</outline>");
     }
     let wrapper = escape_xml(title);
     format!(
@@ -601,5 +636,33 @@ mod tests {
                 &[]
             )]
         );
+    }
+    #[test]
+    fn export_keeps_folders_and_stays_valid_xml() {
+        let feeds = vec![
+            OpmlFeed {
+                xml_url: "https://example.com/a.xml".into(),
+                title: Some("A\u{1}B".into()),
+                folders: vec!["Tech".into(), "Rust".into()],
+            },
+            OpmlFeed {
+                xml_url: "https://example.com/b.xml".into(),
+                title: Some("B".into()),
+                folders: vec!["Tech".into()],
+            },
+            OpmlFeed {
+                xml_url: "https://example.com/c.xml".into(),
+                title: None,
+                folders: vec![],
+            },
+        ];
+        let out = build_opml("Subs", &feeds);
+        assert!(!out.contains('\u{1}'));
+        assert!(out.contains("A\u{fffd}B"));
+        let parsed = parse_opml_feeds(&out);
+        assert_eq!(parsed.len(), 3);
+        assert_eq!(parsed[0].folders, ["Tech", "Rust"]);
+        assert_eq!(parsed[1].folders, ["Tech"]);
+        assert!(parsed[2].folders.is_empty());
     }
 }
