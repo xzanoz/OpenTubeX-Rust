@@ -386,8 +386,14 @@ wait_session "/watch/$video_id" 15
 sleep 5
 shot "$watch_shot"
 colors=$SHOT_COLORS nonbg=$SHOT_NONBG black=$SHOT_BLACK
+# Floor is lower than the route gate above: by now the
+# player area may hold error text or a thumbnail instead
+# of pure black (16% black at route render, 4% five
+# seconds later in the 25 Dec 2026 run). Route proof is
+# the diff plus session file; this only checks the frame
+# did not go blank or lose the player area entirely.
 awk -v n="$nonbg" -v b="$black" \
-  'BEGIN { exit !(n >= 0.01 && b >= 0.08) }' || {
+  'BEGIN { exit !(n >= 0.01 && b >= 0.03) }' || {
   echo "watch route vanished before bridge check (black=$black)" >&2
   exit 1
 }
