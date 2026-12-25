@@ -9992,7 +9992,7 @@ fn render_destination(
             Route::Stats => view! {
                 <Stats
                     days=stats_days(&snapshot)
-                    today=date_key(now_ms().div_euclid(86_400_000))
+                    today=date_key((now_ms() + utc_offset_minutes() * 60_000).div_euclid(86_400_000))
                 />
             }
             .into_any(),

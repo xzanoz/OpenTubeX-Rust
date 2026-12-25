@@ -2052,11 +2052,22 @@ pub fn settings_export_ndjson(defs: &[SettingDef]) -> String {
             continue;
         }
         let value = match (&def.key, &def.value) {
-            (key, Value::String(text)) if key == "defaultInvidiousInstance" => Value::String(
-                opentubex_core::non_transferable_settings::sanitize_default_invidious_instance(
-                    text,
-                ),
-            ),
+            (key, Value::String(text))
+                if matches!(
+                    key.as_str(),
+                    "defaultInvidiousInstance"
+                        | "sponsorBlockUrl"
+                        | "deArrowThumbnailGeneratorUrl"
+                        | "returnYouTubeDislikesUrl"
+                        | "peerTubeSearchServer"
+                ) =>
+            {
+                Value::String(
+                    opentubex_core::non_transferable_settings::sanitize_default_invidious_instance(
+                        text,
+                    ),
+                )
+            }
             _ => def.value.clone(),
         };
         out.push_str(&serde_json::json!({ "_id": def.key, "value": value }).to_string());
@@ -6432,7 +6443,11 @@ impl WatchInfo {
                 || flag(doc, "isLive")
                 || doc
                     .get("videoDetails")
-                    .is_some_and(|details| flag(details, "isLive")),
+                    .is_some_and(|details| flag(details, "isLive"))
+                || doc
+                    .get("liveTargetDurationSec")
+                    .and_then(Value::as_f64)
+                    .is_some_and(|secs| secs.is_finite() && secs > 0.0),
             hide_chapters: false,
             formats: list(&["adaptiveFormats", "formatStreams", "legacyFormats"])
                 .iter()
@@ -6582,7 +6597,7 @@ pub fn watch_player(
         player.duration = info.length_seconds as f64;
     }
     // `load` reset it; the document is the live authority here.
-    player.is_live = info.is_live;
+    player.is_live |= info.is_live;
     // After `load` (which clears chapters) and the duration, so
     // `set_chapters` can drop/clamp against it. `hideChapters`
     // empties the list, which also hides the chapter nav.

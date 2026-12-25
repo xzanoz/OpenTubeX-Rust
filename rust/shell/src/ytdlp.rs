@@ -328,7 +328,7 @@ const DENIED_CUSTOM_ARGS: &[&str] = &[
 const ALLOWED_PREFIXES: &[&str] = &["--print"];
 // -U/--update, -a/--batch-file, -P/--paths, -o/--output, and the
 // credential shorts -u/--username, -p/--password, -2/--twofactor.
-const DENIED_SHORT_ARGS: &str = "UaPoup2v";
+const DENIED_SHORT_ARGS: &str = "UaPoup2vn";
 // Short options that take a value consume the rest of a combined
 // argument such as `-fbest`.
 const SHORT_ARGS_WITH_VALUES: &str = "2INOPRSafoprtu";
@@ -4976,6 +4976,8 @@ mod tests {
             "-phunter2",
             "-xpsecret",
             "-2",
+            "-n",
+            "-xn",
         ] {
             assert!(is_denied_custom_argument(denied), "{denied}");
         }
@@ -4983,7 +4985,6 @@ mod tests {
             "--format",
             "-fbest",
             "--print",
-            "-n",
             "--user-agent",
             "--no-mark-watched",
             "--check-formats",
