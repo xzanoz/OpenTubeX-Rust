@@ -301,7 +301,13 @@ impl Error {
                                 | "INTERNAL"
                         )
                     );
-                transient.then(|| retry_after.unwrap_or(backoff))
+                // A hostile or broken Retry-After must not park
+                // the caller for years; backoff caps at 4s.
+                transient.then(|| {
+                    retry_after
+                        .unwrap_or(backoff)
+                        .min(std::time::Duration::from_secs(60))
+                })
             }
         }
     }
@@ -1503,7 +1509,13 @@ fn check_api_error(raw: &Value) -> Result<()> {
 }
 
 fn api_error(raw: &Value, retry_after: Option<std::time::Duration>) -> Option<Error> {
-    if let Some(error) = raw.get("error") {
+    // JS `if (data.error)`: null/""/false/0 are not errors.
+    if let Some(error) = raw.get("error").filter(|error| {
+        !error.is_null()
+            && error.as_str() != Some("")
+            && error.as_bool() != Some(false)
+            && error.as_f64() != Some(0.0)
+    }) {
         // Usually `{ code, message, status }`; a bare string and the
         // `errors: [{ message }]` list shape also occur.
         let message = error
@@ -1588,7 +1600,9 @@ fn parse_thumbnails(thumbnails: &Value) -> Vec<Thumbnail> {
 fn parse_duration(text: &str) -> Option<u64> {
     let mut seconds = 0u64;
     for part in text.trim().split(':') {
-        seconds = seconds * 60 + part.parse::<u64>().ok()?;
+        seconds = seconds
+            .checked_mul(60)?
+            .checked_add(part.parse::<u64>().ok()?)?;
     }
     Some(seconds)
 }

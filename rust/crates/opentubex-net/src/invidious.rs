@@ -225,7 +225,13 @@ impl<T: Transport> InvidiousClient<T> {
             Err(HttpError::Aborted) => return Err(InvidiousError::Aborted),
         };
 
-        if let Some(error) = json.get("error") {
+        // JS `if (data.error)`: null/""/false/0 are not errors.
+        if let Some(error) = json.get("error").filter(|error| {
+            !error.is_null()
+                && error.as_str() != Some("")
+                && error.as_bool() != Some(false)
+                && error.as_f64() != Some(0.0)
+        }) {
             // An empty community tab is not an error worth showing.
             // https://github.com/iv-org/invidious/issues/3814
             if error.as_str() == Some("This channel hasn't posted yet") {
