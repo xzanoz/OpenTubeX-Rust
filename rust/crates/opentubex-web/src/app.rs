@@ -3544,6 +3544,7 @@ fn request_cast_media(
 struct SponsorData {
     correction: Option<crate::player::Correction>,
     segments: Vec<crate::player::SponsorSegment>,
+    policy: crate::player::SponsorSkipPolicy,
 }
 
 type SponsorCache = RwSignal<Option<(String, SponsorData)>>;
@@ -3555,27 +3556,55 @@ type SponsorCache = RwSignal<Option<(String, SponsorData)>>;
 /// shell did not merge defaults, so the category stays in.
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 fn sponsor_categories(data: &AppData) -> Vec<&'static str> {
-    [
-        ("sponsor", "sponsorBlockSponsor"),
-        ("selfpromo", "sponsorBlockSelfPromo"),
-        ("interaction", "sponsorBlockInteraction"),
-        ("intro", "sponsorBlockIntro"),
-        ("outro", "sponsorBlockOutro"),
-        ("preview", "sponsorBlockRecap"),
-        ("hook", "sponsorBlockHook"),
-        ("music_offtopic", "sponsorBlockMusicOffTopic"),
-        ("filler", "sponsorBlockFiller"),
-        ("poi_highlight", "sponsorBlockHighlight"),
-    ]
-    .into_iter()
-    .filter(|(_, key)| {
-        data.setting(key)
+    SPONSOR_CATEGORY_KEYS
+        .into_iter()
+        .filter(|(_, key)| {
+            data.setting(key)
+                .and_then(|value| value.get("skip"))
+                .and_then(Value::as_str)
+                != Some("doNothing")
+        })
+        .map(|(category, _)| category)
+        .collect()
+}
+
+/// SponsorBlock category → its `sponsorBlock<Category>` setting.
+const SPONSOR_CATEGORY_KEYS: [(&str, &str); 10] = [
+    ("sponsor", "sponsorBlockSponsor"),
+    ("selfpromo", "sponsorBlockSelfPromo"),
+    ("interaction", "sponsorBlockInteraction"),
+    ("intro", "sponsorBlockIntro"),
+    ("outro", "sponsorBlockOutro"),
+    ("preview", "sponsorBlockRecap"),
+    ("hook", "sponsorBlockHook"),
+    ("music_offtopic", "sponsorBlockMusicOffTopic"),
+    ("filler", "sponsorBlockFiller"),
+    ("poi_highlight", "sponsorBlockHighlight"),
+];
+
+/// The per-category skip policy the player enforces. A missing
+/// or unknown `skip` value means the shell did not merge
+/// defaults, so the `settingsDefaults.js` choice applies:
+/// `sponsor` auto-skips, the rest prompt.
+fn sponsor_skip_policy(data: &AppData) -> crate::player::SponsorSkipPolicy {
+    let mut policy = crate::player::SponsorSkipPolicy {
+        auto: Vec::new(),
+        prompt: Vec::new(),
+    };
+    for (category, key) in SPONSOR_CATEGORY_KEYS {
+        match data
+            .setting(key)
             .and_then(|value| value.get("skip"))
             .and_then(Value::as_str)
-            != Some("doNothing")
-    })
-    .map(|(category, _)| category)
-    .collect()
+        {
+            Some("autoSkip") => policy.auto.push(category.to_owned()),
+            Some("promptToSkip") => policy.prompt.push(category.to_owned()),
+            Some("doNothing") => {}
+            _ if category == "sponsor" => policy.auto.push(category.to_owned()),
+            _ => policy.prompt.push(category.to_owned()),
+        }
+    }
+    policy
 }
 
 /// The DeArrow/SponsorBlock data for a watch page, starting the
@@ -3588,8 +3617,9 @@ fn sponsor_categories(data: &AppData) -> Vec<&'static str> {
 /// failed request leaves that half empty for this video (the JS
 /// logs and moves on) instead of erroring the watch page.
 fn sponsor_fetch(cache: SponsorCache, video_id: &str, snapshot: &AppData) -> SponsorData {
+    let policy = sponsor_skip_policy(snapshot);
     let key = format!(
-        "{video_id}|{}|{}|{}",
+        "{video_id}|{}|{}|{}|{policy:?}",
         snapshot.setting_bool("useSponsorBlock", false),
         snapshot.setting_bool("useDeArrowTitles", false),
         snapshot.setting_bool("useDeArrowThumbnails", false),
@@ -3599,12 +3629,21 @@ fn sponsor_fetch(cache: SponsorCache, video_id: &str, snapshot: &AppData) -> Spo
             return data;
         }
     }
-    cache.set(Some((key.clone(), SponsorData::default())));
+    cache.set(Some((
+        key.clone(),
+        SponsorData {
+            policy: policy.clone(),
+            ..Default::default()
+        },
+    )));
     #[cfg(target_arch = "wasm32")]
     start_sponsor_fetch(cache, key, video_id.to_owned(), snapshot.clone());
     #[cfg(not(target_arch = "wasm32"))]
     let _ = (cache, key);
-    SponsorData::default()
+    SponsorData {
+        policy,
+        ..Default::default()
+    }
 }
 
 /// WASM side of [`sponsor_fetch`]: digest the video id with
@@ -10386,6 +10425,7 @@ fn render_destination(
                                 info=WatchInfo {
                                     video_id: id,
                                     segments: sponsor.segments.clone(),
+                                    sponsor_skip_policy: Some(sponsor.policy.clone()),
                                     correction: sponsor.correction.clone(),
                                     ..Default::default()
                                 }
@@ -10442,6 +10482,7 @@ fn render_destination(
                         if info.segments.is_empty() {
                             info.segments = sponsor.segments.clone();
                         }
+                        info.sponsor_skip_policy = Some(sponsor.policy.clone());
                         // Watching records history (persisted by
                         // the save effect). Probe a clone first so
                         // a no-op re-render never touches the
@@ -15447,6 +15488,35 @@ mod tests {
         assert!(categories.contains(&"sponsor"));
         assert!(!categories.contains(&"intro"));
         assert!(categories.contains(&"poi_highlight"));
+    }
+
+    #[test]
+    fn sponsor_skip_policy_reads_category_settings() {
+        // No settings merged: the JS defaults.
+        let mut data = AppData::default();
+        let policy = sponsor_skip_policy(&data);
+        assert_eq!(policy.auto, ["sponsor"]);
+        assert_eq!(policy.prompt.len(), 9);
+        assert!(policy.prompt.contains(&"intro".to_owned()));
+
+        // Explicit choices invert sponsor/intro and silence outro.
+        data.settings.insert(
+            "sponsorBlockSponsor".to_owned(),
+            json!({ "color": "Green", "skip": "promptToSkip" }),
+        );
+        data.settings.insert(
+            "sponsorBlockIntro".to_owned(),
+            json!({ "color": "Cyan", "skip": "autoSkip" }),
+        );
+        data.settings.insert(
+            "sponsorBlockOutro".to_owned(),
+            json!({ "color": "Blue", "skip": "doNothing" }),
+        );
+        let policy = sponsor_skip_policy(&data);
+        assert_eq!(policy.auto, ["intro"]);
+        assert!(policy.prompt.contains(&"sponsor".to_owned()));
+        assert!(!policy.prompt.contains(&"outro".to_owned()));
+        assert!(!policy.auto.contains(&"outro".to_owned()));
     }
 
     #[test]

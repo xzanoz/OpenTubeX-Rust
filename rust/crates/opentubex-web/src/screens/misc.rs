@@ -6068,9 +6068,13 @@ pub struct WatchInfo {
     /// SponsorBlock segments the shell already fetched for this
     /// video (`sponsorBlockSegments`), auto-skipped per category.
     pub segments: Vec<crate::player::SponsorSegment>,
-    /// Chapters from the document (`chapters`/`videoChapters`), or
-    /// SponsorBlock `chapter` segments when it carries none.
+    /// Chapters from the document (`chapters`/`videoChapters`), its
+    /// description timestamps, or SponsorBlock `chapter` segments
+    /// when it carries neither.
     pub chapters: Vec<crate::player::Chapter>,
+    /// Per-category SponsorBlock skip policy from the settings;
+    /// `None` (a bare document) keeps the JS defaults.
+    pub sponsor_skip_policy: Option<crate::player::SponsorSkipPolicy>,
     /// DeArrow correction the shell already fetched (`deArrow`
     /// branding entry, or a bare `deArrowTitle`).
     pub correction: Option<crate::player::Correction>,
@@ -6290,15 +6294,20 @@ impl WatchInfo {
                     ..Default::default()
                 })
             });
-        // Document chapters win; SponsorBlock community chapters
-        // (in `sponsorBlockSegments` or their own list) fill in.
+        // Document chapters win, then the description timestamps
+        // a real Invidious/Innertube document carries, then
+        // SponsorBlock community chapters fill in.
         let mut chapters = crate::player::chapters_from_value(doc, &video_id);
         if chapters.is_empty() {
-            for key in [
-                "videoChapters",
-                "sponsorBlockChapters",
-                "sponsorBlockSegments",
-            ] {
+            if let Some(value) = doc.get("videoChapters") {
+                chapters = crate::player::chapters_from_value(value, &video_id);
+            }
+        }
+        if chapters.is_empty() {
+            chapters = crate::player::chapters_from_description(&text(doc, "description"));
+        }
+        if chapters.is_empty() {
+            for key in ["sponsorBlockChapters", "sponsorBlockSegments"] {
                 if let Some(value) = doc.get(key) {
                     chapters = crate::player::chapters_from_value(value, &video_id);
                     if !chapters.is_empty() {
@@ -6309,6 +6318,7 @@ impl WatchInfo {
         }
         Self {
             chapters,
+            sponsor_skip_policy: None,
             manifest_src: ["manifestSrc", "dashUrl", "hlsUrl"]
                 .iter()
                 .map(|key| text(doc, key))
@@ -6482,8 +6492,10 @@ pub fn watch_player(
     };
     player.set_formats(info.formats.clone());
     player.set_captions(info.captions.clone());
-    let auto_skip = player.auto_skip_categories.clone();
-    player.set_segments(info.segments.clone(), auto_skip);
+    player.set_segments(
+        info.segments.clone(),
+        info.sponsor_skip_policy.clone().unwrap_or_default(),
+    );
     if info.length_seconds > 0 {
         player.duration = info.length_seconds as f64;
     }
@@ -9328,6 +9340,59 @@ mod tests {
         let (player, _) = watch_player(&info, &[], crate::player::SabrUmpHost::Absent);
         assert!(player.chapters.is_empty());
         assert_eq!(player.looped_chapter_index(), None);
+    }
+
+    #[test]
+    fn watch_description_chapters_and_sponsor_policy() {
+        use crate::player::{BridgeCommand, BridgeEvent};
+        // A real Invidious-shaped document: no chapter list, the
+        // chapters are description timestamps, and they win over
+        // SponsorBlock community chapters.
+        let mut info = WatchInfo::from_value(&json!({
+            "videoId": "v1", "title": "Title", "lengthSeconds": 100,
+            "dashUrl": "https://example.com/manifest.mpd",
+            "description": "Links below\n0:00 Intro\n0:30 Main\n",
+            "sponsorBlockSegments": [
+                {"UUID": "s1", "category": "sponsor", "segment": [10.0, 25.0]},
+                {"UUID": "s2", "category": "intro", "segment": [30.0, 40.0]},
+                {"videoID": "v1", "segments": [
+                    {"category": "chapter", "actionType": "chapter",
+                     "description": "Community", "segment": [0.0, 10.0]}
+                ]}
+            ]
+        }));
+        let titles: Vec<&str> = info
+            .chapters
+            .iter()
+            .map(|chapter| chapter.title.as_str())
+            .collect();
+        assert_eq!(titles, ["Intro", "Main"]);
+
+        // The settings policy, inverted from the defaults:
+        // sponsor prompts, intro auto-skips.
+        info.sponsor_skip_policy = Some(crate::player::SponsorSkipPolicy {
+            auto: vec!["intro".into()],
+            prompt: vec!["sponsor".into()],
+        });
+        let (mut player, _) = watch_player(&info, &[], crate::player::SabrUmpHost::Absent);
+        assert_eq!(player.chapters.len(), 2);
+        assert_eq!(player.chapters[0].end, 30.0);
+        player.apply_event(BridgeEvent::Loaded { duration: 100.0 });
+        player.apply_event(BridgeEvent::Playing);
+        assert!(player
+            .apply_event(BridgeEvent::TimeUpdate {
+                current_time: 12.0,
+                duration: 100.0,
+            })
+            .is_empty());
+        assert_eq!(player.prompt_segment().unwrap().uuid, "s1");
+        assert_eq!(
+            player.apply_event(BridgeEvent::TimeUpdate {
+                current_time: 32.0,
+                duration: 100.0,
+            }),
+            [BridgeCommand::Seek { seconds: 40.0 }]
+        );
     }
 
     #[test]

@@ -273,6 +273,40 @@ impl SponsorSegment {
     }
 }
 
+/// Per-category SponsorBlock skip policy, the
+/// `sponsorBlock<Category>.skip` settings: `autoSkip` categories
+/// seek without asking, `promptToSkip` categories offer a toast,
+/// and a category in neither list is `doNothing`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SponsorSkipPolicy {
+    pub auto: Vec<String>,
+    pub prompt: Vec<String>,
+}
+
+/// The `settingsDefaults.js` policy: only `sponsor` auto-skips,
+/// every other category prompts.
+impl Default for SponsorSkipPolicy {
+    fn default() -> Self {
+        Self {
+            auto: vec!["sponsor".to_owned()],
+            prompt: [
+                "selfpromo",
+                "interaction",
+                "intro",
+                "outro",
+                "preview",
+                "hook",
+                "music_offtopic",
+                "filler",
+                "poi_highlight",
+            ]
+            .iter()
+            .map(|category| (*category).to_owned())
+            .collect(),
+        }
+    }
+}
+
 /// One chapter, the `chapters` prop of `FtShakaVideoPlayer.vue`
 /// (`{title, startSeconds, endSeconds}`). `end` is `0.0` when the
 /// source did not carry one; the effective end is then the next
@@ -3604,8 +3638,8 @@ pub struct Player {
     /// `None` is captions off.
     pub selected_caption: Option<usize>,
     pub segments: Vec<SponsorSegment>,
-    /// Categories skipped without asking; other `skip` segments prompt.
-    pub auto_skip_categories: Vec<String>,
+    /// Which segment categories auto-skip and which prompt.
+    pub sponsor_skip_policy: SponsorSkipPolicy,
     pub autoplay_next: bool,
     /// `defaultInterval` setting: seconds the autoplay countdown
     /// waits before advancing. `0` (or negative/non-finite) plays
@@ -3697,7 +3731,7 @@ impl Default for Player {
             captions: Vec::new(),
             selected_caption: None,
             segments: Vec::new(),
-            auto_skip_categories: vec!["sponsor".to_owned()],
+            sponsor_skip_policy: SponsorSkipPolicy::default(),
             autoplay_next: true,
             // 0 until the host applies the `defaultInterval`
             // setting (5 in settingsDefaults.js) and ticks the
@@ -4678,20 +4712,20 @@ impl Player {
 
     // --------------------------------------------------------- SponsorBlock
 
-    pub fn set_segments(
-        &mut self,
-        segments: Vec<SponsorSegment>,
-        auto_skip_categories: Vec<String>,
-    ) {
+    pub fn set_segments(&mut self, segments: Vec<SponsorSegment>, policy: SponsorSkipPolicy) {
         self.segments = segments;
-        self.auto_skip_categories = auto_skip_categories;
+        self.sponsor_skip_policy = policy;
     }
 
     fn segment_at(&self, seconds: f64, auto: bool) -> Option<&SponsorSegment> {
-        self.segments.iter().find(|segment| {
-            segment.contains(seconds)
-                && self.auto_skip_categories.contains(&segment.category) == auto
-        })
+        let categories = if auto {
+            &self.sponsor_skip_policy.auto
+        } else {
+            &self.sponsor_skip_policy.prompt
+        };
+        self.segments
+            .iter()
+            .find(|segment| segment.contains(seconds) && categories.contains(&segment.category))
     }
 
     /// The prompt-to-skip segment under the playhead, for a toast.
@@ -6053,6 +6087,94 @@ pub fn chapters_from_value(doc: &Value, video_id: &str) -> Vec<Chapter> {
         .collect()
 }
 
+/// Chapters from a video description, the JS
+/// `extractChaptersFromDescription`: lines starting with an
+/// `MM:SS`/`HH:MM:SS` timestamp, an optional ignored end
+/// timestamp (`0:00 - 1:00 - Title`), and a `:`/`-`/`–`/`—`/`•`
+/// separator before the title. A repeated start replaces the
+/// previous chapter. Unlike the JS regex, whose `\s+` separator
+/// crosses newlines (a bare `5:00` line steals the next line as
+/// its title), a timestamp must carry its title on the same
+/// line, and an empty title is dropped.
+pub fn chapters_from_description(description: &str) -> Vec<Chapter> {
+    fn digits(s: &str) -> Option<(f64, &str)> {
+        let end = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
+        (end > 0)
+            .then(|| (s[..end].parse::<f64>().ok(), &s[end..]))
+            .and_then(|(n, rest)| n.map(|n| (n, rest)))
+    }
+    fn stamp(s: &str) -> Option<(f64, &str)> {
+        let (a, rest) = digits(s)?;
+        let (b, rest) = digits(rest.strip_prefix(':')?)?;
+        // HH:MM:SS wins over MM:SS, as the JS regex's optional
+        // hours group is greedy.
+        let (start, rest) = match rest.strip_prefix(':').and_then(digits) {
+            Some((c, rest)) => (a * 3600.0 + b * 60.0 + c, rest),
+            None => (a * 60.0 + b, rest),
+        };
+        // `(?!:\d)`: a fourth field is not a chapter timestamp.
+        let fourth = rest
+            .strip_prefix(':')
+            .is_some_and(|r| r.starts_with(|c: char| c.is_ascii_digit()));
+        (!fourth).then_some((start, rest))
+    }
+    fn line(s: &str) -> Option<Chapter> {
+        let (start, original) = stamp(s)?;
+        let mut rest = original;
+        // Optional ignored end timestamp: `\s*[–—-]\s*(?:\d+:){1,2}\d+`.
+        if let Some(r) = rest.trim_start().strip_prefix(['–', '—', '-']) {
+            let r = r.trim_start();
+            let end_stamp = digits(r)
+                .and_then(|(_, r)| digits(r.strip_prefix(':')?))
+                .map(|(_, r)| match r.strip_prefix(':').and_then(digits) {
+                    Some((_, r)) => r,
+                    None => r,
+                });
+            if let Some(r) = end_stamp {
+                rest = r;
+            }
+        }
+        // Separator: `\s*:\s*` or `\s+([–—•-]\s*)?`. A failed or
+        // empty separator after an end timestamp retries without
+        // it, the regex's backtracking (`0:00 - 1:00Title`).
+        fn separated(rest: &str) -> Option<&str> {
+            if let Some(r) = rest.trim_start().strip_prefix(':') {
+                Some(r.trim_start())
+            } else if rest.starts_with(char::is_whitespace) {
+                let r = rest.trim_start();
+                Some(
+                    r.strip_prefix(['–', '—', '•', '-'])
+                        .map_or(r, |r| r.trim_start()),
+                )
+            } else {
+                None
+            }
+        }
+        let title = separated(rest)
+            .filter(|title| !title.trim().is_empty())
+            .or_else(|| separated(original))?;
+        let title = title.trim();
+        (!title.is_empty()).then(|| Chapter {
+            title: title.to_owned(),
+            start,
+            end: 0.0,
+        })
+    }
+    let mut chapters: Vec<Chapter> = Vec::new();
+    for raw in description.lines() {
+        if let Some(chapter) = line(raw) {
+            if chapters
+                .last()
+                .is_some_and(|last| last.start == chapter.start)
+            {
+                chapters.pop();
+            }
+            chapters.push(chapter);
+        }
+    }
+    chapters
+}
+
 /// First two SHA-256 bytes as hex, the lookup prefix SponsorBlock
 /// and DeArrow share (`getVideoHash`); the shell digests, Rust only
 /// formats, so no crypto dependency enters the renderer.
@@ -7256,11 +7378,16 @@ mod tests {
                        "startTime": 40.0, "endTime": 50.0}),
                 json!({"UUID": "s3", "category": "sponsor", "actionType": "mute",
                        "segment": [60.0, 70.0]}),
+                json!({"UUID": "s4", "category": "intro", "actionType": "skip",
+                       "segment": [80.0, 90.0]}),
             ]
             .iter()
             .map(SponsorSegment::from_value)
             .collect(),
-            vec!["sponsor".into()],
+            SponsorSkipPolicy {
+                auto: vec!["sponsor".into()],
+                prompt: vec!["selfpromo".into()],
+            },
         );
         let commands = player.apply_event(BridgeEvent::TimeUpdate {
             current_time: 12.0,
@@ -7280,6 +7407,16 @@ mod tests {
             player.skip_prompt_segment(),
             [BridgeCommand::Seek { seconds: 50.0 }]
         );
+
+        // A category in neither list (`doNothing`) neither
+        // auto-skips nor prompts.
+        assert!(player
+            .apply_event(BridgeEvent::TimeUpdate {
+                current_time: 85.0,
+                duration: 100.0,
+            })
+            .is_empty());
+        assert!(player.prompt_segment().is_none());
 
         // Mute segments never seek, and nothing skips while paused.
         assert!(player
@@ -7431,7 +7568,10 @@ mod tests {
             .iter()
             .map(SponsorSegment::from_value)
             .collect(),
-            vec!["sponsor".into()],
+            SponsorSkipPolicy {
+                auto: vec!["sponsor".into()],
+                prompt: Vec::new(),
+            },
         );
         // One seek past the whole chain, not a seek per segment.
         assert_eq!(
@@ -9597,6 +9737,44 @@ mod tests {
             ),
             ("First", 0.0, 30.0)
         );
+    }
+
+    #[test]
+    fn chapters_parse_from_description_timestamps() {
+        let chapters = chapters_from_description(
+            "About this video\n\
+             0:00 Intro\n\
+             0:00 Opening\n\
+             1:23 - Main\n\
+             01:02:03: Deep\n\
+             2:00 – 3:00 – Range\n\
+             3:00 • Bullet\n\
+             see 4:00 later\n\
+             5:00\n\
+             6:00:07:08 Nope\n\
+             7:00-8:00 Tight range\n\
+             8:00-Tight\n\
+             9:00:Colon",
+        );
+        let rows: Vec<(f64, &str)> = chapters
+            .iter()
+            .map(|chapter| (chapter.start, chapter.title.as_str()))
+            .collect();
+        // Repeated start replaced, every separator form read,
+        // mid-line/bare/four-field timestamps rejected.
+        assert_eq!(
+            rows,
+            [
+                (0.0, "Opening"),
+                (83.0, "Main"),
+                (3723.0, "Deep"),
+                (120.0, "Range"),
+                (180.0, "Bullet"),
+                (420.0, "Tight range"),
+                (540.0, "Colon"),
+            ]
+        );
+        assert!(chapters_from_description("no timestamps here").is_empty());
     }
 
     #[test]
