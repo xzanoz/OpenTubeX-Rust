@@ -1,27 +1,50 @@
-/* OpenTubeX web renderer. Tally Dark by default (the original
-   openTubeXDark tokens); a light theme chosen in Settings
-   repaints through the inline palette apply_theme sets.
-   No external fonts or assets; system font stack only. */
+/* OpenTubeX web renderer. Tally Light by default (the original
+   openTubeXLight tokens in src/renderer/themes.css), Tally Dark
+   under prefers-color-scheme; a theme chosen in Settings
+   repaints through the inline palette apply_theme sets, which
+   wins over both. No external fonts or assets: Geist Variable
+   leads the stack and falls back to the system font where the
+   font file is not bundled. */
 
 :root {
-  color-scheme: dark;
-  --bg: #111;
-  --bg-raised: #1a1a1a;
-  --bg-hover: #262626;
-  --bg-input: #1e1e1e;
-  --text: #f2f2f2;
-  --text-muted: #a3a3a3;
-  --border: rgba(255, 255, 255, 0.12);
+  color-scheme: light dark;
+  --bg: #f6f5f4;
+  --bg-raised: #fff;
+  --bg-hover: #ebe8e6;
+  --bg-input: #ebe8e6;
+  --text: #1a1a1a;
+  --text-muted: #4f4f4f;
+  --border: rgba(26, 26, 26, 0.12);
   --accent: #f34132;
   --accent-hover: #d9362a;
-  --accent-soft: rgba(243, 65, 50, 0.18);
+  --accent-soft: rgba(243, 65, 50, 0.12);
   --ok: #2ba640;
   --warn: #f0a020;
-  --error: #ff6b61;
-  --radius: 12px;
-  --radius-sm: 8px;
-  --nav-width: 220px;
-  --shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+  --error: #c81e15;
+  --radius: 18px;
+  --radius-sm: 12px;
+  --nav-width: 104px;
+  --header-h: 64px;
+  --shadow: 0 8px 24px rgba(26, 26, 26, 0.14);
+  --shadow-card: 0 1px 3px rgba(26, 26, 26, 0.08);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #111;
+    --bg-raised: #1a1a1a;
+    --bg-hover: #262626;
+    --bg-input: #1e1e1e;
+    --text: #f2f2f2;
+    --text-muted: #a3a3a3;
+    --border: rgba(255, 255, 255, 0.12);
+    --accent: #f34132;
+    --accent-hover: #d9362a;
+    --accent-soft: rgba(243, 65, 50, 0.18);
+    --error: #ff6b61;
+    --shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+    --shadow-card: 0 1px 3px rgba(0, 0, 0, 0.4);
+  }
 }
 
 * { box-sizing: border-box; }
@@ -31,7 +54,7 @@ html, body { margin: 0; padding: 0; }
 body {
   background: var(--bg);
   color: var(--text);
-  font-family: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  font-family: "Geist Variable", Geist, system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
   font-size: 15px;
   line-height: 1.45;
   -webkit-font-smoothing: antialiased;
@@ -104,15 +127,18 @@ input[type="checkbox"], input[type="radio"] {
 .app {
   display: grid;
   grid-template-columns: var(--nav-width) minmax(0, 1fr);
+  grid-template-areas: "header header" "nav main";
   min-height: 100dvh;
 }
 
 .app > main {
+  grid-area: main;
   min-width: 0;
   padding: 20px 24px 40px;
 }
 
 .side-nav {
+  grid-area: nav;
   position: sticky;
   top: 0;
   height: 100dvh;
@@ -1451,4 +1477,300 @@ html[data-theme^="custom:"] textarea { backdrop-filter: var(--search-bar-blur, n
 @media (max-width: 720px) {
   .side-nav .nav-label { font-size: 0.68rem; letter-spacing: -0.02em; }
   .platform-menu { flex: 1.45 1 0; }
+}
+
+/* ---------- Tally parity: header, rail, cards ---------- */
+
+/* Top header: logo left, search pill centered, profile right.
+   Works inside .app (grid area) or as its preceding sibling. */
+.top-header {
+  grid-area: header;
+  position: sticky;
+  top: 0;
+  z-index: 20;
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  min-height: var(--header-h);
+  padding: 10px 20px;
+  background: var(--bg-raised);
+  background: color-mix(in srgb, var(--bg-raised) 88%, transparent);
+  backdrop-filter: blur(12px);
+  border-bottom: 1px solid var(--border);
+}
+
+.top-header .logo-box {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex: none;
+  background: none;
+  border: none;
+  padding: 0;
+  color: var(--text);
+  cursor: pointer;
+  font: inherit;
+  text-decoration: none;
+}
+
+.logo-mark {
+  display: grid;
+  place-items: center;
+  width: 38px;
+  height: 38px;
+  flex: none;
+  border-radius: 10px;
+  background: var(--text);
+  color: var(--bg);
+  font-size: 1.25rem;
+  font-weight: 800;
+  line-height: 1;
+}
+
+.logo-text {
+  font-size: 1.2rem;
+  font-weight: 750;
+  letter-spacing: -0.02em;
+  white-space: nowrap;
+}
+
+.header-search {
+  flex: 1 1 auto;
+  min-width: 0;
+  max-width: 640px;
+  margin-inline: auto;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 44px;
+  padding: 0 6px 0 18px;
+  background: var(--bg-raised);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+}
+
+.header-search:focus-within {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+}
+
+.header-search input {
+  flex: 1;
+  min-width: 0;
+  border: none;
+  background: none;
+  padding: 0.6em 0;
+}
+
+.header-search input:focus { outline: none; }
+
+.header-search button {
+  flex: none;
+  display: grid;
+  place-items: center;
+  border: none;
+  background: none;
+  color: var(--text-muted);
+  border-radius: 999px;
+  padding: 0.55em 0.8em;
+}
+
+.header-search button:hover { background: var(--accent-soft); color: var(--accent); }
+
+.top-header .header-profile {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 40px;
+  height: 40px;
+  padding: 0;
+  border: none;
+  border-radius: 50%;
+  background: var(--accent);
+  color: #fff;
+  font-weight: 700;
+  overflow: hidden;
+}
+
+.top-header .header-profile:hover { background: var(--accent-hover); }
+.header-profile img { width: 100%; height: 100%; object-fit: cover; }
+
+/* Desktop rail: narrow, icon over label, soft-red active pill. */
+@media (min-width: 721px) {
+  .side-nav {
+    grid-area: nav;
+    top: var(--header-h);
+    height: calc(100dvh - var(--header-h));
+    align-items: stretch;
+    gap: 6px;
+    padding: 14px 8px;
+    background: color-mix(in srgb, var(--bg-raised) 55%, var(--bg));
+    border-right: none;
+  }
+
+  .side-nav > button, .side-nav > a, .platform-menu-button {
+    flex-direction: column;
+    justify-content: center;
+    gap: 5px;
+    padding: 10px 4px 8px;
+    border-radius: 14px;
+    text-align: center;
+  }
+
+  .side-nav .nav-icon { width: 24px; height: 24px; }
+
+  .side-nav .nav-label, .platform-menu-button .nav-label {
+    flex: none;
+    text-align: center;
+    font-size: 0.72rem;
+    line-height: 1.2;
+    letter-spacing: -0.01em;
+    white-space: normal;
+  }
+
+  .platform-menu-caret { display: none; }
+  .nav-section { text-align: center; padding: 2px 0 4px; }
+
+  .side-nav .active, .side-nav .current {
+    background: var(--accent-soft);
+    color: var(--text);
+    font-weight: 650;
+  }
+
+  .side-nav .active .nav-icon, .side-nav .current .nav-icon { color: var(--accent); }
+
+  /* Platforms fly out beside the rail instead of indenting. */
+  .platform-menu { position: relative; }
+
+  .platform-menu-list {
+    position: absolute;
+    left: calc(100% + 10px);
+    top: 0;
+    z-index: 15;
+    width: 220px;
+    max-height: calc(100dvh - var(--header-h) - 24px);
+    overflow-y: auto;
+    margin: 0;
+    padding: 6px;
+    background: var(--bg-raised);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    box-shadow: var(--shadow);
+  }
+
+  .platform-menu-list button {
+    flex-direction: row;
+    justify-content: flex-start;
+    text-align: left;
+    padding: 0.6em 0.8em;
+    border-radius: var(--radius-sm);
+  }
+
+  .platform-menu-list .nav-label { text-align: left; font-size: 0.9rem; }
+}
+
+/* Content cards: white surface, soft radius, roomy spacing.
+   A feed section is one card; the videos inside it stay flat,
+   like the original. Standalone lists get carded items. */
+.app > main { padding: 24px 28px 48px; }
+
+.feed-group {
+  background: var(--bg-raised);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  box-shadow: var(--shadow-card);
+  padding: 20px 22px 22px;
+  margin-bottom: 24px;
+}
+
+.feed-group > h2, .feed-group > h3, .page-title {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 1.4rem;
+  font-weight: 750;
+  letter-spacing: -0.02em;
+  margin-bottom: 16px;
+}
+
+.feed-group > h2 svg, .feed-group > h3 svg, .page-title svg {
+  color: var(--accent);
+  flex: none;
+}
+
+.ft-list-video, .ft-list-item {
+  background: none;
+  border: none;
+  border-radius: var(--radius);
+  box-shadow: none;
+  padding: 0;
+  transition: transform 0.15s ease, box-shadow 0.15s ease;
+}
+
+.ft-list-video:hover, .ft-list-item:hover {
+  transform: none;
+  box-shadow: none;
+}
+
+.feed-group .ft-list-video, .feed-group .ft-list-item,
+.watch-queue .ft-list-video, .watch-queue .ft-list-item {
+  background: none;
+  border: none;
+  box-shadow: none;
+  padding: 0;
+}
+
+.feed-group .ft-list-video:hover, .feed-group .ft-list-item:hover,
+.watch-queue .ft-list-video:hover, .watch-queue .ft-list-item:hover {
+  transform: none;
+  box-shadow: none;
+}
+
+.videoThumbnail, .thumbnail { border-radius: calc(var(--radius) - 6px); }
+.video-list { gap: 24px 18px; }
+
+/* Slim tab strip. */
+.tab-bar { scrollbar-width: none; }
+.tab-bar::-webkit-scrollbar { display: none; }
+.tab-bar button { background: none; border-color: transparent; color: var(--text-muted); }
+.tab-bar button:hover { background: var(--bg-hover); color: var(--text); }
+.tab-bar button[aria-selected="true"] {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+.tab-bar button[aria-label^="Close tab"] { color: var(--text-muted); }
+
+/* Phones: header search stays visible and shrinks; the bottom
+   bar keeps the icon-over-label soft-red active pill. */
+@media (max-width: 720px) {
+  .app { grid-template-areas: "header" "main"; }
+  .app > main { padding: 14px 14px 96px; }
+
+  .top-header { gap: 10px; padding: 8px 12px; }
+  .header-search { padding-left: 14px; min-height: 42px; }
+
+  .side-nav {
+    background: var(--bg-raised);
+    background: color-mix(in srgb, var(--bg-raised) 92%, transparent);
+    backdrop-filter: blur(12px);
+  }
+
+  .side-nav > button, .side-nav > a, .platform-menu-button, .nav-more-button {
+    border-radius: 14px;
+  }
+
+  .side-nav .active .nav-icon, .side-nav .current .nav-icon,
+  .nav-more-list .active .nav-icon { color: var(--accent); }
+
+  .feed-group { padding: 16px 14px 18px; margin-bottom: 18px; }
+  .feed-group > h2, .feed-group > h3, .page-title { font-size: 1.2rem; }
+}
+
+@media (max-width: 480px) {
+  .logo-text { display: none; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ft-list-video, .ft-list-item { transition: none; }
+  .ft-list-video:hover, .ft-list-item:hover { transform: none; }
 }

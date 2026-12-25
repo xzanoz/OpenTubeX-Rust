@@ -1080,7 +1080,7 @@ fn resolved_theme(data: &AppData, system_dark: bool) -> (String, bool) {
             .unwrap_or(fallback)
             .to_owned()
     };
-    let base = setting("baseTheme", "openTubeXDark");
+    let base = setting("baseTheme", "system");
     let theme = if base == "system" {
         if system_dark {
             setting("systemDarkTheme", "openTubeXDark")
@@ -1516,17 +1516,17 @@ fn apply_theme(data: &AppData) {
         let palette: &[(&str, &str)] = if light {
             &[
                 ("color-scheme", "light"),
-                ("--bg", "#f9f9f9"),
+                ("--bg", "#f6f5f4"),
                 ("--bg-raised", "#fff"),
-                ("--bg-hover", "#ececec"),
-                ("--bg-input", "#fff"),
-                ("--text", "#0f0f0f"),
-                ("--text-muted", "#606060"),
-                ("--border", "#e0e0e0"),
-                ("--accent", "#e62117"),
-                ("--accent-hover", "#c81e15"),
-                ("--accent-soft", "rgba(230, 33, 23, 0.1)"),
-                ("--error", "#c81e15"),
+                ("--bg-hover", "#ebe8e6"),
+                ("--bg-input", "#ebe8e6"),
+                ("--text", "#1a1a1a"),
+                ("--text-muted", "#4f4f4f"),
+                ("--border", "rgba(26, 26, 26, 0.12)"),
+                ("--accent", "#f34132"),
+                ("--accent-hover", "#d9362a"),
+                ("--accent-soft", "rgba(243, 65, 50, 0.12)"),
+                ("--error", "#d9362a"),
                 ("--shadow", "0 8px 24px rgba(0, 0, 0, 0.14)"),
             ]
         } else if black {
@@ -11184,6 +11184,101 @@ fn nav_more_menu(
     }
 }
 
+/// Where the header search box goes: a pasted YouTube URL
+/// opens that video/channel/playlist, anything else searches.
+/// Blank input goes nowhere.
+fn header_search_destination(input: &str) -> Option<Destination> {
+    let input = input.trim();
+    if input.is_empty() {
+        return None;
+    }
+    destination_from_deep_link(input).or_else(|| {
+        Some(Destination::Route(Route::Search {
+            query: input.to_owned(),
+        }))
+    })
+}
+
+/// The top header, like the original: Nazuaf logo (Home) on
+/// the left, the "Search / Go to URL" pill in the middle, and
+/// the profile circle on the right. Visible on phones and
+/// desktop alike; styles.css lays it out.
+fn top_header(navigate: Callback<Destination>) -> impl IntoView {
+    let query = RwSignal::new(String::new());
+    view! {
+        <header class="top-header">
+            <button
+                type="button"
+                class="logo-box"
+                aria-label="Nazuaf home"
+                on:click=move |_| navigate.run(Destination::Route(Route::Home))
+            >
+                <span class="logo-mark" aria-hidden="true">
+                    "N"
+                </span>
+                <span class="logo-text">"Nazuaf"</span>
+            </button>
+            <form
+                class="header-search"
+                role="search"
+                on:submit=move |event: leptos::ev::SubmitEvent| {
+                    event.prevent_default();
+                    if let Some(target) = header_search_destination(&query.get_untracked()) {
+                        navigate.run(target);
+                    }
+                }
+            >
+                <input
+                    type="search"
+                    placeholder="Search / Go to URL"
+                    aria-label="Search / Go to URL"
+                    prop:value=move || query.get()
+                    on:input=move |event| query.set(event_target_value(&event))
+                />
+                <button type="submit" aria-label="Search">
+                    <svg
+                        aria-hidden="true"
+                        focusable="false"
+                        width="20"
+                        height="20"
+                        viewBox="0 0 24 24"
+                    >
+                        <path
+                            d="M11 4a7 7 0 1 0 0 14 7 7 0 0 0 0-14z M16.5 16.5L21 21"
+                            fill="none"
+                            stroke="currentColor"
+                            stroke-width="2"
+                            stroke-linecap="round"
+                        />
+                    </svg>
+                </button>
+            </form>
+            <button
+                type="button"
+                class="header-profile"
+                aria-label="Profile"
+                on:click=move |_| navigate.run(Destination::Route(Route::RedirectRoot))
+            >
+                <svg
+                    aria-hidden="true"
+                    focusable="false"
+                    width="22"
+                    height="22"
+                    viewBox="0 0 24 24"
+                >
+                    <path
+                        d="M12 11a4 4 0 1 0 0-8 4 4 0 0 0 0 8z M4.5 21c1.2-3.6 4-5.4 7.5-5.4s6.3 1.8 7.5 5.4"
+                        fill="none"
+                        stroke="currentColor"
+                        stroke-width="2"
+                        stroke-linecap="round"
+                    />
+                </svg>
+            </button>
+        </header>
+    }
+}
+
 /// Mount entry point with default state, for `mount_to_body(App)`
 /// in `main.rs`; a shell holding state mounts [`AppShell`] instead.
 #[allow(non_snake_case)]
@@ -11702,6 +11797,7 @@ pub fn AppShell(#[prop(optional)] data: Option<AppData>) -> impl IntoView {
 
     view! {
         <div class="app">
+            {top_header(navigate)}
             <nav class="side-nav" aria-label="Main">
                 <div class="nav-section" aria-hidden="true">{YOUTUBE_SECTION_LABEL}</div>
                 {NAV_ITEMS[..=PLATFORM_MENU_AFTER]
@@ -14188,12 +14284,35 @@ mod tests {
     }
 
     #[test]
+    fn header_search_searches_text_and_opens_youtube_urls() {
+        assert_eq!(header_search_destination("  "), None);
+        assert_eq!(
+            header_search_destination("  lofi beats "),
+            Some(Destination::Route(Route::Search {
+                query: "lofi beats".to_owned(),
+            }))
+        );
+        assert_eq!(
+            header_search_destination("https://www.youtube.com/watch?v=dQw4w9WgXcQ"),
+            Some(Destination::Route(Route::Watch {
+                id: "dQw4w9WgXcQ".to_owned(),
+            }))
+        );
+    }
+
+    #[test]
     fn theme_resolution_and_pairing_outcome_are_honest() {
         let mut data = AppData::default();
-        // Unset: Tally Dark whatever the OS scheme; an explicit
-        // system choice still resolves through the OS scheme.
+        // Unset defaults to `system`, like the original: the OS
+        // scheme picks Tally Light or Tally Dark. A stored
+        // explicit choice (even `openTubeXDark`) is never
+        // rewritten by this default.
         assert_eq!(
             resolved_theme(&data, false),
+            ("openTubeXLight".to_owned(), true)
+        );
+        assert_eq!(
+            resolved_theme(&data, true),
             ("openTubeXDark".to_owned(), false)
         );
         data.settings.insert("baseTheme".into(), json!("system"));

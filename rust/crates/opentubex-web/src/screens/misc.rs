@@ -3291,7 +3291,7 @@ pub fn Settings(
     // the shell only supplied stored values it knew about.
     enrich_setting_defs(&mut defs);
     for (key, label, panel, value) in [
-        ("baseTheme", "Base Theme", "appearance", "openTubeXDark"),
+        ("baseTheme", "Base Theme", "appearance", "system"),
         (
             "systemLightTheme",
             "Light Theme",
