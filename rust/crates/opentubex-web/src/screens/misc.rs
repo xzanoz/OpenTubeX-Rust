@@ -6009,17 +6009,29 @@ pub fn invidious_manifest_src(instance: &str, video_id: &str, proxy: bool) -> Op
 /// A document manifest URL made absolute against the instance:
 /// Invidious answers a relative `hlsUrl` when it has no domain
 /// configured, and the bridge cannot load a relative manifest
-/// from the app origin. Absolute URLs pass through unchanged.
-pub fn resolve_manifest_src(instance: &str, src: &str) -> String {
+/// from the app origin. An instance DASH manifest also gains
+/// `?local=true` when `proxy` is on, like the JavaScript web
+/// build's `createInvidiousDashManifest`: the document's own
+/// `dashUrl` carries no `local`, so its segments point straight
+/// at googlevideo, which a browser cannot read cross-origin;
+/// proxied, the segments relay through the instance instead.
+pub fn resolve_manifest_src(instance: &str, src: &str, proxy: bool) -> String {
     let src = src.trim();
-    if src.starts_with("http://") || src.starts_with("https://") || src.starts_with("data:") {
-        return src.to_owned();
+    let url =
+        if src.starts_with("http://") || src.starts_with("https://") || src.starts_with("data:") {
+            src.to_owned()
+        } else {
+            format!(
+                "{}/{}",
+                instance.trim().trim_end_matches('/'),
+                src.trim_start_matches('/')
+            )
+        };
+    if proxy && url.contains("/api/manifest/dash/") && !url.contains("local=") {
+        let separator = if url.contains('?') { '&' } else { '?' };
+        return format!("{url}{separator}local=true");
     }
-    format!(
-        "{}/{}",
-        instance.trim().trim_end_matches('/'),
-        src.trim_start_matches('/')
-    )
+    url
 }
 
 /// Builds the player for one watch page and the commands that start
@@ -6068,8 +6080,15 @@ pub fn watch_player(
             }
             Err(_) => Vec::new(),
         }
-    } else {
+    } else if info.manifest_src.is_some() {
         player.load(&info.video_id, info.manifest_src.clone(), 0.0, true)
+    } else {
+        // No manifest yet (the loading shell): a load command
+        // with no manifest only earns a bridge error, and the
+        // ready shell mounts afresh with the real one. The
+        // player still enters its loading state.
+        player.load(&info.video_id, None, 0.0, true);
+        Vec::new()
     };
     player.set_formats(info.formats.clone());
     player.set_captions(info.captions.clone());
@@ -8445,12 +8464,39 @@ mod tests {
         );
         assert_eq!(invidious_manifest_src("", "v1", true), None);
         assert_eq!(
-            resolve_manifest_src("https://inv.example", "/api/manifest/hls/id/v1"),
+            resolve_manifest_src("https://inv.example", "/api/manifest/hls/id/v1", true),
             "https://inv.example/api/manifest/hls/id/v1"
         );
         assert_eq!(
-            resolve_manifest_src("https://inv.example", "https://cdn.example/x.m3u8"),
+            resolve_manifest_src("https://inv.example", "https://cdn.example/x.m3u8", true),
             "https://cdn.example/x.m3u8"
+        );
+        // The document's own dashUrl has no `local`, so its
+        // segments would point at googlevideo unreadable
+        // cross-origin; proxying adds it, once.
+        assert_eq!(
+            resolve_manifest_src(
+                "https://inv.example",
+                "https://inv.example/api/manifest/dash/id/v1",
+                true
+            ),
+            "https://inv.example/api/manifest/dash/id/v1?local=true"
+        );
+        assert_eq!(
+            resolve_manifest_src(
+                "https://inv.example",
+                "https://inv.example/api/manifest/dash/id/v1?local=true",
+                true
+            ),
+            "https://inv.example/api/manifest/dash/id/v1?local=true"
+        );
+        assert_eq!(
+            resolve_manifest_src(
+                "https://inv.example",
+                "https://inv.example/api/manifest/dash/id/v1",
+                false
+            ),
+            "https://inv.example/api/manifest/dash/id/v1"
         );
     }
 

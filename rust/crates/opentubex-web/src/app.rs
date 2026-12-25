@@ -10383,7 +10383,11 @@ fn render_destination(
                         // instance for the same reason.
                         if let Some(instance) = invidious_instance(&snapshot) {
                             info.manifest_src = match info.manifest_src.take() {
-                                Some(src) => Some(resolve_manifest_src(&instance, &src)),
+                                Some(src) => Some(resolve_manifest_src(
+                                    &instance,
+                                    &src,
+                                    snapshot.setting_bool("proxyVideos", true),
+                                )),
                                 None if info.playback_doc.is_none()
                                     && !info.formats.is_empty()
                                     && snapshot.setting_str("backendPreference", "local")
