@@ -5987,6 +5987,41 @@ pub fn next_in_queue<'a>(queue: &'a [VideoRow], current_id: &str) -> Option<&'a 
     }
 }
 
+/// The DASH manifest for an Invidious watch document, built from
+/// the instance like `createInvidiousDashManifest` in the
+/// JavaScript web build: the API document itself carries no
+/// `dashUrl`, so without this the player loads with no manifest
+/// and buffers forever. `proxy` adds `?local=true` so segments
+/// relay through the instance (the web default), which is also
+/// what makes them readable cross-origin.
+pub fn invidious_manifest_src(instance: &str, video_id: &str, proxy: bool) -> Option<String> {
+    let instance = instance.trim().trim_end_matches('/');
+    if instance.is_empty() || video_id.trim().is_empty() {
+        return None;
+    }
+    let mut url = format!("{instance}/api/manifest/dash/id/{}", video_id.trim());
+    if proxy {
+        url.push_str("?local=true");
+    }
+    Some(url)
+}
+
+/// A document manifest URL made absolute against the instance:
+/// Invidious answers a relative `hlsUrl` when it has no domain
+/// configured, and the bridge cannot load a relative manifest
+/// from the app origin. Absolute URLs pass through unchanged.
+pub fn resolve_manifest_src(instance: &str, src: &str) -> String {
+    let src = src.trim();
+    if src.starts_with("http://") || src.starts_with("https://") || src.starts_with("data:") {
+        return src.to_owned();
+    }
+    format!(
+        "{}/{}",
+        instance.trim().trim_end_matches('/'),
+        src.trim_start_matches('/')
+    )
+}
+
 /// Builds the player for one watch page and the commands that start
 /// it: queue, load, then the per-video format/caption/segment lists
 /// (`load` clears them, so they are refilled after it). `ump_host`
@@ -8396,6 +8431,27 @@ mod tests {
         assert!(next_in_queue(&queue, "c").is_none());
         assert_eq!(next_in_queue(&queue, "missing").unwrap().video_id, "a");
         assert!(next_in_queue(&[], "a").is_none());
+    }
+
+    #[test]
+    fn invidious_manifest_src_builds_instance_manifest() {
+        assert_eq!(
+            invidious_manifest_src("https://inv.example/", "v1", true).as_deref(),
+            Some("https://inv.example/api/manifest/dash/id/v1?local=true")
+        );
+        assert_eq!(
+            invidious_manifest_src("https://inv.example", "v1", false).as_deref(),
+            Some("https://inv.example/api/manifest/dash/id/v1")
+        );
+        assert_eq!(invidious_manifest_src("", "v1", true), None);
+        assert_eq!(
+            resolve_manifest_src("https://inv.example", "/api/manifest/hls/id/v1"),
+            "https://inv.example/api/manifest/hls/id/v1"
+        );
+        assert_eq!(
+            resolve_manifest_src("https://inv.example", "https://cdn.example/x.m3u8"),
+            "https://cdn.example/x.m3u8"
+        );
     }
 
     #[test]

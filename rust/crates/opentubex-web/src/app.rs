@@ -236,10 +236,10 @@ use crate::screens::extra::{
 use crate::screens::home::{FeedStatus, Home, HomeRecommendations, Subscriptions};
 use crate::screens::library::{History, HistoryEntry, SubscribedChannels, UserPlaylists};
 use crate::screens::misc::{
-    pairing_state_from_reply, playlist_from_value, search_results_from_value, ChannelHeader,
-    ChannelInfo, InvidiousInstancesState, PairingAction, PairingState, PlaylistHeader,
-    PlaylistList, SearchKind, SearchResults, SettingDef, Settings, ThemeChange, VideoRow,
-    WatchInfo, WatchShell,
+    invidious_manifest_src, pairing_state_from_reply, playlist_from_value, resolve_manifest_src,
+    search_results_from_value, ChannelHeader, ChannelInfo, InvidiousInstancesState, PairingAction,
+    PairingState, PlaylistHeader, PlaylistList, SearchKind, SearchResults, SettingDef, Settings,
+    ThemeChange, VideoRow, WatchInfo, WatchShell,
 };
 #[cfg(target_arch = "wasm32")]
 use crate::screens::misc::{INVIDIOUS_INSTANCES_STATIC_PATH, INVIDIOUS_INSTANCES_URL};
@@ -10373,6 +10373,30 @@ fn render_destination(
                         let mut info = WatchInfo::from_value(&page.doc);
                         if info.video_id.is_empty() {
                             info.video_id = id.clone();
+                        }
+                        // An Invidious document carries no dashUrl:
+                        // the manifest is the instance's own, like
+                        // `createInvidiousDashManifest` in the
+                        // JavaScript web build, proxied when
+                        // `proxyVideos` is on (the web default).
+                        // A relative hlsUrl resolves against the
+                        // instance for the same reason.
+                        if let Some(instance) = invidious_instance(&snapshot) {
+                            info.manifest_src = match info.manifest_src.take() {
+                                Some(src) => Some(resolve_manifest_src(&instance, &src)),
+                                None if info.playback_doc.is_none()
+                                    && !info.formats.is_empty()
+                                    && snapshot.setting_str("backendPreference", "local")
+                                        != "yattee" =>
+                                {
+                                    invidious_manifest_src(
+                                        &instance,
+                                        &info.video_id,
+                                        snapshot.setting_bool("proxyVideos", true),
+                                    )
+                                }
+                                None => None,
+                            };
                         }
                         if info.correction.is_none() {
                             info.correction = sponsor.correction.clone();
