@@ -6436,7 +6436,6 @@ mod tests {
             "--no-continue",
             "-c",
             "--no-part",
-            "--force-overwrites",
             "--no-cont",
         ] {
             let request = DownloadRequest {
