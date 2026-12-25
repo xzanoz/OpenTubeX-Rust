@@ -935,11 +935,15 @@ const MAX_REMEMBERED_DOWNLOADS: usize = 50;
 /// see `native_media`.
 #[tauri::command]
 fn download_start(
+    window: tauri::WebviewWindow,
     app: tauri::AppHandle,
     state: tauri::State<'_, AppState>,
     url: String,
     file_name: Option<String>,
 ) -> Result<Value, String> {
+    if !cast_discovery::renderer_window(window.label()) {
+        return Err("unknown window".to_string());
+    }
     use tauri::Manager;
     let parsed = native_media::parse_http_url(&url)?;
     let dir = app
@@ -1030,7 +1034,10 @@ fn download_start(
 
 /// Snapshots of remembered downloads, oldest first.
 #[tauri::command]
-fn download_list(state: tauri::State<'_, AppState>) -> Result<Vec<Value>, String> {
+fn download_list(window: tauri::WebviewWindow, state: tauri::State<'_, AppState>) -> Result<Vec<Value>, String> {
+    if !cast_discovery::renderer_window(window.label()) {
+        return Err("unknown window".to_string());
+    }
     let downloads = state.downloads.lock().map_err(|e| e.to_string())?;
     Ok(downloads.iter().map(|job| job.snapshot()).collect())
 }
@@ -1038,7 +1045,10 @@ fn download_list(state: tauri::State<'_, AppState>) -> Result<Vec<Value>, String
 /// Asks an active download to stop; its partial file is removed.
 /// Returns whether a running download was found.
 #[tauri::command]
-fn download_cancel(state: tauri::State<'_, AppState>, id: u64) -> Result<bool, String> {
+fn download_cancel(window: tauri::WebviewWindow, state: tauri::State<'_, AppState>, id: u64) -> Result<bool, String> {
+    if !cast_discovery::renderer_window(window.label()) {
+        return Err("unknown window".to_string());
+    }
     let downloads = state.downloads.lock().map_err(|e| e.to_string())?;
     match downloads.iter().find(|job| job.id == id && job.is_active()) {
         Some(job) => {
@@ -1069,7 +1079,10 @@ fn find_download(state: &AppState, id: u64) -> Result<Arc<DownloadJob>, String> 
 /// transfer. Unknown ids and downloads that are not active are
 /// errors, never pretend successes. Returns the job snapshot.
 #[tauri::command]
-fn download_pause(state: tauri::State<'_, AppState>, id: u64) -> Result<Value, String> {
+fn download_pause(window: tauri::WebviewWindow, state: tauri::State<'_, AppState>, id: u64) -> Result<Value, String> {
+    if !cast_discovery::renderer_window(window.label()) {
+        return Err("unknown window".to_string());
+    }
     let job = find_download(&state, id)?;
     let mut status = job.status.lock().map_err(|e| e.to_string())?;
     if *status != "active" {
@@ -1084,7 +1097,10 @@ fn download_pause(state: tauri::State<'_, AppState>, id: u64) -> Result<Value, S
 /// Resumes a paused download. Unknown ids and downloads that are
 /// not paused are errors. Returns the job snapshot.
 #[tauri::command]
-fn download_resume(state: tauri::State<'_, AppState>, id: u64) -> Result<Value, String> {
+fn download_resume(window: tauri::WebviewWindow, state: tauri::State<'_, AppState>, id: u64) -> Result<Value, String> {
+    if !cast_discovery::renderer_window(window.label()) {
+        return Err("unknown window".to_string());
+    }
     let job = find_download(&state, id)?;
     let mut status = job.status.lock().map_err(|e| e.to_string())?;
     if *status != "paused" {
@@ -1105,10 +1121,14 @@ fn download_resume(state: tauri::State<'_, AppState>, id: u64) -> Result<Value, 
 /// `deleteFile: true`).
 #[tauri::command]
 fn download_remove(
+    window: tauri::WebviewWindow,
     state: tauri::State<'_, AppState>,
     id: u64,
     delete_file: Option<bool>,
 ) -> Result<Value, String> {
+    if !cast_discovery::renderer_window(window.label()) {
+        return Err("unknown window".to_string());
+    }
     if id == 0 {
         return Err("download id must be a positive integer".to_string());
     }
@@ -1265,9 +1285,13 @@ fn discover_dlna_devices() -> Result<Vec<DlnaDevice>, String> {
 /// `cast_start` with an empty `device_id` uses this selection.
 #[tauri::command]
 fn cast_select_device(
+    window: tauri::WebviewWindow,
     state: tauri::State<'_, AppState>,
     device_id: Option<String>,
 ) -> Result<Value, String> {
+    if !cast_discovery::renderer_window(window.label()) {
+        return Err("unknown window".to_string());
+    }
     let Some(device_id) = device_id else {
         *state
             .selected_cast_device

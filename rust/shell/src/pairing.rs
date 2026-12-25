@@ -3076,6 +3076,7 @@ fn inviter_poll<T: PairingTransport>(
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 pub async fn pairing_action(
+    window: tauri::WebviewWindow,
     state: tauri::State<'_, PairingFlowState>,
     action: String,
     device_name: String,
@@ -3084,11 +3085,17 @@ pub async fn pairing_action(
     invite: Option<bool>,
     account_id: Option<String>,
     device_id: Option<String>,
-    account_token: Option<String>,
-    privacy_key: Option<String>,
-    privacy_salt: Option<String>,
-    username: Option<String>,
+    mut account_token: Option<String>,
+    mut privacy_key: Option<String>,
+    mut privacy_salt: Option<String>,
+    mut username: Option<String>,
 ) -> Result<serde_json::Value, String> {
+    if !crate::cast_discovery::renderer_window(window.label()) {
+        for secret in [&mut account_token, &mut privacy_key, &mut privacy_salt, &mut username].into_iter().flatten() {
+            wipe_string(secret);
+        }
+        return Err("unknown window".to_string());
+    }
     let flow_state = state.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
         let mut account_token = account_token;
@@ -3141,8 +3148,12 @@ pub async fn pairing_action(
 /// state.
 #[tauri::command]
 pub async fn pairing_status(
+    window: tauri::WebviewWindow,
     state: tauri::State<'_, PairingFlowState>,
 ) -> Result<serde_json::Value, String> {
+    if !crate::cast_discovery::renderer_window(window.label()) {
+        return Err("unknown window".to_string());
+    }
     let flow_state = state.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
         pairing_status_with(&flow_state, |_| UreqPairingTransport)
