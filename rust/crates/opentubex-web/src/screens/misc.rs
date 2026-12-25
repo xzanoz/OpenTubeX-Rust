@@ -1444,6 +1444,24 @@ fn setting_number(defs: &[SettingDef], key: &str, default: f64) -> f64 {
 /// default. Unknown keys always show.
 pub fn setting_visible(key: &str, defs: &[SettingDef]) -> bool {
     match key {
+        // Sync secrets and engine bookkeeping: pairing reads
+        // these from the defs directly; they must never render
+        // as editable generic rows (token/privacy key would
+        // show in plain text).
+        "syncServerToken"
+        | "syncServerPrivacyKey"
+        | "syncServerPrivacySalt"
+        | "syncServerTokenAccountId"
+        | "syncServerDeviceId"
+        | "syncServerPrivacyMode"
+        | "syncServerResumeAutoSync"
+        | "syncServerLastSyncAt"
+        | "syncServerSnapshot"
+        | "syncServerSettingUpdatedAt"
+        | "syncServerSettingsExcluded"
+        | "syncServerWatchStatsReset"
+        | "syncServerScopedWatchStatsResets"
+        | "syncServerActivityClearedThrough" => false,
         // Platform-only in Vue.
         "capacitorLayoutMode"
         | "customTitleBar"
@@ -7828,6 +7846,18 @@ mod tests {
         assert!(setting_visible("ytDlpPlaybackCookiesPath", &auth));
         assert!(!setting_visible("ytDlpPlaybackCookiesBrowser", &auth));
         assert!(setting_visible("ytDlpCookieUses", &auth));
+    }
+
+    #[test]
+    fn sync_secrets_and_bookkeeping_never_render_as_rows() {
+        for key in [
+            "syncServerToken",
+            "syncServerPrivacyKey",
+            "syncServerSnapshot",
+        ] {
+            assert!(!setting_visible(key, &[]), "{key}");
+        }
+        assert!(setting_visible("syncServerUrl", &[]));
     }
 
     #[test]
