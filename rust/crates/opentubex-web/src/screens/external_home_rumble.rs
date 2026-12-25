@@ -1253,7 +1253,7 @@ Second line</p></a></article>
         // scheduled time; without one it is a plain video.
         let html = r#"<rum-videos-grid><script type="application/json">{"items":[
 {"object_type":"video","url":"https://rumble.com/v1prem1-example.html","title":"Premiere","duration":486.9,"livestream_status":1,"views":12},
-{"object_type":"video","url":"https://rumble.com/v1prem2-example.html","title":"Dated premiere","duration":486,"live_datetime":"2999-01-01T00:00:00+00:00","livestream_status":1,"views":3}
+{"object_type":"video","url":"https://rumble.com/v1prem2-example.html","title":"Dated premiere","duration":486,"live_datetime":"2099-01-01T00:00:00+00:00","livestream_status":1,"views":3}
 ]}</script></rum-videos-grid>"#;
         let plan = rumble_home_plan(None).unwrap();
         let page = parse_rumble_list_page(&plan, html).unwrap();
