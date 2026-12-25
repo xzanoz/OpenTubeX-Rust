@@ -4721,6 +4721,20 @@ mod bridge_mount {
         static HANDLER: RefCell<Option<JsValue>> = const { RefCell::new(None) };
         /// The attached player handle, destroyed on the next mount.
         static PLAYER: RefCell<Option<JsValue>> = const { RefCell::new(None) };
+        /// Mount generation: the loading shell and the ready shell
+        /// both mount, and only the latest may attach and flush
+        /// the queued load. Without this the first createPlayer
+        /// to resolve attaches to a detached video element and
+        /// consumes the load, leaving the visible player Loading
+        /// forever (fast document fetch) while a slow fetch
+        /// never races and plays.
+        static GENERATION: Cell<u32> = const { Cell::new(0) };
+        /// The bridge's real `send`, captured before the first
+        /// queueing mount replaces it. A second mount must not
+        /// capture the queue function as the "original" to
+        /// restore, or every later command queues forever and
+        /// the load never reaches the player.
+        static REAL_SEND: RefCell<Option<JsValue>> = const { RefCell::new(None) };
         static MOUNTING: Cell<bool> = const { Cell::new(false) };
     }
 
@@ -4749,10 +4763,16 @@ mod bridge_mount {
     }
 
     fn queue_send() -> JsValue {
-        Closure::wrap(Box::new(|json: String| {
+        let send = Closure::wrap(Box::new(|json: String| {
             QUEUE.with(|queue| queue.borrow_mut().push(json));
         }) as Box<dyn FnMut(String)>)
-        .into_js_value()
+        .into_js_value();
+        let _ = Reflect::set(&send, &JsValue::from_str("__otxQueue"), &JsValue::TRUE);
+        send
+    }
+
+    fn is_queue_send(send: &JsValue) -> bool {
+        promise::get(send, "__otxQueue").is_some_and(|mark| mark.is_truthy())
     }
 
     /// The real bridge module, when it has replaced the stub.
@@ -4891,6 +4911,11 @@ mod bridge_mount {
     }
 
     fn start_player(window: JsValue, bridge: JsValue, video_id: String) {
+        let generation = GENERATION.with(|generation| {
+            let next = generation.get().wrapping_add(1);
+            generation.set(next);
+            next
+        });
         let Some(container) = container(&window) else {
             return;
         };
@@ -4919,7 +4944,12 @@ mod bridge_mount {
         );
         // Queue sends until the player attaches, then restore the
         // bridge's own send and flush in order.
-        let original_send = promise::get(&bridge, "send");
+        if let Some(send) = promise::get(&bridge, "send") {
+            if !is_queue_send(&send) {
+                REAL_SEND.with(|slot| *slot.borrow_mut() = Some(send));
+            }
+        }
+        let original_send = REAL_SEND.with(|slot| slot.borrow().clone());
         let _ = Reflect::set(&bridge, &JsValue::from_str("send"), &queue_send());
         let shaka_url = promise::get(&window, "OpenTubeXShakaUrl")
             .and_then(|url| url.as_string())
@@ -4955,6 +4985,13 @@ mod bridge_mount {
                 promise::then(
                     &created,
                     Box::new(move |player| {
+                        if GENERATION.with(Cell::get) != generation {
+                            // A newer mount owns the container and
+                            // the queue now; drop this player
+                            // without touching either.
+                            let _ = promise::call(&player, "destroy", &[]);
+                            return JsValue::UNDEFINED;
+                        }
                         let _ = promise::call(&bridge_ok, "attachPlayer", &[player.clone()]);
                         PLAYER.with(|slot| *slot.borrow_mut() = Some(player));
                         if let Some(send) = restore_ok() {
@@ -4969,6 +5006,9 @@ mod bridge_mount {
                         JsValue::UNDEFINED
                     }),
                     Box::new(move |error| {
+                        if GENERATION.with(Cell::get) != generation {
+                            return;
+                        }
                         restore();
                         QUEUE.with(|queue| queue.borrow_mut().clear());
                         set_status(
@@ -10389,22 +10429,18 @@ fn render_destination(
                             // segments cross-origin, so the instance
                             // relay is mandatory there whatever an old
                             // stored proxyVideos value says.
-                            let proxy_videos = !in_tauri_shell()
-                                || snapshot.setting_bool("proxyVideos", true);
+                            let proxy_videos =
+                                !in_tauri_shell() || snapshot.setting_bool("proxyVideos", true);
                             info.manifest_src = match info.manifest_src.take() {
-                                Some(src) => Some(resolve_manifest_src(
-                                    &instance, &src, proxy_videos,
-                                )),
+                                Some(src) => {
+                                    Some(resolve_manifest_src(&instance, &src, proxy_videos))
+                                }
                                 None if info.playback_doc.is_none()
                                     && !info.formats.is_empty()
                                     && snapshot.setting_str("backendPreference", "local")
                                         != "yattee" =>
                                 {
-                                    invidious_manifest_src(
-                                        &instance,
-                                        &info.video_id,
-                                        proxy_videos,
-                                    )
+                                    invidious_manifest_src(&instance, &info.video_id, proxy_videos)
                                 }
                                 None => None,
                             };
