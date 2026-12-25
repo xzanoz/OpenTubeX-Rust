@@ -11137,8 +11137,9 @@ fn nav_button(
 fn platform_menu(
     destination: RwSignal<Destination>,
     navigate: Callback<Destination>,
+    open_menu: RwSignal<Option<&'static str>>,
 ) -> impl IntoView {
-    let open = RwSignal::new(false);
+    let open = Memo::new(move |_| open_menu.get() == Some("platforms"));
     view! {
         <div class="platform-menu">
             <button
@@ -11147,7 +11148,7 @@ fn platform_menu(
                 class:active=move || is_platform_destination(&destination.get())
                 aria-expanded=move || open.get().to_string()
                 aria-controls="platform-menu-list"
-                on:click=move |_| open.update(|open| *open = !*open)
+                on:click=move |_| open_menu.update(|m| *m = if *m == Some("platforms") { None } else { Some("platforms") })
             >
                 {nav_icon("Platforms")}
                 <span class="nav-label nav-label-full">
@@ -11180,7 +11181,7 @@ fn platform_menu(
                                                     .then_some("page")
                                             }
                                             on:click=move |_| {
-                                                open.set(false);
+                                                open_menu.set(None);
                                                 navigate.run(target.clone());
                                             }
                                         >
@@ -11203,8 +11204,9 @@ fn platform_menu(
 fn nav_more_menu(
     destination: RwSignal<Destination>,
     navigate: Callback<Destination>,
+    open_menu: RwSignal<Option<&'static str>>,
 ) -> impl IntoView {
-    let open = RwSignal::new(false);
+    let open = Memo::new(move |_| open_menu.get() == Some("more"));
     let items: Vec<(&str, Destination)> = NAV_ITEMS
         .iter()
         .filter(|(label, _)| !matches!(*label, "Home" | "Subscriptions" | "Trending"))
@@ -11217,7 +11219,7 @@ fn nav_more_menu(
                 class="nav-more-button"
                 aria-expanded=move || open.get().to_string()
                 aria-controls="nav-more-list"
-                on:click=move |_| open.update(|open| *open = !*open)
+                on:click=move |_| open_menu.update(|m| *m = if *m == Some("more") { None } else { Some("more") })
             >
                 {nav_icon("More")}
                 <span class="nav-label">{crate::i18n::tr("Global.More", "More")}</span>
@@ -11239,7 +11241,7 @@ fn nav_more_menu(
                                                     == screen
                                             }
                                             on:click=move |_| {
-                                                open.set(false);
+                                                open_menu.set(None);
                                                 navigate.run(target.clone());
                                             }
                                         >
@@ -11460,7 +11462,9 @@ pub fn AppShell(#[prop(optional)] data: Option<AppData>) -> impl IntoView {
     // Clicking updates the hash in the browser (the hashchange
     // listener then sets the signal) and the signal directly on
     // the host, where there is no hash. The active tab follows.
+    let open_menu = RwSignal::new(None::<&'static str>);
     let navigate = Callback::new(move |target: Destination| {
+        open_menu.set(None);
         tabs.update(|tabs| {
             if let Some(tab) = tabs
                 .iter_mut()
@@ -11884,14 +11888,14 @@ pub fn AppShell(#[prop(optional)] data: Option<AppData>) -> impl IntoView {
                         nav_button(label, target.clone(), destination, navigate)
                     })
                     .collect_view()}
-                {platform_menu(destination, navigate)}
+                {platform_menu(destination, navigate, open_menu)}
                 {NAV_ITEMS[PLATFORM_MENU_AFTER + 1..]
                     .iter()
                     .map(|(label, target)| {
                         nav_button(label, target.clone(), destination, navigate)
                     })
                     .collect_view()}
-                {nav_more_menu(destination, navigate)}
+                {nav_more_menu(destination, navigate, open_menu)}
             </nav>
             <main>
                 <div
