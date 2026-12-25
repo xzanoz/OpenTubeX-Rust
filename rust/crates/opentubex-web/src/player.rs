@@ -5801,7 +5801,10 @@ impl Player {
             BridgeEvent::AutoplayTick { remaining_secs } => {
                 if let Some(countdown) = &mut self.autoplay_countdown {
                     if !countdown.paused && remaining_secs.is_finite() {
-                        countdown.remaining_secs = remaining_secs.max(0.0);
+                        // A tick reports time left; it never adds any.
+                        countdown.remaining_secs = remaining_secs
+                            .max(0.0)
+                            .min(countdown.remaining_secs.max(0.0));
                     }
                 }
                 Vec::new()
@@ -5811,7 +5814,9 @@ impl Player {
                     .autoplay_countdown
                     .as_ref()
                     .map_or(0.0, |countdown| countdown.remaining_secs);
-                self.tick_autoplay_countdown(remaining)
+                // Complete means expiry even when the last tick
+                // already reported 0 left; tick(0) is a no-op.
+                self.tick_autoplay_countdown(remaining.max(f64::EPSILON))
             }
             // The browser is the truth for native layouts: Esc or
             // a swipe leaving fullscreen/PiP returns to the inline
@@ -7011,6 +7016,28 @@ mod tests {
         assert!(matches!(commands[0], BridgeCommand::Load { .. }));
         assert_eq!(player.current().unwrap().video_id, "b");
         assert_eq!(player.state, PlayerState::Loading);
+        assert!(player.autoplay_countdown.is_none());
+    }
+
+    #[test]
+    fn autoplay_complete_fires_after_a_zero_tick() {
+        let mut player = playing_player(); // a, gone, b, c
+        player.autoplay_interval_secs = 5.0;
+        player.apply_event(BridgeEvent::Ended);
+        // A tick can neither raise the remainder nor strand expiry.
+        player.apply_event(BridgeEvent::AutoplayTick {
+            remaining_secs: 99.0,
+        });
+        assert_eq!(
+            player.autoplay_countdown.as_ref().unwrap().remaining_secs,
+            5.0
+        );
+        player.apply_event(BridgeEvent::AutoplayTick {
+            remaining_secs: 0.0,
+        });
+        let commands = player.apply_event(BridgeEvent::AutoplayComplete);
+        assert!(matches!(commands[0], BridgeCommand::Load { .. }));
+        assert_eq!(player.current().unwrap().video_id, "b");
         assert!(player.autoplay_countdown.is_none());
     }
 
