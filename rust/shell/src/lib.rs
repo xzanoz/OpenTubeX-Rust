@@ -4,7 +4,7 @@
 /// Platform-independent core logic, re-exported for the shell.
 pub use opentubex_core as core;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 use std::io::{Read, Write};
 use std::net::UdpSocket;
@@ -68,6 +68,12 @@ struct AppState {
     /// running renderer; `deep_link_take` covers one that had
     /// not registered its listener yet (first launch, new window).
     pending_deep_links: Mutex<HashMap<String, String>>,
+    /// Window labels whose tab session this process owns (saved,
+    /// cleared, or already loaded once). A non-`main` label's
+    /// first load in a process discards the previous process's
+    /// file: labels restart at `window-1` every launch, so a new
+    /// window must not resurrect a closed window's tabs.
+    claimed_tab_sessions: Mutex<HashSet<String>>,
     /// The one open native context menu's parameters and window,
     /// replaced on every right-click like Electron's per-webContents
     /// context-menu session; `on_menu_event` reads it for `ctx-*`
@@ -2067,6 +2073,20 @@ fn tab_session_path(data_dir: &Path, label: &str) -> Option<PathBuf> {
     }))
 }
 
+/// Whether this load must discard a stale session file: first
+/// touch of a non-`main` label in this process.
+fn discard_stale_window_session(claimed: &mut HashSet<String>, label: &str) -> bool {
+    label != "main" && claimed.insert(label.to_owned())
+}
+
+/// Marks a label's session as owned by this process, so a later
+/// load in the same process restores what it saved or cleared.
+fn claim_tab_session(state: &AppState, label: &str) {
+    if let Ok(mut claimed) = state.claimed_tab_sessions.lock() {
+        claimed.insert(label.to_owned());
+    }
+}
+
 /// Saves the calling window's tab session for restore on relaunch.
 /// Returns whether a session was stored; a session with no
 /// restorable tab clears the saved one instead of keeping a
@@ -2077,6 +2097,7 @@ fn tab_session_save(
     state: tauri::State<'_, AppState>,
     session: Value,
 ) -> Result<bool, String> {
+    claim_tab_session(&state, window.label());
     let path = tab_session_path(&state.data_dir, window.label())
         .ok_or_else(|| format!("unknown window label {:?}", window.label()))?;
     match sanitize_tab_session(&session) {
@@ -2105,6 +2126,17 @@ fn tab_session_load(
     window: tauri::WebviewWindow,
     state: tauri::State<'_, AppState>,
 ) -> Option<Value> {
+    let stale = state
+        .claimed_tab_sessions
+        .lock()
+        .map(|mut claimed| discard_stale_window_session(&mut claimed, window.label()))
+        .unwrap_or(false);
+    if stale {
+        if let Some(path) = tab_session_path(&state.data_dir, window.label()) {
+            let _ = std::fs::remove_file(path);
+        }
+        return None;
+    }
     let text = std::fs::read_to_string(tab_session_path(&state.data_dir, window.label())?).ok()?;
     sanitize_tab_session(&serde_json::from_str(&text).ok()?)
 }
@@ -2116,6 +2148,7 @@ fn tab_session_clear(
     window: tauri::WebviewWindow,
     state: tauri::State<'_, AppState>,
 ) -> Result<bool, String> {
+    claim_tab_session(&state, window.label());
     let path = tab_session_path(&state.data_dir, window.label())
         .ok_or_else(|| format!("unknown window label {:?}", window.label()))?;
     match std::fs::remove_file(path) {
@@ -3758,6 +3791,7 @@ pub fn run() {
                 #[cfg(not(any(target_os = "android", target_os = "ios")))]
                 next_window_id: AtomicU64::new(0),
                 pending_deep_links: Mutex::new(HashMap::new()),
+                claimed_tab_sessions: Mutex::new(HashSet::new()),
                 #[cfg(not(any(target_os = "android", target_os = "ios")))]
                 pending_context_menu: Mutex::new(None),
                 #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -4101,6 +4135,17 @@ mod tests {
         assert!(script.contains("window,\"innertubeClientVersion\""));
         assert!(script.contains("value:\"2.20261223.01.00\""));
         assert!(innertube_injection_script(None).contains("value:null"));
+    }
+
+    #[test]
+    fn new_window_discards_previous_process_session_once() {
+        let mut claimed = HashSet::new();
+        assert!(discard_stale_window_session(&mut claimed, "window-1"));
+        // Reload in the same process restores what it saved.
+        assert!(!discard_stale_window_session(&mut claimed, "window-1"));
+        assert!(discard_stale_window_session(&mut claimed, "window-2"));
+        // Main always restores across launches.
+        assert!(!discard_stale_window_session(&mut claimed, "main"));
     }
 
     #[test]

@@ -11905,9 +11905,18 @@ pub fn AppShell(#[prop(optional)] data: Option<AppData>) -> impl IntoView {
                     if let Some((saved, active, saved_closed)) =
                         reply.ok().and_then(|session| tabs_from_session(&session))
                     {
-                        tabs.set(saved);
+                        // Merge, never replace: restoring must not
+                        // drop open tabs (incognito included).
+                        let (merged, merged_active) = merge_open_tabs(
+                            saved,
+                            &saved_closed,
+                            tabs.get_untracked(),
+                            &active_tab.get_untracked(),
+                        );
+                        let _ = active;
+                        tabs.set(merged);
                         closed_tabs.set(saved_closed);
-                        activate_tab.run(active);
+                        activate_tab.run(merged_active);
                     }
                 }),
             ),
@@ -11922,6 +11931,10 @@ pub fn AppShell(#[prop(optional)] data: Option<AppData>) -> impl IntoView {
         listen_deep_link(move |url| {
             if let Some(target) = destination_from_deep_link(&url) {
                 navigate.run(target);
+                // Ack: clear the queued copy, or the next
+                // reload's deep_link_take replays this link
+                // over the session.
+                invoke_shell("deep_link_take", json!({}), Box::new(|_| {}));
             }
         });
         invoke_shell(
