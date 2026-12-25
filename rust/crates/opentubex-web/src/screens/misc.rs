@@ -5961,6 +5961,17 @@ pub fn PlaylistList(
 
 // ------------------------------------------------------------------- watch
 
+/// One downloadable format from the watch document, resolved to
+/// an instance relay URL by [`WatchInfo::resolve_downloads`].
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct DownloadOption {
+    pub label: String,
+    pub url: String,
+    pub filename: String,
+    itag: i64,
+    extension: String,
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct WatchInfo {
     pub video_id: String,
@@ -5993,9 +6004,203 @@ pub struct WatchInfo {
     /// DeArrow correction the shell already fetched (`deArrow`
     /// branding entry, or a bare `deArrowTitle`).
     pub correction: Option<crate::player::Correction>,
+    /// Download choices parsed from `formatStreams` (combined
+    /// video+audio) and `adaptiveFormats` (audio-only, plus
+    /// video-only when the instance offers no combined format,
+    /// which is the common case now). URLs stay empty until
+    /// [`WatchInfo::resolve_downloads`] points them at the
+    /// instance relay.
+    pub downloads: Vec<DownloadOption>,
+}
+
+fn download_extension(format: &Value) -> String {
+    let container = text(format, "container");
+    if !container.trim().is_empty() {
+        return container.trim().to_ascii_lowercase();
+    }
+    let mime = text(format, "type");
+    let mime = if mime.is_empty() {
+        text(format, "mimeType")
+    } else {
+        mime
+    };
+    match mime.split(';').next().unwrap_or_default().trim() {
+        "video/mp4" => "mp4",
+        "video/webm" => "webm",
+        "audio/mp4" => "m4a",
+        "audio/webm" => "webm",
+        "audio/mpeg" => "mp3",
+        _ => "bin",
+    }
+    .to_owned()
+}
+
+/// Download choices from a watch document: combined formats
+/// first, then audio-only, then (only when no combined format
+/// exists) video-only, labelled as such so nobody downloads a
+/// silent video by mistake. Duplicates by itag keep the highest
+/// bitrate; video-only keeps one MP4-preferred row per quality.
+fn download_options(doc: &Value) -> Vec<DownloadOption> {
+    let rows = |key: &str| -> Vec<Value> {
+        doc.get(key)
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default()
+    };
+    let option = |format: &Value, label: String| -> Option<DownloadOption> {
+        let itag = number(format, "itag")?;
+        (itag > 0).then(|| DownloadOption {
+            label,
+            url: String::new(),
+            filename: String::new(),
+            itag,
+            extension: download_extension(format),
+        })
+    };
+    let quality = |format: &Value| -> String {
+        let label = text(format, "qualityLabel");
+        if !label.trim().is_empty() {
+            return label;
+        }
+        match number(format, "height") {
+            Some(height) if height > 0 => format!("{height}p"),
+            _ => text(format, "quality"),
+        }
+    };
+    let mut combined: Vec<(i64, DownloadOption)> = Vec::new();
+    for format in rows("formatStreams") {
+        let label = format!(
+            "{} video+audio {}",
+            quality(&format),
+            download_extension(&format).to_ascii_uppercase()
+        );
+        if let Some(option) = option(&format, label) {
+            combined.push((number(&format, "height").unwrap_or(0), option));
+        }
+    }
+    combined.sort_by_key(|(height, _)| std::cmp::Reverse(*height));
+    combined.dedup_by(|a, b| a.1.itag == b.1.itag);
+
+    let adaptive = rows("adaptiveFormats");
+    let mut audio: Vec<(i64, DownloadOption)> = Vec::new();
+    for format in adaptive.iter().filter(|format| {
+        text(format, "type").starts_with("audio/") || text(format, "mimeType").starts_with("audio/")
+    }) {
+        let kbps = number(format, "bitrate").unwrap_or(0) / 1000;
+        let label = format!(
+            "Audio {kbps} kbps {}",
+            download_extension(format).to_ascii_uppercase()
+        );
+        if let Some(option) = option(format, label) {
+            match audio.iter_mut().find(|(_, kept)| kept.itag == option.itag) {
+                Some((kept_kbps, kept)) if kbps > *kept_kbps => {
+                    *kept_kbps = kbps;
+                    *kept = option;
+                }
+                Some(_) => {}
+                None => audio.push((kbps, option)),
+            }
+        }
+    }
+    audio.sort_by_key(|(kbps, _)| std::cmp::Reverse(*kbps));
+
+    let mut options: Vec<DownloadOption> = combined.into_iter().map(|(_, option)| option).collect();
+    let has_combined = !options.is_empty();
+    options.extend(audio.into_iter().map(|(_, option)| option));
+    if !has_combined {
+        let mut video: Vec<(String, i64, DownloadOption)> = Vec::new();
+        for format in adaptive.iter().filter(|format| {
+            text(format, "type").starts_with("video/")
+                || text(format, "mimeType").starts_with("video/")
+        }) {
+            let quality = quality(format);
+            if quality.is_empty() {
+                continue;
+            }
+            let label = format!(
+                "{quality} video only (no audio) {}",
+                download_extension(format).to_ascii_uppercase()
+            );
+            let Some(option) = option(format, label) else {
+                continue;
+            };
+            // One row per quality: MP4 first, then bitrate.
+            let score = number(format, "bitrate").unwrap_or(0)
+                + if option.extension == "mp4" {
+                    i64::MAX / 2
+                } else {
+                    0
+                };
+            match video.iter_mut().find(|(kept, _, _)| *kept == quality) {
+                Some((_, kept_score, kept)) if score > *kept_score => {
+                    *kept_score = score;
+                    *kept = option;
+                }
+                Some(_) => {}
+                None => video.push((quality, score, option)),
+            }
+        }
+        video.sort_by_key(|(quality, _, _)| {
+            std::cmp::Reverse(
+                quality
+                    .chars()
+                    .take_while(|c| c.is_ascii_digit())
+                    .collect::<String>()
+                    .parse::<i64>()
+                    .unwrap_or(0),
+            )
+        });
+        // Video choices lead when there is no combined format;
+        // audio follows.
+        let audio_options = options.split_off(0);
+        options.extend(video.into_iter().map(|(_, _, option)| option));
+        options.extend(audio_options);
+    }
+    options
 }
 
 impl WatchInfo {
+    /// Points every download choice at the instance relay
+    /// (`/latest_version?id=…&itag=…&local=true`), the same
+    /// companion path playback segments use, so the browser can
+    /// save the file cross-origin. The `title` parameter makes
+    /// the relay answer `Content-Disposition` with the video
+    /// title as the file name.
+    pub fn resolve_downloads(&mut self, instance: &str) {
+        let instance = instance.trim().trim_end_matches('/');
+        if instance.is_empty() || self.video_id.trim().is_empty() {
+            return;
+        }
+        let title: String = self
+            .title
+            .chars()
+            .map(|c| {
+                if matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
+                    || c.is_control()
+                {
+                    '-'
+                } else {
+                    c
+                }
+            })
+            .collect();
+        let title = title.trim();
+        let title = if title.is_empty() {
+            self.video_id.as_str()
+        } else {
+            title
+        };
+        for option in &mut self.downloads {
+            option.filename = format!("{title}.{}", option.extension);
+            option.url = format!(
+                "{instance}/latest_version?id={}&itag={}&local=true&title={}",
+                proxy_percent_encode(self.video_id.trim()),
+                option.itag,
+                proxy_percent_encode(&option.filename),
+            );
+        }
+    }
+
     pub fn from_value(doc: &Value) -> Self {
         let list = |keys: &[&str]| -> Vec<Value> {
             keys.iter()
@@ -6080,6 +6285,7 @@ impl WatchInfo {
                 .map(|segments| crate::player::segments_from_skip_response(segments, &video_id))
                 .unwrap_or_default(),
             correction,
+            downloads: download_options(doc),
             video_id,
             title: text(doc, "title"),
             author: text(doc, "author"),
@@ -6908,6 +7114,34 @@ pub fn WatchShell(
             </p>
                 }
             })}
+            {(!info.downloads.is_empty())
+                .then(|| {
+                    let downloads = info.downloads.clone();
+                    view! {
+                        <details class="watch-downloads">
+                            <summary>{tr("Downloads.Download", "Download")}</summary>
+                            <ul>
+                                {downloads
+                                    .into_iter()
+                                    .filter(|option| !option.url.is_empty())
+                                    .map(|option| {
+                                        view! {
+                                            <li>
+                                                <a
+                                                    href=option.url
+                                                    download=option.filename
+                                                    rel="noopener"
+                                                >
+                                                    {option.label}
+                                                </a>
+                                            </li>
+                                        }
+                                    })
+                                    .collect_view()}
+                            </ul>
+                        </details>
+                    }
+                })}
             {(!info.description.is_empty())
                 .then(|| {
                     view! {
@@ -8617,6 +8851,56 @@ mod tests {
             ),
             "https://inv.example/api/manifest/dash/id/v1"
         );
+    }
+
+    #[test]
+    fn watch_downloads_resolve_through_instance_relay() {
+        // No combined format (the common instance answer now):
+        // video-only rows lead, labelled, one MP4 per quality,
+        // audio deduped by itag at the highest bitrate.
+        let mut info = WatchInfo::from_value(&json!({
+            "videoId": "v1", "title": "My: Video?",
+            "formatStreams": [],
+            "adaptiveFormats": [
+                {"itag": "140", "type": "audio/mp4", "bitrate": "131000"},
+                {"itag": "140", "type": "audio/mp4", "bitrate": "128000"},
+                {"itag": "251", "type": "audio/webm", "bitrate": "140000"},
+                {"itag": "302", "qualityLabel": "720p60", "type": "video/webm", "bitrate": "3000000"},
+                {"itag": "298", "qualityLabel": "720p60", "type": "video/mp4", "bitrate": "3400000"},
+                {"itag": "134", "qualityLabel": "360p", "type": "video/mp4", "bitrate": "600000"}
+            ]
+        }));
+        let labels: Vec<&str> = info.downloads.iter().map(|o| o.label.as_str()).collect();
+        assert_eq!(
+            labels,
+            [
+                "720p60 video only (no audio) MP4",
+                "360p video only (no audio) MP4",
+                "Audio 140 kbps WEBM",
+                "Audio 131 kbps M4A"
+            ]
+        );
+        info.resolve_downloads("https://inv.example/");
+        assert_eq!(
+            info.downloads[0].url,
+            "https://inv.example/latest_version?id=v1&itag=298&local=true&title=My-%20Video-.mp4"
+        );
+        assert_eq!(info.downloads[0].filename, "My- Video-.mp4");
+        assert_eq!(info.downloads[3].filename, "My- Video-.m4a");
+
+        // A combined format leads and suppresses video-only rows.
+        let info = WatchInfo::from_value(&json!({
+            "videoId": "v1", "title": "T",
+            "formatStreams": [
+                {"itag": 18, "qualityLabel": "360p", "type": "video/mp4"}
+            ],
+            "adaptiveFormats": [
+                {"itag": "298", "qualityLabel": "720p60", "type": "video/mp4"},
+                {"itag": "140", "type": "audio/mp4", "bitrate": "131000"}
+            ]
+        }));
+        let labels: Vec<&str> = info.downloads.iter().map(|o| o.label.as_str()).collect();
+        assert_eq!(labels, ["360p video+audio MP4", "Audio 131 kbps M4A"]);
     }
 
     #[test]

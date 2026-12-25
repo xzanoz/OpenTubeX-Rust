@@ -10425,6 +10425,7 @@ fn render_destination(
                         // A relative hlsUrl resolves against the
                         // instance for the same reason.
                         if let Some(instance) = invidious_instance(&snapshot) {
+                            info.resolve_downloads(&instance);
                             // Plain web cannot read direct googlevideo
                             // segments cross-origin, so the instance
                             // relay is mandatory there whatever an old
