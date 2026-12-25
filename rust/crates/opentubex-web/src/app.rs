@@ -351,6 +351,12 @@ pub const PLATFORM_MENU_AFTER: usize = 6;
 /// The expandable menu's label, as Zan named it (24 Dec 2026).
 pub const PLATFORM_MENU_LABEL: &str = "Platform lain";
 
+/// Section heading over the YouTube rows, so YouTube is named
+/// in front instead of implied by Home/Trending (Zan, 25 Dec
+/// 2026: "YouTube nya malah gak ada"). On phones the Home
+/// button itself carries this label in the bottom bar.
+pub const YOUTUBE_SECTION_LABEL: &str = "YouTube";
+
 /// The eight external platforms in the "Platform lain" menu, in
 /// the platform metadata's usual order: label and landing.
 /// Every platform lands on its own page; Twitch's page also
@@ -10964,7 +10970,8 @@ impl Destination {
 /// beside the label; the phone bar stacks icon over label).
 fn nav_icon(label: &str) -> impl IntoView {
     let path = match label {
-        "Home" => "M4 11l8-7 8 7v9a1 1 0 0 1-1 1h-5v-6h-4v6H5a1 1 0 0 1-1-1z",
+        // YouTube in front: play triangle in a rounded frame.
+        "Home" => "M3 6a3 3 0 0 1 3-3h12a3 3 0 0 1 3 3v12a3 3 0 0 1-3 3H6a3 3 0 0 1-3-3z M10 8.5l6 3.5-6 3.5z",
         "Subscriptions" => "M4 6h16v12H4z M4 6l3-3h13 M10 9.5l5 2.5-5 2.5z",
         "Channels" => "M9 11a3.5 3.5 0 1 0 0-7 3.5 3.5 0 0 0 0 7z M2.5 20c.8-3.2 3.4-5 6.5-5s5.7 1.8 6.5 5 M16 5.5a3.5 3.5 0 0 1 0 6 M18.5 15.3c1.6.7 2.7 2.2 3.1 4.2",
         "Trending" => "M12 3c1 3-2 4.5-2 7a4.5 4.5 0 0 0 9 0c0-1.5-.5-2.8-1.3-4C17 8 15.5 9 15 10c-.3-2.5-1.2-5-3-7z M7.6 8.6C6.4 10 5.5 11.8 5.5 14a6.5 6.5 0 0 0 13 0",
@@ -11023,7 +11030,13 @@ fn nav_button(
     // Everything else hides into the More panel on phones.
     let primary = matches!(label, "Home" | "Subscriptions" | "Trending");
     let icon = nav_icon(label);
-    let short = (label == "Subscriptions").then(|| crate::i18n::tr("Subscriptions.Short", "Subs"));
+    // Phone bar names YouTube itself on the Home button, so the
+    // front section is explicit beside "Platform lain".
+    let short = match label {
+        "Home" => Some(YOUTUBE_SECTION_LABEL.to_owned()),
+        "Subscriptions" => Some(crate::i18n::tr("Subscriptions.Short", "Subs")),
+        _ => None,
+    };
     let label = nav_label_text(label);
     view! {
         <button
@@ -11690,6 +11703,7 @@ pub fn AppShell(#[prop(optional)] data: Option<AppData>) -> impl IntoView {
     view! {
         <div class="app">
             <nav class="side-nav" aria-label="Main">
+                <div class="nav-section" aria-hidden="true">{YOUTUBE_SECTION_LABEL}</div>
                 {NAV_ITEMS[..=PLATFORM_MENU_AFTER]
                     .iter()
                     .map(|(label, target)| {
@@ -13504,6 +13518,9 @@ mod tests {
         // no platform is a row of its own in the main list.
         assert_eq!(NAV_ITEMS[PLATFORM_MENU_AFTER].0, "Playlists");
         assert_eq!(PLATFORM_MENU_LABEL, "Platform lain");
+        // YouTube is named in front, not implied by Home.
+        assert_eq!(YOUTUBE_SECTION_LABEL, "YouTube");
+        assert_eq!(NAV_ITEMS[0].0, "Home");
         let items = platform_nav_items();
         let labels: Vec<&str> = items.iter().map(|(label, _)| *label).collect();
         assert_eq!(
