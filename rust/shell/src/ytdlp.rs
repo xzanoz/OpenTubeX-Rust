@@ -1380,13 +1380,15 @@ fn open_file_no_block(path: &Path, no_follow: bool) -> std::io::Result<std::fs::
 /// enter and plant a symbolic link or FIFO inside for the
 /// next write to follow or block on.
 fn create_dir_owner_only(path: &Path) -> std::io::Result<()> {
-    let mut builder = std::fs::DirBuilder::new();
     #[cfg(unix)]
     {
         use std::os::unix::fs::DirBuilderExt;
+        let mut builder = std::fs::DirBuilder::new();
         builder.mode(0o700);
+        builder.create(path)
     }
-    builder.create(path)
+    #[cfg(not(unix))]
+    std::fs::DirBuilder::new().create(path)
 }
 
 /// Reads a cookie file under `MAX_COOKIE_FILE_BYTES`. Only a

@@ -11826,7 +11826,14 @@ pub fn AppShell(#[prop(optional)] data: Option<AppData>) -> impl IntoView {
     Effect::new(move |previous: Option<String>| {
         let session = tabs_session_value(&tabs.get(), &active_tab.get(), &closed_tabs.get());
         let encoded = session.as_ref().map(Value::to_string).unwrap_or_default();
-        if session_ready.get() && previous.as_deref() != Some(encoded.as_str()) {
+        if !session_ready.get() {
+            // Do not record the placeholder as saved: once the
+            // startup load finishes, the unchanged session must
+            // still be written once (the Android smoke gate and
+            // a first launch with no navigation depend on it).
+            return String::new();
+        }
+        if previous.as_deref() != Some(encoded.as_str()) {
             match session {
                 Some(session) => invoke_shell(
                     "tab_session_save",
