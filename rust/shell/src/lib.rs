@@ -944,6 +944,17 @@ fn download_start(
     if !cast_discovery::renderer_window(window.label()) {
         return Err("unknown window".to_string());
     }
+    download_start_inner(app, state, url, file_name)
+}
+
+/// The download itself, for the renderer command above and the
+/// native context menu (already trusted, no window to gate).
+fn download_start_inner(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    url: String,
+    file_name: Option<String>,
+) -> Result<Value, String> {
     use tauri::Manager;
     let parsed = native_media::parse_http_url(&url)?;
     let dir = app
@@ -3337,7 +3348,7 @@ fn handle_context_menu_event(app: &tauri::AppHandle, id: &str) {
             // command: Downloads folder, sanitized name, job
             // listed in download_list. Errors (non-http image)
             // drop silently; the item only shows for http(s).
-            let _ = download_start(
+            let _ = download_start_inner(
                 app.clone(),
                 app.state::<AppState>(),
                 params.src_url.clone(),
