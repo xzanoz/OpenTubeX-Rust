@@ -1241,3 +1241,200 @@ html[data-theme^="custom:"] .statBar { background: var(--subtle-surface-color, v
 html[data-theme^="custom:"] input,
 html[data-theme^="custom:"] select,
 html[data-theme^="custom:"] textarea { backdrop-filter: var(--search-bar-blur, none); }
+
+/* ---------- boot placeholder (index.html, removed on mount) ---------- */
+
+.boot-loading {
+  min-height: 100dvh;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 14px;
+  background: var(--bg);
+  color: var(--text);
+}
+
+.boot-logo {
+  display: grid;
+  place-items: center;
+  width: 64px;
+  height: 64px;
+  border-radius: 18px;
+  background: var(--accent);
+  color: #fff;
+  font-size: 28px;
+}
+
+.boot-name { font-size: 1.25rem; font-weight: 700; }
+
+.boot-spinner {
+  width: 30px;
+  height: 30px;
+  border: 3px solid var(--border);
+  border-top-color: var(--accent);
+  border-radius: 50%;
+  animation: spin 0.8s linear infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .boot-spinner, .skeleton-thumb, .skeleton-line { animation: none; }
+}
+
+/* ---------- navigation icons and labels ---------- */
+
+.side-nav button, .side-nav a, .platform-menu-button, .nav-more-button {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.nav-icon { flex: none; }
+.nav-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.platform-menu-button .nav-label { flex: 1; text-align: left; }
+
+/* ---------- category chips (Trending tabs) ---------- */
+
+.chip-row {
+  display: flex;
+  gap: 8px;
+  overflow-x: auto;
+  padding: 2px 2px 10px;
+  scrollbar-width: none;
+}
+.chip-row::-webkit-scrollbar { display: none; }
+
+.chip-row button {
+  flex: none;
+  min-height: 40px;
+  padding: 0.5em 1.1em;
+  color: var(--text-muted);
+}
+
+.chip-row button.selectedTab {
+  background: var(--text);
+  border-color: transparent;
+  color: var(--bg);
+  font-weight: 700;
+}
+
+/* ---------- feed skeleton ---------- */
+
+.feed-skeleton {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 260px), 1fr));
+  gap: 20px 16px;
+}
+
+.skeleton-thumb {
+  aspect-ratio: 16 / 9;
+  border-radius: var(--radius);
+  background: var(--bg-hover);
+  animation: skeleton-pulse 1.2s ease-in-out infinite alternate;
+}
+
+.skeleton-line {
+  height: 14px;
+  width: 55%;
+  margin-top: 10px;
+  border-radius: 6px;
+  background: var(--bg-hover);
+  animation: skeleton-pulse 1.2s ease-in-out infinite alternate;
+}
+
+.skeleton-line-wide { width: 90%; }
+
+@keyframes skeleton-pulse {
+  from { opacity: 0.55; }
+  to { opacity: 1; }
+}
+
+/* ---------- video card meta and channel avatar ---------- */
+
+.channelName {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 6px;
+  min-width: 0;
+}
+
+.channelName > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.channelAvatar {
+  width: 36px;
+  height: 36px;
+  border-radius: 50%;
+  object-fit: cover;
+  flex: none;
+  background: var(--bg-hover);
+}
+
+.channelAvatarInitial {
+  display: grid;
+  place-items: center;
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-weight: 700;
+  font-size: 0.95rem;
+}
+
+.card-meta { margin: 2px 0 0 44px; }
+
+/* Thumbnail fills its 16:9 frame cleanly, portrait included. */
+.thumbnailImage, .videoThumbnail img, .thumbnail img {
+  position: absolute;
+  inset: 0;
+  object-position: center;
+}
+
+/* ---------- phone bar: icon over label, roomy targets ---------- */
+
+@media (max-width: 720px) {
+  /* One tab needs no strip; the bottom bar already names the
+     screen, so the page title goes too. */
+  .tab-bar.single-tab { display: none !important; }
+  .page-title { display: none; }
+
+  .side-nav > button, .side-nav > a,
+  .platform-menu-button, .nav-more-button {
+    flex-direction: column;
+    justify-content: center;
+    gap: 3px;
+    min-height: 58px;
+    padding: 7px 2px 5px;
+    font-size: 0.72rem;
+    line-height: 1.15;
+    text-align: center;
+  }
+
+  .platform-menu-button .nav-label { flex: none; text-align: center; }
+  .platform-menu-caret { display: none; }
+  .nav-icon { width: 23px; height: 23px; }
+  .nav-label { max-width: 100%; }
+
+  .side-nav .active, .side-nav .current {
+    background: var(--accent-soft);
+    color: var(--text);
+  }
+
+  .feed-skeleton { grid-template-columns: minmax(0, 1fr); gap: 22px; }
+}
+
+.nav-label-short { display: none; }
+@media (max-width: 720px) {
+  .nav-label-full { display: none; }
+  .nav-label-short { display: block; }
+  /* Destinations without a short label keep the full one. */
+  .side-nav > button:not(:has(.nav-label-short)) .nav-label-full,
+  .platform-menu-button:not(:has(.nav-label-short)) .nav-label-full { display: block; }
+}
+
+@media (max-width: 720px) {
+  .side-nav .nav-label { font-size: 0.68rem; letter-spacing: -0.02em; }
+  .platform-menu { flex: 1.45 1 0; }
+}

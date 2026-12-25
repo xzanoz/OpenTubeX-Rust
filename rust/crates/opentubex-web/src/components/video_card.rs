@@ -284,6 +284,45 @@ pub fn view_count_label(video: &VideoItem) -> Option<String> {
     }
 }
 
+/// Channel avatar: the real image when the document carries
+/// one, else an initial disc so the channel line never shows
+/// an empty grey circle.
+fn channel_avatar(url: &str, author: &str) -> impl IntoView {
+    let url = url.trim().to_owned();
+    if url.is_empty() {
+        let initial = author
+            .trim()
+            .chars()
+            .next()
+            .map(|c| c.to_uppercase().to_string())
+            .unwrap_or_else(|| "?".to_owned());
+        view! { <span class="channelAvatar channelAvatarInitial" aria-hidden="true">{initial}</span> }
+            .into_any()
+    } else {
+        view! {
+            <img
+                class="channelAvatar"
+                src=url
+                alt=""
+                loading="lazy"
+                decoding="async"
+            />
+        }
+        .into_any()
+    }
+}
+
+/// Views and published time on one muted line ("8.3M views ·
+/// 17 hours ago"), either part alone when the other is unknown.
+fn meta_line(views: Option<String>, published: Option<String>) -> Option<String> {
+    match (views, published) {
+        (Some(views), Some(published)) => Some(format!("{views} \u{b7} {published}")),
+        (Some(views), None) => Some(views),
+        (None, Some(published)) => Some(published),
+        (None, None) => None,
+    }
+}
+
 #[component]
 pub fn VideoCard(
     video: VideoItem,
@@ -319,17 +358,7 @@ pub fn VideoCard(
             />
         }
     });
-    let avatar = (!video.author_thumbnail_url.trim().is_empty()).then(|| {
-        view! {
-            <img
-                class="channelAvatar"
-                src=video.author_thumbnail_url.trim().to_owned()
-                alt=""
-                loading="lazy"
-                decoding="async"
-            />
-        }
-    });
+    let avatar = channel_avatar(&video.author_thumbnail_url, &author);
     let head = view! {
         <div class="videoThumbnail">
             {thumbnail}
@@ -363,20 +392,21 @@ pub fn VideoCard(
     };
     let channel_line = (!author.trim().is_empty()).then(|| match channel {
         Some(href) => {
-            view! { <a class="channelName" dir="auto" href=href>{avatar}{author}</a> }.into_any()
+            view! { <a class="channelName" dir="auto" href=href>{avatar}<span>{author}</span></a> }
+                .into_any()
         }
-        None => view! { <p class="channelName" dir="auto">{avatar}{author}</p> }.into_any(),
+        None => view! {
+            <p class="channelName" dir="auto">{avatar}<span>{author}</span></p>
+        }
+        .into_any(),
     });
     view! {
         <article>
             {head}
             <div class="info">
                 {channel_line}
-                {views.map(|text| view! {
-                    <p class="videoInfo"><span class="viewCount">{text}</span></p>
-                })}
-                {published.map(|text| view! {
-                    <p class="videoInfo"><span class="uploadedTime">{text}</span></p>
+                {meta_line(views, published).map(|text| view! {
+                    <p class="videoInfo card-meta">{text}</p>
                 })}
             </div>
         </article>
@@ -576,17 +606,7 @@ pub fn ExternalVideoCard(
             />
         }
     });
-    let avatar = (!item.author_avatar.trim().is_empty()).then(|| {
-        view! {
-            <img
-                class="channelAvatar"
-                src=item.author_avatar.trim().to_owned()
-                alt=""
-                loading="lazy"
-                decoding="async"
-            />
-        }
-    });
+    let avatar = channel_avatar(&item.author_avatar, &author);
     let head = view! {
         <div class="videoThumbnail">
             {thumbnail}
@@ -625,12 +645,13 @@ pub fn ExternalVideoCard(
     });
     let channel_line = (!author.trim().is_empty()).then(|| match channel {
         Some(href) => view! {
-            <a class="channelName" dir="auto" href=href>{avatar}{author}{badge_view}</a>
+            <a class="channelName" dir="auto" href=href>{avatar}<span>{author}</span>{badge_view}</a>
         }
         .into_any(),
-        None => {
-            view! { <p class="channelName" dir="auto">{avatar}{author}{badge_view}</p> }.into_any()
+        None => view! {
+            <p class="channelName" dir="auto">{avatar}<span>{author}</span>{badge_view}</p>
         }
+        .into_any(),
     });
     // Vue shows the category only on live streams.
     let category = (item.is_live && !item.category.trim().is_empty()).then(|| {
@@ -657,11 +678,8 @@ pub fn ExternalVideoCard(
             {head}
             <div class="info">
                 {channel_line}
-                {views.map(|text| view! {
-                    <p class="videoInfo"><span class="viewCount">{text}</span></p>
-                })}
-                {published.map(|text| view! {
-                    <p class="videoInfo"><span class="uploadedTime">{text}</span></p>
+                {meta_line(views, published).map(|text| view! {
+                    <p class="videoInfo card-meta">{text}</p>
                 })}
                 {category}
             </div>

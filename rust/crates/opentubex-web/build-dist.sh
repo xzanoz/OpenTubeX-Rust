@@ -742,7 +742,7 @@ cat > dist.new/index.html <<'HTML'
     init('./opentubex-web_bg.wasm');
   </script>
 </head>
-<body></body>
+<body><div class="boot-loading" role="status" aria-label="Loading"><span class="boot-logo" aria-hidden="true">▶</span><span class="boot-name">OpenTubeX</span><span class="boot-spinner" aria-hidden="true"></span></div></body>
 </html>
 HTML
 verify_dist dist.new

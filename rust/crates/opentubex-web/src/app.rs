@@ -10960,6 +10960,55 @@ impl Destination {
     }
 }
 
+/// Stroke icon for a navigation destination (24px grid, drawn
+/// beside the label; the phone bar stacks icon over label).
+fn nav_icon(label: &str) -> impl IntoView {
+    let path = match label {
+        "Home" => "M4 11l8-7 8 7v9a1 1 0 0 1-1 1h-5v-6h-4v6H5a1 1 0 0 1-1-1z",
+        "Subscriptions" => "M4 6h16v12H4z M4 6l3-3h13 M10 9.5l5 2.5-5 2.5z",
+        "Channels" => "M9 11a3.5 3.5 0 1 0 0-7 3.5 3.5 0 0 0 0 7z M2.5 20c.8-3.2 3.4-5 6.5-5s5.7 1.8 6.5 5 M16 5.5a3.5 3.5 0 0 1 0 6 M18.5 15.3c1.6.7 2.7 2.2 3.1 4.2",
+        "Trending" => "M12 3c1 3-2 4.5-2 7a4.5 4.5 0 0 0 9 0c0-1.5-.5-2.8-1.3-4C17 8 15.5 9 15 10c-.3-2.5-1.2-5-3-7z M7.6 8.6C6.4 10 5.5 11.8 5.5 14a6.5 6.5 0 0 0 13 0",
+        "Popular" => "M4 20V10 M10 20V4 M16 20v-8 M21 20H3",
+        "History" => "M4 5v5h5 M4.5 10a8 8 0 1 1-.6 5 M12 8v4l3 2",
+        "Playlists" => "M4 6h11 M4 11h11 M4 16h7 M15 14l6 3.5-6 3.5z",
+        "Stats" => "M5 20v-6 M12 20V6 M19 20v-9",
+        "Notes" => "M6 3h9l4 4v14H6z M15 3v4h4 M9 12h6 M9 16h6",
+        "Downloads" => "M12 4v11 M6.5 10.5L12 16l5.5-5.5 M4 20h16",
+        "Settings" => "M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6z M12 2.8v3 M12 18.2v3 M2.8 12h3 M18.2 12h3 M5.5 5.5l2.1 2.1 M16.4 16.4l2.1 2.1 M18.5 5.5l-2.1 2.1 M7.6 16.4l-2.1 2.1",
+        "About" => "M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18z M12 11v6 M12 7.5v.5",
+        "Platforms" => "M4 5h7v7H4z M13 5h7v7h-7z M4 14h7v7H4z M13 14h7v7h-7z",
+        _ => "M5 12h.5 M12 12h.5 M19 12h.5",
+    };
+    view! {
+        <svg
+            class="nav-icon"
+            aria-hidden="true"
+            focusable="false"
+            width="22"
+            height="22"
+            viewBox="0 0 24 24"
+        >
+            <path
+                d=path
+                fill="none"
+                stroke="currentColor"
+                stroke-width="1.8"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+            />
+        </svg>
+    }
+}
+
+/// Navigation label in the active locale; the English label is
+/// the fallback before any locale file loads.
+fn nav_label_text(label: &str) -> String {
+    match crate::i18n::nav_locale_key(label) {
+        Some(key) => crate::i18n::tr(key, label),
+        None => label.to_owned(),
+    }
+}
+
 /// One side-navigation button: active on its screen, current
 /// page announced, navigating on click.
 fn nav_button(
@@ -10973,7 +11022,9 @@ fn nav_button(
     // Subscriptions, Trending, then "Platform lain" and More.
     // Everything else hides into the More panel on phones.
     let primary = matches!(label, "Home" | "Subscriptions" | "Trending");
-    let label = label.to_owned();
+    let icon = nav_icon(label);
+    let short = (label == "Subscriptions").then(|| crate::i18n::tr("Subscriptions.Short", "Subs"));
+    let label = nav_label_text(label);
     view! {
         <button
             type="button"
@@ -10984,7 +11035,9 @@ fn nav_button(
             }
             on:click=move |_| navigate.run(target.clone())
         >
-            {label}
+            {icon}
+            <span class="nav-label nav-label-full">{label}</span>
+            {short.map(|short| view! { <span class="nav-label nav-label-short">{short}</span> })}
         </button>
     }
 }
@@ -11011,7 +11064,13 @@ fn platform_menu(
                 aria-controls="platform-menu-list"
                 on:click=move |_| open.update(|open| *open = !*open)
             >
-                {PLATFORM_MENU_LABEL}
+                {nav_icon("Platforms")}
+                <span class="nav-label nav-label-full">
+                    {crate::i18n::tr("Platforms.Other Platforms", PLATFORM_MENU_LABEL)}
+                </span>
+                <span class="nav-label nav-label-short">
+                    {crate::i18n::tr("Platforms.Short", "Platforms")}
+                </span>
                 <span aria-hidden="true" class="platform-menu-caret">
                     {move || if open.get() { "▾" } else { "▸" }}
                 </span>
@@ -11075,7 +11134,8 @@ fn nav_more_menu(
                 aria-controls="nav-more-list"
                 on:click=move |_| open.update(|open| *open = !*open)
             >
-                "Lainnya"
+                {nav_icon("More")}
+                <span class="nav-label">{crate::i18n::tr("Global.More", "More")}</span>
             </button>
             {move || {
                 let items = items.clone();
@@ -11098,7 +11158,7 @@ fn nav_more_menu(
                                                 navigate.run(target.clone());
                                             }
                                         >
-                                            {label}
+                                            {nav_label_text(label)}
                                         </button>
                                     }
                                 })
@@ -11648,6 +11708,7 @@ pub fn AppShell(#[prop(optional)] data: Option<AppData>) -> impl IntoView {
             <main>
                 <div
                     class="tab-bar"
+                    class:single-tab=move || tabs.get().len() <= 1
                     role="tablist"
                     aria-label="Tabs"
                     style="display:flex;gap:4px;align-items:center;overflow-x:auto;margin-bottom:12px"

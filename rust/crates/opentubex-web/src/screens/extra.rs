@@ -197,9 +197,22 @@ fn feed_body(videos: Vec<VideoItem>, status: &FeedStatus, empty: String) -> AnyV
         return view! { <VideoList videos=videos/> }.into_any();
     }
     match status {
-        FeedStatus::Loading => {
-            view! { <p role="status">{tr("Global.Loading", "Loading…")}</p> }.into_any()
+        FeedStatus::Loading => view! {
+            <div class="feed-skeleton" role="status" aria-label=tr("Global.Loading", "Loading…")>
+                {(0..6)
+                    .map(|_| {
+                        view! {
+                            <div class="skeleton-card" aria-hidden="true">
+                                <div class="skeleton-thumb"></div>
+                                <div class="skeleton-line skeleton-line-wide"></div>
+                                <div class="skeleton-line"></div>
+                            </div>
+                        }
+                    })
+                    .collect_view()}
+            </div>
         }
+        .into_any(),
         FeedStatus::Error(message) => view! { <p role="alert">{message.clone()}</p> }.into_any(),
         FeedStatus::Ready => view! { <p class="empty">{empty}</p> }.into_any(),
     }
@@ -277,8 +290,8 @@ pub fn Trending(
     let (tab, set_tab) = signal(loaded_tab.clone());
     view! {
         <section class="trendingPage">
-            <h2>{tr("Trending.Trending", "Trending")}</h2>
-            <div role="tablist" aria-label=tr("Trending.Trending Tabs", "Trending Tabs")>
+            <h2 class="page-title">{tr("Trending.Trending", "Trending")}</h2>
+            <div class="chip-row" role="tablist" aria-label=tr("Trending.Trending Tabs", "Trending Tabs")>
                 {TRENDING_TABS
                     .iter()
                     .map(|(id, label)| {

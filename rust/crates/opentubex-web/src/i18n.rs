@@ -40,6 +40,12 @@ pub const NAV_LABELS_EN: &[(&str, &str)] = &[
     ("Popular", "Most Popular"),
     ("About", "About"),
     ("Downloads", "Downloads"),
+    ("Channels", "Channels"),
+    ("Stats", "Stats"),
+    ("Notes", "Notes"),
+    ("Platforms.Other Platforms", "Other platforms"),
+    ("Platforms.Short", "Platforms"),
+    ("Global.More", "More"),
 ];
 
 /// Navigation labels from `id.yaml`. `Downloads` has no standalone entry
@@ -55,6 +61,12 @@ pub const NAV_LABELS_ID: &[(&str, &str)] = &[
     ("Popular", "Paling Populer"),
     ("About", "Tentang"),
     ("Downloads", "Unduhan"),
+    ("Channels", "Kanal"),
+    ("Stats", "Statistik"),
+    ("Notes", "Catatan"),
+    ("Platforms.Other Platforms", "Platform lain"),
+    ("Platforms.Short", "Platform"),
+    ("Global.More", "Lainnya"),
 ];
 
 /// One locale's messages, flattened to dotted keys (`History.History`),
@@ -84,12 +96,20 @@ impl Locale {
             "id" | "id-ID" => NAV_LABELS_ID,
             _ => return None,
         };
+        let mut messages: BTreeMap<String, String> = table
+            .iter()
+            .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+            .collect();
+        // The shell looks nav labels up by their real YAML keys, so
+        // the built-in table answers those too before the file loads.
+        for (key, value) in table {
+            if let Some(dotted) = nav_locale_key(key) {
+                messages.insert(dotted.to_owned(), (*value).to_owned());
+            }
+        }
         let mut locale = Self {
             code: code.to_owned(),
-            messages: table
-                .iter()
-                .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
-                .collect(),
+            messages,
             fallback: None,
         };
         if table == NAV_LABELS_ID {
@@ -217,6 +237,25 @@ pub fn tr_count(key: &str, fallback: &str, count: i64, display: &str) -> String 
         Some(signal) => signal.with(|locale| locale.count_or(key, fallback, count, display)),
         None => Locale::default().count_or(key, fallback, count, display),
     }
+}
+
+/// YAML key carrying a navigation label, for the shell chrome.
+pub fn nav_locale_key(label: &str) -> Option<&'static str> {
+    Some(match label {
+        "Home" => "Home Page.Home",
+        "Subscriptions" => "Subscriptions.Subscriptions",
+        "Channels" => "Channels.Channels",
+        "Trending" => "Trending.Trending",
+        "Popular" => "Most Popular",
+        "History" => "History.History",
+        "Playlists" => "Playlists",
+        "Stats" => "Stats.Stats",
+        "Notes" => "Timestamp Notes.Notes",
+        "Downloads" => "About.Downloads",
+        "Settings" => "Settings.Settings",
+        "About" => "About.About",
+        _ => return None,
+    })
 }
 
 /// Built-in navigation label for `code` (`id`/`id-ID`, else English),
