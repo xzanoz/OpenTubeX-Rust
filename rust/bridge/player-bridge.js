@@ -96,6 +96,7 @@ function bufferedView(video) {
 const positionView = video => ({
   currentTime: Number.isFinite(video.currentTime) ? video.currentTime : null,
   duration: Number.isFinite(video.duration) ? video.duration : null,
+  paused: !!video.paused,
   buffered: bufferedView(video)
 })
 
@@ -6811,6 +6812,26 @@ export async function browserGate(options = {}) {
  * (bridge/invalid-argument, bridge/no-player); a quality/caption pick
  * that matches no track resolves false instead of silently doing nothing.
  */
+// Autoplay that cannot wedge the host in Buffering: a rejected
+// play() (autoplay policy) retries muted once, and a second
+// rejection reports paused so the host shows Play for a real tap.
+// Load failures likewise emit an error event, because the host
+// dispatch does not observe this promise.
+async function tryAutoplay(player) {
+  try {
+    await player.play()
+  } catch (error) {
+    if (error?.name === 'NotAllowedError') {
+      try {
+        player.setMuted(true)
+        await player.play()
+        return
+      } catch { player.setMuted(false) }
+    }
+    emitEvent('video:pause', { autoplayBlocked: true })
+  }
+}
+
 export async function send(json) {
   let command
   try {
@@ -6881,9 +6902,15 @@ export async function send(json) {
       if (command.autoplay != null && typeof command.autoplay !== 'boolean') {
         throw bridgeInvalid('autoplay must be a boolean')
       }
-      const loaded = await player.load(
-        command.manifestSrc, command.startTime ?? 0, command.mimeType ?? undefined)
-      if (command.autoplay) await player.play()
+      let loaded
+      try {
+        loaded = await player.load(
+          command.manifestSrc, command.startTime ?? 0, command.mimeType ?? undefined)
+      } catch (error) {
+        emitEvent('error', { message: error?.message ?? 'Playback load failed' })
+        return false
+      }
+      if (command.autoplay) await tryAutoplay(player)
       return loaded
     }
     case 'loadSabr': {
@@ -6897,7 +6924,9 @@ export async function send(json) {
       if (command.autoplay != null && typeof command.autoplay !== 'boolean') {
         throw bridgeInvalid('autoplay must be a boolean')
       }
-      const loaded = await player.loadSabr(command.manifest, {
+      let loaded
+      try {
+        loaded = await player.loadSabr(command.manifest, {
         startTime: command.startTime ?? 0,
         sabrData: command.sabrData ?? null,
         sabrInitIndexDocuments: command.initIndexDocuments ?? undefined,
@@ -6911,8 +6940,12 @@ export async function send(json) {
             : command.manifestSrc != null
               ? { url: command.manifestSrc, mimeType: command.mimeType }
               : undefined)
-      })
-      if (command.autoplay) await player.play()
+        })
+      } catch (error) {
+        emitEvent('error', { message: error?.message ?? 'Playback load failed' })
+        return false
+      }
+      if (command.autoplay) await tryAutoplay(player)
       return loaded
     }
     case 'updateSabrData': {
@@ -6959,13 +6992,19 @@ export async function send(json) {
         requireNonEmptyString(command.mimeType, 'mimeType', 'bridge/invalid-argument')
       }
       if (command.startTime != null) requireFinite(command.startTime, 'startTime')
-      const loaded = await player.loadExternal(command.url, {
-        kind: command.kind ?? undefined,
-        embed: command.embed ?? undefined,
-        mimeType: command.mimeType ?? undefined,
-        startTime: command.startTime ?? 0
-      })
-      if (command.autoplay) await player.play()
+      let loaded
+      try {
+        loaded = await player.loadExternal(command.url, {
+          kind: command.kind ?? undefined,
+          embed: command.embed ?? undefined,
+          mimeType: command.mimeType ?? undefined,
+          startTime: command.startTime ?? 0
+        })
+      } catch (error) {
+        emitEvent('error', { message: error?.message ?? 'Playback load failed' })
+        return false
+      }
+      if (command.autoplay) await tryAutoplay(player)
       return loaded
     }
     case 'startAutoplayCountdown': {

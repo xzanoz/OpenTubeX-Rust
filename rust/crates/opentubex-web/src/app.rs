@@ -4905,6 +4905,7 @@ mod bridge_mount {
             return;
         };
         let _ = Reflect::set(&video, &JsValue::from_str("controls"), &JsValue::TRUE);
+        let _ = Reflect::set(&video, &JsValue::from_str("playsInline"), &JsValue::TRUE);
         let _ = Reflect::set(
             &video,
             &JsValue::from_str("className"),
@@ -10382,11 +10383,15 @@ fn render_destination(
                         // A relative hlsUrl resolves against the
                         // instance for the same reason.
                         if let Some(instance) = invidious_instance(&snapshot) {
+                            // Plain web cannot read direct googlevideo
+                            // segments cross-origin, so the instance
+                            // relay is mandatory there whatever an old
+                            // stored proxyVideos value says.
+                            let proxy_videos = !in_tauri_shell()
+                                || snapshot.setting_bool("proxyVideos", true);
                             info.manifest_src = match info.manifest_src.take() {
                                 Some(src) => Some(resolve_manifest_src(
-                                    &instance,
-                                    &src,
-                                    snapshot.setting_bool("proxyVideos", true),
+                                    &instance, &src, proxy_videos,
                                 )),
                                 None if info.playback_doc.is_none()
                                     && !info.formats.is_empty()
@@ -10396,7 +10401,7 @@ fn render_destination(
                                     invidious_manifest_src(
                                         &instance,
                                         &info.video_id,
-                                        snapshot.setting_bool("proxyVideos", true),
+                                        proxy_videos,
                                     )
                                 }
                                 None => None,
