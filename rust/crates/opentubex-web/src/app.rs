@@ -10399,16 +10399,6 @@ fn render_destination(
                         <div>
                             {error_note(&message)}
                             {retry_view(fetch_cache)}
-                            <WatchShell
-                                info=WatchInfo {
-                                    video_id: id,
-                                    segments: sponsor.segments.clone(),
-                                    correction: sponsor.correction.clone(),
-                                    ..Default::default()
-                                }
-                                queue=Vec::new()
-                                on_player_bridge=player_bridge_callback()
-                            />
                         </div>
                     }
                     .into_any(),
@@ -11463,6 +11453,10 @@ pub fn AppShell(#[prop(optional)] data: Option<AppData>) -> impl IntoView {
     // listener then sets the signal) and the signal directly on
     // the host, where there is no hash. The active tab follows.
     let open_menu = RwSignal::new(None::<&'static str>);
+    Effect::new(move |_| {
+        let _ = destination.get();
+        open_menu.set(None);
+    });
     let navigate = Callback::new(move |target: Destination| {
         open_menu.set(None);
         tabs.update(|tabs| {

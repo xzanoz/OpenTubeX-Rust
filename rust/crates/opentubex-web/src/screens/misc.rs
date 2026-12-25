@@ -984,6 +984,29 @@ fn select_option_label(key: &str, value: &str) -> String {
         }
     }
     match (key, value) {
+        ("externalLinkHandling", "") => "Open link".to_owned(),
+        ("externalLinkHandling", "openLinkAfterPrompt") => "Ask before opening link".to_owned(),
+        ("externalLinkHandling", "doNothing") => "No action".to_owned(),
+        ("defaultVideoFormat", "dash") => "Adaptive (DASH)".to_owned(),
+        ("defaultVideoFormat", "legacy") => "Single file (legacy)".to_owned(),
+        ("defaultVideoFormat", "audio") => "Audio only".to_owned(),
+        ("watchedProgressSavingMode", "semi-auto") => "Semi-automatic".to_owned(),
+        ("statsWeekStartsOn", day) => [
+            "Sunday",
+            "Monday",
+            "Tuesday",
+            "Wednesday",
+            "Thursday",
+            "Friday",
+            "Saturday",
+        ][day.parse::<usize>().unwrap_or(0) % 7]
+            .to_owned(),
+        ("backendPreference", "invidious") => "Invidious".to_owned(),
+        ("backendPreference", "yattee") => "Yattee Server".to_owned(),
+        ("videoPlaybackEngine", "built-in") => "Built-in".to_owned(),
+        ("builtInStreams", "sabr") => "SABR only".to_owned(),
+        ("landingPage", "subscribedchannels") => "Channels".to_owned(),
+        ("landingPage", "userplaylists") => "Playlists".to_owned(),
         (_, "") => "Default".to_owned(),
         ("currentLocale", "system") => "System Default".to_owned(),
         ("defaultQuality" | "meteredNetworkQualityLimit", "auto") => "Auto".to_owned(),
@@ -998,8 +1021,34 @@ fn select_option_label(key: &str, value: &str) -> String {
         ("scheduledBackupInterval", "1") => "Daily".to_owned(),
         ("scheduledBackupInterval", "7") => "Weekly".to_owned(),
         ("scheduledBackupInterval", "30") => "Every 30 days".to_owned(),
-        _ => value.to_owned(),
+        _ => human_option_label(value),
     }
+}
+
+/// `loadAllTabs` / `watch_only` / `bottom-left` as words.
+fn human_option_label(value: &str) -> String {
+    let mut spaced = String::new();
+    for ch in value.chars() {
+        match ch {
+            '_' | '-' => spaced.push(' '),
+            _ if ch.is_ascii_uppercase() && !spaced.is_empty() && !spaced.ends_with(' ') => {
+                spaced.push(' ');
+                spaced.push(ch);
+            }
+            _ => spaced.push(ch),
+        }
+    }
+    spaced
+        .split_whitespace()
+        .map(|word| {
+            let mut chars = word.chars();
+            match chars.next() {
+                Some(first) => first.to_ascii_uppercase().to_string() + chars.as_str(),
+                None => String::new(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// Options of a known Vue select setting, `(value, label)` pairs.
