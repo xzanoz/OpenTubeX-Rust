@@ -549,7 +549,7 @@ test('player: state, tracks, events, unknown caption id is a no-op', async () =>
     assert.equal(calls.filters.length, 1)
     video.dispatchEvent(new Event('play'))
     assert.deepEqual(events.at(-1), ['video:play', {
-      currentTime: 5, duration: 100, buffered: [{ start: 0, end: 50 }]
+      currentTime: 5, duration: 100, paused: true, buffered: [{ start: 0, end: 50 }]
     }])
     await player.destroy()
     assert.equal(calls.destroyed, true)
@@ -584,7 +584,7 @@ test('player: coded errors for bad args, missing/invalid library, init, load', a
 
 test('player events carry position/duration/buffered; timeupdate throttled', async () => {
   await withMockPlayer({}, async ({ player, video, calls, events }) => {
-    const position = { currentTime: 5, duration: 100, buffered: [{ start: 0, end: 50 }] }
+    const position = { currentTime: 5, duration: 100, paused: true, buffered: [{ start: 0, end: 50 }] }
     video.dispatchEvent(new Event('loadedmetadata'))
     assert.deepEqual(events.at(-1), ['video:loadedmetadata', position])
     // Throttle window is an hour here: only the first timeupdate lands.
@@ -618,7 +618,7 @@ test('player events carry position/duration/buffered; timeupdate throttled', asy
     video.duration = Infinity
     calls.lastPlayer.dispatchEvent(new Event('loaded'))
     assert.deepEqual(events.at(-1),
-      ['loaded', { currentTime: 100, duration: null, buffered: position.buffered }])
+      ['loaded', { currentTime: 100, duration: null, paused: true, buffered: position.buffered }])
     const buffering = new Event('buffering')
     buffering.buffering = true
     calls.lastPlayer.dispatchEvent(buffering)
@@ -768,8 +768,8 @@ test('host flow: window global, ESM shaka by URL, periodic position JSON', async
       assert.deepEqual(
         jsonEvents.filter(event => event.type === 'video:timeupdate'),
         [
-          { type: 'video:timeupdate', currentTime: 5, duration: 100, buffered: [{ start: 0, end: 50 }] },
-          { type: 'video:timeupdate', currentTime: 7, duration: 100, buffered: [{ start: 0, end: 50 }] }
+          { type: 'video:timeupdate', currentTime: 5, duration: 100, paused: false, buffered: [{ start: 0, end: 50 }] },
+          { type: 'video:timeupdate', currentTime: 7, duration: 100, paused: false, buffered: [{ start: 0, end: 50 }] }
         ])
       await player.destroy()
       assert.equal(globalThis.__hostShakaCalls.at(-1), 'destroy')
@@ -1001,7 +1001,17 @@ test('loadSabr hosted: registration, segment forwarding, client version, cleanup
       // the config carrier key never reaches Shaka configure().
       assert.equal(typeof calls.parsers.get(SABR_MANIFEST_MIME_TYPE), 'function')
       assert.equal(typeof calls.schemes.get('sabr0'), 'function')
-      assert.deepEqual(calls.configure, [[{ abr: { enabled: true } }]])
+      assert.deepEqual(calls.configure, [
+        [{
+          abr: { defaultBandwidthEstimate: 300000, switchInterval: 4 },
+          manifest: { retryParameters: { maxAttempts: 3, baseDelay: 500, backoffFactor: 1.5 } },
+          streaming: {
+            bufferingGoal: 30, rebufferingGoal: 0,
+            retryParameters: { maxAttempts: 3, baseDelay: 500, backoffFactor: 1.5 }
+          }
+        }],
+        [{ abr: { enabled: true } }]
+      ])
       // The hosted parser delegates manifest building to the callback.
       const parser = calls.parsers.get(SABR_MANIFEST_MIME_TYPE)()
       assert.ok(parser instanceof SabrManifestParser)
