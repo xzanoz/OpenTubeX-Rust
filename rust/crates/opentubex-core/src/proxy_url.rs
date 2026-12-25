@@ -127,17 +127,32 @@ pub fn is_configured_proxy_challenge(
 /// written to the database once they get changed, so missing values mean
 /// that the default is still in use.
 pub fn build_proxy_url(settings: ProxySettings<'_>) -> String {
-    let protocol = settings
-        .protocol
-        .filter(|value| !value.is_empty())
-        .unwrap_or(DEFAULT_PROXY_PROTOCOL);
+    // Settings can come from a damaged or imported database; an
+    // unvalidated component could inject `@host` and send the
+    // saved credentials to another proxy, so anything off-spec
+    // falls back to the default like a missing value does.
+    let protocol = match settings.protocol {
+        Some(value)
+            if matches!(
+                value.to_ascii_lowercase().as_str(),
+                "http" | "https" | "socks4" | "socks5"
+            ) =>
+        {
+            value.to_ascii_lowercase()
+        }
+        _ => DEFAULT_PROXY_PROTOCOL.to_string(),
+    };
     let hostname = settings
         .hostname
-        .filter(|value| !value.is_empty())
+        .filter(|value| valid_proxy_hostname(value))
         .unwrap_or(DEFAULT_PROXY_HOSTNAME);
     let port = settings
         .port
-        .filter(|value| !value.is_empty())
+        .filter(|value| {
+            !value.is_empty()
+                && value.bytes().all(|byte| byte.is_ascii_digit())
+                && value.parse::<u16>().is_ok_and(|port| port != 0)
+        })
         .unwrap_or(DEFAULT_PROXY_PORT);
 
     let credentials = match settings.username.filter(|value| !value.is_empty()) {
@@ -157,6 +172,34 @@ pub fn build_proxy_url(settings: ProxySettings<'_>) -> String {
     };
 
     format!("{protocol}://{credentials}{host}:{port}")
+}
+
+/// A DNS name, an IPv4 address, or an IPv6 address (bracketed
+/// or not). Anything carrying URL punctuation (`@`, `/`, `?`,
+/// `#`, `%`, spaces) is refused, so the hostname can never move
+/// the URL's authority.
+fn valid_proxy_hostname(hostname: &str) -> bool {
+    if let Some(inner) = hostname
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+    {
+        return inner.parse::<std::net::Ipv6Addr>().is_ok();
+    }
+    if hostname.contains(':') {
+        return hostname.parse::<std::net::Ipv6Addr>().is_ok();
+    }
+    let hostname = hostname.strip_suffix('.').unwrap_or(hostname);
+    !hostname.is_empty()
+        && hostname.len() <= 253
+        && hostname.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .chars()
+                    .all(|c| c.is_alphanumeric() || c == '-' || c == '_')
+        })
 }
 
 /// `url` is `None` for an IPC message whose frame is gone. In development
@@ -231,6 +274,51 @@ fn encode_uri_component(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn malformed_proxy_settings_cannot_redirect_the_credentials() {
+        let base = ProxySettings {
+            username: Some("user"),
+            password: Some("pass"),
+            ..Default::default()
+        };
+        for settings in [
+            ProxySettings {
+                hostname: Some("127.0.0.1:9050@evil.example:3128#"),
+                ..base
+            },
+            ProxySettings {
+                hostname: Some("evil.example/path"),
+                ..base
+            },
+            ProxySettings {
+                port: Some("9050@evil.example:3128"),
+                ..base
+            },
+            ProxySettings {
+                port: Some("0"),
+                ..base
+            },
+            ProxySettings {
+                protocol: Some("http://evil.example:3128#"),
+                ..base
+            },
+        ] {
+            assert_eq!(
+                build_proxy_url(settings),
+                "socks5://user:pass@127.0.0.1:9050"
+            );
+        }
+        assert_eq!(
+            build_proxy_url(ProxySettings {
+                protocol: Some("SOCKS5"),
+                hostname: Some("proxy.example.com."),
+                port: Some("1080"),
+                ..base
+            }),
+            "socks5://user:pass@proxy.example.com.:1080"
+        );
+    }
 
     #[test]
     fn identifies_network_addresses_which_are_unsafe_for_untrusted_fetches() {
