@@ -2217,8 +2217,49 @@ fn feed_state(state: FetchState) -> (Vec<crate::model::VideoItem>, FeedStatus) {
     match state {
         FetchState::Loading => (Vec::new(), FeedStatus::Loading),
         FetchState::Error(message) => (Vec::new(), FeedStatus::Error(message)),
-        FetchState::Ready(page) => (videos_from_value(&page.doc), FeedStatus::Ready),
+        FetchState::Ready(page) => {
+            // Partial per-channel failures ride the document;
+            // banner them above whatever rows arrived instead of
+            // silently dropping them.
+            let status = match feed_document_errors(&page.doc) {
+                Some(message) => FeedStatus::Error(message),
+                None => FeedStatus::Ready,
+            };
+            (videos_from_value(&page.doc), status)
+        }
     }
+}
+
+/// Banner lines for a feed document's per-channel `errors`,
+/// capped so hundreds of dead subscriptions do not bury the
+/// feed. `None` when the document carries no usable error
+/// (Trending/Popular documents never do).
+fn feed_document_errors(doc: &Value) -> Option<String> {
+    let mut lines: Vec<String> = doc
+        .get("errors")?
+        .as_array()?
+        .iter()
+        .filter_map(|error| {
+            let message = error
+                .get("error")
+                .or_else(|| error.get("message"))
+                .and_then(Value::as_str)
+                .filter(|message| !message.is_empty())?;
+            Some(match error.get("channelId").and_then(Value::as_str) {
+                Some(channel) if !channel.is_empty() => format!("{channel}: {message}"),
+                _ => message.to_owned(),
+            })
+        })
+        .collect();
+    if lines.is_empty() {
+        return None;
+    }
+    if lines.len() > 5 {
+        let rest = lines.len() - 5;
+        lines.truncate(5);
+        lines.push(format!("\u{2026}and {rest} more channel errors"));
+    }
+    Some(lines.join("\n"))
 }
 
 fn feed_videos(data: &AppData, key: &str) -> Vec<crate::model::VideoItem> {
@@ -13289,6 +13330,36 @@ mod tests {
         ] {
             assert_eq!(destination_from_deep_link(url), None, "{url}");
         }
+    }
+
+    #[test]
+    fn feed_state_banners_partial_channel_errors_above_the_rows() {
+        let page = |doc| {
+            FetchState::Ready(RoutePage {
+                doc,
+                items: Vec::new(),
+                next: None,
+                loading_more: false,
+                load_error: None,
+            })
+        };
+        let (videos, status) = feed_state(page(json!({
+            "videos": [{"videoId": "v1"}],
+            "errors": [
+                {"channelId": "UC1", "error": "boom"},
+                {"channelId": "UC2", "error": "gone"},
+            ],
+        })));
+        assert_eq!(videos.len(), 1);
+        assert_eq!(status, FeedStatus::Error("UC1: boom\nUC2: gone".to_owned()));
+        let (videos, status) = feed_state(page(json!({
+            "videos": [],
+            "errors": [{"channelId": "UC1", "error": "boom"}],
+        })));
+        assert!(videos.is_empty());
+        assert_eq!(status, FeedStatus::Error("UC1: boom".to_owned()));
+        let (_, status) = feed_state(page(json!({"videos": [{"videoId": "v1"}]})));
+        assert_eq!(status, FeedStatus::Ready);
     }
 
     #[test]
