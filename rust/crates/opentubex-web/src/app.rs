@@ -203,15 +203,16 @@ use crate::data::{
     branding_response, dearrow_branding_request, feed_document_outcome, feed_retry_plan,
     innertube_subscription_requests, innertube_trending_document, innertube_trending_request,
     merge_feed_documents, segments_response, sponsor_segments_request, subscription_channels,
-    subscription_feed_document, subscription_feed_urls, trending_region, FeedChannel,
+    subscription_feed_document, subscription_feed_urls, FeedChannel,
 };
 use crate::data::{
     channel_search_url, comments_next_page_url, continuation_from_document,
     external_fetch_requests, external_home_next_requests, external_platforms,
     feed_cache_after_response, feed_cache_revalidation, innertube_context_from_settings,
     invidious_instance, merge_external_home_documents, merge_page_items, next_page_url, page_items,
-    paged_route_url, parse_route, route_backend_plan, AppData, Backend, ExternalRequest,
-    ExternalTarget, FeedCache, FeedCacheError, FeedRevalidation, InnertubeContext, Route,
+    paged_route_url, parse_route, route_backend_plan, trending_region, AppData, Backend,
+    ExternalRequest, ExternalTarget, FeedCache, FeedCacheError, FeedRevalidation, InnertubeContext,
+    Route,
 };
 use crate::screens::external::cards_from_value;
 use crate::screens::external::{
@@ -5466,6 +5467,30 @@ fn route_cache_key(instance: &str, plan: &[Backend], route: &Route) -> String {
     format!("{instance}|{plan:?}|{}", route.to_path())
 }
 
+/// Base cache key of one route fetch: [`route_cache_key`] plus
+/// the tab (Trending categories) and, for Trending, the region,
+/// so changing the region setting refetches instead of serving
+/// the previous region's document (`Trending.vue` watches the
+/// region and caches per region).
+fn route_fetch_base_key(
+    instance: &str,
+    plan: &[Backend],
+    route: &Route,
+    tab: Option<&str>,
+    region: &str,
+) -> String {
+    let mut base = route_cache_key(instance, plan, route);
+    if let Some(tab) = tab {
+        base.push_str("|tab:");
+        base.push_str(tab);
+    }
+    if matches!(route, Route::Trending) {
+        base.push_str("|region:");
+        base.push_str(region);
+    }
+    base
+}
+
 fn comments_cache_key(instance: &str, video_id: &str) -> String {
     format!("{instance}|comments:{video_id}")
 }
@@ -5502,11 +5527,13 @@ fn route_fetch_tab(
 ) -> FetchState {
     let instance = invidious_instance(snapshot);
     let plan = route_backend_plan(snapshot, route);
-    let mut base = route_cache_key(instance.as_deref().unwrap_or_default(), &plan, route);
-    if let Some(tab) = tab {
-        base.push_str("|tab:");
-        base.push_str(tab);
-    }
+    let base = route_fetch_base_key(
+        instance.as_deref().unwrap_or_default(),
+        &plan,
+        route,
+        tab,
+        &trending_region(snapshot),
+    );
     if let Some((cached_key, state)) = cache.get() {
         if fetch_key_matches(&cached_key, &base) {
             return state;
@@ -16390,6 +16417,40 @@ mod tests {
         assert_ne!(
             route_cache_key("https://inv.example", &[Backend::Local], &search),
             route_cache_key("https://inv.example", &[Backend::Invidious], &search)
+        );
+        // Trending documents are per region: a region change is
+        // a different entry, other routes ignore the region.
+        let my = route_fetch_base_key(
+            "https://inv.example",
+            &[Backend::Local],
+            &Route::Trending,
+            Some("gaming"),
+            "MY",
+        );
+        let us = route_fetch_base_key(
+            "https://inv.example",
+            &[Backend::Local],
+            &Route::Trending,
+            Some("gaming"),
+            "US",
+        );
+        assert_ne!(my, us);
+        assert!(!fetch_key_matches(&stamped_fetch_key(&my), &us));
+        assert_eq!(
+            route_fetch_base_key(
+                "https://inv.example",
+                &[Backend::Local],
+                &Route::Popular,
+                None,
+                "MY"
+            ),
+            route_fetch_base_key(
+                "https://inv.example",
+                &[Backend::Local],
+                &Route::Popular,
+                None,
+                "US"
+            )
         );
     }
 }
