@@ -8957,7 +8957,9 @@ fn fetch_body_with_headers(
 /// field turns the status itself into the error.
 #[cfg(target_arch = "wasm32")]
 fn fetch_json(url: String, done: promise::Done) {
-    fetch_json_timeout(url, 0, done);
+    // A deadline, so a slow or unreachable instance surfaces as a
+    // visible error with retry instead of Loading forever.
+    fetch_json_timeout(url, 15_000, done);
 }
 
 /// [`fetch_json`] with an `AbortSignal.timeout` deadline;

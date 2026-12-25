@@ -6832,6 +6832,36 @@ async function tryAutoplay(player) {
   }
 }
 
+// Load and autoplay together, with a watchdog: Shaka's load()
+// promise only settles once initial segments arrive, so awaiting
+// it before play() leaves a slow relay sitting in Buffering with
+// no error and no play attempt. Starting play() alongside lets
+// the media element begin the moment data lands; if load has not
+// settled in 25s the host gets a visible error instead of an
+// endless Loading state.
+async function loadWithAutoplay(player, loadPromise, autoplay) {
+  let settled = false
+  const watchdog = setTimeout(() => {
+    if (!settled) {
+      emitEvent('error', {
+        message: 'Playback is taking too long to start. ' +
+          'The instance relay may be slow or unreachable; try again.'
+      })
+      emitEvent('video:pause', { autoplayBlocked: true })
+    }
+  }, 25000)
+  if (autoplay) tryAutoplay(player)
+  try {
+    return await loadPromise
+  } catch (error) {
+    emitEvent('error', { message: error?.message ?? 'Playback load failed' })
+    return false
+  } finally {
+    settled = true
+    clearTimeout(watchdog)
+  }
+}
+
 export async function send(json) {
   let command
   try {
@@ -6902,16 +6932,9 @@ export async function send(json) {
       if (command.autoplay != null && typeof command.autoplay !== 'boolean') {
         throw bridgeInvalid('autoplay must be a boolean')
       }
-      let loaded
-      try {
-        loaded = await player.load(
-          command.manifestSrc, command.startTime ?? 0, command.mimeType ?? undefined)
-      } catch (error) {
-        emitEvent('error', { message: error?.message ?? 'Playback load failed' })
-        return false
-      }
-      if (command.autoplay) await tryAutoplay(player)
-      return loaded
+      return loadWithAutoplay(player, player.load(
+        command.manifestSrc, command.startTime ?? 0,
+        command.mimeType ?? undefined), command.autoplay)
     }
     case 'loadSabr': {
       // Callbacks cannot cross as JSON: segment/manifest/init-index
@@ -6924,9 +6947,7 @@ export async function send(json) {
       if (command.autoplay != null && typeof command.autoplay !== 'boolean') {
         throw bridgeInvalid('autoplay must be a boolean')
       }
-      let loaded
-      try {
-        loaded = await player.loadSabr(command.manifest, {
+      return loadWithAutoplay(player, player.loadSabr(command.manifest, {
         startTime: command.startTime ?? 0,
         sabrData: command.sabrData ?? null,
         sabrInitIndexDocuments: command.initIndexDocuments ?? undefined,
@@ -6940,13 +6961,7 @@ export async function send(json) {
             : command.manifestSrc != null
               ? { url: command.manifestSrc, mimeType: command.mimeType }
               : undefined)
-        })
-      } catch (error) {
-        emitEvent('error', { message: error?.message ?? 'Playback load failed' })
-        return false
-      }
-      if (command.autoplay) await tryAutoplay(player)
-      return loaded
+        }), command.autoplay)
     }
     case 'updateSabrData': {
       // Rust minted a fresh PO token (or refreshed the session
@@ -6992,20 +7007,12 @@ export async function send(json) {
         requireNonEmptyString(command.mimeType, 'mimeType', 'bridge/invalid-argument')
       }
       if (command.startTime != null) requireFinite(command.startTime, 'startTime')
-      let loaded
-      try {
-        loaded = await player.loadExternal(command.url, {
-          kind: command.kind ?? undefined,
-          embed: command.embed ?? undefined,
-          mimeType: command.mimeType ?? undefined,
-          startTime: command.startTime ?? 0
-        })
-      } catch (error) {
-        emitEvent('error', { message: error?.message ?? 'Playback load failed' })
-        return false
-      }
-      if (command.autoplay) await tryAutoplay(player)
-      return loaded
+      return loadWithAutoplay(player, player.loadExternal(command.url, {
+        kind: command.kind ?? undefined,
+        embed: command.embed ?? undefined,
+        mimeType: command.mimeType ?? undefined,
+        startTime: command.startTime ?? 0
+      }), command.autoplay)
     }
     case 'startAutoplayCountdown': {
       // Rust owns the next video and the interval; the bridge only

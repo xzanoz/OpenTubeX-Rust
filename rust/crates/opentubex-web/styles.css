@@ -953,7 +953,7 @@ input[type="checkbox"], input[type="radio"] {
     border-right: none;
     border-top: 1px solid var(--border);
     overflow: visible;
-    z-index: 10;
+    z-index: 30;
     box-shadow: var(--shadow);
   }
 
@@ -1994,7 +1994,7 @@ article:has(> .ft-list-video) .card-meta { margin-top: 3px; color: var(--text-mu
     border-right: none;
     border-top: 1px solid var(--border);
     overflow: visible;
-    z-index: 10;
+    z-index: 30;
     background: var(--bg-raised);
     box-shadow: var(--shadow);
   }
