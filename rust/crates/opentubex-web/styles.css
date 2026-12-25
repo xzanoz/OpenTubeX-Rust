@@ -2259,3 +2259,6 @@ article:has(> .ft-list-video) .card-meta { margin-top: 3px; color: var(--text-mu
 }
 .setting-slider { min-height: 44px; }
 .skeleton-card { min-height: 180px; border-radius: var(--radius); background: var(--bg-hover); }
+
+.twitchChatMessages { max-height: 420px; overflow-y: auto; }
+.twitchChatMessage { overflow-wrap: anywhere; }

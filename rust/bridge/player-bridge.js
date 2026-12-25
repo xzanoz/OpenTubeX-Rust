@@ -19,7 +19,8 @@ const PLAYER_EVENTS = [
 ]
 const VIDEO_EVENTS = [
   'play', 'pause', 'playing', 'waiting', 'ended', 'seeking', 'seeked',
-  'timeupdate', 'ratechange', 'volumechange', 'loadedmetadata', 'error'
+  'timeupdate', 'ratechange', 'volumechange', 'loadedmetadata', 'error',
+  'enterpictureinpicture', 'leavepictureinpicture', 'fullscreenchange'
 ]
 
 // YouTube SABR (server ABR) has no DASH/HLS manifest and Shaka has no
