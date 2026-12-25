@@ -192,9 +192,45 @@ pub fn date_key(days: i64) -> String {
     format!("{year:04}-{month:02}-{day:02}")
 }
 
-fn feed_body(videos: Vec<VideoItem>, status: &FeedStatus, empty: String) -> AnyView {
+fn feed_body(
+    videos: Vec<VideoItem>,
+    status: &FeedStatus,
+    empty: String,
+    on_retry: Option<Callback<()>>,
+) -> AnyView {
+    let retry_button = move || {
+        on_retry.map(|on_retry| {
+            view! {
+                <button type="button" on:click=move |_| on_retry.run(())>
+                    {tr("User Playlists.SinglePlaylistView.Retry", "Retry")}
+                </button>
+            }
+        })
+    };
     if !videos.is_empty() {
-        return view! { <VideoList videos=videos/> }.into_any();
+        // Stale rows stay up, but a failed or running refresh
+        // still says so above them, like Home's FeedBody.
+        let banner = match status {
+            FeedStatus::Error(message) => Some(
+                view! {
+                    <div class="feed-error" role="alert">
+                        <p>{message.clone()}</p>
+                        {retry_button()}
+                    </div>
+                }
+                .into_any(),
+            ),
+            FeedStatus::Loading => Some(
+                view! { <p class="feed-loading" role="status">{tr("Global.Loading", "Loading…")}</p> }
+                    .into_any(),
+            ),
+            FeedStatus::Ready => None,
+        };
+        return view! {
+            {banner}
+            <VideoList videos=videos/>
+        }
+        .into_any();
     }
     match status {
         FeedStatus::Loading => view! {
@@ -213,7 +249,13 @@ fn feed_body(videos: Vec<VideoItem>, status: &FeedStatus, empty: String) -> AnyV
             </div>
         }
         .into_any(),
-        FeedStatus::Error(message) => view! { <p role="alert">{message.clone()}</p> }.into_any(),
+        FeedStatus::Error(message) => view! {
+            <div class="feed-error" role="alert">
+                <p>{message.clone()}</p>
+                {retry_button()}
+            </div>
+        }
+        .into_any(),
         FeedStatus::Ready => view! { <p class="empty">{empty}</p> }.into_any(),
     }
 }
@@ -285,6 +327,7 @@ pub fn Trending(
     #[prop(default = FeedStatus::Ready)] status: FeedStatus,
     #[prop(default = "gaming".to_owned())] tab: String,
     #[prop(optional)] on_tab: Option<Callback<String>>,
+    #[prop(default = None)] on_retry: Option<Callback<()>>,
 ) -> impl IntoView {
     let loaded_tab = normalize_trending_tab(&tab).to_owned();
     let (tab, set_tab) = signal(loaded_tab.clone());
@@ -330,12 +373,14 @@ pub fn Trending(
                             videos.clone(),
                             &status,
                             tr("Trending.No trending videos", "No trending videos"),
+                            on_retry,
                         )
                     } else {
                         feed_body(
                             Vec::new(),
                             &FeedStatus::Loading,
                             tr("Trending.No trending videos", "No trending videos"),
+                            None,
                         )
                     }
                 }}
@@ -351,6 +396,7 @@ pub fn Trending(
 pub fn Popular(
     #[prop(default = Vec::new())] videos: Vec<VideoItem>,
     #[prop(default = FeedStatus::Ready)] status: FeedStatus,
+    #[prop(default = None)] on_retry: Option<Callback<()>>,
 ) -> impl IntoView {
     view! {
         <section class="popularPage">
@@ -359,6 +405,7 @@ pub fn Popular(
                 videos,
                 &status,
                 tr("Most Popular Feed Empty", "No popular videos"),
+                on_retry,
             )}
         </section>
     }
@@ -524,6 +571,7 @@ pub fn Hashtag(
                             "Hashtag.This hashtag does not currently have any videos",
                             "This hashtag does not currently have any videos",
                         ),
+                        None,
                     )
                 }}
             </div>

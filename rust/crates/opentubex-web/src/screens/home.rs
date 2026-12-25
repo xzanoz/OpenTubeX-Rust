@@ -355,12 +355,23 @@ fn FeedBody(
     status: FeedStatus,
     empty_message: String,
     #[prop(default = String::new())] empty_description: String,
+    #[prop(default = None)] on_retry: Option<Callback<()>>,
 ) -> impl IntoView {
     let has_videos = groups.iter().any(|group| !group.videos.is_empty());
     let banner = match &status {
-        FeedStatus::Error(message) => {
-            Some(view! { <p class="feed-error" role="alert">{message.clone()}</p> }.into_any())
-        }
+        FeedStatus::Error(message) => Some(
+            view! {
+                <div class="feed-error" role="alert">
+                    <p>{message.clone()}</p>
+                    {on_retry.map(|on_retry| view! {
+                        <button type="button" on:click=move |_| on_retry.run(())>
+                            {tr("User Playlists.SinglePlaylistView.Retry", "Retry")}
+                        </button>
+                    })}
+                </div>
+            }
+            .into_any(),
+        ),
         FeedStatus::Loading if has_videos => Some(
             view! { <p class="feed-loading" role="status">{tr("Global.Loading", "Loading…")}</p> }
                 .into_any(),
@@ -523,6 +534,7 @@ pub fn Home(
     #[prop(optional)] on_enable_recommendations: Option<Callback<()>>,
     #[prop(optional)] on_hide_recommendations: Option<Callback<()>>,
     #[prop(optional)] on_refresh_recommendations: Option<Callback<()>>,
+    #[prop(default = None)] on_retry: Option<Callback<()>>,
 ) -> impl IntoView {
     let (videos, rss_errors) = merge_rss_feeds(videos, &rss_feeds);
     let status = status_with_rss_errors(status, rss_errors);
@@ -546,6 +558,7 @@ pub fn Home(
                 <FeedBody
                     groups=group_by_channel(videos)
                     status=status
+                    on_retry=on_retry
                     empty_message=tr("Home Page.Nothing here yet", "Nothing here yet")
                     empty_description=tr(
                         "Home Page.Empty description",
@@ -572,6 +585,7 @@ pub fn Subscriptions(
     #[prop(default = 0)] now_ms: i64,
     #[prop(default = 0)] utc_offset_minutes: i32,
     #[prop(default = true)] has_subscriptions: bool,
+    #[prop(default = None)] on_retry: Option<Callback<()>>,
 ) -> impl IntoView {
     let (videos, rss_errors) = merge_rss_feeds(videos, &rss_feeds);
     let status = status_with_rss_errors(status, rss_errors);
@@ -606,6 +620,7 @@ pub fn Subscriptions(
                     <FeedBody
                         groups=groups
                         status=status.clone()
+                        on_retry=on_retry
                         empty_message=empty_message.clone()
                         empty_description=empty_description.clone()
                     />

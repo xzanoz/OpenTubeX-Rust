@@ -9988,6 +9988,7 @@ fn render_destination(
                     <Home
                         videos=videos
                         status=status
+                        on_retry=Some(Callback::new(move |()| fetch_cache.set(None)))
                         recommendations=recommendations
                         on_refresh_recommendations=Callback::new(move |()| {
                             fetch_cache.set(None);
@@ -10036,6 +10037,7 @@ fn render_destination(
                         <Subscriptions
                             videos=videos
                             status=status
+                            on_retry=Some(Callback::new(move |()| fetch_cache.set(None)))
                             now_ms=now_ms()
                             utc_offset_minutes=utc_offset_minutes() as i32
                             has_subscriptions=has_subscriptions
@@ -10065,7 +10067,7 @@ fn render_destination(
                         Some(&tab),
                     ));
                     view! {
-                        <Trending videos=videos status=status tab=tab on_tab=on_tab/>
+                        <Trending videos=videos status=status tab=tab on_tab=on_tab on_retry=Some(Callback::new(move |()| fetch_cache.set(None)))/>
                     }
                     .into_any()
                 }
@@ -10077,7 +10079,7 @@ fn render_destination(
                 } else {
                     let (videos, status) =
                         feed_state(route_fetch(fetch_cache, &Route::Popular, &snapshot));
-                    view! { <Popular videos=videos status=status/> }.into_any()
+                    view! { <Popular videos=videos status=status on_retry=Some(Callback::new(move |()| fetch_cache.set(None)))/> }.into_any()
                 }
             }
             Route::History => view! {
