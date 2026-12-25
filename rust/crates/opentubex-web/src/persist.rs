@@ -239,6 +239,7 @@ fn sanitize_feed_cache(entries: Vec<FeedCacheEntry>) -> Vec<FeedCacheEntry> {
                 seen.push(id);
             }
         }
+        entry.items.truncate(MAX_FEED_SEEN);
         entry.seen = seen;
         entry.etag = sanitize_validator(entry.etag);
         entry.last_modified = sanitize_validator(entry.last_modified);
@@ -674,9 +675,13 @@ pub fn load() -> (Option<AppData>, bool) {
 /// the in-memory state keeps working for the session.
 #[cfg(target_arch = "wasm32")]
 pub fn save_encoded(encoded: &str, data: &AppData) -> bool {
-    storage_set(STORAGE_KEY, encoded)
-        || (data.history.len() > HISTORY_QUOTA_KEEP
-            && storage_set(STORAGE_KEY, &encode_trimmed(data)))
+    if storage_set(STORAGE_KEY, encoded) {
+        return true;
+    }
+    // Trimmed also drops feed-cache items, so retry whenever it
+    // is actually smaller, not only for long histories.
+    let trimmed = encode_trimmed(data);
+    trimmed.len() < encoded.len() && storage_set(STORAGE_KEY, &trimmed)
 }
 
 /// Host stub: nothing to save to.

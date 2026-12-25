@@ -39,10 +39,30 @@ pub fn date_timestamp(value: Option<&str>) -> Option<i64> {
     let year: i64 = parts.next()?.parse().ok()?;
     let month: u32 = parts.next()?.parse().ok()?;
     let day: u32 = parts.next()?.parse().ok()?;
-    if parts.next().is_some() || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let month_days = [
+        31,
+        if leap { 29 } else { 28 },
+        31,
+        30,
+        31,
+        30,
+        31,
+        31,
+        30,
+        31,
+        30,
+        31,
+    ];
+    if parts.next().is_some()
+        || !(1970..=2100).contains(&year)
+        || !(1..=12).contains(&month)
+        || day < 1
+        || day > month_days[(month - 1) as usize]
+    {
         return None;
     }
-    let mut ms = days_from_civil(year, month, day) * 86_400_000;
+    let mut ms = days_from_civil(year, month, day).checked_mul(86_400_000)?;
     if let Some(rest) = rest {
         let (time, offset_ms) = if let Some(t) = rest.strip_suffix('Z') {
             (t, 0)
@@ -52,6 +72,9 @@ pub fn date_timestamp(value: Option<&str>) -> Option<i64> {
             let (oh, om) = off[1..].split_once(':')?;
             let oh: i64 = oh.parse().ok()?;
             let om: i64 = om.parse().ok()?;
+            if !(0..=14).contains(&oh) || !(0..=59).contains(&om) {
+                return None;
+            }
             (t, sign * (oh * 60 + om) * 60_000)
         } else {
             (rest, 0)
@@ -68,10 +91,14 @@ pub fn date_timestamp(value: Option<&str>) -> Option<i64> {
         let hour: i64 = tp.next()?.parse().ok()?;
         let minute: i64 = tp.next()?.parse().ok()?;
         let second: i64 = tp.next().map_or(Ok(0), |v| v.parse()).ok()?;
-        if tp.next().is_some() || hour > 23 || minute > 59 || second > 60 {
+        if tp.next().is_some()
+            || !(0..=23).contains(&hour)
+            || !(0..=59).contains(&minute)
+            || !(0..=60).contains(&second)
+        {
             return None;
         }
-        ms += ((hour * 60 + minute) * 60 + second) * 1000 + frac_ms - offset_ms;
+        ms = ms.checked_add(((hour * 60 + minute) * 60 + second) * 1000 + frac_ms - offset_ms)?;
     }
     Some(ms)
 }

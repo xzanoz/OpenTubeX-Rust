@@ -541,12 +541,14 @@ fn image_url(value: Option<&str>) -> String {
 
 /// Article blocks of a page, opening tag plus content, in order.
 fn articles(html: &str) -> Vec<(&str, &str)> {
+    // Lowercase once: per-article copies made parsing quadratic
+    // on large pages.
+    let lower = html.to_ascii_lowercase();
     opening_tags(html, "article")
         .into_iter()
         .map(|(start, tag)| {
             let content_start = start + tag.len();
-            let content_end = html[content_start..]
-                .to_ascii_lowercase()
+            let content_end = lower[content_start..]
                 .find("</article")
                 .map_or(html.len(), |found| content_start + found);
             (tag, &html[content_start..content_end])
