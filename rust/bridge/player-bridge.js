@@ -4770,7 +4770,7 @@ export async function createExtractor(options = {}) {
   const execute = async (endpoint, payload = {}) => {
     requireNonEmptyString(endpoint, 'endpoint')
     try {
-      return (await session.actions.execute(endpoint, { parse: false, ...payload }))?.data
+      return (await session.actions.execute(endpoint, { ...payload, parse: false }))?.data
     } catch (error) {
       throw bridgeFail('extractor/request-failed', `Innertube execute ${endpoint} failed`, error)
     }
@@ -5855,8 +5855,10 @@ export async function mountExternalMedia(options = {}) {
     const element = doc.createElement(isEmbed ? 'iframe' : 'video')
     mount.element = element
     element.className = className ?? (isEmbed ? 'external-embed' : 'player-video')
-    if (title) element.title = title
+    element.title = title || 'Media player'
     if (isEmbed) {
+      element.referrerPolicy = 'strict-origin-when-cross-origin'
+      element.sandbox = 'allow-scripts allow-same-origin allow-presentation'
       element.allow = 'autoplay; fullscreen; picture-in-picture; encrypted-media'
       element.allowFullscreen = true
       mount.onEmbedLoad = () => {
