@@ -133,6 +133,18 @@ pub fn ranked_recommendations(videos: Vec<VideoItem>) -> Vec<VideoItem> {
     deduped(videos)
 }
 
+/// Recommendation cards mounted per page; the section is a shelf
+/// over the feed, not a second copy of it (Vue mounts these in
+/// batches, `RECOMMENDATION_MOUNT_BATCH` in Home.vue).
+pub const RECOMMENDATIONS_PAGE_SIZE: usize = 24;
+
+/// The first `limit` ranked cards plus whether more wait behind
+/// Load More.
+pub fn recommendation_page(videos: &[VideoItem], limit: usize) -> (&[VideoItem], bool) {
+    let shown = limit.min(videos.len());
+    (&videos[..shown], videos.len() > shown)
+}
+
 /// Merges raw per-channel subscription RSS documents into a feed.
 /// Returns the combined rows (supplied rows first, so they win the
 /// grouping dedupe over an RSS copy of the same video) and one
@@ -328,20 +340,25 @@ pub const SUBSCRIPTIONS_PAGE_SIZE: usize = 100;
 /// any video stays hidden behind the limit. Vue slices the flat
 /// list before rendering (`activeVideoList`); slicing the groups
 /// here keeps the day headings of the videos that do render.
-pub fn paginate_groups(groups: Vec<FeedGroup>, limit: usize) -> (Vec<FeedGroup>, bool) {
+pub fn paginate_groups(groups: &[FeedGroup], limit: usize) -> (Vec<FeedGroup>, bool) {
     let total: usize = groups.iter().map(|group| group.videos.len()).sum();
     let mut remaining = limit;
-    let page = groups
-        .into_iter()
-        .filter_map(|mut group| {
-            if remaining == 0 {
-                return None;
-            }
-            group.videos.truncate(remaining);
-            remaining -= group.videos.len();
-            Some(group)
-        })
-        .collect();
+    let mut page = Vec::new();
+    for group in groups {
+        if remaining == 0 {
+            break;
+        }
+        let take = remaining.min(group.videos.len());
+        if take == 0 {
+            continue;
+        }
+        page.push(FeedGroup {
+            label: group.label.clone(),
+            href: group.href.clone(),
+            videos: group.videos[..take].to_vec(),
+        });
+        remaining -= take;
+    }
     (page, total > limit)
 }
 
@@ -428,6 +445,8 @@ fn RecommendationSection(
 ) -> impl IntoView {
     let state = recommendation_state(&recommendations);
     let loading = recommendations.status == FeedStatus::Loading;
+    let ranked = ranked_recommendations(recommendations.videos.clone());
+    let (rec_limit, set_rec_limit) = signal(RECOMMENDATIONS_PAGE_SIZE);
     let refresh = (recommendations.enabled && recommendations.have_history)
         .then_some(on_refresh)
         .flatten()
@@ -504,7 +523,27 @@ fn RecommendationSection(
                         {tr("Global.Loading", "Loading…")}
                     </p>
                 })}
-                <VideoList videos=ranked_recommendations(recommendations.videos)/>
+                {move || {
+                    let (shown, has_more) =
+                        recommendation_page(&ranked, rec_limit.get());
+                    let shown = shown.to_vec();
+                    view! {
+                        <VideoList videos=shown/>
+                        {has_more.then(|| view! {
+                            <button
+                                type="button"
+                                class="feed-load-more"
+                                on:click=move |_| {
+                                    set_rec_limit.update(|limit| {
+                                        *limit += RECOMMENDATIONS_PAGE_SIZE
+                                    })
+                                }
+                            >
+                                {tr("Subscriptions.Load More Videos", "Load More Videos")}
+                            </button>
+                        })}
+                    }
+                }}
             </div>
         }
         .into_any(),
@@ -543,6 +582,8 @@ pub fn Home(
     // activity feed adds nothing: the section is the content, as
     // in the Vue overview's visible-activity check.
     let show_feed = recommendations.is_none() || !videos.is_empty() || status != FeedStatus::Ready;
+    let groups = group_by_channel(videos);
+    let (limit, set_limit) = signal(SUBSCRIPTIONS_PAGE_SIZE);
     view! {
         <div class="home" aria-busy=busy>
             <h2 class="page-title">{tr("Channel.Home.Home", "Home")}</h2>
@@ -554,17 +595,33 @@ pub fn Home(
                     on_refresh=on_refresh_recommendations
                 />
             })}
-            {show_feed.then(|| view! {
-                <FeedBody
-                    groups=group_by_channel(videos)
-                    status=status
-                    on_retry=on_retry
-                    empty_message=tr("Home Page.Nothing here yet", "Nothing here yet")
-                    empty_description=tr(
-                        "Home Page.Empty description",
-                        "Videos you start, playlists you use, downloads, and reminders will appear here.",
-                    )
-                />
+            {show_feed.then(move || view! {
+                {move || {
+                    let (page, has_more) = paginate_groups(&groups, limit.get());
+                    view! {
+                        <FeedBody
+                            groups=page
+                            status=status.clone()
+                            on_retry=on_retry
+                            empty_message=tr("Home Page.Nothing here yet", "Nothing here yet")
+                            empty_description=tr(
+                                "Home Page.Empty description",
+                                "Videos you start, playlists you use, downloads, and reminders will appear here.",
+                            )
+                        />
+                        {has_more.then(|| view! {
+                            <button
+                                type="button"
+                                class="feed-load-more"
+                                on:click=move |_| {
+                                    set_limit.update(|limit| *limit += SUBSCRIPTIONS_PAGE_SIZE)
+                                }
+                            >
+                                {tr("Subscriptions.Load More Videos", "Load More Videos")}
+                            </button>
+                        })}
+                    }
+                }}
             })}
         </div>
     }
@@ -607,15 +664,13 @@ pub fn Subscriptions(
             ),
         )
     };
+    let groups = group_by_day(videos, now_ms, utc_offset_minutes);
     let (limit, set_limit) = signal(SUBSCRIPTIONS_PAGE_SIZE);
     view! {
         <div class="subscriptions" aria-busy=busy>
             <h2 class="page-title">{tr("Subscriptions.Subscriptions", "Subscriptions")}</h2>
             {move || {
-                let (groups, has_more) = paginate_groups(
-                    group_by_day(videos.clone(), now_ms, utc_offset_minutes),
-                    limit.get(),
-                );
+                let (groups, has_more) = paginate_groups(&groups, limit.get());
                 view! {
                     <FeedBody
                         groups=groups
@@ -917,7 +972,7 @@ mod tests {
         let groups = group_by_day(videos, NOW, 0);
         assert_eq!(groups.len(), 2);
 
-        let (page, has_more) = paginate_groups(groups.clone(), SUBSCRIPTIONS_PAGE_SIZE);
+        let (page, has_more) = paginate_groups(&groups, SUBSCRIPTIONS_PAGE_SIZE);
         assert!(has_more);
         assert_eq!(page[0].label, "Today");
         assert_eq!(page[0].videos.len(), 80);
@@ -925,7 +980,7 @@ mod tests {
         assert_eq!(page[1].videos.len(), 20);
 
         // The next page reveals the rest and the button goes away.
-        let (page, has_more) = paginate_groups(groups.clone(), 2 * SUBSCRIPTIONS_PAGE_SIZE);
+        let (page, has_more) = paginate_groups(&groups, 2 * SUBSCRIPTIONS_PAGE_SIZE);
         assert!(!has_more);
         assert_eq!(
             page.iter().map(|group| group.videos.len()).sum::<usize>(),
@@ -933,13 +988,28 @@ mod tests {
         );
 
         // A limit inside the first group drops later groups whole.
-        let (page, has_more) = paginate_groups(groups, 10);
+        let (page, has_more) = paginate_groups(&groups, 10);
         assert!(has_more);
         assert_eq!(page.len(), 1);
         assert_eq!(page[0].videos.len(), 10);
 
-        let (page, has_more) = paginate_groups(Vec::new(), SUBSCRIPTIONS_PAGE_SIZE);
+        let (page, has_more) = paginate_groups(&[], SUBSCRIPTIONS_PAGE_SIZE);
         assert!(page.is_empty() && !has_more);
+    }
+
+    #[test]
+    fn recommendation_page_caps_the_mounted_cards() {
+        let ranked: Vec<VideoItem> = (0..30)
+            .map(|index| video(&format!("v{index}"), "A", "a", None))
+            .collect();
+        let (shown, has_more) = recommendation_page(&ranked, RECOMMENDATIONS_PAGE_SIZE);
+        assert_eq!(shown.len(), 24);
+        assert!(has_more);
+        let (shown, has_more) = recommendation_page(&ranked, 2 * RECOMMENDATIONS_PAGE_SIZE);
+        assert_eq!(shown.len(), 30);
+        assert!(!has_more);
+        let (shown, has_more) = recommendation_page(&[], RECOMMENDATIONS_PAGE_SIZE);
+        assert!(shown.is_empty() && !has_more);
     }
 
     #[test]
