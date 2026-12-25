@@ -4327,6 +4327,11 @@ impl Player {
                         .map(Format::from_value)
                         .collect();
                 self.set_formats(formats);
+                self.is_live = flag(doc, "liveNow")
+                    || doc
+                        .get("videoDetails")
+                        .is_some_and(|details| flag(details, "isLive"))
+                    || first_number(doc, &["liveTargetDurationSec"]).is_some_and(|secs| secs > 0.0);
                 Ok(commands)
             }
             Err(error) => {

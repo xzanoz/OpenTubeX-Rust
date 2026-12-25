@@ -6115,6 +6115,13 @@ pub struct WatchInfo {
     /// of a plain load with no manifest at all.
     pub playback_doc: Option<Value>,
     pub length_seconds: i64,
+    /// Live now per the document (`liveNow`/`isLive`/
+    /// `videoDetails.isLive`): gates downloads and the player's
+    /// live guards, which a manifest load never sets itself.
+    pub is_live: bool,
+    /// The `hideChapters` setting, filled by the shell like
+    /// `sponsor_skip_policy`; a bare document keeps chapters.
+    pub hide_chapters: bool,
     pub formats: Vec<crate::player::Format>,
     pub captions: Vec<crate::player::CaptionTrack>,
     /// SponsorBlock segments the shell already fetched for this
@@ -6140,9 +6147,26 @@ pub struct WatchInfo {
 }
 
 fn download_extension(format: &Value) -> String {
-    let container = text(format, "container");
-    if !container.trim().is_empty() {
-        return container.trim().to_ascii_lowercase();
+    // The container comes from the document: only known
+    // extensions may reach a label or a file name.
+    let container = text(format, "container").trim().to_ascii_lowercase();
+    if matches!(
+        container.as_str(),
+        "mp4"
+            | "webm"
+            | "m4a"
+            | "mp3"
+            | "mkv"
+            | "mov"
+            | "ogg"
+            | "opus"
+            | "flac"
+            | "wav"
+            | "ts"
+            | "m4v"
+            | "3gp"
+    ) {
+        return container;
     }
     let mime = text(format, "type");
     let mime = if mime.is_empty() {
@@ -6404,6 +6428,12 @@ impl WatchInfo {
                 Value::Object(playback)
             }),
             length_seconds: number(doc, "lengthSeconds").unwrap_or(0),
+            is_live: flag(doc, "liveNow")
+                || flag(doc, "isLive")
+                || doc
+                    .get("videoDetails")
+                    .is_some_and(|details| flag(details, "isLive")),
+            hide_chapters: false,
             formats: list(&["adaptiveFormats", "formatStreams", "legacyFormats"])
                 .iter()
                 .map(crate::player::Format::from_value)
@@ -6551,9 +6581,16 @@ pub fn watch_player(
     if info.length_seconds > 0 {
         player.duration = info.length_seconds as f64;
     }
+    // `load` reset it; the document is the live authority here.
+    player.is_live = info.is_live;
     // After `load` (which clears chapters) and the duration, so
-    // `set_chapters` can drop/clamp against it.
-    player.set_chapters(info.chapters.clone());
+    // `set_chapters` can drop/clamp against it. `hideChapters`
+    // empties the list, which also hides the chapter nav.
+    player.set_chapters(if info.hide_chapters {
+        Vec::new()
+    } else {
+        info.chapters.clone()
+    });
     (player, commands)
 }
 
@@ -7248,7 +7285,7 @@ pub fn WatchShell(
             </p>
                 }
             })}
-            {(!info.downloads.is_empty())
+            {(!info.is_live && info.downloads.iter().any(|option| !option.url.is_empty()))
                 .then(|| {
                     let downloads = info.downloads.clone();
                     view! {
@@ -9012,6 +9049,31 @@ mod tests {
             ),
             "https://inv.example/api/manifest/dash/id/v1"
         );
+    }
+
+    #[test]
+    fn live_document_gates_downloads_chapters_and_extension() {
+        let mut info = WatchInfo::from_value(&json!({
+            "videoId": "v1", "title": "Live", "liveNow": true,
+            "lengthSeconds": 0,
+            "chapters": [{ "title": "Intro", "start": 0 }],
+            "formatStreams": [{
+                "itag": 18, "qualityLabel": "360p", "height": 360,
+                "container": "mp4/../../evil", "type": "video/mp4"
+            }]
+        }));
+        assert!(info.is_live);
+        // A hostile container falls back to the mime type, never
+        // reaching a label or file name.
+        assert_eq!(info.downloads[0].label, "360p video+audio MP4");
+        info.resolve_downloads("https://instance.example");
+        assert!(info.downloads[0].filename.ends_with(".mp4"));
+        assert!(!info.downloads[0].filename.contains('/'));
+
+        info.hide_chapters = true;
+        let (player, _) = watch_player(&info, &[], crate::player::SabrUmpHost::Absent);
+        assert!(player.is_live);
+        assert!(player.chapters.is_empty());
     }
 
     #[test]

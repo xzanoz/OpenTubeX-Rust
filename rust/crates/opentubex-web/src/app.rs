@@ -10483,6 +10483,7 @@ fn render_destination(
                             info.segments = sponsor.segments.clone();
                         }
                         info.sponsor_skip_policy = Some(sponsor.policy.clone());
+                        info.hide_chapters = snapshot.setting_bool("hideChapters", false);
                         // Watching records history (persisted by
                         // the save effect). Probe a clone first so
                         // a no-op re-render never touches the
