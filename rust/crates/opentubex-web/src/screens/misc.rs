@@ -670,9 +670,38 @@ const COLOR_OPTIONS: &[&str] = &[
 
 /// `(panel, values)` of a known Vue `FtSelect` setting, from the
 /// `*_VALUES` constants of `src/renderer/components/Settings/**`.
-/// Dynamic lists the shell owns (regions, external players, fonts,
-/// landing pages) are absent on purpose: those rows keep whatever
-/// options the shell supplies instead of a stale copy here.
+/// Dynamic lists the shell owns (external players, fonts) are
+/// absent on purpose: those rows keep whatever options the shell
+/// supplies instead of a stale copy here.
+/// Region options from `static/geolocations/en-US.json`
+/// (`{names, codes}`, 111 parallel entries), parsed once.
+/// English names only: the Vue per-locale file needs the
+/// active locale, which this catalog does not receive.
+fn region_options() -> Vec<(String, String)> {
+    static OPTIONS: std::sync::OnceLock<Vec<(String, String)>> = std::sync::OnceLock::new();
+    OPTIONS
+        .get_or_init(|| {
+            let doc: Value = serde_json::from_str(include_str!(
+                "../../../../../static/geolocations/en-US.json"
+            ))
+            .unwrap_or(Value::Null);
+            let list = |key: &str| {
+                doc.get(key)
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default()
+            };
+            list("codes")
+                .iter()
+                .zip(list("names").iter())
+                .filter_map(|(code, name)| {
+                    Some((code.as_str()?.to_owned(), name.as_str()?.to_owned()))
+                })
+                .collect()
+        })
+        .clone()
+}
+
 fn select_catalog(key: &str) -> Option<(&'static str, Vec<String>)> {
     let values: &[&str] = match key {
         // General
@@ -683,6 +712,25 @@ fn select_catalog(key: &str) -> Option<(&'static str, Vec<String>)> {
                 all
             }))
         }
+        "region" => {
+            return Some((
+                "general",
+                region_options().into_iter().map(|(code, _)| code).collect(),
+            ))
+        }
+        // `NAVIGATION_ITEM_DEFINITIONS` minus `twitch` (needs
+        // yt-dlp); Trending stays, the web shell serves it.
+        "landingPage" => &[
+            "home",
+            "subscriptions",
+            "userplaylists",
+            "history",
+            "subscribedchannels",
+            "trending",
+            "popular",
+            "stats",
+            "notes",
+        ],
         "startupBehavior" => &[
             "loadAllTabs",
             "restoreTabLoadState",
@@ -889,6 +937,7 @@ fn select_catalog(key: &str) -> Option<(&'static str, Vec<String>)> {
     };
     let panel = match key {
         "currentLocale"
+        | "landingPage"
         | "startupBehavior"
         | "avoidTranslation"
         | "avoidTranslationLanguages"
@@ -1053,6 +1102,9 @@ fn human_option_label(value: &str) -> String {
 
 /// Options of a known Vue select setting, `(value, label)` pairs.
 pub fn setting_select_options(key: &str) -> Option<Vec<(String, String)>> {
+    if key == "region" {
+        return Some(region_options());
+    }
     select_catalog(key).map(|(_, values)| {
         values
             .into_iter()
@@ -7466,6 +7518,33 @@ mod tests {
             "defaultInvidiousInstance"
         ));
         assert!(!invidious_picker_visible("general", "theme"));
+    }
+
+    #[test]
+    fn region_and_landing_page_are_selects() {
+        let mut region = SettingDef::from_value(&json!({
+            "key": "region", "label": "Region",
+            "panel": "general", "kind": "text", "value": "MY"
+        }));
+        enrich_setting_def(&mut region);
+        assert_eq!(region.panel, "general");
+        let SettingKind::Select(options) = &region.kind else {
+            panic!("region must be a select");
+        };
+        assert_eq!(options.len(), 111);
+        assert!(options.contains(&("MY".into(), "Malaysia".into())));
+        assert!(region.apply_change(json!("ID")));
+        assert!(!region.apply_change(json!("XX")));
+
+        let mut landing = SettingDef::from_value(&json!({
+            "key": "landingPage", "label": "Landing Page",
+            "panel": "general", "kind": "text", "value": "subscriptions"
+        }));
+        enrich_setting_def(&mut landing);
+        assert_eq!(landing.panel, "general");
+        assert!(matches!(landing.kind, SettingKind::Select(_)));
+        assert!(landing.apply_change(json!("history")));
+        assert!(!landing.apply_change(json!("settings")));
     }
 
     #[test]

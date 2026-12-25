@@ -502,6 +502,10 @@ fn write_download(
     }
 }
 
+/// Hard ceiling for one native download. Media above this is
+/// yt-dlp's job; an endless chunked body must not fill the disk.
+const MAX_DOWNLOAD_BYTES: u64 = 32 * 1024 * 1024 * 1024;
+
 fn stream_body(
     mut response: HttpResponse,
     file: &mut std::fs::File,
@@ -526,6 +530,11 @@ fn stream_body(
         file.write_all(&buffer[..read])
             .map_err(|e| format!("cannot write download file: {e}"))?;
         written += read as u64;
+        if written > MAX_DOWNLOAD_BYTES {
+            return Err(format!(
+                "download exceeds the {MAX_DOWNLOAD_BYTES} byte limit"
+            ));
+        }
         progress(written, total);
     }
     if total.is_some_and(|total| written != total) {

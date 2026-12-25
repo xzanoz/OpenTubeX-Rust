@@ -1924,7 +1924,7 @@ pub fn cast_power_save_sync(
     })
     .map_err(|error| error.to_string())?;
     receiver
-        .recv()
+        .recv_timeout(std::time::Duration::from_secs(5))
         .map_err(|_| "cast power save sync did not run".to_string())?
 }
 

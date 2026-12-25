@@ -1034,7 +1034,10 @@ fn download_start(
 
 /// Snapshots of remembered downloads, oldest first.
 #[tauri::command]
-fn download_list(window: tauri::WebviewWindow, state: tauri::State<'_, AppState>) -> Result<Vec<Value>, String> {
+fn download_list(
+    window: tauri::WebviewWindow,
+    state: tauri::State<'_, AppState>,
+) -> Result<Vec<Value>, String> {
     if !cast_discovery::renderer_window(window.label()) {
         return Err("unknown window".to_string());
     }
@@ -1045,7 +1048,11 @@ fn download_list(window: tauri::WebviewWindow, state: tauri::State<'_, AppState>
 /// Asks an active download to stop; its partial file is removed.
 /// Returns whether a running download was found.
 #[tauri::command]
-fn download_cancel(window: tauri::WebviewWindow, state: tauri::State<'_, AppState>, id: u64) -> Result<bool, String> {
+fn download_cancel(
+    window: tauri::WebviewWindow,
+    state: tauri::State<'_, AppState>,
+    id: u64,
+) -> Result<bool, String> {
     if !cast_discovery::renderer_window(window.label()) {
         return Err("unknown window".to_string());
     }
@@ -1079,7 +1086,11 @@ fn find_download(state: &AppState, id: u64) -> Result<Arc<DownloadJob>, String> 
 /// transfer. Unknown ids and downloads that are not active are
 /// errors, never pretend successes. Returns the job snapshot.
 #[tauri::command]
-fn download_pause(window: tauri::WebviewWindow, state: tauri::State<'_, AppState>, id: u64) -> Result<Value, String> {
+fn download_pause(
+    window: tauri::WebviewWindow,
+    state: tauri::State<'_, AppState>,
+    id: u64,
+) -> Result<Value, String> {
     if !cast_discovery::renderer_window(window.label()) {
         return Err("unknown window".to_string());
     }
@@ -1097,7 +1108,11 @@ fn download_pause(window: tauri::WebviewWindow, state: tauri::State<'_, AppState
 /// Resumes a paused download. Unknown ids and downloads that are
 /// not paused are errors. Returns the job snapshot.
 #[tauri::command]
-fn download_resume(window: tauri::WebviewWindow, state: tauri::State<'_, AppState>, id: u64) -> Result<Value, String> {
+fn download_resume(
+    window: tauri::WebviewWindow,
+    state: tauri::State<'_, AppState>,
+    id: u64,
+) -> Result<Value, String> {
     if !cast_discovery::renderer_window(window.label()) {
         return Err("unknown window".to_string());
     }

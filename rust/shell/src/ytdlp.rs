@@ -276,6 +276,7 @@ const DENIED_CUSTOM_ARGS: &[&str] = &[
     "--config-locations",
     "--cookies",
     "--cookies-from-browser",
+    "--dump-pages",
     "--download-archive",
     "--downloader",
     "--downloader-args",
@@ -284,6 +285,7 @@ const DENIED_CUSTOM_ARGS: &[&str] = &[
     "--exec-before-download",
     "--external-downloader",
     "--external-downloader-args",
+    "--force-overwrites",
     "--ffmpeg-location",
     "--js-runtimes",
     "--legacy-server-connect",
@@ -291,6 +293,7 @@ const DENIED_CUSTOM_ARGS: &[&str] = &[
     "--load-pages",
     "--mark-watched",
     "--metadata-from-title",
+    "--netrc",
     "--netrc-cmd",
     "--netrc-location",
     "--no-check-certificates",
@@ -304,6 +307,7 @@ const DENIED_CUSTOM_ARGS: &[&str] = &[
     "--ppa",
     "--prefer-insecure",
     "--prefer-unsecure",
+    "--print-traffic",
     "--print-to-file",
     "--remote-components",
     "--replace-in-metadata",
@@ -315,15 +319,16 @@ const DENIED_CUSTOM_ARGS: &[&str] = &[
     "--update-to",
     "--use-postprocessor",
     "--username",
+    "--verbose",
     "--video-password",
     "--write-pages",
 ];
 // Exact options win over abbreviations, so these prefixes of denied
 // options are safe.
-const ALLOWED_PREFIXES: &[&str] = &["--netrc", "--print"];
+const ALLOWED_PREFIXES: &[&str] = &["--print"];
 // -U/--update, -a/--batch-file, -P/--paths, -o/--output, and the
 // credential shorts -u/--username, -p/--password, -2/--twofactor.
-const DENIED_SHORT_ARGS: &str = "UaPoup2";
+const DENIED_SHORT_ARGS: &str = "UaPoup2v";
 // Short options that take a value consume the rest of a combined
 // argument such as `-fbest`.
 const SHORT_ARGS_WITH_VALUES: &str = "2INOPRSafoprtu";
@@ -4978,7 +4983,6 @@ mod tests {
             "--format",
             "-fbest",
             "--print",
-            "--netrc",
             "-n",
             "--user-agent",
             "--no-mark-watched",
@@ -5011,7 +5015,7 @@ mod tests {
             vec!["https://example.com/watch"],
             vec!["--no-playlist", "https://example.com/watch"],
             vec!["--format=best", "ytsearch:term"],
-            vec!["--netrc", "https://example.com/watch"],
+            vec!["--write-thumbnail", "https://example.com/watch"],
             vec!["--progress", "https://example.com/watch"],
             vec!["--geo-bypass", "https://example.com/watch"],
             vec!["-x", "example.com/watch"],
@@ -5045,7 +5049,7 @@ mod tests {
             vec!["-f", "best"],
             vec!["-xf", "best"],
             vec!["-fbest", "--write-thumbnail"],
-            vec!["--netrc", "--write-thumbnail"],
+            vec!["--progress", "--write-thumbnail"],
             vec!["--geo-bypass", "--write-thumbnail"],
             vec!["--geo-bypass-country", "ID"],
         ] {

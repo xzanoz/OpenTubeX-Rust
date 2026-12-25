@@ -2262,3 +2262,16 @@ article:has(> .ft-list-video) .card-meta { margin-top: 3px; color: var(--text-mu
 
 .twitchChatMessages { max-height: 420px; overflow-y: auto; }
 .twitchChatMessage { overflow-wrap: anywhere; }
+
+/* Rail: scrollbar only on hover (fine pointers), never on
+   touch; nav targets keep a 44px floor at every width. */
+@media (min-width: 721px) {
+  .side-nav { scrollbar-color: transparent transparent; }
+  .side-nav:hover { scrollbar-color: var(--border) transparent; }
+}
+@media (pointer: coarse) {
+  .side-nav { scrollbar-width: none; }
+  .side-nav::-webkit-scrollbar { display: none; }
+}
+.side-nav > button, .side-nav > a,
+.platform-menu-button, .nav-more-button { min-height: 44px; }

@@ -3091,7 +3091,15 @@ pub async fn pairing_action(
     mut username: Option<String>,
 ) -> Result<serde_json::Value, String> {
     if !crate::cast_discovery::renderer_window(window.label()) {
-        for secret in [&mut account_token, &mut privacy_key, &mut privacy_salt, &mut username].into_iter().flatten() {
+        for secret in [
+            &mut account_token,
+            &mut privacy_key,
+            &mut privacy_salt,
+            &mut username,
+        ]
+        .into_iter()
+        .flatten()
+        {
             wipe_string(secret);
         }
         return Err("unknown window".to_string());
