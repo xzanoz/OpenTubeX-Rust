@@ -1999,7 +1999,15 @@ pub fn settings_export_ndjson(defs: &[SettingDef]) -> String {
         if def.key.is_empty() || !is_transferable_setting(&def.key) {
             continue;
         }
-        out.push_str(&serde_json::json!({ "_id": def.key, "value": def.value }).to_string());
+        let value = match (&def.key, &def.value) {
+            (key, Value::String(text)) if key == "defaultInvidiousInstance" => Value::String(
+                opentubex_core::non_transferable_settings::sanitize_default_invidious_instance(
+                    text,
+                ),
+            ),
+            _ => def.value.clone(),
+        };
+        out.push_str(&serde_json::json!({ "_id": def.key, "value": value }).to_string());
         out.push('\n');
     }
     out
@@ -2065,7 +2073,7 @@ pub fn parse_settings_import(content: &str) -> Result<Vec<(String, Value)>, Stri
 /// A pairing code the user pasted, `opentubex-pairing:` (QR) or
 /// `opentubex-pairing-invite:` (invite) plus base64url JSON, as
 /// `src/renderer/helpers/sync-server-pairing.js` frames it.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct PairingCode {
     pub invite: bool,
     pub origin: String,
@@ -2077,6 +2085,19 @@ pub struct PairingCode {
     /// QR codes only: the device asking to be paired.
     pub recipient_device_name: Option<String>,
     pub payload: Value,
+}
+
+impl std::fmt::Debug for PairingCode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PairingCode")
+            .field("invite", &self.invite)
+            .field("origin", &self.origin)
+            .field("session_id", &self.session_id)
+            .field("comparison_code", &self.comparison_code)
+            .field("recipient_device_name", &self.recipient_device_name)
+            .field("payload", &"<redacted>")
+            .finish()
+    }
 }
 
 /// Validates a pasted pairing code with the core codec

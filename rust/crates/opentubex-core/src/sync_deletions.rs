@@ -73,9 +73,34 @@ fn parse_json_string(input: &str) -> Option<(String, &str)> {
     }
     let mut out = String::new();
     let mut escaped = false;
-    for (index, ch) in chars {
+    let mut chars = chars.peekable();
+    while let Some((index, ch)) = chars.next() {
         if escaped {
             match ch {
+                'u' => {
+                    let read_hex = |chars: &mut std::iter::Peekable<std::str::CharIndices<'_>>| {
+                        let mut value = 0u32;
+                        for _ in 0..4 {
+                            value = value * 16 + chars.next()?.1.to_digit(16)?;
+                        }
+                        Some(value)
+                    };
+                    let first = read_hex(&mut chars)?;
+                    let code = if (0xD800..0xDC00).contains(&first) {
+                        // High surrogate: require a following \uXXXX low surrogate.
+                        if chars.next()?.1 != '\\' || chars.next()?.1 != 'u' {
+                            return None;
+                        }
+                        let second = read_hex(&mut chars)?;
+                        if !(0xDC00..0xE000).contains(&second) {
+                            return None;
+                        }
+                        0x10000 + ((first - 0xD800) << 10) + (second - 0xDC00)
+                    } else {
+                        first
+                    };
+                    out.push(char::from_u32(code)?);
+                }
                 '"' => out.push('"'),
                 '\\' => out.push('\\'),
                 '/' => out.push('/'),
@@ -199,7 +224,11 @@ pub struct Mark {
 pub fn read_marks(marks: &[Mark], now: f64) -> Vec<Mark> {
     marks
         .iter()
-        .filter(|mark| mark.at.is_finite() && now - mark.at < MARK_MAX_AGE_MS)
+        .filter(|mark| {
+            mark.at.is_finite()
+                && mark.at - now <= MARK_MAX_AGE_MS
+                && now - mark.at < MARK_MAX_AGE_MS
+        })
         .cloned()
         .collect()
 }

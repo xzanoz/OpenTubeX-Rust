@@ -2489,7 +2489,23 @@ fn parse_opml_feeds(content: &str) -> Vec<(String, Option<String>, Vec<String>)>
     while let Some(found) = lower[position..].find("<outline") {
         let start = position + found;
         let after = &lower[start + "<outline".len()..];
-        let Some(tag_end) = markup[start..].find('>') else {
+        let Some(tag_end) = ({
+            let mut quote: Option<u8> = None;
+            let mut found = None;
+            for (offset, byte) in markup[start..].bytes().enumerate() {
+                match quote {
+                    Some(q) if byte == q => quote = None,
+                    Some(_) => {}
+                    None if byte == b'"' || byte == b'\'' => quote = Some(byte),
+                    None if byte == b'>' => {
+                        found = Some(offset);
+                        break;
+                    }
+                    None => {}
+                }
+            }
+            found
+        }) else {
             break;
         };
         let tag = &markup[start..start + tag_end + 1];

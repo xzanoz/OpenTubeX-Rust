@@ -579,8 +579,12 @@ pub fn extract_channel_id_from_uploader_url(uploader_url: &str) -> String {
         let start = search_from + found;
         let id_start = start + "channel/".len();
         let boundary_before = start == 0 || trimmed.as_bytes()[start - 1] == b'/';
-        if boundary_before && id_start + YOUTUBE_CHANNEL_ID_LENGTH <= trimmed.len() {
-            let candidate = &trimmed[id_start..id_start + YOUTUBE_CHANNEL_ID_LENGTH];
+        if boundary_before {
+            let Some(candidate) = trimmed.get(id_start..id_start + YOUTUBE_CHANNEL_ID_LENGTH)
+            else {
+                search_from = start + 1;
+                continue;
+            };
             let after = trimmed[id_start + YOUTUBE_CHANNEL_ID_LENGTH..]
                 .chars()
                 .next();

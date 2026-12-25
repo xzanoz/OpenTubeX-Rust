@@ -197,7 +197,7 @@ fn parse_watch_video_id(title_url: &str) -> Option<String> {
 /// whatever its case, as the source's global replace does.
 fn channel_id_from_url(url: &str) -> String {
     const NEEDLE: &str = "https://www.youtube.com/channel/";
-    let lower = url.to_lowercase();
+    let lower = url.to_ascii_lowercase();
     let mut result = String::new();
     let mut rest = url;
     let mut rest_lower = lower.as_str();

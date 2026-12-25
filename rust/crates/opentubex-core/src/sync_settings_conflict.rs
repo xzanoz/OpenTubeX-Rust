@@ -919,6 +919,7 @@ pub fn parse_json(text: &str) -> Option<JsonValue> {
     let mut parser = JsonParser {
         chars: text.chars().collect(),
         position: 0,
+        depth: 0,
     };
     parser.skip_whitespace();
     let value = parser.value()?;
@@ -929,6 +930,7 @@ pub fn parse_json(text: &str) -> Option<JsonValue> {
 struct JsonParser {
     chars: Vec<char>,
     position: usize,
+    depth: usize,
 }
 
 impl JsonParser {
@@ -947,6 +949,18 @@ impl JsonParser {
     }
 
     fn value(&mut self) -> Option<JsonValue> {
+        // Remote/imported setting strings are untrusted; unbounded
+        // nesting would overflow the stack in parse/equality/stringify.
+        if self.depth >= 128 {
+            return None;
+        }
+        self.depth += 1;
+        let result = self.value_inner();
+        self.depth -= 1;
+        result
+    }
+
+    fn value_inner(&mut self) -> Option<JsonValue> {
         match self.peek()? {
             '{' => {
                 self.position += 1;

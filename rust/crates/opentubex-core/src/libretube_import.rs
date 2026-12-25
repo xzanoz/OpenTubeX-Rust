@@ -180,10 +180,12 @@ pub fn extract_channel_id_from_uploader_url(value: Option<&Value>) -> String {
             continue;
         }
         let rest = &trimmed[index + "channel/".len()..];
-        if rest.len() >= 24 && is_channel_id(&rest[..24]) {
-            let after = rest[24..].chars().next();
-            if after.is_none() || matches!(after, Some('/' | '?' | '#')) {
-                return rest[..24].to_string();
+        if let Some(candidate) = rest.get(..24) {
+            if is_channel_id(candidate) {
+                let after = rest[24..].chars().next();
+                if after.is_none() || matches!(after, Some('/' | '?' | '#')) {
+                    return candidate.to_string();
+                }
             }
         }
     }
