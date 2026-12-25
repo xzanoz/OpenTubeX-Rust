@@ -2033,6 +2033,7 @@ fn start_cast_media_proxy_on(
 }
 
 /// Whether `path` names an executable FFmpeg.
+#[cfg(test)]
 fn ffmpeg_available(path: &Path) -> bool {
     resolve_ffmpeg(path).is_some()
 }

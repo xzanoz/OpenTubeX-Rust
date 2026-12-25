@@ -1307,6 +1307,7 @@ fn cast_select_device(
 /// without it the start is rejected rather than casting silent
 /// video. A failed start stops the proxy and frees the slot.
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 async fn cast_start(
     window: tauri::WebviewWindow,
     app: tauri::AppHandle,

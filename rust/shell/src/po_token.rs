@@ -4205,8 +4205,10 @@ mod tests {
                 None,
             ),
         ] {
-            let error =
-                validate_mint_fetch(url, method, &headers, body).expect_err("refused mint fetch");
+            let error = match validate_mint_fetch(url, method, &headers, body) {
+                Ok(_) => panic!("refused mint fetch"),
+                Err(error) => error,
+            };
             assert!(error.starts_with(FETCH_UNAVAILABLE), "{error}");
             assert!(!error.contains("secret"), "{error}");
         }
