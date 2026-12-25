@@ -18,11 +18,28 @@ pub struct ServerCredentials {
 }
 
 fn is_on(url: &str, base: &str) -> bool {
-    !base.is_empty()
-        && (url == base
-            || url
-                .strip_prefix(base)
-                .is_some_and(|rest| rest.starts_with('/') || rest.starts_with('?')))
+    // Only web servers carry these credentials; an opaque
+    // scheme's origin compares equal to every other opaque
+    // origin.
+    let Some((scheme, _)) = base.split_once(':') else {
+        return false;
+    };
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return false;
+    }
+    // A server that decodes `%2f`/`%5c` in the path could be
+    // walked out of the instance with them; real API paths
+    // never carry them (continuation tokens ride in the query,
+    // which is not checked).
+    let path = url.split(['?', '#']).next().unwrap_or(url);
+    let path = path.to_ascii_lowercase();
+    if path.contains("%2f") || path.contains("%5c") {
+        return false;
+    }
+    // Origin and dot-segment aware, unlike a string prefix: a
+    // request for `.../base/../other` does not belong to a
+    // server under `.../base`.
+    crate::invidious_authorization::is_invidious_instance_url(url, base)
 }
 
 /// The credentials of the server that `url` belongs to: only that
@@ -177,6 +194,34 @@ fn percent_encode(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn credentials_do_not_escape_the_instance_path() {
+        let servers = ServerCredentials {
+            api_server_url: "https://example.test/invidious".to_string(),
+            api_server_authorization: Some("Basic secret".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            server_authorization("https://example.test/invidious/api/v1/stats", &servers),
+            Some("Basic secret".to_string())
+        );
+        for url in [
+            "https://example.test/invidious/../admin",
+            "https://example.test/invidious/%2e%2e/admin",
+            "https://example.test/invidious\\..\\admin",
+            "https://example.test/invidious%2f..%2fadmin",
+            "https://example.test/invidious%5c..%5cadmin",
+        ] {
+            assert_eq!(server_authorization(url, &servers), None, "{url}");
+        }
+        let opaque = ServerCredentials {
+            api_server_url: "foo:/base".to_string(),
+            api_server_authorization: Some("Basic secret".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(server_authorization("bar:/base/api", &opaque), None);
+    }
 
     fn servers() -> ServerCredentials {
         ServerCredentials {
