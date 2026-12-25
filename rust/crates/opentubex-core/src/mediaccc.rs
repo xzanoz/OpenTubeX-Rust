@@ -396,12 +396,12 @@ pub fn talk_search_page(
 ) -> Page {
     let total = parse_int(total_header);
     let per_page = parse_int(per_page_header)
-        .filter(|per_page| *per_page != 0)
+        .filter(|per_page| *per_page > 0)
         .unwrap_or(SEARCH_PAGE_SIZE);
     let has_more = !events.is_empty()
         && match total {
             None => events.len() as i64 >= per_page,
-            Some(total) => page * per_page < total,
+            Some(total) => page.saturating_mul(per_page) < total,
         };
     Page {
         results: events

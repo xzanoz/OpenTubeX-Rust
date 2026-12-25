@@ -161,14 +161,7 @@ fn count(doc: &Value, key: &str) -> Option<i64> {
 /// `httpsUrl` in `src/platforms/normalize.js`, reduced to what the
 /// screens need: an https address without credentials, else empty.
 fn https_url(value: &str) -> String {
-    let Some(rest) = value.strip_prefix("https://") else {
-        return String::new();
-    };
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
-    if authority.is_empty() || authority.contains('@') {
-        return String::new();
-    }
-    value.to_owned()
+    opentubex_core::platform_normalize::https_url(Some(value))
 }
 
 /// A video, track, clip or live stream (`PlatformItem`).
@@ -203,10 +196,17 @@ impl ExternalItem {
         // all, so the address itself still names the stream.
         // No account is involved: the stream page and its chat
         // read signed out.
-        let is_live = ["isLive", "liveNow"]
-            .iter()
-            .any(|key| doc.get(key).and_then(Value::as_bool) == Some(true))
-            || (platform == "twitch" && twitch_live_login(&url).is_some());
+        // An explicit flag wins, including `false` from a
+        // round-tripped document; the address only names the
+        // stream when no flag is present at all.
+        let mut flagged = None;
+        for key in ["isLive", "liveNow"] {
+            if let Some(value) = doc.get(key).and_then(Value::as_bool) {
+                flagged = Some(flagged.unwrap_or(false) || value);
+            }
+        }
+        let is_live =
+            flagged.unwrap_or_else(|| platform == "twitch" && twitch_live_login(&url).is_some());
         Self {
             platform,
             id: text(doc, "id"),
