@@ -1514,8 +1514,6 @@ jobs:
       SHELL_RESULT: ${{ needs.shell.result }}
       ANDROID_RESULT: ${{ needs.android.result }}
       IOS_RESULT: ${{ needs.ios.result }}
-      IOS_OUTCOME: ${{ needs.ios.outcome }}
-      SHELL_OUTCOME: ${{ needs.shell.outcome }}
       TVOS_RESULT: ${{ needs.tvos.result }}
       EVENT_NAME: ${{ github.event_name }}
     steps:
@@ -1550,10 +1548,26 @@ jobs:
           }
           check rust "$RUST_RESULT"
           check web "$WEB_RESULT"
-          check shell "$SHELL_RESULT"
+          # macOS legs are best-effort: GitHub cancels them in
+          # queue after ~15 minutes with no runner allocated,
+          # reported here as abandoned/cancelled. That is not
+          # coverage and not a code failure; a real ubuntu or
+          # windows shell failure still fails the run itself.
+          check_best_effort() {
+            echo "| $1 | $2 |" >> "$GITHUB_STEP_SUMMARY"
+            case "$2" in
+              success) ;;
+              abandoned|cancelled)
+                echo "::warning::$1 $2: no macOS runner allocated, not coverage" ;;
+              *)
+                echo "::error::$1 result: $2"
+                fail=1
+                ;;
+            esac
+          }
+          check_best_effort shell "$SHELL_RESULT"
           check android "$ANDROID_RESULT"
-          check ios "$IOS_RESULT"
-          echo "ios outcome: $IOS_OUTCOME; shell outcome: $SHELL_OUTCOME (macOS legs are best-effort: a cancelled outcome means no macOS/iOS runner was allocated, not coverage)" >> "$GITHUB_STEP_SUMMARY"
+          check_best_effort ios "$IOS_RESULT"
           check tvos "$TVOS_RESULT"
           echo "macOS shell leg and ios have no concurrency group; runner allocation queues them, and a superseded pull-request run is cancelled whole by workflow concurrency by design. Evidence artifacts, only when their jobs above succeeded: opentubex-shell-Linux, opentubex-shell-Windows, opentubex-shell-macOS, opentubex-shell-android-debug, opentubex-shell-ios-simulator (7 days each), opentubex-gen-apple-generated (14 days); a skipped iOS job on a pull request uploaded neither iOS artifact. A pending or cancelled macOS/iOS job produced no evidence and is not a pass, and an artifact alone is not an install; the Android emulator and iOS simulator steps in their jobs are the install evidence, and neither is a device run." >> "$GITHUB_STEP_SUMMARY"
           echo "Desktop shell not covered by a green run: the macOS leg builds on macos-latest (Apple silicon), so it is an arm64 .app/.dmg only, with no Intel or universal build, and signing/notarization happen only on push/manual runs when the Apple secrets are set (pull-request bundles are unsigned by design); no leg installs or launches the app." >> "$GITHUB_STEP_SUMMARY"
