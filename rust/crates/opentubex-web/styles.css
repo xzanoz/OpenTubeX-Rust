@@ -1,18 +1,20 @@
-/* OpenTubeX web renderer. Dark by default, light via prefers-color-scheme.
+/* OpenTubeX web renderer. Tally Dark by default (the original
+   openTubeXDark tokens); a light theme chosen in Settings
+   repaints through the inline palette apply_theme sets.
    No external fonts or assets; system font stack only. */
 
 :root {
   color-scheme: dark;
-  --bg: #181818;
-  --bg-raised: #212121;
-  --bg-hover: #2c2c2c;
-  --bg-input: #121212;
-  --text: #f1f1f1;
-  --text-muted: #aaa;
-  --border: #303030;
-  --accent: #e62117;
-  --accent-hover: #c81e15;
-  --accent-soft: rgba(230, 33, 23, 0.16);
+  --bg: #111;
+  --bg-raised: #1a1a1a;
+  --bg-hover: #262626;
+  --bg-input: #1e1e1e;
+  --text: #f2f2f2;
+  --text-muted: #a3a3a3;
+  --border: rgba(255, 255, 255, 0.12);
+  --accent: #f34132;
+  --accent-hover: #d9362a;
+  --accent-soft: rgba(243, 65, 50, 0.18);
   --ok: #2ba640;
   --warn: #f0a020;
   --error: #ff6b61;
@@ -20,22 +22,6 @@
   --radius-sm: 8px;
   --nav-width: 220px;
   --shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
-}
-
-@media (prefers-color-scheme: light) {
-  :root {
-    color-scheme: light;
-    --bg: #f9f9f9;
-    --bg-raised: #fff;
-    --bg-hover: #ececec;
-    --bg-input: #fff;
-    --text: #0f0f0f;
-    --text-muted: #606060;
-    --border: #e0e0e0;
-    --accent-soft: rgba(230, 33, 23, 0.1);
-    --error: #c81e15;
-    --shadow: 0 8px 24px rgba(0, 0, 0, 0.14);
-  }
 }
 
 * { box-sizing: border-box; }
@@ -624,20 +610,39 @@ input[type="checkbox"], input[type="radio"] {
 
 /* ---------- settings and profiles ---------- */
 
-.settings-panels {
-  display: grid;
-  grid-template-columns: 220px minmax(0, 1fr);
-  gap: 24px;
-  align-items: start;
+.settings > input[type="search"] {
+  width: 100%;
+  margin-bottom: 14px;
 }
 
-.settings-panels > nav, .profileList {
+/* Category chips: one wrapping row on desktop, one scrolling
+   row on phones. Never full-width pills. */
+.settings-panels {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 18px;
+}
+
+.settings-panels button {
+  flex: none;
+  padding: 0.45em 1em;
+  font-size: 0.92rem;
+}
+
+.settings-panels .active, .settings-panels .current {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+  font-weight: 600;
+}
+
+.profileList {
   display: flex;
   flex-direction: column;
   gap: 4px;
 }
 
-.settings-panels > nav button, .profileList button {
+.profileList button {
   text-align: left;
   background: none;
   border: none;
@@ -645,11 +650,8 @@ input[type="checkbox"], input[type="radio"] {
   padding: 0.6em 0.8em;
 }
 
-.settings-panels > nav button:hover, .profileList button:hover {
-  background: var(--bg-hover);
-}
+.profileList button:hover { background: var(--bg-hover); }
 
-.settings-panels .active, .settings-panels .current,
 .profileList .openedProfile, .profileList .active {
   background: var(--accent-soft);
   font-weight: 600;
@@ -804,6 +806,9 @@ input[type="checkbox"], input[type="radio"] {
 
 /* ---------- about ---------- */
 
+.about { max-width: 640px; }
+.about h2 { font-size: 1.6rem; margin-bottom: 2px; }
+
 .about .version, .runtimeVersions, .commit {
   color: var(--text-muted);
   font-size: 0.9rem;
@@ -812,8 +817,41 @@ input[type="checkbox"], input[type="radio"] {
 
 .commit { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
 
-.links { display: flex; gap: 14px; flex-wrap: wrap; margin-top: 14px; }
-.links a { color: var(--accent); }
+.about .chunk {
+  margin: 18px 0 0;
+  padding: 16px;
+  background: var(--bg-raised);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+}
+
+.about .chunk h3 {
+  margin: 0 0 10px;
+  font-size: 0.82rem;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--text-muted);
+}
+
+.about .note { margin-top: 10px; color: var(--text-muted); font-size: 0.9rem; }
+
+.links { display: flex; gap: 8px; flex-wrap: wrap; }
+.links a {
+  padding: 0.4em 0.9em;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--bg-hover);
+  color: var(--text);
+  font-size: 0.92rem;
+}
+.links a:hover { border-color: var(--accent); text-decoration: none; }
+
+/* Tab strip: compact chips, close button tucked in. */
+.tab-bar button { padding: 0.35em 0.85em; font-size: 0.92rem; }
+.tab-bar button[aria-label^="Close tab"] { padding: 0.35em 0.55em; }
+
+/* "More" overflow menu: phones only (see the mobile block). */
+.nav-more { display: none; }
 
 /* ---------- small screens (390px phones) ---------- */
 
@@ -832,30 +870,82 @@ input[type="checkbox"], input[type="radio"] {
     inset: auto 0 0 0;
     height: auto;
     flex-direction: row;
-    justify-content: space-around;
+    justify-content: space-between;
     gap: 2px;
-    padding: 6px 6px calc(6px + env(safe-area-inset-bottom));
+    padding: 6px 4px calc(6px + env(safe-area-inset-bottom));
     border-right: none;
     border-top: 1px solid var(--border);
-    overflow-x: auto;
-    overflow-y: hidden;
+    overflow: visible;
     z-index: 10;
     box-shadow: var(--shadow);
   }
 
-  .side-nav button, .side-nav a {
+  .side-nav > button, .side-nav > a {
     text-align: center;
-    font-size: 0.82rem;
-    padding: 0.55em 0.6em;
-    flex: 1;
+    font-size: 0.78rem;
+    letter-spacing: -0.01em;
+    padding: 0.6em 0.25em;
+    flex: 1 1 0;
+    min-width: 0;
+    white-space: nowrap;
   }
 
-  /* The menu button keeps its slot in the bottom bar; the open
-     list is a capped panel above the bar, never a full screen
-     and never clipped by the bar's own scrolling. */
-  .platform-menu { flex: 1; }
+  /* Only the primary destinations sit in the phone bar; the
+     rest move into the More panel, so nothing is clipped. */
+  .side-nav > .nav-overflow-item { display: none; }
 
-  .platform-menu-button { justify-content: center; }
+  .platform-menu { flex: 1.25 1 0; min-width: 0; }
+
+  .platform-menu-button {
+    justify-content: center;
+    width: 100%;
+    font-size: 0.78rem;
+    letter-spacing: -0.01em;
+    padding: 0.6em 0.25em;
+    white-space: nowrap;
+  }
+
+  .nav-more { display: block; flex: 1 1 0; min-width: 0; }
+
+  .nav-more-button {
+    width: 100%;
+    text-align: center;
+    font-size: 0.78rem;
+    padding: 0.6em 0.25em;
+    background: none;
+    border: none;
+    border-radius: var(--radius-sm);
+    white-space: nowrap;
+  }
+
+  .nav-more-list {
+    position: fixed;
+    right: 8px;
+    bottom: calc(64px + env(safe-area-inset-bottom));
+    width: min(240px, calc(100vw - 16px));
+    max-height: 55dvh;
+    overflow-y: auto;
+    padding: 6px;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    background: var(--bg-raised);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    box-shadow: var(--shadow);
+    z-index: 11;
+  }
+
+  .nav-more-list button {
+    text-align: left;
+    background: none;
+    border: none;
+    border-radius: var(--radius-sm);
+    padding: 0.6em 0.8em;
+  }
+
+  .nav-more-list button:hover { background: var(--bg-hover); }
+  .nav-more-list .active { background: var(--accent-soft); font-weight: 600; }
 
   .platform-menu-list {
     position: fixed;
@@ -893,15 +983,15 @@ input[type="checkbox"], input[type="radio"] {
   .channel-header .name { font-size: 1.15rem; }
   .channel-banner { aspect-ratio: 4 / 1; }
 
-  .settings-panels { grid-template-columns: minmax(0, 1fr); gap: 12px; }
-  .settings-panels > nav, .profileList {
-    flex-direction: row;
+  .settings-panels {
+    flex-wrap: nowrap;
     overflow-x: auto;
+    padding-bottom: 4px;
+    scrollbar-width: none;
   }
-  .settings-panels > nav button, .profileList button {
-    text-align: center;
-    white-space: nowrap;
-  }
+  .settings-panels::-webkit-scrollbar { display: none; }
+  .profileList { flex-direction: row; overflow-x: auto; }
+  .profileList button { text-align: center; white-space: nowrap; }
 
   .setting-row { flex-wrap: wrap; gap: 8px; }
   .setting-row > select, .setting-row > input { max-width: 100%; }
@@ -1131,7 +1221,7 @@ html[data-theme^="custom:"] .side-nav a:active {
   color: var(--side-nav-active-text-color, var(--text));
 }
 html[data-theme^="custom:"] .platform-menu-list button:hover,
-html[data-theme^="custom:"] .settings-panels > nav button:hover {
+html[data-theme^="custom:"] .settings-panels button:hover {
   background: var(--dropdown-item-hover-color, var(--bg-hover));
   color: var(--dropdown-item-hover-text-color, var(--text));
 }

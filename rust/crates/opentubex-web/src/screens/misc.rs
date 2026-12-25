@@ -1221,7 +1221,28 @@ pub fn deleted_custom_theme_repairs(
 /// panel, keeping a stored value the catalog does not know (a
 /// custom theme, a custom accent) as an extra option instead of
 /// silently resetting it. Idempotent.
+/// A stored key as a human label (`enableHomeRecommendations`
+/// reads "Enable Home Recommendations"), for rows the shell
+/// supplied without a label.
+fn human_setting_label(key: &str) -> String {
+    let mut label = String::new();
+    for ch in key.chars() {
+        if ch.is_ascii_uppercase() && !label.is_empty() {
+            label.push(' ');
+        }
+        label.push(ch);
+    }
+    let mut chars = label.chars();
+    match chars.next() {
+        Some(first) => first.to_ascii_uppercase().to_string() + chars.as_str(),
+        None => label,
+    }
+}
+
 pub fn enrich_setting_def(def: &mut SettingDef) {
+    if def.label.is_empty() || def.label == def.key {
+        def.label = human_setting_label(&def.key);
+    }
     if let Some(panel) = setting_panel_for_key(&def.key) {
         if def.panel.is_empty() || def.panel == "general" {
             def.panel = panel.to_owned();
@@ -3270,7 +3291,7 @@ pub fn Settings(
     // the shell only supplied stored values it knew about.
     enrich_setting_defs(&mut defs);
     for (key, label, panel, value) in [
-        ("baseTheme", "Base Theme", "appearance", "system"),
+        ("baseTheme", "Base Theme", "appearance", "openTubeXDark"),
         (
             "systemLightTheme",
             "Light Theme",

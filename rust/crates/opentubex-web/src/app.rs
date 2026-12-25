@@ -865,6 +865,18 @@ fn merge_open_tabs(
         .map(|tab| tab.id.clone())
         .unwrap_or_else(|| "main".to_owned());
     for tab in open {
+        // The startup hash often names a tab the session already
+        // restored (reloading #/trending): reuse that tab instead
+        // of showing the same destination twice.
+        if let Some(held) = tabs
+            .iter()
+            .find(|held| held.destination == tab.destination && held.incognito == tab.incognito)
+        {
+            if tab.id == open_active {
+                active = held.id.clone();
+            }
+            continue;
+        }
         let id = if tabs.iter().any(|held| held.id == tab.id) {
             fresh_tab_id(&tabs, closed)
         } else {
@@ -1062,7 +1074,7 @@ fn resolved_theme(data: &AppData, system_dark: bool) -> (String, bool) {
             .unwrap_or(fallback)
             .to_owned()
     };
-    let base = setting("baseTheme", "system");
+    let base = setting("baseTheme", "openTubeXDark");
     let theme = if base == "system" {
         if system_dark {
             setting("systemDarkTheme", "openTubeXDark")
@@ -1525,16 +1537,16 @@ fn apply_theme(data: &AppData) {
         } else {
             &[
                 ("color-scheme", "dark"),
-                ("--bg", "#181818"),
-                ("--bg-raised", "#212121"),
-                ("--bg-hover", "#2c2c2c"),
-                ("--bg-input", "#121212"),
-                ("--text", "#f1f1f1"),
-                ("--text-muted", "#aaa"),
-                ("--border", "#303030"),
-                ("--accent", "#e62117"),
-                ("--accent-hover", "#c81e15"),
-                ("--accent-soft", "rgba(230, 33, 23, 0.16)"),
+                ("--bg", "#111"),
+                ("--bg-raised", "#1a1a1a"),
+                ("--bg-hover", "#262626"),
+                ("--bg-input", "#1e1e1e"),
+                ("--text", "#f2f2f2"),
+                ("--text-muted", "#a3a3a3"),
+                ("--border", "rgba(255, 255, 255, 0.12)"),
+                ("--accent", "#f34132"),
+                ("--accent-hover", "#d9362a"),
+                ("--accent-soft", "rgba(243, 65, 50, 0.18)"),
                 ("--error", "#ff6b61"),
                 ("--shadow", "0 8px 24px rgba(0, 0, 0, 0.45)"),
             ]
@@ -10957,10 +10969,15 @@ fn nav_button(
     navigate: Callback<Destination>,
 ) -> impl IntoView {
     let screen = screen_for_destination(&target);
+    // Phone bar primaries, like the original mobile nav: Home,
+    // Subscriptions, Trending, then "Platform lain" and More.
+    // Everything else hides into the More panel on phones.
+    let primary = matches!(label, "Home" | "Subscriptions" | "Trending");
     let label = label.to_owned();
     view! {
         <button
             type="button"
+            class:nav-overflow-item=!primary
             class:active=move || screen_for_destination(&destination.get()) == screen
             aria-current=move || {
                 (screen_for_destination(&destination.get()) == screen).then_some("page")
@@ -11017,6 +11034,64 @@ fn platform_menu(
                                             aria-current=move || {
                                                 (destination.get() == current_target)
                                                     .then_some("page")
+                                            }
+                                            on:click=move |_| {
+                                                open.set(false);
+                                                navigate.run(target.clone());
+                                            }
+                                        >
+                                            {label}
+                                        </button>
+                                    }
+                                })
+                                .collect_view()}
+                        </div>
+                    }
+                })
+            }}
+        </div>
+    }
+}
+
+/// The phone bar's "More" overflow: every destination that is
+/// not a phone primary, in one panel above the bar. Hidden on
+/// desktop, where the side column shows them all (styles.css).
+fn nav_more_menu(
+    destination: RwSignal<Destination>,
+    navigate: Callback<Destination>,
+) -> impl IntoView {
+    let open = RwSignal::new(false);
+    let items: Vec<(&str, Destination)> = NAV_ITEMS
+        .iter()
+        .filter(|(label, _)| !matches!(*label, "Home" | "Subscriptions" | "Trending"))
+        .map(|(label, target)| (*label, target.clone()))
+        .collect();
+    view! {
+        <div class="nav-more">
+            <button
+                type="button"
+                class="nav-more-button"
+                aria-expanded=move || open.get().to_string()
+                aria-controls="nav-more-list"
+                on:click=move |_| open.update(|open| *open = !*open)
+            >
+                "Lainnya"
+            </button>
+            {move || {
+                let items = items.clone();
+                open.get().then(|| {
+                    view! {
+                        <div class="nav-more-list" id="nav-more-list">
+                            {items
+                                .into_iter()
+                                .map(|(label, target)| {
+                                    let screen = screen_for_destination(&target);
+                                    view! {
+                                        <button
+                                            type="button"
+                                            class:active=move || {
+                                                screen_for_destination(&destination.get())
+                                                    == screen
                                             }
                                             on:click=move |_| {
                                                 open.set(false);
@@ -11568,6 +11643,7 @@ pub fn AppShell(#[prop(optional)] data: Option<AppData>) -> impl IntoView {
                         nav_button(label, target.clone(), destination, navigate)
                     })
                     .collect_view()}
+                {nav_more_menu(destination, navigate)}
             </nav>
             <main>
                 <div
@@ -13776,6 +13852,25 @@ mod tests {
         assert_ne!(merged[0].id, merged[1].id);
         assert_eq!(merged_active, merged[1].id);
         assert_eq!(merged[1].destination, watch);
+
+        // A startup tab naming a restored destination reuses it
+        // instead of duplicating the tab.
+        let (merged, merged_active) = merge_open_tabs(
+            vec![TabState {
+                id: "saved".into(),
+                destination: watch.clone(),
+                incognito: false,
+            }],
+            &[],
+            vec![TabState {
+                id: "main".into(),
+                destination: watch.clone(),
+                incognito: false,
+            }],
+            "main",
+        );
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged_active, "saved");
     }
 
     #[test]
@@ -14017,7 +14112,13 @@ mod tests {
     #[test]
     fn theme_resolution_and_pairing_outcome_are_honest() {
         let mut data = AppData::default();
-        // Defaults: system resolves through the OS scheme.
+        // Unset: Tally Dark whatever the OS scheme; an explicit
+        // system choice still resolves through the OS scheme.
+        assert_eq!(
+            resolved_theme(&data, false),
+            ("openTubeXDark".to_owned(), false)
+        );
+        data.settings.insert("baseTheme".into(), json!("system"));
         assert_eq!(
             resolved_theme(&data, true),
             ("openTubeXDark".to_owned(), false)
