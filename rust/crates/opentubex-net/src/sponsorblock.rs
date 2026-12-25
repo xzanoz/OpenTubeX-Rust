@@ -573,6 +573,9 @@ fn parse_segment(entry: &Value) -> Result<Segment> {
     ) else {
         return shape("segment");
     };
+    if !start.is_finite() || !end.is_finite() || start < 0.0 || end < start {
+        return shape("segment");
+    }
     let Some(category) = entry.get("category").and_then(Value::as_str) else {
         return shape("segment");
     };

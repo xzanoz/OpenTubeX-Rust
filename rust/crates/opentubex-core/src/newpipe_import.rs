@@ -538,7 +538,11 @@ fn percent_decode(value: &str) -> String {
     let mut index = 0;
     while index < bytes.len() {
         let decoded = if bytes[index] == b'%' && index + 2 < bytes.len() {
-            u8::from_str_radix(&value[index + 1..index + 3], 16).ok()
+            u8::from_str_radix(
+                std::str::from_utf8(&bytes[index + 1..index + 3]).unwrap_or(""),
+                16,
+            )
+            .ok()
         } else {
             None
         };
