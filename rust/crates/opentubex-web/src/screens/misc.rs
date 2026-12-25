@@ -3537,7 +3537,7 @@ pub fn Settings(
 
     view! {
         <section class="settings">
-            <h2>{tr("Settings.Settings", "Settings")}</h2>
+            <h2 class="page-title">{tr("Settings.Settings", "Settings")}</h2>
             <input
                 type="search"
                 placeholder=tr("Settings.Search Settings", "Search Settings")

@@ -533,7 +533,7 @@ pub fn Home(
     let show_feed = recommendations.is_none() || !videos.is_empty() || status != FeedStatus::Ready;
     view! {
         <div class="home" aria-busy=busy>
-            <h2>{tr("Channel.Home.Home", "Home")}</h2>
+            <h2 class="page-title">{tr("Channel.Home.Home", "Home")}</h2>
             {recommendations.map(|recommendations| view! {
                 <RecommendationSection
                     recommendations=recommendations
@@ -596,7 +596,7 @@ pub fn Subscriptions(
     let (limit, set_limit) = signal(SUBSCRIPTIONS_PAGE_SIZE);
     view! {
         <div class="subscriptions" aria-busy=busy>
-            <h2>{tr("Subscriptions.Subscriptions", "Subscriptions")}</h2>
+            <h2 class="page-title">{tr("Subscriptions.Subscriptions", "Subscriptions")}</h2>
             {move || {
                 let (groups, has_more) = paginate_groups(
                     group_by_day(videos.clone(), now_ms, utc_offset_minutes),

@@ -354,7 +354,7 @@ pub fn Popular(
 ) -> impl IntoView {
     view! {
         <section class="popularPage">
-            <h2>{tr("Most Popular", "Most Popular")}</h2>
+            <h2 class="page-title">{tr("Most Popular", "Most Popular")}</h2>
             {feed_body(
                 videos,
                 &status,
@@ -912,7 +912,7 @@ pub fn Stats(
     };
     view! {
         <section class="statsPage">
-            <h2>{tr("Stats.Stats", "Stats")}</h2>
+            <h2 class="page-title">{tr("Stats.Stats", "Stats")}</h2>
             <div class="summaryGrid" aria-label=tr("Stats.Watch time summary", "Watch time summary")>
                 {summaries
                     .into_iter()
@@ -1156,7 +1156,7 @@ pub fn About(info: AboutInfo) -> impl IntoView {
     );
     view! {
         <section class="about">
-            <h2>{tr("About.App Name", "OpenTubeX")}</h2>
+            <h2 class="page-title">{tr("About.App Name", "OpenTubeX")}</h2>
             <p class="version">
                 {tr_format(
                     "About.Version",
@@ -3181,7 +3181,7 @@ pub fn Downloads(
     if downloads.is_empty() {
         return view! {
             <section class="downloadsPage">
-                <h2>{tr("Settings.Download Settings.Download Settings", "Downloads")}</h2>
+                <h2 class="page-title">{tr("Settings.Download Settings.Download Settings", "Downloads")}</h2>
                 <p role="status">{tr("Downloads.No Downloads", "No downloads yet")}</p>
                 <p>
                     {tr(
@@ -3227,7 +3227,7 @@ pub fn Downloads(
     };
     view! {
         <section class="downloadsPage">
-            <h2>{tr("Settings.Download Settings.Download Settings", "Downloads")}</h2>
+            <h2 class="page-title">{tr("Settings.Download Settings.Download Settings", "Downloads")}</h2>
             <p>{tr_format("Downloads.Total Size", "Total Size: {size}", &[("size", &total)])}</p>
             {(!download_shell_available()
                 && downloads.iter().any(|download| {
@@ -5354,7 +5354,7 @@ pub fn RemovedVideos(
     let total = videos.len();
     view! {
         <section class="removedVideosPage">
-            <h2>{tr("Removed Videos.Removed Videos", "Removed Videos")}</h2>
+            <h2 class="page-title">{tr("Removed Videos.Removed Videos", "Removed Videos")}</h2>
             {(!tracking_enabled).then(|| view! { <p role="status">{tr("Removed Videos.Tracking Off", "Tracking Off")}</p> })}
             <div class="removedVideoFilters">
                 <select
@@ -5717,7 +5717,7 @@ pub fn TimestampNotes(
     let total = notes.len();
     view! {
         <section class="timestampNotesPage">
-            <h2>{tr("Timestamp Notes.Notes", "Notes")}</h2>
+            <h2 class="page-title">{tr("Timestamp Notes.Notes", "Notes")}</h2>
             {(!enabled).then(|| view! {
                         <p role="status">
                             {tr("Timestamp Notes.Turned Off", "Timestamp notes are turned off")}
@@ -7006,7 +7006,7 @@ pub fn ProfileSettings(
     let list = profiles.clone();
     view! {
         <section class="profileSettings">
-            <h2>{tr("Profile.Profile Manager", "Profile Manager")}</h2>
+            <h2 class="page-title">{tr("Profile.Profile Manager", "Profile Manager")}</h2>
             <div class="profileList">
                 {list
                     .into_iter()

@@ -75,7 +75,9 @@ impl HistoryEntry {
             title: text(doc, &["title"]),
             author: text(doc, &["author"]),
             author_id: text(doc, &["authorId"]),
-            time_watched_ms: number(doc, "timeWatched").unwrap_or(0),
+            time_watched_ms: number(doc, "timeWatched")
+                .unwrap_or(0)
+                .clamp(-8_640_000_000_000_000, 8_640_000_000_000_000),
             is_watched: doc
                 .get("isWatched")
                 .and_then(Value::as_bool)
@@ -87,10 +89,27 @@ impl HistoryEntry {
 /// Parses history documents, dropping records without a video ID:
 /// they can neither open nor be removed.
 pub fn history_from_values(docs: &[Value]) -> Vec<HistoryEntry> {
-    docs.iter()
-        .map(HistoryEntry::from_value)
-        .filter(|entry| !entry.video_id.is_empty())
-        .collect()
+    // Duplicates collapse to the newest record, whichever sort
+    // the view later applies.
+    let mut entries: Vec<HistoryEntry> = Vec::new();
+    let mut positions: std::collections::HashMap<String, usize> = Default::default();
+    for entry in docs.iter().map(HistoryEntry::from_value) {
+        if entry.video_id.is_empty() {
+            continue;
+        }
+        match positions.get(&entry.video_id) {
+            Some(&at) => {
+                if entry.time_watched_ms > entries[at].time_watched_ms {
+                    entries[at] = entry;
+                }
+            }
+            None => {
+                positions.insert(entry.video_id.clone(), entries.len());
+                entries.push(entry);
+            }
+        }
+    }
+    entries
 }
 
 /// Entries watched on one local day, newest first.
@@ -106,7 +125,9 @@ pub struct HistoryDay {
 const DAY_MS: i64 = 86_400_000;
 
 fn day_index(time_ms: i64, utc_offset_minutes: i64) -> i64 {
-    (time_ms + utc_offset_minutes * 60_000).div_euclid(DAY_MS)
+    time_ms
+        .saturating_add(utc_offset_minutes.saturating_mul(60_000))
+        .div_euclid(DAY_MS)
 }
 
 /// ISO date for a day count since 1970-01-01 (civil-from-days).
@@ -947,7 +968,7 @@ pub fn History(
     };
     view! {
         <section class="history" aria-busy=busy>
-            <h2>{tr("History.History", "History")}</h2>
+            <h2 class="page-title">{tr("History.History", "History")}</h2>
             {banner}
             {controls}
             {body}
@@ -1079,7 +1100,7 @@ pub fn UserPlaylists(
     };
     view! {
         <section class="user-playlists" aria-busy=busy>
-            <h2>{tr("Playlists", "Playlists")}</h2>
+            <h2 class="page-title">{tr("Playlists", "Playlists")}</h2>
             {banner}
             {controls}
             {body}
@@ -1198,7 +1219,7 @@ pub fn SubscribedChannels(
     };
     view! {
         <section class="subscribed-channels" aria-busy=busy>
-            <h2>{tr("Channels.Title", "Channel List")} {count_badge}</h2>
+            <h2 class="page-title">{tr("Channels.Title", "Channel List")} {count_badge}</h2>
             {banner}
             {controls}
             {body}

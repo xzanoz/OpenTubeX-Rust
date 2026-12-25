@@ -1523,7 +1523,6 @@ html[data-theme^="custom:"] textarea { backdrop-filter: var(--search-bar-blur, n
   /* One tab needs no strip; the bottom bar already names the
      screen, so the page title goes too. */
   .tab-bar.single-tab { display: none !important; }
-  .page-title { display: none; }
 
   .side-nav > button, .side-nav > a,
   .platform-menu-button, .nav-more-button {

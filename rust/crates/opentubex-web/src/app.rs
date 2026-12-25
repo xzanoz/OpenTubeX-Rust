@@ -9683,7 +9683,7 @@ fn render_destination(
     match destination {
         Destination::About => view! {
             <About info=AboutInfo {
-                version: env!("CARGO_PKG_VERSION").to_owned(),
+                version: env!("OPENTUBEX_VERSION").to_owned(),
                 ..Default::default()
             }/>
         }

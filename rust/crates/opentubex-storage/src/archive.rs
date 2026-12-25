@@ -247,19 +247,38 @@ fn compression_name(method: CompressionMethod) -> String {
 /// archive is unreadable or holds no such entry. A repeated entry's
 /// last copy wins, as in the source's entry map; every copy must read.
 pub fn extract_newpipe_database(archive: &[u8]) -> Option<Vec<u8>> {
+    if archive.len() > MAX_ARCHIVE_SIZE {
+        return None;
+    }
     let mut zip = ZipArchive::new(Cursor::new(archive)).ok()?;
     let mut database = None;
+    let mut total = 0usize;
     for index in 0..zip.len() {
-        let is_database = zip
-            .by_index_raw(index)
-            .map(|entry| entry.name_raw() == b"newpipe.db")
-            .unwrap_or(false);
-        if !is_database {
-            continue;
+        let declared = {
+            let entry = zip.by_index_raw(index).ok()?;
+            if entry.name_raw() != b"newpipe.db" {
+                continue;
+            }
+            entry.size()
+        };
+        if declared > MAX_ENTRY_SIZE as u64 {
+            return None;
         }
         let mut entry = zip.by_index(index).ok()?;
         let mut bytes = Vec::new();
-        entry.read_to_end(&mut bytes).ok()?;
+        // The directory can lie; read one byte past the cap.
+        entry
+            .by_ref()
+            .take(MAX_ENTRY_SIZE as u64 + 1)
+            .read_to_end(&mut bytes)
+            .ok()?;
+        if bytes.len() > MAX_ENTRY_SIZE {
+            return None;
+        }
+        total += bytes.len();
+        if total > MAX_TOTAL_SIZE {
+            return None;
+        }
         database = Some(bytes);
     }
     database
