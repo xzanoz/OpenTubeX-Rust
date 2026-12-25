@@ -152,19 +152,38 @@ fn parse_url(value: &str) -> Option<ParsedUrl> {
         Some((_, hp)) => (true, hp),
         None => (false, authority),
     };
-    let (host, port) = match host_port.rsplit_once(':') {
-        Some((h, p)) if !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()) => {
-            (h, Some(p.parse::<u16>().ok()?))
+    let (host, port) = if let Some(rest) = host_port.strip_prefix('[') {
+        // IPv6 literal: `[2001:db8::1]` with an optional `:port`.
+        let (inside, after) = rest.split_once(']')?;
+        if inside.is_empty()
+            || !inside
+                .chars()
+                .all(|c| c.is_ascii_hexdigit() || ":.".contains(c))
+        {
+            return None;
         }
-        _ => (host_port, None),
+        let port = match after.strip_prefix(':') {
+            Some(p) if !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()) => {
+                Some(p.parse::<u16>().ok()?)
+            }
+            None if after.is_empty() => None,
+            _ => return None,
+        };
+        (format!("[{inside}]"), port)
+    } else {
+        let (h, p) = match host_port.rsplit_once(':') {
+            Some((h, p)) if !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()) => {
+                (h, Some(p.parse::<u16>().ok()?))
+            }
+            _ => (host_port, None),
+        };
+        // Underscore and IDN hosts are real on self-hosted
+        // instances; whitespace and controls are not.
+        if h.is_empty() || !h.chars().all(|c| c.is_alphanumeric() || "-_.".contains(c)) {
+            return None;
+        }
+        (h.to_string(), p)
     };
-    if host.is_empty()
-        || !host
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || "-.".contains(c))
-    {
-        return None;
-    }
     // A default port is dropped, as `new URL` does.
     let port = port.filter(|p| !(scheme == "https" && *p == 443 || scheme == "http" && *p == 80));
     let (pathname, suffix) = match tail.find(['?', '#']) {
@@ -373,6 +392,18 @@ mod tests {
             https_url(Some("https://Images.Example.test/a b.jpg")),
             "https://images.example.test/a%20b.jpg"
         );
+        // Underscore, IDN, and IPv6-literal hosts are real on
+        // self-hosted instances and stay usable.
+        assert_eq!(
+            https_url(Some("https://my_host.example/v")),
+            "https://my_host.example/v"
+        );
+        assert_eq!(
+            https_url(Some("https://[2001:db8::1]:8443/v")),
+            "https://[2001:db8::1]:8443/v"
+        );
+        assert_eq!(https_url(Some("https://[2001:db8::1")), "");
+        assert_eq!(https_url(Some("https://exa mple.test/v")), "");
         for value in [
             Some("https://user:pass@images.example.test/a.jpg"),
             Some("https://user@images.example.test/a.jpg"),
