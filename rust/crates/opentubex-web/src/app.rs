@@ -11270,25 +11270,24 @@ fn header_search_destination(input: &str) -> Option<Destination> {
     })
 }
 
-/// The top header, like the original: Nazuaf logo (Home) on
-/// the left, the "Search / Go to URL" pill in the middle, and
-/// the profile circle on the right. Visible on phones and
-/// desktop alike; styles.css lays it out.
+/// The top header, like the original: Nazuaf logo (linking to
+/// nazuaf.com) on the left, the "Search / Go to URL" pill in
+/// the middle, and the profile circle on the right. Visible on
+/// phones and desktop alike; styles.css lays it out.
 fn top_header(navigate: Callback<Destination>) -> impl IntoView {
     let query = RwSignal::new(String::new());
     view! {
         <header class="top-header">
-            <button
-                type="button"
+            <a
                 class="logo-box"
-                aria-label="Nazuaf home"
-                on:click=move |_| navigate.run(Destination::Route(Route::Home))
+                href="https://nazuaf.com/"
+                aria-label="Nazuaf"
             >
                 <span class="logo-mark" aria-hidden="true">
                     "N"
                 </span>
                 <span class="logo-text">"Nazuaf"</span>
-            </button>
+            </a>
             <form
                 class="header-search"
                 role="search"
