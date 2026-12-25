@@ -6432,12 +6432,7 @@ mod tests {
         // A custom argument that already decides the
         // continue/part/overwrite behavior is respected, not
         // overridden by the resume.
-        for custom in [
-            "--no-continue",
-            "-c",
-            "--no-part",
-            "--no-cont",
-        ] {
+        for custom in ["--no-continue", "-c", "--no-part", "--no-cont"] {
             let request = DownloadRequest {
                 custom_args: vec![custom.to_string()],
                 ..video_request()

@@ -2060,6 +2060,7 @@ pub fn settings_export_ndjson(defs: &[SettingDef]) -> String {
                         | "deArrowThumbnailGeneratorUrl"
                         | "returnYouTubeDislikesUrl"
                         | "peerTubeSearchServer"
+                        | "rssHubInstance"
                 ) =>
             {
                 Value::String(

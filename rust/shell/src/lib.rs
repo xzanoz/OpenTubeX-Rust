@@ -3200,6 +3200,15 @@ fn percent_encode_component(text: &str) -> String {
     encoded
 }
 
+/// Windows that may open the native context menu and whose
+/// pending click may execute: renderers only, not the `po-token`
+/// mint window. The pending slot is global, so an ungated open
+/// could overwrite a real right-click's parameters and turn the
+/// user's menu click into an attacker-chosen download.
+fn context_menu_window_allowed(label: &str) -> bool {
+    cast_discovery::renderer_window(label)
+}
+
 /// Pops the native context menu for one right-click and stores
 /// its parameters for the click that follows. Returns whether a
 /// menu was shown; an empty item list shows nothing, like
@@ -3214,6 +3223,9 @@ fn context_menu_open(
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {
         use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
+        if !context_menu_window_allowed(window.label()) {
+            return Err("unknown window".to_string());
+        }
         let params = sanitize_context_menu_params(&parameters);
         let spec = context_menu_spec(&params);
         if spec.is_empty() {
@@ -3311,6 +3323,9 @@ fn handle_context_menu_event(app: &tauri::AppHandle, id: &str) {
     let Some(pending) = pending else {
         return;
     };
+    if !context_menu_window_allowed(&pending.window_label) {
+        return;
+    }
     let params = &pending.params;
     let window = app.get_webview_window(&pending.window_label);
     let emit_tab = |action: &str, route: &str, incognito: bool| {
