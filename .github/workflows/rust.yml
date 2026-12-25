@@ -315,21 +315,11 @@ jobs:
           - os: macos-latest
             bundles: app,dmg
     runs-on: ${{ matrix.os }}
-    # Only the macOS leg queues: it shares one FIFO group with
-    # the ios job (same ref), queue: max so a waiting leg is
-    # pending in the open instead of cancelled and replaced by
-    # the next push or manual run. A superseded pull-request
-    # run is still cancelled whole by the workflow concurrency
-    # above, by design; that cancelled run is not a pass.
-    # Linux and Windows legs get a per-run group
-    # and never wait. Within one run the macOS leg and ios now
-    # run one after the other; that is the honest price of a
-    # queue that cannot silently drop either of them, and the
-    # account macOS limit was serializing them in practice.
-    concurrency:
-      group: ${{ matrix.os == 'macos-latest' && format('opentubex-macos-{0}', github.ref) || format('opentubex-shell-{0}-{1}', matrix.os, github.run_id) }}
-      queue: max
-      cancel-in-progress: false
+    # No job concurrency group: the shared macOS FIFO group
+    # left the macOS leg and ios pending until GitHub
+    # cancelled them in queue (25 Dec 2026 runs), which
+    # failed every push. Runner allocation queues them
+    # honestly instead.
     # Total bound only. The per-step timeouts below (cache,
     # download and upload included, so a hung one releases a
     # scarce macOS runner instead of holding it to this limit)
@@ -1089,15 +1079,8 @@ jobs:
     # passed. On push and dispatch it is a hard gate.
     if: github.event_name != 'pull_request'
     runs-on: macos-latest
-    # Same FIFO group as the shell macOS leg: one macOS job per
-    # ref at a time, waiting jobs pending in the open with
-    # queue: max instead of cancelled by the next push or
-    # manual run. This job does not run on pull requests, so
-    # the workflow-level PR cancellation cannot drop it.
-    concurrency:
-      group: ${{ format('opentubex-macos-{0}', github.ref) }}
-      queue: max
-      cancel-in-progress: false
+    # No concurrency group (see the shell job): the shared
+    # macOS FIFO group got queued jobs cancelled.
     env:
       # Same as android: rust/rust-toolchain.toml pins 1.85 for the
       # workspace crates, but shell deps need newer rustc.
@@ -1559,7 +1542,7 @@ jobs:
           check android "$ANDROID_RESULT"
           check ios "$IOS_RESULT"
           check tvos "$TVOS_RESULT"
-          echo "macOS shell leg and ios share one FIFO queue per ref (queue: max, cancel-in-progress: false), so on push and manual runs a pending macOS/iOS job is not replaced or cancelled by a newer run; a superseded pull-request run is cancelled whole by workflow concurrency by design. Evidence artifacts, only when their jobs above succeeded: opentubex-shell-Linux, opentubex-shell-Windows, opentubex-shell-macOS, opentubex-shell-android-debug, opentubex-shell-ios-simulator (7 days each), opentubex-gen-apple-generated (14 days); a skipped iOS job on a pull request uploaded neither iOS artifact. A pending or cancelled macOS/iOS job produced no evidence and is not a pass, and an artifact alone is not an install; the Android emulator and iOS simulator steps in their jobs are the install evidence, and neither is a device run." >> "$GITHUB_STEP_SUMMARY"
+          echo "macOS shell leg and ios have no concurrency group; runner allocation queues them, and a superseded pull-request run is cancelled whole by workflow concurrency by design. Evidence artifacts, only when their jobs above succeeded: opentubex-shell-Linux, opentubex-shell-Windows, opentubex-shell-macOS, opentubex-shell-android-debug, opentubex-shell-ios-simulator (7 days each), opentubex-gen-apple-generated (14 days); a skipped iOS job on a pull request uploaded neither iOS artifact. A pending or cancelled macOS/iOS job produced no evidence and is not a pass, and an artifact alone is not an install; the Android emulator and iOS simulator steps in their jobs are the install evidence, and neither is a device run." >> "$GITHUB_STEP_SUMMARY"
           echo "Desktop shell not covered by a green run: the macOS leg builds on macos-latest (Apple silicon), so it is an arm64 .app/.dmg only, with no Intel or universal build, and signing/notarization happen only on push/manual runs when the Apple secrets are set (pull-request bundles are unsigned by design); no leg installs or launches the app." >> "$GITHUB_STEP_SUMMARY"
           if [ "$EVENT_NAME" = "pull_request" ]; then
             echo "Mobile covered by a green pull-request run: the x86_64 Android debug APK installed, launched, and took an opentubex:// intent on an API 35 emulator. iOS did not run on this pull request, so a green run here is not iOS install or launch evidence; that comes only from a green push or manual run. Mobile not covered: arm64 Android install on a device, other ABIs, signed release or Play upload; iOS device build, signing, IPA, TestFlight/App Store, or x86_64 simulator build; tvOS is not built by Tauri at all (the tvos job is a check only, the native Swift app in tvos/ is the only tvOS build, and its tvos.yml simulator tests are gated to upstream or manual dispatch, so this fork's pushes do not run them)." >> "$GITHUB_STEP_SUMMARY"
