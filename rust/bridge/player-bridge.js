@@ -3731,6 +3731,22 @@ async function createPlayerOnce(options, forget) {
     shaka.polyfill?.installAll()
     player = new shaka.Player()
     await player.attach(video)
+    // Fast start: begin at a low estimate so the first segment is
+    // small and the first frame lands quickly, then let ABR climb
+    // on a short switch interval. Segment retries stay short so a
+    // slow instance relay fails over instead of buffering for
+    // minutes. Caller config still wins key by key.
+    player.configure({
+      abr: { defaultBandwidthEstimate: 300000, switchInterval: 4 },
+      streaming: {
+        bufferingGoal: 30,
+        rebufferingGoal: 0,
+        retryParameters: { maxAttempts: 3, baseDelay: 500, backoffFactor: 1.5 }
+      },
+      manifest: {
+        retryParameters: { maxAttempts: 3, baseDelay: 500, backoffFactor: 1.5 }
+      }
+    })
     if (config) {
       const { innertubeClientVersion: _bridgeOnly, ...shakaConfig } = config
       if (Object.keys(shakaConfig).length) player.configure(shakaConfig)

@@ -119,6 +119,16 @@ copy_shaka() {
 # --shaka-only, so both ship rust/bridge/player-bridge.js as-is.
 # Rename into place like copy_shaka: never truncate the live
 # dist/ copy the browser gate may be serving.
+# Cloudflare Pages cache rule: asset names are fixed (no hash), so
+# browsers must revalidate before reuse or a fresh wasm can pair
+# with a stale bridge/Shaka from cache. Harmless extra file in the
+# Tauri dist, which never references it.
+write_headers() {
+  dest=${1:-dist}
+  printf '/*\n  Cache-Control: no-cache\n' > "$dest/._headers.tmp.$$"
+  mv "$dest/._headers.tmp.$$" "$dest/_headers"
+}
+
 copy_bridge() {
   dest=${1:-dist}
   cp ../../bridge/player-bridge.js "$dest/.player-bridge.js.tmp.$$"
@@ -222,7 +232,7 @@ def need(rel):
         return None
     return p
 
-for rel in ("index.html", "player-bridge.js", "shaka-player.js",
+for rel in ("index.html", "_headers", "player-bridge.js", "shaka-player.js",
             "test-harness.html",
             "static/invidious-instances.json",
             # External-player definitions shipped with static/;
@@ -699,6 +709,7 @@ case "${1:-}" in
     copy_bridge
     copy_harness
     copy_shaka
+    write_headers
     verify_dist
     exit 0
     ;;
@@ -722,6 +733,7 @@ mkdir -p dist.new
 wasm-bindgen --target web --out-dir dist.new --out-name opentubex-web \
   ../../target/wasm32-unknown-unknown/release/opentubex-web.wasm
 cp styles.css dist.new/
+write_headers dist.new
 copy_bridge dist.new
 copy_harness dist.new
 copy_bgutils dist.new
@@ -736,6 +748,8 @@ cat > dist.new/index.html <<'HTML'
   <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval' 'unsafe-eval' 'unsafe-inline'; style-src 'self'; style-src-attr 'unsafe-inline'; img-src 'self' https: data: blob: http://localhost:* http://127.0.0.1:*; media-src 'self' https: blob: http://localhost:* http://127.0.0.1:*; connect-src 'self' https: ipc: http://ipc.localhost http://localhost:* http://127.0.0.1:*; font-src 'self'; worker-src 'self' blob:; frame-src 'self' https:; manifest-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'">
   <title>OpenTubeX</title>
   <link rel="stylesheet" href="styles.css">
+  <link rel="modulepreload" href="player-bridge.js">
+  <link rel="modulepreload" href="shaka-player.js">
   <script type="module" src="player-bridge.js"></script>
   <script type="module">
     import init from './opentubex-web.js';
