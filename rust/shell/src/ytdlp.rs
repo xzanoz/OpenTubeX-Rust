@@ -7763,6 +7763,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    #[cfg(unix)]
     #[test]
     fn fifo_owner_and_queue_file_do_not_hang_restore() {
         let root = temporary_test_root("fifo");
