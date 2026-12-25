@@ -4972,6 +4972,8 @@ mod tests {
             "--prefer-insecure",
             "--prefer-unsecure",
             "--legacy-server-connect",
+            "--force-overwrites",
+            "--force-overwrite",
             "-u",
             "-phunter2",
             "-xpsecret",
@@ -4990,6 +4992,7 @@ mod tests {
             "--check-formats",
             "--write-thumbnail",
             "-x",
+            "--no-force-overwrites",
         ] {
             assert!(!is_denied_custom_argument(allowed), "{allowed}");
         }

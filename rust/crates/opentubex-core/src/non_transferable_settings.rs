@@ -40,7 +40,17 @@ pub fn transferable_settings<V>(
             // does not parse, such as one with an invalid port; the
             // JS rewrites the string either way it can.
             let value = match value {
-                SettingValue::Text(text) if key == "defaultInvidiousInstance" => {
+                SettingValue::Text(text)
+                    if matches!(
+                        key.as_str(),
+                        "defaultInvidiousInstance"
+                            | "sponsorBlockUrl"
+                            | "deArrowThumbnailGeneratorUrl"
+                            | "returnYouTubeDislikesUrl"
+                            | "peerTubeSearchServer"
+                            | "rssHubInstance"
+                    ) =>
+                {
                     SettingValue::Text(sanitize_default_invidious_instance(&text))
                 }
                 value => value,

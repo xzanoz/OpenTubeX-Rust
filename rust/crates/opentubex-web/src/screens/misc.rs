@@ -7831,6 +7831,32 @@ mod tests {
     }
 
     #[test]
+    fn settings_export_strips_url_credentials() {
+        for key in [
+            "defaultInvidiousInstance",
+            "sponsorBlockUrl",
+            "deArrowThumbnailGeneratorUrl",
+            "returnYouTubeDislikesUrl",
+            "peerTubeSearchServer",
+            "rssHubInstance",
+        ] {
+            let defs: Vec<SettingDef> = [json!({
+                "key": key, "label": "URL", "panel": "general",
+                "kind": "text", "value": "https://user:pass@host.example"
+            })]
+            .iter()
+            .map(SettingDef::from_value)
+            .collect();
+            let exported = settings_export_ndjson(&defs);
+            assert!(!exported.contains("user:pass"), "{key}: {exported}");
+            assert!(
+                exported.contains("https://host.example"),
+                "{key}: {exported}"
+            );
+        }
+    }
+
+    #[test]
     fn settings_export_import_round_trip_without_secrets() {
         let defs: Vec<SettingDef> = [
             json!({"key": "defaultQuality", "label": "Quality", "panel": "playback",

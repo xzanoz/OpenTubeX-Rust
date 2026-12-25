@@ -1798,7 +1798,15 @@ pub fn get_transferable_settings<'a>(
         .map(|(key, value)| {
             // Saving splits credentials off, but not off a URL that does not
             // parse, such as one with an invalid port.
-            if key == "defaultInvidiousInstance" {
+            if matches!(
+                key,
+                "defaultInvidiousInstance"
+                    | "sponsorBlockUrl"
+                    | "deArrowThumbnailGeneratorUrl"
+                    | "returnYouTubeDislikesUrl"
+                    | "peerTubeSearchServer"
+                    | "rssHubInstance"
+            ) {
                 (key, Cow::Owned(strip_url_credentials(value)))
             } else {
                 (key, Cow::Borrowed(value))

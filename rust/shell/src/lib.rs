@@ -3238,6 +3238,7 @@ fn percent_encode_component(text: &str) -> String {
 /// mint window. The pending slot is global, so an ungated open
 /// could overwrite a real right-click's parameters and turn the
 /// user's menu click into an attacker-chosen download.
+#[cfg(any(test, not(any(target_os = "android", target_os = "ios"))))]
 fn context_menu_window_allowed(label: &str) -> bool {
     cast_discovery::renderer_window(label)
 }
