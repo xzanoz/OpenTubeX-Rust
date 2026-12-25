@@ -6445,10 +6445,19 @@ impl WatchInfo {
                 || doc
                     .get("videoDetails")
                     .is_some_and(|details| flag(details, "isLive"))
-                || doc
-                    .get("liveTargetDurationSec")
-                    .and_then(Value::as_f64)
-                    .is_some_and(|secs| secs.is_finite() && secs > 0.0),
+                || [
+                    doc.get("liveTargetDurationSec"),
+                    doc.get("streamingData")
+                        .and_then(|data| data.get("liveTargetDurationSec")),
+                ]
+                .into_iter()
+                .flatten()
+                .any(|value| {
+                    value
+                        .as_f64()
+                        .or_else(|| value.as_str().and_then(|s| s.trim().parse().ok()))
+                        .is_some_and(|secs: f64| secs.is_finite() && secs > 0.0)
+                }),
             hide_chapters: false,
             formats: list(&["adaptiveFormats", "formatStreams", "legacyFormats"])
                 .iter()
@@ -9090,6 +9099,25 @@ mod tests {
         let (player, _) = watch_player(&info, &[], crate::player::SabrUmpHost::Absent);
         assert!(player.is_live);
         assert!(player.chapters.is_empty());
+    }
+
+    #[test]
+    fn live_target_duration_alone_marks_watch_info_live() {
+        for doc in [
+            json!({"videoId": "v1", "liveTargetDurationSec": 5.0}),
+            json!({"videoId": "v1", "liveTargetDurationSec": "5"}),
+            json!({"videoId": "v1",
+                   "streamingData": {"liveTargetDurationSec": 5.0}}),
+        ] {
+            assert!(WatchInfo::from_value(&doc).is_live, "{doc}");
+        }
+        for doc in [
+            json!({"videoId": "v1", "liveTargetDurationSec": 0}),
+            json!({"videoId": "v1", "liveTargetDurationSec": "0"}),
+            json!({"videoId": "v1"}),
+        ] {
+            assert!(!WatchInfo::from_value(&doc).is_live, "{doc}");
+        }
     }
 
     #[test]

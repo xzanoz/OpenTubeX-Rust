@@ -199,12 +199,11 @@ impl ExternalItem {
         // An explicit flag wins, including `false` from a
         // round-tripped document; the address only names the
         // stream when no flag is present at all.
-        let mut flagged = None;
-        for key in ["isLive", "liveNow"] {
-            if let Some(value) = doc.get(key).and_then(Value::as_bool) {
-                flagged = Some(flagged.unwrap_or(false) || value);
-            }
-        }
+        // First present flag wins: the platform's `isLive`
+        // ahead of a stale round-tripped `liveNow`.
+        let flagged = ["isLive", "liveNow"]
+            .iter()
+            .find_map(|key| doc.get(key).and_then(Value::as_bool));
         let is_live =
             flagged.unwrap_or_else(|| platform == "twitch" && twitch_live_login(&url).is_some());
         Self {
@@ -5295,6 +5294,16 @@ mod tests {
             let item = ExternalItem::from_value(&doc);
             assert!(item.is_live, "{doc}");
             assert_eq!(twitch_live_chat_login(&item).as_deref(), Some("chan"));
+        }
+        // An explicit false wins over the channel address and
+        // over a stale round-tripped `liveNow`.
+        for doc in [
+            json!({"platform": "twitch", "id": "s1", "isLive": false,
+                   "url": "https://www.twitch.tv/chan"}),
+            json!({"platform": "twitch", "id": "s1", "isLive": false,
+                   "liveNow": true, "url": "https://www.twitch.tv/chan"}),
+        ] {
+            assert!(!ExternalItem::from_value(&doc).is_live, "{doc}");
         }
         // A VOD, a clip, and the directory are not the stream.
         for url in [
