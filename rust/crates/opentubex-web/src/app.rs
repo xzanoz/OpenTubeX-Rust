@@ -415,6 +415,19 @@ pub fn hash_for_destination(destination: &Destination) -> String {
     }
 }
 
+/// Hash shown while `destination` is active. An incognito tab
+/// shows the neutral landing hash: its real route must not
+/// reach the URL bar, browser history, or a reload, where it
+/// would come back as a normal, persistable tab.
+#[allow(dead_code)]
+fn hash_for_tab(destination: &Destination, incognito: bool) -> String {
+    if incognito {
+        "#/".to_owned()
+    } else {
+        hash_for_destination(destination)
+    }
+}
+
 /// Percent/`+` decoding for one deep-link query value or path
 /// segment; malformed escapes stay literal instead of failing
 /// the whole link.
@@ -5184,6 +5197,32 @@ fn set_hash(hash: &str) {
             );
         }
     }
+}
+
+/// Replaces the current history entry's hash without adding
+/// one (`history.replaceState`), for the incognito neutral
+/// hash: `location.hash` would push the entry Back returns to.
+#[cfg(target_arch = "wasm32")]
+fn set_hash_replacing(hash: &str) {
+    use leptos::web_sys::js_sys::{Function, Reflect};
+    use wasm_bindgen::{JsCast, JsValue};
+    let Some(window) = leptos::web_sys::window() else {
+        return;
+    };
+    let Ok(history) = Reflect::get(&window, &JsValue::from_str("history")) else {
+        return;
+    };
+    let Ok(replace) = Reflect::get(&history, &JsValue::from_str("replaceState"))
+        .and_then(|f| f.dyn_into::<Function>().map_err(|_| JsValue::NULL))
+    else {
+        return;
+    };
+    let _ = replace.call3(
+        &history,
+        &JsValue::NULL,
+        &JsValue::from_str(""),
+        &JsValue::from_str(hash),
+    );
 }
 
 fn loading_note(what: &str) -> impl IntoView {
@@ -11550,23 +11589,38 @@ pub fn AppShell(#[prop(optional)] data: Option<AppData>) -> impl IntoView {
             }
         });
         #[cfg(target_arch = "wasm32")]
-        set_hash(&hash_for_destination(&target));
+        {
+            let incognito = tabs
+                .get_untracked()
+                .iter()
+                .find(|tab| tab.id == active_tab.get_untracked())
+                .is_some_and(|tab| tab.incognito);
+            if incognito {
+                set_hash_replacing(&hash_for_tab(&target, true));
+            } else {
+                set_hash(&hash_for_tab(&target, false));
+            }
+        }
         destination.set(target);
     });
 
     // Shows an already-open tab: active id, hash, destination.
     let activate_tab = Callback::new(move |id: String| {
-        let Some(target) = tabs
+        let Some((target, _incognito)) = tabs
             .get_untracked()
             .into_iter()
             .find(|tab| tab.id == id)
-            .map(|tab| tab.destination)
+            .map(|tab| (tab.destination, tab.incognito))
         else {
             return;
         };
         active_tab.set(id);
         #[cfg(target_arch = "wasm32")]
-        set_hash(&hash_for_destination(&target));
+        if _incognito {
+            set_hash_replacing(&hash_for_tab(&target, true));
+        } else {
+            set_hash(&hash_for_tab(&target, false));
+        }
         destination.set(target);
     });
 
@@ -11693,6 +11747,17 @@ pub fn AppShell(#[prop(optional)] data: Option<AppData>) -> impl IntoView {
     {
         use wasm_bindgen::JsCast;
         let on_hash_change = wasm_bindgen::closure::Closure::<dyn FnMut()>::new(move || {
+            // Back/forward or a hand-edited hash must not rewrite
+            // an incognito tab or resurrect its route into history.
+            if tabs
+                .get_untracked()
+                .iter()
+                .find(|tab| tab.id == active_tab.get_untracked())
+                .is_some_and(|tab| tab.incognito)
+            {
+                set_hash_replacing("#/");
+                return;
+            }
             let target = destination_from_hash(&current_hash());
             tabs.update(|tabs| {
                 if let Some(tab) = tabs
@@ -14106,6 +14171,9 @@ mod tests {
         assert_eq!(persisted.tabs[1].url, "#/watch/abc");
         assert_eq!(persisted.tabs[1].title, "Watch abc");
         assert_eq!(persisted.active_tab_id.as_deref(), Some("tab-2"));
+        // The incognito route never reaches the URL hash.
+        assert_eq!(hash_for_tab(&tabs[1].destination, true), "#/");
+        assert_eq!(hash_for_tab(&tabs[1].destination, false), "#/watch/abc");
         let (restored, active) = tabs_from_persisted(&persisted).expect("restored");
         assert_eq!(restored, tabs[..2]);
         assert_eq!(active, "tab-2");
