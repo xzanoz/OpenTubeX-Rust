@@ -2049,3 +2049,150 @@ article:has(> .ft-list-video) .card-meta { margin-top: 3px; color: var(--text-mu
   .player-controls > input[type="range"] { flex-basis: 100%; order: -1; }
   .watch-queue .item-author { display: none; }
 }
+
+/* ---------- UI audit 25 Dec 2026: mobile + PC defects ---------- */
+
+/* Short pages: header pinned to the top instead of floating
+   mid-screen (grid rows stretched to fill 100dvh). */
+.app {
+  grid-template-rows: auto minmax(0, 1fr);
+  align-content: start;
+}
+
+/* One tab needs no strip at any width; it only repeated the
+   page title (and showed raw video ids on Watch). */
+.tab-bar.single-tab { display: none !important; }
+
+/* Desktop rail: long labels fit, scrollbar stays out of sight. */
+.side-nav { scrollbar-width: thin; scrollbar-color: transparent transparent; }
+.side-nav:hover { scrollbar-color: var(--border) transparent; }
+@media (min-width: 721px) {
+  .side-nav .nav-label, .platform-menu-button .nav-label {
+    font-size: 0.68rem;
+    overflow-wrap: anywhere;
+  }
+}
+
+/* Header targets at touch size. */
+.top-header .logo-box { min-height: 44px; }
+.header-search { min-height: 46px; }
+.header-search button { min-width: 44px; min-height: 44px; }
+
+/* Home recommendations: buttons spaced, never glued. */
+.recommendation-introduction {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 10px;
+}
+.recommendation-introduction p { margin: 0; max-width: 720px; }
+.recommendation-introduction button { white-space: normal; text-align: left; }
+
+/* Scrolling chip rows fade at the edge instead of looking cut. */
+.chip-row, .settings-panels {
+  mask-image: linear-gradient(to right, #000 calc(100% - 28px), transparent);
+  padding-right: 28px;
+}
+@media (min-width: 721px) {
+  .settings-panels { mask-image: none; padding-right: 0; }
+}
+.settings-panels button { min-height: 40px; }
+
+/* Player controls: buttons + seek on row one, time/status and
+   Quality/Captions on row two, equal selects, nothing glued. */
+.player-controls > button { min-height: 40px; }
+.player-controls > input[type="range"] { order: 0; }
+.player-time { order: 1; }
+.player-status { order: 2; flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; }
+.player-quality { order: 3; }
+.player-captions { order: 4; }
+.player-quality select, .player-captions select {
+  width: 150px;
+  max-width: 150px;
+  min-height: 40px;
+}
+@media (max-width: 720px) {
+  .player-controls { gap: 8px; }
+  .player-controls > button { flex: 1 1 0; min-height: 44px; padding-inline: 0.4em; }
+  .player-controls > input[type="range"] {
+    order: 5;
+    flex: 1 1 100%;
+    min-height: 32px;
+  }
+  .player-time { order: 6; }
+  .player-status { order: 7; text-align: right; }
+  .player-quality, .player-captions {
+    order: 8;
+    flex: 1 1 0;
+    flex-direction: column;
+    align-items: stretch;
+    gap: 4px;
+    font-size: 0.82rem;
+  }
+  .player-quality select, .player-captions select {
+    width: 100%;
+    max-width: none;
+    min-height: 44px;
+  }
+}
+
+/* Up Next / playlist rows: thumbnail with duration badge,
+   title over channel, author visible on phones too. */
+.playlist-item { gap: 12px; }
+.item-index { min-width: 1.4em; }
+.item-thumb {
+  position: relative;
+  flex: none;
+  width: 144px;
+  aspect-ratio: 16 / 9;
+  border-radius: var(--radius-sm);
+  overflow: hidden;
+  background: var(--bg-hover);
+}
+.item-thumb img { width: 100%; height: 100%; object-fit: cover; }
+.item-info {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  text-align: left;
+}
+.watch-queue .item-author { display: block; }
+@media (max-width: 720px) {
+  .item-thumb { width: 112px; }
+  .watch-queue .playlist-item { padding: 10px; }
+}
+
+/* Platform landing: one card instead of a text wall. */
+.platform-page {
+  background: var(--bg-raised);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  box-shadow: var(--shadow-card);
+  padding: 22px;
+  margin-top: 8px;
+}
+.platform-open { min-height: 44px; margin: 8px 0 14px; }
+
+/* Empty states read as one centered block. */
+.empty, .feed-empty { max-width: 560px; margin-inline: auto; }
+
+/* Settings rows: roomy controls that never squeeze labels. */
+.setting-row > select, .setting-row > input { min-height: 44px; }
+@media (max-width: 720px) {
+  .setting-row { align-items: flex-start; }
+  .setting-row > select, .setting-row > input[type="text"],
+  .setting-row > input[type="search"], .setting-row > input[type="number"] {
+    flex: 1 1 100%;
+    width: 100%;
+  }
+}
+
+.search-query { margin: 0 0 16px; }
+.links a { display: inline-flex; align-items: center; min-height: 40px; }
+
+@media (max-width: 720px) {
+  .player-quality, .player-captions { flex: 1 1 140px; }
+}
+.setting-row input[type="checkbox"] { width: 22px; height: 22px; flex: none; }

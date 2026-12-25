@@ -3386,6 +3386,70 @@ pub fn Settings(
         }
     }
     enrich_setting_defs(&mut defs);
+    // Catalog rows for every panel, so a fresh profile (no
+    // stored settings yet) still shows each panel's settings
+    // with their real defaults instead of "No settings found".
+    // Stored defs win; catalog rows only fill missing keys.
+    {
+        let values = Value::Object(
+            defs.iter()
+                .map(|def| (def.key.clone(), def.value.clone()))
+                .collect(),
+        );
+        for panel in super::extra::SETTINGS_PANEL_IDS {
+            for def in super::extra::settings_panel_defs(panel, &values) {
+                if !defs.iter().any(|existing| existing.key == def.key) {
+                    defs.push(def);
+                }
+            }
+        }
+        // General basics with their settingsDefaults.js values.
+        for (key, label, kind, value) in [
+            (
+                "currentLocale",
+                "Language",
+                SettingKind::Text,
+                Value::String("system".to_owned()),
+            ),
+            (
+                "region",
+                "Region",
+                SettingKind::Text,
+                Value::String("US".to_owned()),
+            ),
+            (
+                "backendPreference",
+                "Backend",
+                SettingKind::Text,
+                Value::String("invidious".to_owned()),
+            ),
+            (
+                "landingPage",
+                "Landing Page",
+                SettingKind::Text,
+                Value::String("home".to_owned()),
+            ),
+            (
+                "checkForUpdates",
+                "Check for Updates",
+                SettingKind::Toggle,
+                Value::Bool(true),
+            ),
+        ] {
+            if !defs.iter().any(|existing| existing.key == key) {
+                let mut def = SettingDef {
+                    key: key.to_owned(),
+                    label: label.to_owned(),
+                    panel: "general".to_owned(),
+                    description: String::new(),
+                    kind,
+                    value,
+                };
+                enrich_setting_def(&mut def);
+                defs.push(def);
+            }
+        }
+    }
     let (defs, set_defs) = signal(defs);
     let (import_text, set_import_text) = signal(String::new());
     let (data_status, set_data_status) = signal(String::new());
@@ -5418,8 +5482,7 @@ pub fn SearchResults(
 ) -> impl IntoView {
     view! {
         <section class="search-results">
-            <h2>{tr("Search Filters.Search Results", "Search Results")}</h2>
-            <p class="search-query">{query}</p>
+            <h2 class="search-query">{query}</h2>
             {correction.map(|corrected| {
                 view! {
                     <p class="search-correction" role="status">
@@ -5674,16 +5737,39 @@ pub struct VideoRow {
     pub author: String,
     pub length_seconds: i64,
     pub unavailable: bool,
+    /// Thumbnail the document carries (instance-proxied, so it
+    /// loads where direct ytimg does not); empty when absent.
+    pub thumbnail: String,
 }
 
 impl VideoRow {
     pub fn from_value(doc: &Value) -> Self {
+        let thumbnail = doc
+            .get("videoThumbnails")
+            .and_then(Value::as_array)
+            .and_then(|thumbs| {
+                thumbs
+                    .iter()
+                    .find(|thumb| text(thumb, "quality") == "medium")
+                    .or_else(|| thumbs.first())
+            })
+            .map(|thumb| text(thumb, "url"))
+            .filter(|url| !url.is_empty())
+            .unwrap_or_else(|| {
+                let url = text(doc, "thumbnailUrl");
+                if url.is_empty() {
+                    text(doc, "thumbnail")
+                } else {
+                    url
+                }
+            });
         Self {
             video_id: text(doc, "videoId"),
             title: text(doc, "title"),
             author: text(doc, "author"),
             length_seconds: number(doc, "lengthSeconds").unwrap_or(0),
             unavailable: flag(doc, "unavailable") || text(doc, "type") == "unavailableVideo",
+            thumbnail,
         }
     }
 }
@@ -5824,17 +5910,45 @@ pub fn PlaylistList(
                                 }
                             >
                                 <span class="item-index">{index + 1}</span>
-                                <span class="item-title">
-                                    {if item.unavailable {
-                                        tr("Removed Videos.Statuses.Unavailable", "No longer available")
+                                {(!item.video_id.is_empty() && !item.unavailable).then(|| {
+                                    let thumb = if item.thumbnail.is_empty() {
+                                        format!(
+                                            "https://i.ytimg.com/vi/{}/mqdefault.jpg",
+                                            item.video_id
+                                        )
                                     } else {
-                                        item.title.clone()
-                                    }}
-                                </span>
-                                {(!item.author.is_empty())
-                                    .then(|| view! { <span class="item-author">{item.author}</span> })}
-                                <span class="item-length">
-                                    {format_duration(item.length_seconds)}
+                                        item.thumbnail.clone()
+                                    };
+                                    view! {
+                                        <span class="item-thumb">
+                                            <img
+                                                src=thumb
+                                                alt=""
+                                                loading="lazy"
+                                                decoding="async"
+                                                onerror="this.style.display='none'"
+                                            />
+                                            {(item.length_seconds > 0).then(|| {
+                                                view! {
+                                                    <span class="videoDuration">
+                                                        {format_duration(item.length_seconds)}
+                                                    </span>
+                                                }
+                                            })}
+                                        </span>
+                                    }
+                                })}
+                                <span class="item-info">
+                                    <span class="item-title">
+                                        {if item.unavailable {
+                                            tr("Removed Videos.Statuses.Unavailable", "No longer available")
+                                        } else {
+                                            item.title.clone()
+                                        }}
+                                    </span>
+                                    {(!item.author.is_empty()).then(|| {
+                                        view! { <span class="item-author">{item.author}</span> }
+                                    })}
                                 </span>
                             </button>
                         </li>
@@ -6366,7 +6480,12 @@ pub fn WatchShell(
                     PlayerState::Paused => tr("Player.Paused", "Paused"),
                     PlayerState::Buffering => tr("Player.Buffering", "Buffering"),
                     PlayerState::Ended => tr("Player.Ended", "Ended"),
-                    PlayerState::Error(message) => message.clone(),
+                    // Raw bridge errors (Shaka codes) stay in
+                    // the console; the controls show one short
+                    // honest line instead of a glued code.
+                    PlayerState::Error(_) => {
+                        tr("Player.Playback failed", "Playback failed")
+                    }
                 };
                 let prompt = state.prompt_segment().map(|segment| segment.category.clone());
                 let quality_options = state.quality_options();

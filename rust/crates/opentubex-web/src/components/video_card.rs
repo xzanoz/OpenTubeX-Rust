@@ -265,7 +265,10 @@ pub fn duration_overlay(video: &VideoItem) -> Option<(String, &'static str)> {
 pub fn view_count_label(video: &VideoItem) -> Option<String> {
     let raw = video.view_count?;
     let count = format_view_count(raw);
-    if video.is_live {
+    if video.is_live && raw <= 0 {
+        // Instance did not report a watching count.
+        None
+    } else if video.is_live {
         Some(tr_count(
             "Global.Counts.Watching Count",
             "{count} watching",
@@ -528,7 +531,9 @@ pub fn external_view_count_label(item: &ExternalItem) -> Option<String> {
         .view_count
         .filter(|count| count.is_finite() && *count >= 0.0)? as i64;
     let count = format_view_count(raw);
-    if item.is_live {
+    if item.is_live && raw <= 0 {
+        None
+    } else if item.is_live {
         Some(tr_count(
             "Global.Counts.Watching Count",
             "{count} watching",
