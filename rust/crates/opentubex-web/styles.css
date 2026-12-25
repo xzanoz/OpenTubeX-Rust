@@ -1824,3 +1824,69 @@ html[data-theme^="custom:"] textarea { backdrop-filter: var(--search-bar-blur, n
   .ft-list-video, .ft-list-item { transition: none; }
   .ft-list-video:hover, .ft-list-item:hover { transform: none; }
 }
+
+/* ---------- video cards: own surface ----------
+   Each video is its own card: raised Tally surface, hairline
+   border, soft shadow, thumbnail flush to the top edge and
+   text padded inside. Applies to search results and every
+   feed using VideoCard; the feed-group panel stays as the
+   section behind them. */
+.video-list, .search-result-list { gap: 18px 16px; }
+
+article:has(> .ft-list-video) {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  background: var(--bg-raised);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  box-shadow: var(--shadow-card);
+  overflow: hidden;
+  transition: transform 0.15s ease, box-shadow 0.15s ease, border-color 0.15s ease;
+}
+
+article:has(> .ft-list-video):hover {
+  transform: translateY(-2px);
+  border-color: color-mix(in srgb, var(--accent) 35%, var(--border));
+  box-shadow: 0 10px 24px rgba(26, 26, 26, 0.13);
+}
+
+article:has(> .ft-list-video):active { transform: translateY(0) scale(0.99); }
+
+article:has(> .ft-list-video) .ft-list-video { gap: 0; border-radius: 0; }
+article:has(> .ft-list-video) .videoThumbnail,
+article:has(> .ft-list-video) .thumbnail { border-radius: 0; }
+
+article:has(> .ft-list-video) .h3Title,
+article:has(> .ft-list-video) .item-title {
+  padding: 12px 14px 0;
+  font-size: 1rem;
+  line-height: 1.35;
+}
+
+article:has(> .ft-list-video) > .info { padding: 0 14px 14px; }
+article:has(> .ft-list-video) .channelName { margin-top: 10px; }
+article:has(> .ft-list-video) .card-meta { margin-top: 3px; color: var(--text-muted); font-size: 0.875rem; }
+
+/* Channel/playlist search rows share the card surface. */
+.search-result {
+  background: var(--bg-raised);
+  box-shadow: var(--shadow-card);
+  transition: transform 0.15s ease, box-shadow 0.15s ease, border-color 0.15s ease;
+}
+.search-result:hover {
+  transform: translateY(-2px);
+  border-color: color-mix(in srgb, var(--accent) 35%, var(--border));
+  box-shadow: 0 10px 24px rgba(26, 26, 26, 0.13);
+}
+.search-result:active { transform: translateY(0) scale(0.99); }
+
+@media (max-width: 720px) {
+  .video-list, .search-result-list { gap: 16px; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  article:has(> .ft-list-video), .search-result { transition: none; }
+  article:has(> .ft-list-video):hover, .search-result:hover,
+  article:has(> .ft-list-video):active, .search-result:active { transform: none; }
+}
