@@ -45,7 +45,7 @@ Status: `belum` belum disentuh, `jalan` sedang dikerjakan,
 | Wilayah | Status | Terakhir | Penemuan / commit |
 |---|---|---|---|
 | UI/nav/menu/rail/target sentuh | selesai | 26 Des 2026 | menu eksklusif, rail fit, 44px, chip mask; flyout Platform lain fixed + safe-area + fokus `cbd42107`, safe-area atas `89473ed3` |
-| i18n/locale/tema/a11y | antre | 26 Des 2026 | lang/dir RTL, palet black, label reaktif `df97edd4`; locale system ikut navigator.languages (zh-HK→zh-TW, no→nb-NO, fr-CA→fr-FR), skip link anti-hash-router, label chrome/tab terjemahan, tema system ikut perubahan OS. Antre: 86 kunci tr hilang dari en-US.yaml (106 panggilan), languagechange reload, verifikasi visual skip link |
+| i18n/locale/tema/a11y | antre | 26 Des 2026 | lang/dir RTL, locale system navigator.languages, skip link, tema OS; 106 kunci hilang masuk en-US+id 0 tersisa, AI completions 51 locale terbaca, languagechange reload, forced-colors. Antre: locale lain Inggris untuk kunci baru, fetch berurutan, verifikasi visual |
 | Tab/session/deep link/incognito | selesai | 26 Des 2026 | incognito tidak bocor hash, restore merge, deep link ack. Antre: cap tab, aria tab pattern, pin persist |
 | Home/feed/trending/subscriptions | antre | 26 Des 2026 | Sudah: error parsial banner, cache region, retry, paginasi 100 |
 | Search/channel/playlist | antre | 26 Des 2026 | pagination search lokal by continuation Innertube, playlist hal.2+ normalisasi + fetchedRows, tab releases/shows/podcasts/courses + alias streams/posts, hashtag search tampil, subscribe simpan nama/handle/thumbnail, count negatif difilter, dedupe channel-search. Antre: saran+filter search (keputusan bridge vs Invidious-only), hashtag renderer Innertube |
