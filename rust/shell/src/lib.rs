@@ -4411,8 +4411,16 @@ pub fn run() {
             pairing::pairing_action,
             pairing::pairing_status,
         ])
-        .run(context)
-        .expect("error while running OpenTubeX shell");
+        .build(context)
+        .expect("error while building OpenTubeX shell")
+        .run(|app, event| {
+            // Every exit path, not just tray Quit, releases
+            // the power-save inhibitor; see
+            // `tray::cleanup_on_exit`.
+            if matches!(event, tauri::RunEvent::Exit) {
+                tray::cleanup_on_exit(app);
+            }
+        });
 }
 
 #[cfg(all(test, not(any(target_os = "android", target_os = "ios"))))]

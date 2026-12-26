@@ -34,9 +34,33 @@ MIN_OS = (17, 4)  # bundle.iOS.minimumSystemVersion in tauri.conf.json
 VIDEO_ID = "opentubexsmoke0"
 EVIDENCE = Path(os.environ.get("SMOKE_EVIDENCE_DIR",
                                "rust/ci/smoke-evidence/ios"))
+# The workflow step timeout is 15 minutes; the per-call caps
+# and poll budgets below sum to hours, so without an internal
+# deadline a slow-but-not-hung run is killed by the step with
+# a generic cancellation instead of failing here with the
+# phase named. 13 minutes leaves the step headroom to report.
+# SMOKE_DEADLINE_SECONDS overrides it for the local stub test.
+try:
+    DEADLINE_SECONDS = int(os.environ.get("SMOKE_DEADLINE_SECONDS", "780"))
+except ValueError:
+    DEADLINE_SECONDS = 780
+_START = time.monotonic()
+
+
+def remaining():
+    return DEADLINE_SECONDS - (time.monotonic() - _START)
+
+
+def capped(timeout, what):
+    left = remaining()
+    if left <= 0:
+        sys.exit(f"smoke deadline ({DEADLINE_SECONDS}s) exceeded "
+                 f"before {what}")
+    return min(timeout, left)
 
 
 def run(*args, timeout=120):
+    timeout = capped(timeout, " ".join(args))
     print("+", " ".join(args), flush=True)
     try:
         out = subprocess.run(args, check=True, text=True,
@@ -55,6 +79,30 @@ def run(*args, timeout=120):
                  + " ".join(args))
     print(out.stdout, end="")
     return out.stdout
+
+
+def run_captured(*args, timeout=120):
+    """Run without exiting; return (returncode, stdout, stderr).
+
+    For the two calls whose failure is not itself the gate
+    (best-effort uninstall, log capture): a timeout there used
+    to escape as a bare TimeoutExpired traceback and, for the
+    log, lose the partial output. returncode is None when the
+    command timed out or could not start.
+    """
+    timeout = capped(timeout, " ".join(args))
+    print("+", " ".join(args), flush=True)
+    try:
+        out = subprocess.run(args, text=True, capture_output=True,
+                             timeout=timeout)
+        return out.returncode, out.stdout or "", out.stderr or ""
+    except subprocess.TimeoutExpired as error:
+        def text(value):
+            return value.decode(errors="replace") \
+                if isinstance(value, bytes) else (value or "")
+        return None, text(error.stdout), text(error.stderr)
+    except OSError as error:
+        return None, "", str(error)
 
 
 def find_app():
@@ -99,7 +147,14 @@ def pick_device():
     if not candidates:
         sys.exit("no available iPhone simulator at or above "
                  f"{MIN_OS[0]}.{MIN_OS[1]}")
-    candidates.sort(key=lambda c: c[0])
+    # Tie-break inside the newest runtime instead of taking
+    # whatever simctl listed last: an already-booted device
+    # skips the boot wait, then name and udid make the pick
+    # deterministic across runs on the same runner image.
+    candidates.sort(key=lambda c: (c[0],
+                                   c[1].get("state") == "Booted",
+                                   c[1].get("name", ""),
+                                   c[1].get("udid", "")))
     version, device = candidates[-1]
     print(f"simulator: {device['name']} iOS {version[0]}.{version[1]} "
           f"({device['udid']})")
@@ -179,16 +234,28 @@ def check_app_identity(app):
 # frame stays under them, the rendered app clears them, and
 # the watch route adds the black player rectangle.
 def read_png(path):
+    # A truncated or corrupt capture raises ValueError with
+    # the reason, never a struct/zlib/IndexError traceback:
+    # shot() retries a transient truncation and otherwise
+    # exits with this message. Lengths are checked before
+    # every unpack/slice, and dimensions are capped so a
+    # corrupt IHDR cannot ask for a giant allocation.
     data = Path(path).read_bytes()
     if data[:8] != b"\x89PNG\r\n\x1a\n":
-        sys.exit(f"not a PNG: {path}")
+        raise ValueError(f"not a PNG: {path}")
     pos, idat, plte, ihdr = 8, b"", None, None
     while pos < len(data):
+        if pos + 8 > len(data):
+            raise ValueError(f"truncated PNG chunk header: {path}")
         length = struct.unpack(">I", data[pos:pos + 4])[0]
         kind = data[pos + 4:pos + 8]
+        if pos + 12 + length > len(data):
+            raise ValueError(f"truncated PNG {kind!r} chunk: {path}")
         chunk = data[pos + 8:pos + 8 + length]
         pos += 12 + length
         if kind == b"IHDR":
+            if length != 13:
+                raise ValueError(f"bad PNG IHDR length {length}: {path}")
             ihdr = struct.unpack(">IIBBBBB", chunk)
         elif kind == b"PLTE":
             plte = chunk
@@ -196,15 +263,31 @@ def read_png(path):
             idat += chunk
         elif kind == b"IEND":
             break
+    if ihdr is None:
+        raise ValueError(f"PNG without IHDR: {path}")
     width, height, depth, ctype, _, _, interlace = ihdr
+    if not (0 < width <= 8192 and 0 < height <= 8192):
+        raise ValueError(f"implausible PNG size {width}x{height}: {path}")
     if interlace:
-        sys.exit("interlaced PNG not supported")
+        raise ValueError("interlaced PNG not supported")
     if depth not in (8, 16):
-        sys.exit(f"unsupported PNG bit depth {depth}")
+        raise ValueError(f"unsupported PNG bit depth {depth}")
+    if ctype not in (0, 2, 3, 4, 6):
+        raise ValueError(f"unsupported PNG color type {ctype}")
+    if ctype == 3 and not plte:
+        raise ValueError(f"palette PNG without PLTE: {path}")
+    if not idat:
+        raise ValueError(f"PNG without IDAT: {path}")
     channels = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}[ctype]
     bpp = channels * (depth // 8)
     stride = width * bpp
-    raw = zlib.decompress(idat)
+    try:
+        raw = zlib.decompress(idat)
+    except zlib.error as error:
+        raise ValueError(f"corrupt PNG image data: {path}: {error}")
+    if len(raw) < height * (1 + stride):
+        raise ValueError(f"truncated PNG image data: {path} "
+                         f"({len(raw)} of {height * (1 + stride)} bytes)")
     rows, prev, off = [], bytearray(stride), 0
     for _ in range(height):
         filt = raw[off]
@@ -229,7 +312,7 @@ def read_png(path):
                 pred = a if pa <= pb and pa <= pc else (b if pb <= pc else c)
                 line[i] = (line[i] + pred) & 255
         elif filt != 0:
-            sys.exit(f"bad PNG filter {filt}")
+            raise ValueError(f"bad PNG filter {filt}")
         rows.append(bytes(line))
         prev = line
     step = max(1, int((width * height / 200000) ** 0.5))
@@ -241,6 +324,8 @@ def read_png(path):
             i = x * bpp
             if ctype == 3:
                 j = row[i] * 3
+                if j + 2 >= len(plte):
+                    raise ValueError(f"PNG palette index out of range: {path}")
                 pixels.append((plte[j], plte[j + 1], plte[j + 2]))
             elif ctype in (0, 4):
                 pixels.append((row[i], row[i], row[i]))
@@ -248,7 +333,6 @@ def read_png(path):
                 pixels.append((row[i], row[i + sample],
                                row[i + 2 * sample]))
     return width, height, pixels
-
 
 def metrics(path):
     width, height, pixels = read_png(path)
@@ -260,8 +344,16 @@ def metrics(path):
 
 
 def changed_share(first_path, second_path):
-    w1, h1, first = read_png(first_path)
-    w2, h2, second = read_png(second_path)
+    try:
+        w1, h1, first = read_png(first_path)
+        w2, h2, second = read_png(second_path)
+    except ValueError as error:
+        # Both frames were validated when captured (or are
+        # sips copies of validated frames), so a decode
+        # failure here is not a transient poll frame to
+        # retry; fail with the reason, not a traceback, and
+        # never invent a diff that could fake a route change.
+        sys.exit(str(error))
     if (w1, h1) != (w2, h2) or len(first) != len(second):
         sys.exit("screenshot size changed between captures")
     return sum(1 for p, q in zip(first, second)
@@ -285,7 +377,8 @@ def analysis_copy(path, name):
     try:
         resized = subprocess.run(
             ["sips", "-Z", "480", str(path), "--out", str(small)],
-            text=True, capture_output=True, timeout=60)
+            text=True, capture_output=True,
+            timeout=max(1, min(60, remaining())))
     except (subprocess.TimeoutExpired, OSError):
         return path
     if resized.returncode == 0 and small.is_file() \
@@ -301,11 +394,29 @@ def shot(udid, path):
     downscaled copy so the pure-python decoder is not
     unfiltering a 3x Retina frame on every poll.
     """
-    run("xcrun", "simctl", "io", udid, "screenshot", str(path))
-    if not path.is_file() or path.stat().st_size == 0:
-        sys.exit(f"screenshot missing or empty: {path}")
-    target = analysis_copy(path, ".analysis.png")
-    width, height, colors, nonbg, black = metrics(target)
+    # A truncated capture (simctl still flushing, sips copy
+    # cut short) is retried, not fatal to the whole smoke:
+    # the polls calling this already tolerate a blank frame,
+    # but a decoder traceback killed the run on one bad
+    # frame. Three bad captures in a row fail with the
+    # decoder's reason.
+    last_error = None
+    for attempt in range(3):
+        run("xcrun", "simctl", "io", udid, "screenshot", str(path))
+        if not path.is_file() or path.stat().st_size == 0:
+            sys.exit(f"screenshot missing or empty: {path}")
+        target = analysis_copy(path, ".analysis.png")
+        try:
+            width, height, colors, nonbg, black = metrics(target)
+            break
+        except ValueError as error:
+            last_error = error
+            print(f"screenshot decode failed ({error}); "
+                  f"recapturing {attempt + 1}/3", flush=True)
+            time.sleep(1)
+    else:
+        sys.exit("screenshot undecodable after 3 captures: "
+                 f"{last_error}")
     note(f"screenshot {path}: {width} {height} {colors} "
          f"{nonbg:.4f} {black:.4f}")
     return colors, nonbg, black, target
@@ -345,6 +456,7 @@ def wait_session(udid, needle, tries):
     it must name the watch route.
     """
     for _ in range(tries):
+        capped(1, f"waiting for tab session {needle}")
         if session_contains(udid, needle):
             print(f"tab session contains {needle}")
             return
@@ -366,9 +478,14 @@ def main():
     # reason as the identity check. simctl uninstall fails
     # when the app is absent; that is the expected fresh case,
     # and the install below is the real gate either way.
-    print("+ xcrun simctl uninstall", udid, BUNDLE_ID, flush=True)
-    subprocess.run(["xcrun", "simctl", "uninstall", udid, BUNDLE_ID],
-                   text=True, capture_output=True, timeout=120)
+    rc, _, _ = run_captured("xcrun", "simctl", "uninstall",
+                            udid, BUNDLE_ID, timeout=120)
+    if rc is None:
+        # Timed out or could not start: still best-effort,
+        # the install below is the gate, but say so instead
+        # of dying on an uncaught TimeoutExpired.
+        print("uninstall timed out or failed to start; "
+              "continuing to install", flush=True)
     run("xcrun", "simctl", "install", udid, str(app), timeout=180)
     listed = run("xcrun", "simctl", "listapps", udid)
     # Exact quoted key: a substring match would also pass on
@@ -499,16 +616,20 @@ def main():
     # the log carries any.
     predicate = (f'process == "{executable}"' if executable
                  else 'eventMessage CONTAINS[c] "opentubex"')
-    log = subprocess.run(
-        ["xcrun", "simctl", "spawn", udid, "log", "show",
-         "--last", "10m", "--style", "compact",
-         "--predicate", predicate],
-        text=True, capture_output=True, timeout=120)
-    (EVIDENCE / "simulator-log.txt").write_text(
-        (log.stdout or "") + (log.stderr or ""))
-    if log.returncode != 0:
-        sys.exit(f"simulator log capture failed ({log.returncode})")
-    if re.search(r"panicked at|Fatal signal", log.stdout or ""):
+    rc, log_out, log_err = run_captured(
+        "xcrun", "simctl", "spawn", udid, "log", "show",
+        "--last", "10m", "--style", "compact",
+        "--predicate", predicate, timeout=120)
+    # Partial output is evidence too: write it before
+    # failing, instead of losing it to a TimeoutExpired
+    # traceback.
+    (EVIDENCE / "simulator-log.txt").write_text(log_out + log_err)
+    if rc is None:
+        sys.exit("simulator log capture timed out or failed "
+                 "to start (partial log in evidence)")
+    if rc != 0:
+        sys.exit(f"simulator log capture failed ({rc})")
+    if re.search(r"panicked at|Fatal signal", log_out):
         sys.exit("fatal signature in simulator log")
     print("simulator log captured, no fatal signature")
 

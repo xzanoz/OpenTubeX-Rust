@@ -27,9 +27,28 @@ metrics="$evidence/metrics.txt"
 # forever, and the step timeout in CI would only report a
 # generic cancellation. timeout is GNU coreutils (present on
 # the CI runner); without it, fall back to plain adb.
+# The per-call caps and poll budgets also sum well past the
+# 25-minute step timeout (which includes emulator boot), so
+# an internal deadline caps each call to the time left and
+# fails here with the phase named instead of being killed
+# by the step. 18 minutes leaves the step headroom for boot
+# and shutdown. SMOKE_DEADLINE_SECONDS overrides it for the
+# local stub test.
+deadline_seconds="${SMOKE_DEADLINE_SECONDS:-1080}"
+case "$deadline_seconds" in ''|*[!0-9]*) deadline_seconds=1080 ;; esac
+deadline=$((SECONDS + deadline_seconds))
+check_deadline() {
+  if [ "$SECONDS" -ge "$deadline" ]; then
+    echo "smoke deadline (${deadline_seconds}s) exceeded" >&2
+    exit 1
+  fi
+}
 adb_t() {
-  local limit="$1"
+  local limit="$1" left
   shift
+  check_deadline
+  left=$((deadline - SECONDS))
+  if [ "$limit" -gt "$left" ]; then limit="$left"; fi
   if command -v timeout >/dev/null 2>&1; then
     timeout "$limit" adb "$@"
   else
@@ -55,16 +74,28 @@ from collections import Counter
 
 
 def read_png(path):
+    # A truncated or corrupt capture exits with the reason,
+    # never a struct/zlib/IndexError traceback: shot()
+    # retries a transient truncation and otherwise fails
+    # with this message. Lengths are checked before every
+    # unpack/slice, and dimensions are capped so a corrupt
+    # IHDR cannot ask for a giant allocation.
     data = open(path, "rb").read()
     if data[:8] != b"\x89PNG\r\n\x1a\n":
         raise SystemExit(f"not a PNG: {path}")
     pos, idat, plte, ihdr = 8, b"", None, None
     while pos < len(data):
+        if pos + 8 > len(data):
+            raise SystemExit(f"truncated PNG chunk header: {path}")
         length = struct.unpack(">I", data[pos:pos + 4])[0]
         kind = data[pos + 4:pos + 8]
+        if pos + 12 + length > len(data):
+            raise SystemExit(f"truncated PNG {kind!r} chunk: {path}")
         chunk = data[pos + 8:pos + 8 + length]
         pos += 12 + length
         if kind == b"IHDR":
+            if length != 13:
+                raise SystemExit(f"bad PNG IHDR length {length}: {path}")
             ihdr = struct.unpack(">IIBBBBB", chunk)
         elif kind == b"PLTE":
             plte = chunk
@@ -72,15 +103,31 @@ def read_png(path):
             idat += chunk
         elif kind == b"IEND":
             break
+    if ihdr is None:
+        raise SystemExit(f"PNG without IHDR: {path}")
     width, height, depth, ctype, _, _, interlace = ihdr
+    if not (0 < width <= 8192 and 0 < height <= 8192):
+        raise SystemExit(f"implausible PNG size {width}x{height}: {path}")
     if interlace:
         raise SystemExit("interlaced PNG not supported")
     if depth not in (8, 16):
         raise SystemExit(f"unsupported PNG bit depth {depth}")
+    if ctype not in (0, 2, 3, 4, 6):
+        raise SystemExit(f"unsupported PNG color type {ctype}")
+    if ctype == 3 and not plte:
+        raise SystemExit(f"palette PNG without PLTE: {path}")
+    if not idat:
+        raise SystemExit(f"PNG without IDAT: {path}")
     channels = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}[ctype]
     bpp = channels * (depth // 8)
     stride = width * bpp
-    raw = zlib.decompress(idat)
+    try:
+        raw = zlib.decompress(idat)
+    except zlib.error as error:
+        raise SystemExit(f"corrupt PNG image data: {path}: {error}")
+    if len(raw) < height * (1 + stride):
+        raise SystemExit(f"truncated PNG image data: {path} "
+                         f"({len(raw)} of {height * (1 + stride)} bytes)")
     rows, prev, off = [], bytearray(stride), 0
     for _ in range(height):
         filt = raw[off]
@@ -117,6 +164,8 @@ def read_png(path):
             i = x * bpp
             if ctype == 3:
                 j = row[i] * 3
+                if j + 2 >= len(plte):
+                    raise SystemExit(f"PNG palette index out of range: {path}")
                 pixels.append((plte[j], plte[j + 1], plte[j + 2]))
             elif ctype in (0, 4):
                 pixels.append((row[i], row[i], row[i]))
@@ -124,7 +173,6 @@ def read_png(path):
                 pixels.append((row[i], row[i + sample],
                                row[i + 2 * sample]))
     return width, height, pixels
-
 
 if sys.argv[1] == "metrics":
     width, height, pixels = read_png(sys.argv[2])
@@ -150,12 +198,25 @@ PY
 # failed capture stops the script under set -e instead of
 # feeding empty metrics into the polls below.
 shot() {
-  adb_t 30 exec-out screencap -p > "$1"
-  test -s "$1"
-  local out
-  out="$(python3 "$png_tool" metrics "$1")"
-  echo "screenshot $1: $out" | tee -a "$metrics"
-  read -r _ _ SHOT_COLORS SHOT_NONBG SHOT_BLACK <<<"$out"
+  # A truncated capture is retried, not fatal to the whole
+  # smoke: the polls calling this already tolerate a blank
+  # frame, but a decoder failure under set -e killed the
+  # run on one bad frame. Three bad captures in a row fail
+  # with the decoder's reason (printed by the tool itself).
+  local out attempt
+  for attempt in 1 2 3; do
+    adb_t 30 exec-out screencap -p > "$1"
+    test -s "$1"
+    if out="$(python3 "$png_tool" metrics "$1")"; then
+      echo "screenshot $1: $out" | tee -a "$metrics"
+      read -r _ _ SHOT_COLORS SHOT_NONBG SHOT_BLACK <<<"$out"
+      return 0
+    fi
+    echo "screenshot decode failed; recapturing $attempt/3" >&2
+    sleep 1
+  done
+  echo "screenshot undecodable after 3 captures: $1" >&2
+  return 1
 }
 
 # nonblank <colors> <nonbg>: the first-render gate. A blank
@@ -217,6 +278,7 @@ adb_t 30 shell pm path "$package" | grep -q '^package:'
 wait_pid() {
   local pid=""
   for _ in $(seq 1 30); do
+    check_deadline
     pid="$(adb_t 10 shell pidof "$package" | tr -d '\r' || true)"
     [ -n "$pid" ] && { echo "$pid"; return 0; }
     sleep 2
@@ -235,19 +297,32 @@ wait_pid() {
 # must name the watch route. Poll, because the save is an
 # effect after navigation, not part of the intent.
 session_contains() {
-  local needle="$1" path=""
-  path="$(adb_t 15 shell run-as "$package" \
+  # Every tab-session.json under the app data dir, not just
+  # the first find hit: a stale copy in another directory
+  # (backup, old profile) sorting first hid the live file
+  # and failed the bridge/route gate on a working app. The
+  # evidence file ends up holding the matching copy, or the
+  # last one read when none match.
+  local needle="$1" paths path
+  paths="$(adb_t 15 shell run-as "$package" \
     find . -name tab-session.json 2>/dev/null | tr -d '\r' \
-    | head -n 1 || true)"
-  [ -n "$path" ] \
-    && adb_t 15 shell run-as "$package" cat "$path" \
-      > "$evidence/tab-session.json" 2>/dev/null \
-    && grep -qF "$needle" "$evidence/tab-session.json"
+    || true)"
+  [ -n "$paths" ] || return 1
+  while IFS= read -r path; do
+    [ -n "$path" ] || continue
+    adb_t 15 shell run-as "$package" cat "$path" \
+      > "$evidence/tab-session.json" 2>/dev/null || continue
+    if grep -qF "$needle" "$evidence/tab-session.json"; then
+      return 0
+    fi
+  done <<<"$paths"
+  return 1
 }
 
 wait_session() {
   local needle="$1" tries="$2"
   for _ in $(seq 1 "$tries"); do
+    check_deadline
     if session_contains "$needle"; then
       echo "tab session contains $needle"
       return 0

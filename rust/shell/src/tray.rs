@@ -1744,24 +1744,45 @@ fn show_window(app: &tauri::AppHandle, window: &WebviewWindow) {
     refresh(app);
 }
 
+/// Releases the power-save inhibitor on the way out. Tray
+/// Quit calls this before `app.exit(0)`, and `lib.rs` calls
+/// it on `RunEvent::Exit`, so every other exit path (last
+/// window closed, OS quit, programmatic exit) releases it
+/// too: the Linux `systemd-inhibit` child (and its `sleep
+/// infinity`) would otherwise outlive the app and hold the
+/// idle inhibitor for good. Holders go with it, and
+/// `quitting` keeps a queued acquire from retaking it during
+/// shutdown. Idempotent: a second call finds nothing held.
+/// A poisoned tray lock is recovered rather than honored,
+/// since honoring it here would leak the inhibitor. The
+/// Windows inhibitor is per-thread execution state, so this
+/// must run on the main thread, as both callers do. A no-op
+/// on mobile, where there is no inhibitor.
+pub fn cleanup_on_exit(app: &tauri::AppHandle) {
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        let inhibitor = app.try_state::<TrayState>().and_then(|state| {
+            let mut inner = state
+                .inner
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            inner.quitting = true;
+            inner.power_holders.labels.clear();
+            inner.inhibitor.take()
+        });
+        if let Some(inhibitor) = inhibitor {
+            stop_inhibitor(inhibitor);
+        }
+    }
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    let _ = app;
+}
+
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn apply(app: &tauri::AppHandle, action: TrayAction) {
     match action {
         TrayAction::Quit => {
-            // Stop the inhibitor before exiting: the Linux
-            // `systemd-inhibit` child (and its `sleep
-            // infinity`) would otherwise outlive the app and
-            // hold the idle inhibitor for good. Holders go
-            // with it, and `quitting` keeps a queued acquire
-            // from retaking it during shutdown.
-            let inhibitor = with_inner(app, None, |inner| {
-                inner.quitting = true;
-                inner.power_holders.labels.clear();
-                inner.inhibitor.take()
-            });
-            if let Some(inhibitor) = inhibitor {
-                stop_inhibitor(inhibitor);
-            }
+            cleanup_on_exit(app);
             app.exit(0)
         }
         // Electron's Show/Hide All iterate every window and
@@ -2060,6 +2081,8 @@ pub fn cast_power_save_sync(
     wanted: bool,
 ) -> Result<PowerSaveStatus, String> {
     let holder = power_save_label(holder)?.to_string();
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    let holder_label = holder.clone();
     let (sender, receiver) = std::sync::mpsc::channel();
     let gate = std::sync::Arc::new(std::sync::Mutex::new(MainThreadSync::Pending));
     let closure_gate = gate.clone();
@@ -2079,7 +2102,7 @@ pub fn cast_power_save_sync(
         let _ = sender.send(result);
     })
     .map_err(|error| error.to_string())?;
-    match receiver.recv_timeout(std::time::Duration::from_secs(5)) {
+    let result = match receiver.recv_timeout(std::time::Duration::from_secs(5)) {
         Ok(result) => result,
         Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
             let cancelled = gate.lock().map(|mut gate| gate.cancel()).unwrap_or(false);
@@ -2093,15 +2116,28 @@ pub fn cast_power_save_sync(
                 // Already applying: a spawn or an FFI call
                 // under the tray lock, never a wait, so its
                 // result is the honest one to record.
-                receiver
-                    .recv()
-                    .map_err(|_| "cast power save sync did not run".to_string())?
+                match receiver.recv() {
+                    Ok(result) => result,
+                    Err(_) => Err("cast power save sync did not run".to_string()),
+                }
             }
         }
         Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
             Err("cast power save sync did not run".to_string())
         }
+    };
+    // Callers treat this sync as best-effort (a cast must not
+    // fail over its inhibitor), so a failure here would
+    // otherwise leave no trace of a missing or leaked hold.
+    // Desktop only: on mobile the acquire always refuses by
+    // design and the DLNA caller still syncs.
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    if let Err(error) = &result {
+        eprintln!(
+            "OpenTubeX: cast power save sync ({holder_label}, wanted={wanted}) failed: {error}"
+        );
     }
+    result
 }
 
 #[cfg(target_os = "linux")]

@@ -99,7 +99,13 @@ fn has_url_hazard(url: &str) -> bool {
 /// differently cased spelling (`client%5Fid`, `Client_Id`) is
 /// still recognized as the parameter the server decodes it to.
 fn pair_key(pair: &str) -> String {
-    let raw = pair.split('=').next().unwrap_or_default();
+    percent_decode(pair.split('=').next().unwrap_or_default())
+}
+
+/// `raw` with each `%XX` read as the byte it names, the way
+/// the server decodes a query key or value before acting on
+/// it; a malformed escape stays as written.
+fn percent_decode(raw: &str) -> String {
     let bytes = raw.as_bytes();
     let mut key = Vec::with_capacity(bytes.len());
     let mut index = 0;
@@ -133,26 +139,52 @@ fn pair_is(pair: &str, key: &str) -> bool {
 /// and carrying a progress parameter. A `next_href` holding only
 /// the first page's own parameters (`q`, `limit`,
 /// `linked_partitioning`, `client_id`) would plan the first page
-/// again, so load-more would loop instead of advancing.
+/// again, so load-more would loop instead of advancing. The
+/// same holds for an `offset` of zero, however spelled
+/// (`offset=00`, `offset=%30`), and for a progress parameter
+/// named twice: which value the server reads is its choice,
+/// and one of them can be the page already shown.
 fn is_valid_continuation(next: &str, pathname: &str) -> bool {
-    if has_url_hazard(next) || !sc::is_next_page_url(next, pathname) {
+    // A continuation is stored and handed back as the next
+    // request address; the shell refuses addresses over
+    // 8192 bytes, so a longer one can never be planned.
+    if next.len() > 8192 || has_url_hazard(next) || !sc::is_next_page_url(next, pathname) {
         return false;
     }
     let Some((_, query)) = next.split_once('?') else {
         return false;
     };
-    query.split('&').any(|pair| {
+    let mut progress_keys: Vec<String> = Vec::new();
+    for pair in query.split('&') {
         // A progress parameter with no value (`offset=`, a bare
         // `offset`) plans the first page again, not the next.
         let Some((_, value)) = pair.split_once('=') else {
-            return false;
+            continue;
         };
-        !value.is_empty()
-            && !pair_key(pair).is_empty()
-            && !["q", "limit", "linked_partitioning", "client_id"]
-                .iter()
-                .any(|key| pair_is(pair, key))
-    })
+        let key = pair_key(pair).to_ascii_lowercase();
+        if value.is_empty()
+            || key.is_empty()
+            || ["q", "limit", "linked_partitioning", "client_id"].contains(&key.as_str())
+        {
+            continue;
+        }
+        // An offset that is not a positive number (`0`, `00`,
+        // `%30`, `abc`) starts the list over, whatever other
+        // progress parameter rides beside it.
+        if key == "offset"
+            && !percent_decode(value)
+                .trim()
+                .parse::<u64>()
+                .is_ok_and(|offset| offset > 0)
+        {
+            return false;
+        }
+        if progress_keys.contains(&key) {
+            return false;
+        }
+        progress_keys.push(key);
+    }
+    !progress_keys.is_empty()
 }
 
 /// `url` with one query parameter set, replacing any earlier
@@ -771,6 +803,19 @@ mod tests {
                 "https://api-v2.soundcloud.com/search/tracks" }),
             json!({ "collection": [], "next_href":
                 "https://api-v2.soundcloud.com/search/tracks?q=lofi&limit=20" }),
+            // An offset of zero, however spelled, is the first
+            // page again; a repeated progress parameter leaves
+            // which page loads to the server's choice.
+            json!({ "collection": [], "next_href":
+                "https://api-v2.soundcloud.com/search/tracks?q=lofi&offset=0" }),
+            json!({ "collection": [], "next_href":
+                "https://api-v2.soundcloud.com/search/tracks?q=lofi&offset=%30%30" }),
+            json!({ "collection": [], "next_href":
+                "https://api-v2.soundcloud.com/search/tracks?q=lofi&offset=abc" }),
+            json!({ "collection": [], "next_href":
+                "https://api-v2.soundcloud.com/search/tracks?q=lofi&offset=20&Offset=0" }),
+            json!({ "collection": [], "next_href":
+                "https://api-v2.soundcloud.com/search/tracks?q=lofi&offset=20&offset=20" }),
         ] {
             assert_eq!(
                 soundcloud_cards_page(&doc, "/search/tracks").continuation,
@@ -786,6 +831,7 @@ mod tests {
             "https://api-v2.soundcloud.com/mixed-selections?offset=2 0",
             "https://api-v2.soundcloud.com/mixed-selections",
             "https://api-v2.soundcloud.com/search/tracks?q=lofi&offset=20",
+            "https://api-v2.soundcloud.com/mixed-selections?offset=0",
         ] {
             assert_eq!(
                 soundcloud_trending_plan(Some(next)),
@@ -793,6 +839,13 @@ mod tests {
                 "{next}"
             );
         }
+        // Over the shell's address cap a continuation can
+        // never be planned, however valid its progress is.
+        let long = format!(
+            "https://api-v2.soundcloud.com/mixed-selections?offset=20&pad={}",
+            "x".repeat(8192)
+        );
+        assert!(soundcloud_trending_plan(Some(&long)).is_err());
     }
 
     #[test]

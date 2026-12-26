@@ -1035,7 +1035,7 @@ pub fn parse_twitch_chat_message(line: &str, now_ms: i64) -> Option<TwitchChatMe
     // One IRC line, tags included, is a few KiB from Twitch; a
     // frame-sized line is not a message, and parsing it would
     // copy it into every field below.
-    if line.len() > 16_384 {
+    if line.len() > TWITCH_CHAT_MAX_LINE_BYTES {
         return None;
     }
     let (tags, login, text, action) = chat::parse_irc_message(line)?;
@@ -1447,6 +1447,41 @@ pub fn twitch_redeem_plan(
 /// parallel fetch round already hands each request.
 pub type ExternalFetchDone = Box<dyn FnOnce(Result<Value, String>)>;
 
+/// Largest body one plain external GET may hand its parser: the
+/// Rumble page cap (`MAX_PAGE_BYTES` in
+/// `external_home_rumble`, the net crate's `MAX_HTML_BYTES`),
+/// which also covers the Bilibili and SoundCloud JSON answers
+/// (the shell caps those at 8 MiB). Without it a hostile or
+/// broken answer is copied whole into the JSON parser or the
+/// page text before any parser cap can refuse it.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+const MAX_EXTERNAL_FETCH_BYTES: usize = 16 * 1024 * 1024;
+
+/// Whether a declared `Content-Length` already proves the body
+/// over [`MAX_EXTERNAL_FETCH_BYTES`], so the fetch can refuse
+/// before reading it. An absent or unreadable declaration
+/// proves nothing; the read body is checked again either way,
+/// since a declaration can lie and compression hides the
+/// decoded size.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+fn external_fetch_declared_too_large(declared: Option<&str>) -> bool {
+    declared
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .is_some_and(|length| length > MAX_EXTERNAL_FETCH_BYTES as u64)
+}
+
+/// One plain GET's status and body, refused whole when the body
+/// is over [`MAX_EXTERNAL_FETCH_BYTES`] instead of truncated:
+/// a cut JSON document or page would parse as a different,
+/// silently wrong answer.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+fn external_fetch_body(status: u16, body: String) -> Result<(u16, String), String> {
+    if body.len() > MAX_EXTERNAL_FETCH_BYTES {
+        return Err(format!("response over {MAX_EXTERNAL_FETCH_BYTES} bytes"));
+    }
+    Ok((status, body))
+}
+
 /// The two platforms whose planned GETs cannot run as a plain
 /// webview fetch: SoundCloud's api-v2 needs the web app's
 /// `client_id`, which only the shell scrapes
@@ -1678,8 +1713,10 @@ pub fn fetch_external_shell_get(url: String, done: ExternalFetchDone) -> bool {
 #[cfg(target_arch = "wasm32")]
 mod shell_fetch {
     use super::{
-        bilibili_body_document, bilibili_shell_document, rumble_fetch_step, soundcloud_document,
+        bilibili_body_document, bilibili_shell_document, external_fetch_body,
+        external_fetch_declared_too_large, rumble_fetch_step, soundcloud_document,
         soundcloud_url_with_client_id, ExternalFetchDone, RumbleFetchStep, ShellFetchPlatform,
+        MAX_EXTERNAL_FETCH_BYTES,
     };
     use leptos::web_sys::js_sys::{Function, Reflect, JSON};
     use serde_json::{json, Value};
@@ -1816,6 +1853,21 @@ mod shell_fetch {
                 let status = get(&response, "status")
                     .and_then(|status| status.as_f64())
                     .unwrap_or(0.0) as u16;
+                // A declared length over the cap refuses before
+                // `text()` materializes the whole body; the read
+                // body is checked again below either way.
+                let declared = get(&response, "headers")
+                    .and_then(|headers| {
+                        call(&headers, "get", &[JsValue::from_str("content-length")]).ok()
+                    })
+                    .and_then(|value| value.as_string());
+                if external_fetch_declared_too_large(declared.as_deref()) {
+                    finish(
+                        &done_ok,
+                        Err(format!("response over {MAX_EXTERNAL_FETCH_BYTES} bytes")),
+                    );
+                    return;
+                }
                 match call(&response, "text", &[]) {
                     Ok(body_promise) => {
                         let done_body = done_ok.clone();
@@ -1824,7 +1876,10 @@ mod shell_fetch {
                             Box::new(move |body| {
                                 finish(
                                     &done_body,
-                                    Ok((status, body.as_string().unwrap_or_default())),
+                                    external_fetch_body(
+                                        status,
+                                        body.as_string().unwrap_or_default(),
+                                    ),
                                 )
                             }),
                             Box::new(move |error| {
@@ -4123,6 +4178,38 @@ fn twitch_action_error_view(
 /// replay buffer keeps its last 500.
 pub const TWITCH_CHAT_MAX_ROWS: usize = 500;
 
+/// Longest IRC line read as chat, tags included; the socket
+/// skips a longer line whole instead of handing it to the
+/// removal, join-ack, and PING readers (a giant `PING` rest
+/// would otherwise be echoed back as the `PONG`).
+pub const TWITCH_CHAT_MAX_LINE_BYTES: usize = 16_384;
+
+/// Longest WebSocket frame the chat socket splits into lines.
+/// The line cap above bounds one line, not the frame: without
+/// this a single frame is copied and scanned whole however
+/// large it arrives. A real frame is a burst of a few lines.
+pub const TWITCH_CHAT_MAX_FRAME_BYTES: usize = 256 * 1024;
+
+/// The part of one chat frame the socket reads: the frame
+/// whole while it fits [`TWITCH_CHAT_MAX_FRAME_BYTES`], else
+/// up to the last complete line inside the cap, so a cut line
+/// is never read as a whole message, removal, or join ack. A
+/// frame with no complete line inside the cap reads as
+/// nothing: its one line is over the line cap anyway.
+pub fn twitch_chat_frame_prefix(frame: &str) -> &str {
+    if frame.len() <= TWITCH_CHAT_MAX_FRAME_BYTES {
+        return frame;
+    }
+    let mut end = TWITCH_CHAT_MAX_FRAME_BYTES;
+    while !frame.is_char_boundary(end) {
+        end -= 1;
+    }
+    match frame[..end].rfind('\n') {
+        Some(newline) => &frame[..=newline],
+        None => "",
+    }
+}
+
 /// The login whose live chat an item carries, or `None` when the
 /// item is not a live Twitch stream page.
 pub fn twitch_live_chat_login(item: &ExternalItem) -> Option<String> {
@@ -4580,7 +4667,8 @@ mod twitch_chat_socket {
     use super::shell_fetch::{call, get};
     use super::{
         append_twitch_chat_message, apply_twitch_chat_removal, parse_twitch_chat_message,
-        twitch_chat_join_ack, twitch_reconnect_delay_ms, TwitchChatMessage, TwitchChatStatus,
+        twitch_chat_frame_prefix, twitch_chat_join_ack, twitch_reconnect_delay_ms,
+        TwitchChatMessage, TwitchChatStatus, TWITCH_CHAT_MAX_LINE_BYTES,
     };
     use leptos::prelude::*;
     use opentubex_core::external_twitch_models::{
@@ -4731,13 +4819,16 @@ mod twitch_chat_socket {
                     // drops, instead of one frame building an
                     // unbounded change list (each append and
                     // removal rescans the shown rows).
-                    for line in data
+                    for line in twitch_chat_frame_prefix(&data)
                         .split('\n')
                         .map(|line| line.strip_suffix('\r').unwrap_or(line))
                         .take(500)
                     {
                         if changes.len() >= 500 {
                             break;
+                        }
+                        if line.len() > TWITCH_CHAT_MAX_LINE_BYTES {
+                            continue;
                         }
                         if let Some(pong) = chat_pong_line(line) {
                             let _ = call(&socket, "send", &[JsValue::from_str(&pong)]);
@@ -6244,6 +6335,49 @@ mod tests {
             soundcloud_document(403, "", false),
             Err("SoundCloud returned HTTP 403".to_owned())
         );
+    }
+
+    #[test]
+    fn external_fetch_body_is_capped_whole() {
+        assert_eq!(
+            external_fetch_body(200, "{}".to_owned()),
+            Ok((200, "{}".to_owned()))
+        );
+        // At the cap passes, one byte over refuses whole rather
+        // than truncating into a different document.
+        assert!(external_fetch_body(200, "x".repeat(MAX_EXTERNAL_FETCH_BYTES)).is_ok());
+        assert!(external_fetch_body(200, "x".repeat(MAX_EXTERNAL_FETCH_BYTES + 1)).is_err());
+        // A declared length over the cap refuses before the
+        // read; absent, unreadable, and at-cap declarations
+        // prove nothing and fall through to the body check.
+        assert!(external_fetch_declared_too_large(Some(
+            &(MAX_EXTERNAL_FETCH_BYTES + 1).to_string()
+        )));
+        assert!(!external_fetch_declared_too_large(Some(
+            &MAX_EXTERNAL_FETCH_BYTES.to_string()
+        )));
+        assert!(!external_fetch_declared_too_large(None));
+        assert!(!external_fetch_declared_too_large(Some("chunked")));
+    }
+
+    #[test]
+    fn twitch_chat_frame_prefix_caps_at_a_line_boundary() {
+        assert_eq!(twitch_chat_frame_prefix("PING :tmi\r\n"), "PING :tmi\r\n");
+        // Over the cap: only complete lines inside it are read,
+        // the cut line never poses as a whole one.
+        let frame = format!("PING :tmi\r\n{}", "x".repeat(TWITCH_CHAT_MAX_FRAME_BYTES));
+        assert_eq!(twitch_chat_frame_prefix(&frame), "PING :tmi\r\n");
+        // One giant line has no complete line inside the cap.
+        let giant = "x".repeat(TWITCH_CHAT_MAX_FRAME_BYTES + 1);
+        assert_eq!(twitch_chat_frame_prefix(&giant), "");
+        // A multi-byte character straddling the cap does not
+        // split the prefix inside it.
+        let frame = format!(
+            "ok\n{}é{}",
+            "x".repeat(TWITCH_CHAT_MAX_FRAME_BYTES - 4),
+            "y".repeat(64)
+        );
+        assert_eq!(twitch_chat_frame_prefix(&frame), "ok\n");
     }
 
     #[test]

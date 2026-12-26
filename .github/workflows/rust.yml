@@ -1000,6 +1000,10 @@ jobs:
           sudo udevadm trigger --name-match=kvm
       - name: Install, launch, and render-check x86_64 debug APK on emulator
         id: emulator-android
+        # Includes emulator boot/shutdown; the smoke script's
+        # own 18-minute deadline (rust/ci/android-emulator-
+        # smoke.sh) fails inside that with the phase named,
+        # instead of this timeout cancelling it generically.
         timeout-minutes: 25
         uses: ReactiveCircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2.38.0
         with:
@@ -1299,6 +1303,10 @@ jobs:
       - name: Install, launch, and render-check simulator app
         id: simulator-ios
         shell: bash
+        # The smoke script's own 13-minute deadline (rust/ci/
+        # ios-simulator-smoke.py) fails inside this with the
+        # phase named, instead of this timeout cancelling it
+        # generically.
         timeout-minutes: 15
         run: python3 rust/ci/ios-simulator-smoke.py
       # Render evidence even when the simulator step failed
