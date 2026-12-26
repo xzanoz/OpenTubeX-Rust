@@ -52,7 +52,7 @@ Status: `belum` belum disentuh, `jalan` sedang dikerjakan,
 | Watch page (deskripsi/chapter/download menu) | antre | 26 Des 2026 | patch siap: dedupe itag, overflow bitrate, instance javascript:, chapter bogus blokir fallback, SponsorBlock consent |
 | Player state machine web | antre | 26 Des 2026 | Sudah: autoplay expiry `3f83bc1f` `f45bc3d9`. Antre: hold autoplay hitungan |
 | Bridge JS player | selesai | 26 Des 2026 | shakaUrl pin lokal `997b8cdf`, sandbox iframe, PiP/fullscreen event. Antre: trim shakaUrl, embed same-origin, redaksi URL error |
-| Playback/caption/quality/live | antre | 26 Des 2026 | audio tertinggal saat keluar watch, caption mati semua jalur, live DASH bukan HLS, seek DVR |
+| Playback/caption/quality/live | antre | 26 Des 2026 | cleanup keluar watch + Stop bridge, caption SABR/Invidious/direct hidup, live HLS dulu + mime_type, quality dimensi/fps/HDR, manifest unsupported fallback, mount gagal Error, seek clamp DVR, PiP/fullscreen bridge. Antre: verifikasi browser sungguhan, tombol UI PiP/fullscreen, menu caption live 387 |
 | Download web/queue/history | selesai | 26 Des 2026 | move via shell, retry guard, renumber `3c722b44`. Antre: resume carrier, nama file cap |
 | Comments/community/post | antre | 26 Des 2026 | Route Post selalu Loading, gambar/count tak tepercaya, strip_post_html double-decode |
 | Platform eksternal web | antre | 26 Des 2026 | Sudah: tanggal delegate, reward image, client_id `6cbed676` |

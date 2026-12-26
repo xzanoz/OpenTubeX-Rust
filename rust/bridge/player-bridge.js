@@ -54,7 +54,7 @@ function pick(obj, keys) {
 
 const variantView = track => pick(track, [
   'id', 'active', 'type', 'width', 'height', 'bandwidth', 'videoBandwidth',
-  'audioBandwidth', 'codecs', 'videoCodec', 'audioCodec', 'frameRate',
+  'audioBandwidth', 'codecs', 'videoCodec', 'audioCodec', 'frameRate', 'hdr',
   'language', 'label', 'roles', 'primary', 'channelsCount'
 ])
 const textView = track => pick(track, ['id', 'active', 'language', 'label', 'kind', 'roles'])
@@ -195,6 +195,16 @@ function requireFunction(value, name, code) {
 // naming the injection points instead of faking a segment.
 
 const sabrUnsupported = message => bridgeFail('player/sabr-unsupported', message)
+
+// Whether an error (or its cause/data chain, where Shaka wraps
+// parser failures) carries the given bridge code.
+const hasBridgeCode = (error, code, depth = 0) => {
+  if (!error || typeof error !== 'object' || depth > 4) return false
+  if (error.code === code) return true
+  if (hasBridgeCode(error.cause, code, depth + 1)) return true
+  return Array.isArray(error.data) &&
+    error.data.some(item => hasBridgeCode(item, code, depth + 1))
+}
 
 // Classification markers on the plain-web transport failures a
 // caller can recover from by switching source: the page fetch
@@ -1313,6 +1323,7 @@ async function buildMinimalSabrManifest(manifestData, {
   const disableVideo = !!config?.disableVideo
   const formats = manifestData.formats.filter(format =>
     typeof format?.mimeType === 'string' &&
+    SABR_CODECS_REGEX.test(format.mimeType) &&
     !(format.mimeType.startsWith('audio/') &&
       format.xtags === SABR_REJECTED_AUDIO_XTAGS))
   const audioFormats = formats.filter(format => format.mimeType.startsWith('audio/'))
@@ -1578,10 +1589,11 @@ async function buildMinimalSabrManifest(manifestData, {
     }
   }
   for (const caption of liveWindow ? [] : manifestData.captions ?? []) {
-    if (!caption?.url || !caption?.mimeType) continue
+    if (!caption?.url) continue
+    const captionMimeType = caption.mimeType || 'text/vtt'
     const stream = {
       ...sabrStreamBase(
-        { mimeType: caption.mimeType, bitrate: 0 }, currentId++, 'text', ''),
+        { mimeType: captionMimeType, bitrate: 0 }, currentId++, 'text', ''),
       originalId: caption.id ?? null,
       label: caption.label ?? null,
       language: caption.language ?? 'und',
@@ -1595,7 +1607,7 @@ async function buildMinimalSabrManifest(manifestData, {
         stream.segmentIndex = media.SegmentIndex.forSingleSegment(
           0, presentationTimeline.getDuration(), [caption.url])
         const reference = stream.segmentIndex.get?.(0)
-        if (reference) reference.mimeType = caption.mimeType
+        if (reference) reference.mimeType = captionMimeType
       }
       return Promise.resolve()
     }
@@ -4200,6 +4212,11 @@ async function createPlayerOnce(options, forget) {
         if (!superseded() && transportFailure && !fallbackStarted) {
           return await fallbackAfterTransportFailure()
         }
+        if (!superseded() && fallback && !fallbackStarted &&
+            hasBridgeCode(error, 'player/sabr-unsupported')) {
+          transportFailure = { error, mediaDelivered: false }
+          return await fallbackAfterTransportFailure()
+        }
         if (error instanceof BridgeError &&
             (error.code === 'player/sabr-transport-unavailable' ||
              fallbackStarted)) throw error
@@ -4332,7 +4349,17 @@ async function createPlayerOnce(options, forget) {
         throw invalidArgument('seek seconds must be a finite number >= 0',
           'player/invalid-argument')
       }
-      cancelAutoplayCountdown('seek'); video.currentTime = seconds
+      cancelAutoplayCountdown('seek')
+      let target = seconds
+      try {
+        const range = player.seekRange() ?? {}
+        if (Number.isFinite(range.start) && Number.isFinite(range.end) &&
+            range.end > range.start) {
+          target = Math.min(range.end, Math.max(range.start, target))
+        }
+      } catch { /* no seek window reported; the raw target stands */ }
+      video.currentTime = target
+      return target
     },
     setVolume: volume => {
       assertAlive()
@@ -4523,6 +4550,30 @@ async function createPlayerOnce(options, forget) {
         if (error instanceof BridgeError) throw error
         throw bridgeFail('player/operation-failed', 'Shaka addTextTrack failed', error)
       }
+    },
+    /** Toggles picture-in-picture; false when unsupported. */
+    async togglePictureInPicture() {
+      assertAlive()
+      const doc = video.ownerDocument ?? globalThis.document
+      if (doc?.pictureInPictureElement) {
+        await doc.exitPictureInPicture()
+        return true
+      }
+      if (typeof video.requestPictureInPicture !== 'function') return false
+      await video.requestPictureInPicture()
+      return true
+    },
+    /** Toggles fullscreen on the video element; false when unsupported. */
+    async toggleFullscreen() {
+      assertAlive()
+      const doc = video.ownerDocument ?? globalThis.document
+      if (doc?.fullscreenElement) {
+        await doc.exitFullscreen()
+        return true
+      }
+      if (typeof video.requestFullscreen !== 'function') return false
+      await video.requestFullscreen()
+      return true
     },
     setSubtitleDelay: seconds => {
       assertAlive()
@@ -7077,23 +7128,73 @@ export async function send(json) {
       return undefined
     }
     case 'setQuality': {
-      if (command.itag == null && command.qualityLabel == null) {
-        return player.setAutoQuality(true)
-      }
-      const track = player.getVariantTracks().find(t =>
-        (command.itag != null && t.id === command.itag) ||
-        (command.qualityLabel != null && `${t.height}p` === command.qualityLabel))
+      // Shaka variant ids are manifest-local, never itags, so the
+      // pick matches on picture size: the label's height is the
+      // short side for portrait video, and 60fps/HDR labels carry
+      // more than `${height}p`. Explicit height/fps from Rust win
+      // over the parsed label.
+      const label = typeof command.qualityLabel === 'string'
+        ? command.qualityLabel : ''
+      const parsed = /^(\d+)p(\d+)?/.exec(label.trim())
+      const height = Number.isFinite(command.height) && command.height > 0
+        ? command.height : parsed ? Number(parsed[1]) : null
+      if (height == null) return player.setAutoQuality(true)
+      const fps = Number.isFinite(command.fps) && command.fps > 0
+        ? command.fps : parsed?.[2] ? Number(parsed[2]) : null
+      const wantHdr = /\bHDR\b/i.test(label)
+      const shortSide = t => Number.isFinite(t.width) && t.width > 0
+        ? Math.min(t.width, t.height) : t.height
+      // Exact dimensions when Rust sent them (portrait 1080x1920
+      // vs landscape 1920x1080 share a short side); the label's
+      // height alone matches the short side.
+      const exact = Number.isFinite(command.width) && command.width > 0 &&
+        Number.isFinite(command.height) && command.height > 0
+      const candidates = player.getVariantTracks().filter(t => exact
+        ? t.width === command.width && t.height === command.height
+        : shortSide(t) === height)
+      const score = t =>
+        (fps == null || Math.round(t.frameRate ?? 0) === fps ? 2 : 0) +
+        (wantHdr === (t.hdr != null && t.hdr !== 'SDR') ? 1 : 0)
+      candidates.sort((a, b) =>
+        score(b) - score(a) || (b.bandwidth ?? 0) - (a.bandwidth ?? 0))
+      const track = candidates[0]
       return track ? player.selectVariantTrack(track.id) : false
     }
     case 'setCaption': {
-      if (command.label == null && command.language == null) {
+      const label = command.label || null
+      const language = command.language || null
+      if (label == null && language == null) {
         return player.selectTextTrack(null)
       }
-      const track = player.getTextTracks().find(t =>
-        (command.label == null || t.label === command.label) &&
-        (command.language == null || t.language === command.language))
-      return track ? player.selectTextTrack(track.id) : false
+      const tracks = player.getTextTracks()
+      const track =
+        tracks.find(t =>
+          (label == null || t.label === label) &&
+          (language == null || t.language === language)) ??
+        // The menu label and the manifest label differ (auto-
+        // generated suffixes, translations); language is the key
+        // that survives, then label alone.
+        (language != null
+          ? tracks.find(t => t.language === language) : null) ??
+        (label != null ? tracks.find(t => t.label === label) : null)
+      if (track) return player.selectTextTrack(track.id)
+      // No text track in the manifest (direct/HLS/Invidious DASH):
+      // add the caption file Rust picked, then select it.
+      if (typeof command.url === 'string' && command.url) {
+        const added = await player.addTextTrack(
+          command.url, language ?? 'und', 'captions',
+          command.mimeType || 'text/vtt', label ?? '')
+        if (!added) return false
+        if (player.selectTextTrack(added.id)) return true
+        const now = player.getTextTracks().find(t =>
+          (language != null && t.language === language) ||
+          (label != null && t.label === label))
+        return now ? player.selectTextTrack(now.id) : false
+      }
+      return false
     }
+    case 'togglePictureInPicture': return player.togglePictureInPicture()
+    case 'toggleFullscreen': return player.toggleFullscreen()
     case 'stop': return player.unload()
     default: throw bridgeInvalid(`Unknown bridge command: ${command.type}`)
   }

@@ -4956,6 +4956,37 @@ mod bridge_mount {
         .ok()
     }
 
+    /// Reports a mount failure to the Rust event sink as
+    /// `bridgeFailed`, so the player leaves Loading for Error
+    /// instead of spinning forever behind the status text. The
+    /// real bridge routes it through `emitEvent`; before the
+    /// module loads, the stub handler takes the JSON directly.
+    fn notify_failed(window: &JsValue, message: &str) {
+        if let Some(bridge) = real_bridge(window) {
+            let detail = Object::new();
+            let _ = Reflect::set(
+                &detail,
+                &JsValue::from_str("message"),
+                &JsValue::from_str(message),
+            );
+            let _ = promise::call(
+                &bridge,
+                "emitEvent",
+                &[JsValue::from_str("bridgeFailed"), JsValue::from(detail)],
+            );
+            return;
+        }
+        if let Some(handler) = HANDLER.with(|slot| slot.borrow().clone()) {
+            if let Ok(handler) = handler.dyn_into::<Function>() {
+                let json = serde_json::json!({
+                    "type": "bridgeFailed", "message": message,
+                })
+                .to_string();
+                let _ = handler.call1(&JsValue::NULL, &JsValue::from_str(&json));
+            }
+        }
+    }
+
     fn set_status(window: &JsValue, message: &str) {
         if let Some(container) = container(window) {
             let _ = Reflect::set(
@@ -5066,6 +5097,7 @@ mod bridge_mount {
         let Some(imported) = importer else {
             MOUNTING.with(|mounting| mounting.set(false));
             set_status(&window, "Player bridge could not be loaded.");
+            notify_failed(&window, "Player bridge could not be loaded.");
             return;
         };
         let window_ok = window.clone();
@@ -5080,20 +5112,22 @@ mod bridge_mount {
                         }
                         ready(window_ok, bridge);
                     }
-                    None => set_status(&window_ok, "Player bridge could not be loaded."),
+                    None => {
+                        set_status(&window_ok, "Player bridge could not be loaded.");
+                        notify_failed(&window_ok, "Player bridge could not be loaded.");
+                    }
                 }
                 JsValue::UNDEFINED
             }),
             Box::new(move |error| {
                 MOUNTING.with(|mounting| mounting.set(false));
                 QUEUE.with(|queue| queue.borrow_mut().clear());
-                set_status(
-                    &window,
-                    &format!(
-                        "Player bridge could not be loaded: {}",
-                        promise::error_text(&error)
-                    ),
+                let message = format!(
+                    "Player bridge could not be loaded: {}",
+                    promise::error_text(&error)
                 );
+                set_status(&window, &message);
+                notify_failed(&window, &message);
             }),
         );
     }
@@ -5121,16 +5155,19 @@ mod bridge_mount {
             next
         });
         let Some(container) = container(&window) else {
+            notify_failed(&window, "Player container is not in the document.");
             return;
         };
         if let Some(previous) = PLAYER.with(|slot| slot.borrow_mut().take()) {
             let _ = promise::call(&previous, "destroy", &[]);
         }
         let Some(document) = promise::get(&window, "document") else {
+            notify_failed(&window, "Player document is unavailable.");
             return;
         };
         let Ok(video) = promise::call(&document, "createElement", &[JsValue::from_str("video")])
         else {
+            notify_failed(&window, "Player video element could not be created.");
             return;
         };
         let _ = Reflect::set(&video, &JsValue::from_str("controls"), &JsValue::TRUE);
@@ -5215,17 +5252,19 @@ mod bridge_mount {
                         }
                         restore();
                         QUEUE.with(|queue| queue.borrow_mut().clear());
-                        set_status(
-                            &window,
-                            &format!("Player unavailable: {}", promise::error_text(&error)),
-                        );
+                        let message =
+                            format!("Player unavailable: {}", promise::error_text(&error));
+                        set_status(&window, &message);
+                        notify_failed(&window, &message);
                     }),
                 );
             }
             Err(message) => {
                 restore();
                 QUEUE.with(|queue| queue.borrow_mut().clear());
-                set_status(&window, &format!("Player unavailable: {message}"));
+                let message = format!("Player unavailable: {message}");
+                set_status(&window, &message);
+                notify_failed(&window, &message);
             }
         }
     }
@@ -10935,6 +10974,7 @@ fn render_destination(
                         // instance for the same reason.
                         if let Some(instance) = invidious_instance(&snapshot) {
                             info.resolve_downloads(&instance);
+                            info.resolve_captions(&instance);
                             // Plain web cannot read direct googlevideo
                             // segments cross-origin, so the instance
                             // relay is mandatory there whatever an old

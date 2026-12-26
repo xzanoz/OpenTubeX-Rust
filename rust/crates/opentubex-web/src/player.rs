@@ -221,7 +221,7 @@ impl CaptionTrack {
     pub fn from_value(doc: &Value) -> Self {
         Self {
             label: text(doc, &["label", "name"]),
-            language: text(doc, &["language", "languageCode"]),
+            language: text(doc, &["language", "languageCode", "language_code"]),
             url: text(doc, &["url", "baseUrl"]),
         }
     }
@@ -1285,6 +1285,9 @@ pub enum BridgeCommand {
     Load {
         video_id: String,
         manifest_src: Option<String>,
+        /// Manifest/direct MIME type when the source knew one;
+        /// Shaka cannot sniff an extension-less manifest URL.
+        mime_type: Option<String>,
         start_time: f64,
         autoplay: bool,
     },
@@ -1316,16 +1319,26 @@ pub enum BridgeCommand {
         volume: f64,
         muted: bool,
     },
-    /// `quality_label: None` means automatic quality.
+    /// `quality_label: None` means automatic quality. Width,
+    /// height and fps ride along because Shaka variant ids are
+    /// not itags and labels alone lose portrait/60fps/HDR picks.
     SetQuality {
         itag: Option<i64>,
         quality_label: Option<String>,
+        width: Option<u32>,
+        height: Option<u32>,
+        fps: Option<u32>,
     },
-    /// Both `None` means captions off.
+    /// Both `None` means captions off. `url` lets the bridge add
+    /// the caption file when the manifest carries no text track
+    /// (direct/HLS/Invidious DASH) instead of selecting nothing.
     SetCaption {
         label: Option<String>,
         language: Option<String>,
+        url: Option<String>,
     },
+    TogglePictureInPicture,
+    ToggleFullscreen,
     /// Mint a PO token through the bridge hook (the renderer's
     /// `mintPoToken`, or the shell webview behind it). The minted
     /// token returns to the caller, never inside a command.
@@ -1392,12 +1405,14 @@ impl std::fmt::Debug for BridgeCommand {
             Self::Load {
                 video_id,
                 manifest_src,
+                mime_type,
                 start_time,
                 autoplay,
             } => f
                 .debug_struct("Load")
                 .field("video_id", video_id)
                 .field("manifest_src", manifest_src)
+                .field("mime_type", mime_type)
                 .field("start_time", start_time)
                 .field("autoplay", autoplay)
                 .finish(),
@@ -1413,16 +1428,29 @@ impl std::fmt::Debug for BridgeCommand {
             Self::SetQuality {
                 itag,
                 quality_label,
+                width,
+                height,
+                fps,
             } => f
                 .debug_struct("SetQuality")
                 .field("itag", itag)
                 .field("quality_label", quality_label)
+                .field("width", width)
+                .field("height", height)
+                .field("fps", fps)
                 .finish(),
-            Self::SetCaption { label, language } => f
+            Self::SetCaption {
+                label,
+                language,
+                url,
+            } => f
                 .debug_struct("SetCaption")
                 .field("label", label)
                 .field("language", language)
+                .field("url", url)
                 .finish(),
+            Self::TogglePictureInPicture => write!(f, "TogglePictureInPicture"),
+            Self::ToggleFullscreen => write!(f, "ToggleFullscreen"),
             Self::LoadExternal {
                 video_id,
                 url,
@@ -1459,12 +1487,13 @@ impl BridgeCommand {
             Self::Load {
                 video_id,
                 manifest_src,
+                mime_type,
                 start_time,
                 autoplay,
             } => json!({
                 "type": "load", "videoId": video_id,
-                "manifestSrc": manifest_src, "startTime": start_time,
-                "autoplay": autoplay,
+                "manifestSrc": manifest_src, "mimeType": mime_type,
+                "startTime": start_time, "autoplay": autoplay,
             }),
             Self::LoadSabr {
                 video_id,
@@ -1494,12 +1523,26 @@ impl BridgeCommand {
             Self::SetQuality {
                 itag,
                 quality_label,
+                width,
+                height,
+                fps,
             } => {
-                json!({ "type": "setQuality", "itag": itag, "qualityLabel": quality_label })
+                json!({ "type": "setQuality", "itag": itag,
+                        "qualityLabel": quality_label, "width": width,
+                        "height": height, "fps": fps })
             }
-            Self::SetCaption { label, language } => {
-                json!({ "type": "setCaption", "label": label, "language": language })
+            Self::SetCaption {
+                label,
+                language,
+                url,
+            } => {
+                json!({ "type": "setCaption", "label": label,
+                        "language": language, "url": url })
             }
+            Self::TogglePictureInPicture => {
+                json!({ "type": "togglePictureInPicture" })
+            }
+            Self::ToggleFullscreen => json!({ "type": "toggleFullscreen" }),
             Self::MintPoToken { request } => json!({
                 "type": "mintPoToken", "videoId": request.video_id,
                 "bgutilsUrls": request.bgutils_urls.to_json(),
@@ -1545,6 +1588,10 @@ impl BridgeCommand {
                     .get("manifestSrc")
                     .and_then(Value::as_str)
                     .map(str::to_owned),
+                mime_type: doc
+                    .get("mimeType")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
                 start_time: number(doc, "startTime").unwrap_or(0.0),
                 autoplay: flag(doc, "autoplay"),
             },
@@ -1577,6 +1624,9 @@ impl BridgeCommand {
                     .get("qualityLabel")
                     .and_then(Value::as_str)
                     .map(str::to_owned),
+                width: number(doc, "width").filter(|n| *n > 0.0).map(|n| n as u32),
+                height: number(doc, "height").filter(|n| *n > 0.0).map(|n| n as u32),
+                fps: number(doc, "fps").filter(|n| *n > 0.0).map(|n| n as u32),
             },
             "setCaption" => Self::SetCaption {
                 label: doc.get("label").and_then(Value::as_str).map(str::to_owned),
@@ -1584,7 +1634,10 @@ impl BridgeCommand {
                     .get("language")
                     .and_then(Value::as_str)
                     .map(str::to_owned),
+                url: doc.get("url").and_then(Value::as_str).map(str::to_owned),
             },
+            "togglePictureInPicture" => Self::TogglePictureInPicture,
+            "toggleFullscreen" => Self::ToggleFullscreen,
             "mintPoToken" => Self::MintPoToken {
                 request: Box::new(PoTokenMintRequest::new(
                     doc.get("videoId")?.as_str()?,
@@ -1699,6 +1752,7 @@ impl BridgeHost {
                 self.queue.retain(|queued| !matches!(queued, StartAutoplayCountdown { .. }));
             }
             Play | Pause => self.queue.retain(|queued| !matches!(queued, Play | Pause)),
+            TogglePictureInPicture | ToggleFullscreen => {}
             Seek { .. }
             | SetRate { .. }
             | SetVolume { .. }
@@ -2436,12 +2490,15 @@ impl PlaybackSource {
     pub fn load_command(&self, video_id: &str, start_time: f64, autoplay: bool) -> BridgeCommand {
         match self {
             Self::Sabr(sabr) => sabr.load_command(video_id, start_time, autoplay),
-            Self::Direct { .. } | Self::Manifest { .. } => BridgeCommand::Load {
-                video_id: video_id.to_owned(),
-                manifest_src: self.manifest_src(),
-                start_time,
-                autoplay,
-            },
+            Self::Direct { mime_type, .. } | Self::Manifest { mime_type, .. } => {
+                BridgeCommand::Load {
+                    video_id: video_id.to_owned(),
+                    manifest_src: self.manifest_src(),
+                    mime_type: mime_type.clone(),
+                    start_time,
+                    autoplay,
+                }
+            }
             Self::External {
                 url,
                 kind,
@@ -3210,6 +3267,53 @@ fn sabr_manifest_format(format: &Value, live: bool) -> Option<Value> {
     Some(Value::Object(out))
 }
 
+/// A YouTube timedtext URL as WebVTT: the bare `baseUrl` answers
+/// srv3 XML, which Shaka's text parser cannot read; Watch.js sets
+/// `fmt=vtt` the same way. Other caption URLs pass through.
+fn caption_url_vtt(url: &str) -> String {
+    if !url.contains("/api/timedtext") {
+        return url.to_owned();
+    }
+    if url.contains("fmt=") {
+        // Replace the existing fmt value, keep the rest verbatim.
+        let mut out = String::with_capacity(url.len());
+        let mut rest = url;
+        while let Some(index) = rest.find("fmt=") {
+            let (head, tail) = rest.split_at(index);
+            out.push_str(head);
+            out.push_str("fmt=vtt");
+            rest = tail[4..]
+                .find(['&', '#'])
+                .map(|end| &tail[4 + end..])
+                .unwrap_or("");
+            if rest.is_empty() {
+                return out;
+            }
+        }
+        out.push_str(rest);
+        out
+    } else if url.contains('?') {
+        format!("{url}&fmt=vtt")
+    } else {
+        format!("{url}?fmt=vtt")
+    }
+}
+
+/// Manifest MIME type from a manifest URL's shape, for loads that
+/// carry no source-declared type: an Invidious instance manifest
+/// (`/api/manifest/dash/id/...?local=true`) has no extension for
+/// Shaka to sniff.
+fn manifest_mime_type(src: &str) -> Option<String> {
+    let path = src.split(['?', '#']).next().unwrap_or(src);
+    if path.ends_with(".mpd") || path.contains("/manifest/dash/") {
+        Some("application/dash+xml".to_owned())
+    } else if path.ends_with(".m3u8") || path.contains("/manifest/hls/") {
+        Some("application/x-mpegURL".to_owned())
+    } else {
+        None
+    }
+}
+
 fn sabr_captions(doc: &Value, live: bool) -> Value {
     if live {
         // Shaka cannot add external text tracks to a live
@@ -3231,8 +3335,9 @@ fn sabr_captions(doc: &Value, live: bool) -> Value {
     json!(tracks
         .iter()
         .filter_map(|track| {
-            let url = first_text(track, &["url", "baseUrl"])?;
-            let language = first_text(track, &["language", "languageCode"]).unwrap_or_default();
+            let url = caption_url_vtt(&first_text(track, &["url", "baseUrl"])?);
+            let language = first_text(track, &["language", "languageCode", "language_code"])
+                .unwrap_or_default();
             let label = first_text(track, &["label"]).or_else(|| {
                 let name = track.get("name")?;
                 first_text(name, &["simpleText"]).or_else(|| {
@@ -3247,12 +3352,17 @@ fn sabr_captions(doc: &Value, live: bool) -> Value {
                 "id".to_owned(),
                 json!(first_text(track, &["id"]).unwrap_or_else(|| language.clone())),
             );
-            if let Some(label) = label {
-                out.insert("label".to_owned(), json!(label));
-            }
-            if let Some(mime) = first_text(track, &["mimeType", "mime_type"]) {
-                out.insert("mimeType".to_owned(), json!(mime));
-            }
+            out.insert(
+                "label".to_owned(),
+                json!(label.unwrap_or_else(|| language.clone())),
+            );
+            // The manifest contract requires a mimeType; a caption
+            // file without one is WebVTT (Watch.js sets it so).
+            out.insert(
+                "mimeType".to_owned(),
+                json!(first_text(track, &["mimeType", "mime_type"])
+                    .unwrap_or_else(|| "text/vtt".to_owned())),
+            );
             out.insert("language".to_owned(), json!(language));
             out.insert("url".to_owned(), json!(url));
             Some(Value::Object(out))
@@ -3358,12 +3468,31 @@ pub fn sabr_source_from_innertube(
             .iter()
             .filter(|format| first_number(format, &["itag"]) == Some(SABR_LIVE_CAPTION_ITAG as f64))
             .map(|format| {
-                let language = first_text(format, &["language"]).unwrap_or_default();
+                let language =
+                    first_text(format, &["language", "language_code"]).unwrap_or_default();
+                let label = first_text(format, &["label"])
+                    .or_else(|| {
+                        ["captionTrack", "caption_track"]
+                            .iter()
+                            .find_map(|key| format.get(key))
+                            .and_then(|track| first_text(track, &["displayName", "display_name"]))
+                    })
+                    .unwrap_or_else(|| language.clone());
                 json!({
                     "itag": SABR_LIVE_CAPTION_ITAG,
-                    "lastModified": first_text(format, &["lastModified", "last_modified_ms"]),
+                    "lastModified": first_text(
+                        format,
+                        &["lastModified", "lastModifiedMs", "last_modified_ms"],
+                    )
+                    .or_else(|| {
+                        first_number(
+                            format,
+                            &["lastModified", "lastModifiedMs", "last_modified_ms"],
+                        )
+                        .map(|value| format!("{}", value as i64))
+                    }),
                     "xtags": first_text(format, &["xtags"]),
-                    "label": first_text(format, &["label"]).unwrap_or_else(|| language.clone()),
+                    "label": label,
                     "language": language,
                 })
             })
@@ -3417,7 +3546,7 @@ pub fn sabr_source_from_innertube(
         url,
         manifest,
         sabr_data: Value::Object(sabr_data),
-        fallback_source: innertube_fallback_source(doc, streaming).map(Box::new),
+        fallback_source: innertube_fallback_source(doc, streaming, live).map(Box::new),
     })
 }
 
@@ -3452,14 +3581,25 @@ pub fn playback_source_from_innertube(
         Ok(sabr) => return Ok(PlaybackSource::Sabr(sabr)),
         Err(error) => error,
     };
-    innertube_fallback_source(doc, streaming).ok_or(sabr_error)
+    let live = flag(doc, "liveNow")
+        || doc
+            .get("videoDetails")
+            .is_some_and(|details| flag(details, "isLive"));
+    innertube_fallback_source(doc, streaming, live).ok_or(sabr_error)
 }
 
 /// The direct/manifest source in an Innertube document, in the
 /// order playback falls back: muxed format, DASH/HLS manifest,
-/// then an adaptive URL. Shared by the non-SABR fallback above
-/// and the plain-web transport fallback a SABR load carries.
-fn innertube_fallback_source(doc: &Value, streaming: Option<&Value>) -> Option<PlaybackSource> {
+/// then an adaptive URL. A live stream falls back to HLS first,
+/// as Watch.js does: remote live DASH can advertise a rewind
+/// range whose segments are unavailable. Shared by the non-SABR
+/// fallback above and the plain-web transport fallback a SABR
+/// load carries.
+fn innertube_fallback_source(
+    doc: &Value,
+    streaming: Option<&Value>,
+    live: bool,
+) -> Option<PlaybackSource> {
     let direct = |formats: Vec<&Value>| {
         formats
             .into_iter()
@@ -3478,17 +3618,27 @@ fn innertube_fallback_source(doc: &Value, streaming: Option<&Value>) -> Option<P
             })
             .map(|(_, _, url, mime_type)| PlaybackSource::Direct { url, mime_type })
     };
-    if let Some(source) = direct(innertube_list(
-        doc,
-        streaming,
-        &["formats", "formatStreams"],
-    )) {
-        return Some(source);
+    if !live {
+        if let Some(source) = direct(innertube_list(
+            doc,
+            streaming,
+            &["formats", "formatStreams"],
+        )) {
+            return Some(source);
+        }
     }
-    for (keys, mime) in [
-        (&["dashManifestUrl", "dashUrl"][..], "application/dash+xml"),
-        (&["hlsManifestUrl", "hlsUrl"][..], "application/x-mpegURL"),
-    ] {
+    let manifest_order: [(&[&str], &str); 2] = if live {
+        [
+            (&["hlsManifestUrl", "hlsUrl"], "application/x-mpegURL"),
+            (&["dashManifestUrl", "dashUrl"], "application/dash+xml"),
+        ]
+    } else {
+        [
+            (&["dashManifestUrl", "dashUrl"], "application/dash+xml"),
+            (&["hlsManifestUrl", "hlsUrl"], "application/x-mpegURL"),
+        ]
+    };
+    for (keys, mime) in manifest_order {
         if let Some(url) = streaming
             .and_then(|data| first_text(data, keys))
             .or_else(|| first_text(doc, keys))
@@ -3497,6 +3647,15 @@ fn innertube_fallback_source(doc: &Value, streaming: Option<&Value>) -> Option<P
                 url,
                 mime_type: Some(mime.to_owned()),
             });
+        }
+    }
+    if live {
+        if let Some(source) = direct(innertube_list(
+            doc,
+            streaming,
+            &["formats", "formatStreams"],
+        )) {
+            return Some(source);
         }
     }
     direct(innertube_list(
@@ -4268,9 +4427,11 @@ impl Player {
             self.enter_presentation(mode);
         }
         self.sync_power_save();
+        let mime_type = manifest_src.as_deref().and_then(manifest_mime_type);
         vec![BridgeCommand::Load {
             video_id: video_id.to_owned(),
             manifest_src,
+            mime_type,
             start_time: self.current_time,
             autoplay,
         }]
@@ -4521,8 +4682,18 @@ impl Player {
             return Vec::new();
         }
         let mut target = finite(seconds, self.current_time).max(0.0);
-        if self.duration > 0.0 {
-            target = target.min(self.duration);
+        // Live DVR window wins over duration (a live duration is
+        // the window length, not its end): outside the seekable
+        // range the nearest edge is the honest target, not a
+        // stall past the window.
+        match self.seek_range {
+            Some((start, end)) if end > start => {
+                target = target.clamp(start, end);
+            }
+            _ if self.duration > 0.0 => {
+                target = target.min(self.duration);
+            }
+            _ => {}
         }
         self.seek_pending = Some((self.current_time, target));
         self.current_time = target;
@@ -4553,6 +4724,25 @@ impl Player {
             volume: self.volume,
             muted: self.muted,
         }]
+    }
+
+    /// PiP control as a bridge command: the presentation toggle
+    /// decides, and only an accepted toggle reaches the element
+    /// (the native request the bool contract left to the host).
+    pub fn toggle_picture_in_picture_commands(&mut self) -> Vec<BridgeCommand> {
+        if self.toggle_picture_in_picture() {
+            vec![BridgeCommand::TogglePictureInPicture]
+        } else {
+            Vec::new()
+        }
+    }
+
+    pub fn toggle_fullscreen_commands(&mut self) -> Vec<BridgeCommand> {
+        if self.toggle_fullscreen() {
+            vec![BridgeCommand::ToggleFullscreen]
+        } else {
+            Vec::new()
+        }
     }
 
     fn playable_from(&self, range: impl Iterator<Item = usize>) -> Option<usize> {
@@ -4648,6 +4838,9 @@ impl Player {
                 vec![BridgeCommand::SetQuality {
                     itag: None,
                     quality_label: None,
+                    width: None,
+                    height: None,
+                    fps: None,
                 }]
             }
             Some(index) => match self.formats.get(index) {
@@ -4656,6 +4849,9 @@ impl Player {
                     vec![BridgeCommand::SetQuality {
                         itag: format.itag,
                         quality_label: Some(format.quality_label.clone()),
+                        width: format.width,
+                        height: format.height,
+                        fps: format.fps,
                     }]
                 }
                 None => Vec::new(),
@@ -4716,6 +4912,7 @@ impl Player {
                 vec![BridgeCommand::SetCaption {
                     label: None,
                     language: None,
+                    url: None,
                 }]
             }
             Some(index) => match self.captions.get(index) {
@@ -4724,6 +4921,8 @@ impl Player {
                     vec![BridgeCommand::SetCaption {
                         label: Some(track.label.clone()),
                         language: Some(track.language.clone()),
+                        url: (!track.url.trim().is_empty())
+                            .then(|| caption_url_vtt(track.url.trim())),
                     }]
                 }
                 None => Vec::new(),
@@ -6946,6 +7145,7 @@ mod tests {
             [BridgeCommand::Load {
                 video_id: "a".into(),
                 manifest_src: Some("manifest".into()),
+                mime_type: None,
                 start_time: 5.0,
                 autoplay: true,
             }]
@@ -7378,7 +7578,10 @@ mod tests {
             player.select_quality_label("1080p"),
             [BridgeCommand::SetQuality {
                 itag: Some(137),
-                quality_label: Some("1080p".into())
+                quality_label: Some("1080p".into()),
+                width: None,
+                height: Some(1080),
+                fps: None
             }]
         );
         assert!(player.select_quality_label("2160p").is_empty());
@@ -7386,7 +7589,10 @@ mod tests {
             player.select_format(None),
             [BridgeCommand::SetQuality {
                 itag: None,
-                quality_label: None
+                quality_label: None,
+                width: None,
+                height: None,
+                fps: None
             }]
         );
         // Bridge-reported quality syncs the selection back.
@@ -7416,14 +7622,16 @@ mod tests {
             player.select_caption(Some(1)),
             [BridgeCommand::SetCaption {
                 label: Some("Indonesian".into()),
-                language: Some("id".into())
+                language: Some("id".into()),
+                url: None
             }]
         );
         assert_eq!(
             player.select_caption(None),
             [BridgeCommand::SetCaption {
                 label: None,
-                language: None
+                language: None,
+                url: None
             }]
         );
         player.apply_event(BridgeEvent::CaptionsChanged {
@@ -7505,6 +7713,7 @@ mod tests {
         let command = BridgeCommand::Load {
             video_id: "a".into(),
             manifest_src: None,
+            mime_type: None,
             start_time: 3.0,
             autoplay: false,
         };
@@ -7919,6 +8128,7 @@ mod tests {
                 BridgeCommand::Load {
                     video_id: "a".into(),
                     manifest_src: Some("manifest".into()),
+                    mime_type: None,
                     start_time: 5.0,
                     autoplay: true,
                 },
@@ -7942,12 +8152,96 @@ mod tests {
     }
 
     #[test]
+    fn caption_live_and_quality_hardening() {
+        // Timedtext captions cross as WebVTT, never srv3 XML.
+        assert_eq!(
+            caption_url_vtt("https://www.youtube.com/api/timedtext?v=1&lang=en"),
+            "https://www.youtube.com/api/timedtext?v=1&lang=en&fmt=vtt"
+        );
+        assert_eq!(
+            caption_url_vtt("https://www.youtube.com/api/timedtext?fmt=srv3&lang=en"),
+            "https://www.youtube.com/api/timedtext?fmt=vtt&lang=en"
+        );
+        assert_eq!(
+            caption_url_vtt("https://inv.example/api/v1/captions/id?label=English"),
+            "https://inv.example/api/v1/captions/id?label=English"
+        );
+        // Extension-less instance manifests name their MIME type.
+        assert_eq!(
+            manifest_mime_type("https://inv.example/api/manifest/dash/id/v1?local=true").as_deref(),
+            Some("application/dash+xml")
+        );
+        assert_eq!(
+            manifest_mime_type("https://inv.example/api/manifest/hls/id/v1").as_deref(),
+            Some("application/x-mpegURL")
+        );
+        // Invidious caption shape: language_code + relative URL.
+        let track = CaptionTrack::from_value(&json!({
+            "label": "English", "language_code": "en",
+            "url": "/api/v1/captions/v1?label=English"
+        }));
+        assert_eq!(track.language, "en");
+        // SABR captions carry mimeType + fmt=vtt even when the
+        // document omitted both.
+        let captions = sabr_captions(
+            &json!({ "captions": [{
+                "label": "English", "language_code": "en",
+                "url": "https://www.youtube.com/api/timedtext?v=1&lang=en"
+            }] }),
+            false,
+        );
+        assert_eq!(captions[0]["mimeType"], "text/vtt");
+        assert_eq!(captions[0]["language"], "en");
+        assert!(captions[0]["url"].as_str().unwrap().ends_with("fmt=vtt"));
+        // Live fallback is HLS before DASH; VOD keeps DASH first.
+        let doc = json!({
+            "liveNow": true,
+            "streamingData": {
+                "dashManifestUrl": "https://example.invalid/dash",
+                "hlsManifestUrl": "https://example.invalid/hls"
+            }
+        });
+        let streaming = doc.get("streamingData");
+        assert!(matches!(
+            innertube_fallback_source(&doc, streaming, true),
+            Some(PlaybackSource::Manifest { url, mime_type })
+                if url.ends_with("/hls")
+                    && mime_type.as_deref() == Some("application/x-mpegURL")
+        ));
+        assert!(matches!(
+            innertube_fallback_source(&doc, streaming, false),
+            Some(PlaybackSource::Manifest { url, .. }) if url.ends_with("/dash")
+        ));
+        // Seek clamps into the live DVR window.
+        let mut player = playing_player();
+        player.is_live = true;
+        player.seek_range = Some((100.0, 400.0));
+        assert_eq!(player.seek(10.0), [BridgeCommand::Seek { seconds: 100.0 }]);
+        assert_eq!(player.seek(999.0), [BridgeCommand::Seek { seconds: 400.0 }]);
+        // Caption pick carries the file URL for the bridge to add.
+        player.set_captions(vec![CaptionTrack {
+            label: "English".into(),
+            language: "en".into(),
+            url: "https://www.youtube.com/api/timedtext?v=1".into(),
+        }]);
+        assert_eq!(
+            player.select_caption(Some(0)),
+            [BridgeCommand::SetCaption {
+                label: Some("English".into()),
+                language: Some("en".into()),
+                url: Some("https://www.youtube.com/api/timedtext?v=1&fmt=vtt".into()),
+            }]
+        );
+    }
+
+    #[test]
     fn queued_load_supersedes_earlier_intent() {
         let mut host = BridgeHost::new();
         host.submit([BridgeCommand::Play, BridgeCommand::Seek { seconds: 9.0 }]);
         host.submit([BridgeCommand::Load {
             video_id: "b".into(),
             manifest_src: None,
+            mime_type: None,
             start_time: 0.0,
             autoplay: false,
         }]);

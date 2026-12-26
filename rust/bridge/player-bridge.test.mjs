@@ -361,21 +361,29 @@ function mockShaka({ loadError, attachError, engineError } = {}) {
     getManifest() { return { mockManifest: true } }
     getVariantTracks() {
       return [
-        { id: 1, active: true, height: 720, bandwidth: 1000 },
-        { id: 2, active: false, height: 360, bandwidth: 500 }
+        { id: 1, active: true, width: 1280, height: 720, frameRate: 30, bandwidth: 1000 },
+        { id: 2, active: false, width: 640, height: 360, frameRate: 30, bandwidth: 500 },
+        { id: 3, active: false, width: 1920, height: 1080, frameRate: 30, bandwidth: 4000 },
+        { id: 4, active: false, width: 1920, height: 1080, frameRate: 60, bandwidth: 6000 },
+        { id: 5, active: false, width: 1920, height: 1080, frameRate: 60, hdr: 'PQ', bandwidth: 5000 },
+        { id: 6, active: false, width: 1080, height: 1920, frameRate: 60, bandwidth: 6000 }
       ]
     }
     selectVariantTrack(track) { calls.selectVariant.push(track.id) }
     getAudioTracks() { return [{ id: 7, active: true, language: 'en' }] }
     selectAudioTrack() {}
     getTextTracks() {
-      return [
+      return this.textTracks ??= [
         { id: 11, active: false, language: 'en', label: 'English' },
         { id: 12, active: false, language: 'id', label: 'Indonesia' }
       ]
     }
     selectTextTrack(track) { calls.selectText.push(track?.id ?? null) }
-    async addTextTrackAsync(url, language) { return { id: 13, language, label: url } }
+    async addTextTrackAsync(url, language, kind, mimeType, codec, label) {
+      const track = { id: 13, active: false, language, label }
+      this.getTextTracks().push(track)
+      return track
+    }
     getConfiguration() { return {} }
     getStats() { return {} }
     getLoadMode() { return 3 }
@@ -784,6 +792,38 @@ test('host flow: window global, ESM shaka by URL, periodic position JSON', async
   }
 })
 
+test('loadSabr: unsupported manifest falls back to direct source', async () => {
+  const manifest = {
+    scheme: 'sabr0', duration: 60,
+    formats: [{ itag: 248, mimeType: 'video/webm; codecs="vp9"', bitrate: 1 }],
+    captions: []
+  }
+  const sabrData = { scheme: 'sabr0', url: 'https://example.invalid/sabr' }
+  await withMockPlayer({}, async ({ player, calls, events }) => {
+    const loads = []
+    calls.lastPlayer.load = async (url, startTime, mimeType) => {
+      loads.push([url, mimeType])
+      if (loads.length === 1) {
+        // Shaka wraps the parser's BridgeError; the code rides data.
+        const wrapped = new Error('manifest parse failed')
+        wrapped.data = [new BridgeError(
+          'player/sabr-unsupported', 'no segment references')]
+        throw wrapped
+      }
+    }
+    await player.loadSabr(manifest, {
+      sabrData,
+      fallbackSource: {
+        url: 'https://example.invalid/live.m3u8',
+        mimeType: 'application/x-mpegURL'
+      }
+    })
+    assert.deepEqual(loads[1],
+      ['https://example.invalid/live.m3u8', 'application/x-mpegurl'])
+    assert.ok(events.some(([type]) => type === 'sabr:transport-fallback'))
+  })
+})
+
 test('extractor page methods: raw page out, coded failures, arg checks', async () => {
   const { library } = mockLibrary()
   const extractor = await createExtractor({ library })
@@ -830,10 +870,46 @@ test('send: routes Rust commands, applies muted, coded failures', async () => {
       assert.equal(await send('{"type":"setQuality","qualityLabel":"360p"}'), true)
       assert.deepEqual(calls.selectVariant, [2])
       assert.equal(await send('{"type":"setQuality","qualityLabel":"2160p"}'), false)
-      // Label and language must both match when both are given.
-      assert.equal(await send('{"type":"setCaption","label":"English","language":"id"}'), false)
-      assert.equal(await send('{"type":"setCaption","language":"id"}'), true)
-      assert.deepEqual(calls.selectText, [12])
+      // 60fps and HDR labels match on frameRate/hdr, not `${height}p`.
+      assert.equal(await send('{"type":"setQuality","qualityLabel":"1080p60"}'), true)
+      assert.equal(calls.selectVariant.at(-1), 4)
+      assert.equal(await send('{"type":"setQuality","qualityLabel":"1080p60 HDR"}'), true)
+      assert.equal(calls.selectVariant.at(-1), 5)
+      // Portrait: exact dimensions pick 1080x1920 over 1920x1080.
+      assert.equal(await send(JSON.stringify({
+        type: 'setQuality', qualityLabel: '1080p60',
+        width: 1080, height: 1920, fps: 60
+      })), true)
+      assert.equal(calls.selectVariant.at(-1), 6)
+      // An itag alone never matches a Shaka variant id; it is auto.
+      assert.equal(await send('{"type":"setQuality","itag":2}'), undefined)
+      // A label that differs from the manifest label still selects
+      // by language; empty strings count as absent.
+      assert.equal(await send(
+        '{"type":"setCaption","label":"English (auto-generated)","language":"id"}'), true)
+      assert.equal(await send('{"type":"setCaption","label":"","language":"en"}'), true)
+      assert.deepEqual(calls.selectText, [12, 11])
+      // No matching text track: the caption URL Rust sent is added
+      // (direct/HLS/Invidious DASH manifests carry none), then picked.
+      assert.equal(await send(JSON.stringify({
+        type: 'setCaption', label: 'Deutsch', language: 'de',
+        url: 'https://example.invalid/de.vtt'
+      })), true)
+      assert.equal(calls.selectText.at(-1), 13)
+      // Seek clamps to the seekable window (mock seekRange 0..100).
+      await send('{"type":"seek","seconds":250}')
+      assert.equal(video.currentTime, 100)
+      // PiP/fullscreen: honest false without the element APIs,
+      // true once the element offers them.
+      assert.equal(await send('{"type":"togglePictureInPicture"}'), false)
+      assert.equal(await send('{"type":"toggleFullscreen"}'), false)
+      let pip = false
+      let fullscreen = false
+      video.requestPictureInPicture = async () => { pip = true }
+      video.requestFullscreen = async () => { fullscreen = true }
+      assert.equal(await send('{"type":"togglePictureInPicture"}'), true)
+      assert.equal(await send('{"type":"toggleFullscreen"}'), true)
+      assert.equal(pip && fullscreen, true)
     } finally {
       attachPlayer(null)
     }
@@ -1325,7 +1401,7 @@ test('loadSabr minimal parser + UMP hook: manifest, extraction, cache, honest er
     formats: [audio, video],
     captions: [{
       id: 'cap1', url: 'https://example.invalid/cap.vtt',
-      mimeType: 'text/vtt', label: 'English', language: 'en'
+      label: 'English', language: 'en'
     }]
   }
   const sabrData = {
@@ -1350,6 +1426,7 @@ test('loadSabr minimal parser + UMP hook: manifest, extraction, cache, honest er
     assert.equal(built.variants[0].audio.codecs, 'mp4a.40.2')
     assert.equal(built.variants[0].video.codecs, 'vp9')
     assert.equal(built.textStreams.length, 1)
+    assert.equal(built.textStreams[0].mimeType, 'text/vtt')
     const videoStream = built.variants[0].video
     await videoStream.createSegmentIndex()
     const references = videoStream.segmentIndex.references

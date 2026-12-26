@@ -6410,6 +6410,28 @@ impl WatchInfo {
         }
     }
 
+    /// Points relative caption URLs at the instance (Invidious
+    /// answers `/api/v1/captions/...` paths); an absolute URL
+    /// (Yattee, YouTube timedtext) stands. Without this the
+    /// bridge adds the caption against the app origin and the
+    /// fetch 404s.
+    pub fn resolve_captions(&mut self, instance: &str) {
+        let instance = instance.trim().trim_end_matches('/');
+        if instance.is_empty() {
+            return;
+        }
+        for caption in &mut self.captions {
+            let url = caption.url.trim();
+            if !url.is_empty()
+                && !url.starts_with("http://")
+                && !url.starts_with("https://")
+                && !url.starts_with("data:")
+            {
+                caption.url = format!("{instance}/{}", url.trim_start_matches('/'));
+            }
+        }
+    }
+
     pub fn from_value(doc: &Value) -> Self {
         let list = |keys: &[&str]| -> Vec<Value> {
             keys.iter()
@@ -6741,6 +6763,13 @@ pub fn WatchShell(
     initial_player.autoplay_next = autoplay_next;
     initial_player.autoplay_interval_secs = autoplay_interval_secs;
     let player = RwSignal::new(initial_player);
+    // Leaving the watch page must stop the bridge player (its
+    // <video> leaves the DOM but Shaka keeps playing audio from
+    // the detached element) and silence this shell's event sink,
+    // or a late `ended`/countdown-complete navigates back here
+    // through autoplay. The cleanup below flips this and sends
+    // Stop; dispatch and the event handler check it first.
+    let alive = StoredValue::new(true);
     // The shell's `po_token_status` answer for this watch,
     // asked once on mount; `None` until it lands, and on the
     // plain web where there is no shell to ask.
@@ -6752,8 +6781,17 @@ pub fn WatchShell(
     // One dispatch path for control clicks and bridge-event
     // reactions alike.
     let dispatch = Callback::new(move |commands: Vec<BridgeCommand>| {
+        if !alive.get_value() {
+            return;
+        }
         for command in &commands {
-            if let BridgeCommand::Load { video_id, .. } = command {
+            let load_video_id = match command {
+                BridgeCommand::Load { video_id, .. }
+                | BridgeCommand::LoadSabr { video_id, .. }
+                | BridgeCommand::LoadExternal { video_id, .. } => Some(video_id),
+                _ => None,
+            };
+            if let Some(video_id) = load_video_id {
                 if video_id != &current_id {
                     if let (Some(on_queue_open), Some(row)) = (
                         on_queue_open,
@@ -6825,6 +6863,9 @@ pub fn WatchShell(
         }
         #[cfg(target_arch = "wasm32")]
         crate::player::bridge::register_event_handler(move |event| {
+            if !alive.get_value() {
+                return;
+            }
             let mut commands = Vec::new();
             player.update(|player| commands = player.apply_event(event));
             dispatch.run(commands);
@@ -6845,6 +6886,23 @@ pub fn WatchShell(
             po_token_status.set(status);
         }));
         dispatch.run(initial_commands.clone());
+    });
+
+    // Unmount: silence the sink first (a countdown completing
+    // during teardown must not navigate back), cancel the
+    // countdown in state, then Stop the bridge player so audio
+    // does not outlive the page. Stop goes through the bridge
+    // directly, not `dispatch`, which the alive gate now drops.
+    on_cleanup(move || {
+        alive.set_value(false);
+        let mut commands = Vec::new();
+        player.try_update(|player| commands = player.stop());
+        #[cfg(target_arch = "wasm32")]
+        for command in &commands {
+            crate::player::bridge::dispatch(command);
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        let _ = commands;
     });
 
     // SABR host clock: tick every second so a mint a `sabr:*`
@@ -9357,6 +9415,7 @@ mod tests {
             [BridgeCommand::Load {
                 video_id: "v1".into(),
                 manifest_src: Some("https://example.com/manifest.mpd".into()),
+                mime_type: Some("application/dash+xml".into()),
                 start_time: 0.0,
                 autoplay: true,
             }]
