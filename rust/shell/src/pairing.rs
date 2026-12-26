@@ -579,9 +579,16 @@ impl PairingHpke for ShellHpke {
 /// reaches the renderer only as the value the user is meant
 /// to carry to the other device.
 pub fn create_invite(origin: &str, account_id: &str) -> Option<(PairingInvite, String)> {
-    let invite = create_pairing_invite(&mut OsEntropy, origin, account_id)?;
-    let code = create_pairing_invite_payload(&invite)?;
-    Some((invite, code))
+    let mut invite = create_pairing_invite(&mut OsEntropy, origin, account_id)?;
+    // A payload failure drops the minted invite here;
+    // wipe its secret and token instead of dropping them.
+    match create_pairing_invite_payload(&invite) {
+        Some(code) => Some((invite, code)),
+        None => {
+            wipe_invite(&mut invite);
+            None
+        }
+    }
 }
 
 /// Why one exchange step failed. `Http` keeps the status
@@ -1423,7 +1430,7 @@ impl<T: PairingTransport> PairingClient<T> {
         {
             return Err(PairingExchangeError::InvalidInput);
         }
-        let claim = self.send(
+        let mut claim = self.send(
             "POST",
             &format!("/v1/pairing/{}/claim", request.session_id),
             None,
@@ -1435,22 +1442,30 @@ impl<T: PairingTransport> PairingClient<T> {
                 "encrypted_device_info": encrypted_device_info,
             })),
         )?;
-        if !has_required_response_fields(&claim, &["session", "jwt"]) {
-            return Err(PairingExchangeError::InvalidResponse);
-        }
-        let session = claim
-            .get("session")
-            .and_then(parse_session_record)
-            .ok_or(PairingExchangeError::InvalidResponse)?;
-        let jwt = claim
-            .get("jwt")
-            .and_then(serde_json::Value::as_str)
-            .filter(|jwt| is_valid_token(jwt))
-            .ok_or(PairingExchangeError::InvalidResponse)?;
-        Ok(PairingClaim {
-            session,
-            jwt: jwt.to_owned(),
-        })
+        // The parsed value holds a second copy of the fresh
+        // token beside the one the claim returns (which
+        // wipes on drop); wipe the value on every outcome
+        // instead of dropping that copy.
+        let parsed = (|| {
+            if !has_required_response_fields(&claim, &["session", "jwt"]) {
+                return Err(PairingExchangeError::InvalidResponse);
+            }
+            let session = claim
+                .get("session")
+                .and_then(parse_session_record)
+                .ok_or(PairingExchangeError::InvalidResponse)?;
+            let jwt = claim
+                .get("jwt")
+                .and_then(serde_json::Value::as_str)
+                .filter(|jwt| is_valid_token(jwt))
+                .ok_or(PairingExchangeError::InvalidResponse)?;
+            Ok(PairingClaim {
+                session,
+                jwt: jwt.to_owned(),
+            })
+        })();
+        wipe_json_value(&mut claim);
+        parsed
     }
 
     /// Approves with the sealed transfer
@@ -1513,29 +1528,40 @@ impl<T: PairingTransport> PairingClient<T> {
         {
             return Err(PairingExchangeError::InvalidInput);
         }
-        let transfer = self.send(
+        let mut transfer = self.send(
             "POST",
             &format!("/v1/pairing/{session_id}/consume"),
             Some(recipient_token),
             None,
         )?;
-        if !has_required_response_fields(&transfer, &["approving_device_id", "encrypted_payload"]) {
-            return Err(PairingExchangeError::InvalidResponse);
-        }
-        let approving_device_id = transfer
-            .get("approving_device_id")
-            .and_then(serde_json::Value::as_str)
-            .filter(|id| is_canonical_base64_url(id, DEVICE_ID_BYTES))
-            .ok_or(PairingExchangeError::InvalidResponse)?;
-        let encrypted_payload = transfer
-            .get("encrypted_payload")
-            .and_then(serde_json::Value::as_str)
-            .filter(|payload| is_framed_payload(payload))
-            .ok_or(PairingExchangeError::InvalidResponse)?;
-        Ok(PairingConsume {
-            approving_device_id: approving_device_id.to_owned(),
-            encrypted_payload: encrypted_payload.to_owned(),
-        })
+        // The parsed value holds a second copy of the
+        // sealed payload beside the one returned; wipe
+        // the value on every outcome instead of dropping
+        // that copy.
+        let parsed = (|| {
+            if !has_required_response_fields(
+                &transfer,
+                &["approving_device_id", "encrypted_payload"],
+            ) {
+                return Err(PairingExchangeError::InvalidResponse);
+            }
+            let approving_device_id = transfer
+                .get("approving_device_id")
+                .and_then(serde_json::Value::as_str)
+                .filter(|id| is_canonical_base64_url(id, DEVICE_ID_BYTES))
+                .ok_or(PairingExchangeError::InvalidResponse)?;
+            let encrypted_payload = transfer
+                .get("encrypted_payload")
+                .and_then(serde_json::Value::as_str)
+                .filter(|payload| is_framed_payload(payload))
+                .ok_or(PairingExchangeError::InvalidResponse)?;
+            Ok(PairingConsume {
+                approving_device_id: approving_device_id.to_owned(),
+                encrypted_payload: encrypted_payload.to_owned(),
+            })
+        })();
+        wipe_json_value(&mut transfer);
+        parsed
     }
 
     /// Deletes an unapproved session (`cancelPairingSession`)
@@ -1580,7 +1606,7 @@ impl<T: PairingTransport> PairingClient<T> {
         // sync timeout (`getEncryptedSyncManifest`), not
         // the pairing record's: a slow manifest must not
         // fail verification the collection read would pass.
-        let manifest = self.send_capped(
+        let mut manifest = self.send_capped(
             "GET",
             "/v1/encrypted_sync",
             None,
@@ -1597,34 +1623,43 @@ impl<T: PairingTransport> PairingClient<T> {
         // `VerificationUnavailable`, which would blame the
         // account for the server's record. Extra fields
         // stay allowed; the manifest grows with the sync
-        // protocol in ways this check does not read.
-        if !manifest.is_object() {
-            return Err(PairingExchangeError::InvalidResponse);
-        }
-        let collections = manifest
-            .get("collections")
-            .and_then(serde_json::Value::as_array)
-            .ok_or(PairingExchangeError::InvalidResponse)?;
-        let mut first_collection = None;
-        for entry in collections {
-            let collection = entry
-                .as_object()
-                .and_then(|entry| entry.get("collection"))
-                .and_then(serde_json::Value::as_str)
-                .ok_or(PairingExchangeError::InvalidResponse)?;
-            if first_collection.is_none() {
-                first_collection = Some(collection);
+        // protocol in ways this check does not read. The
+        // parsed manifest is wiped once the collection
+        // name and legacy flag are read out of it, on
+        // refusal as on success, instead of dropping its
+        // strings.
+        let read = (|| {
+            if !manifest.is_object() {
+                return Err(PairingExchangeError::InvalidResponse);
             }
-        }
-        let legacy_encrypted_data = match manifest.get("legacy_encrypted_data") {
-            None => None,
-            Some(value) => Some(
-                value
-                    .as_bool()
-                    .ok_or(PairingExchangeError::InvalidResponse)?,
-            ),
-        };
-        if let Some(collection) = first_collection {
+            let collections = manifest
+                .get("collections")
+                .and_then(serde_json::Value::as_array)
+                .ok_or(PairingExchangeError::InvalidResponse)?;
+            let mut first_collection: Option<String> = None;
+            for entry in collections {
+                let collection = entry
+                    .as_object()
+                    .and_then(|entry| entry.get("collection"))
+                    .and_then(serde_json::Value::as_str)
+                    .ok_or(PairingExchangeError::InvalidResponse)?;
+                if first_collection.is_none() {
+                    first_collection = Some(collection.to_owned());
+                }
+            }
+            let legacy_encrypted_data = match manifest.get("legacy_encrypted_data") {
+                None => None,
+                Some(value) => Some(
+                    value
+                        .as_bool()
+                        .ok_or(PairingExchangeError::InvalidResponse)?,
+                ),
+            };
+            Ok((first_collection, legacy_encrypted_data))
+        })();
+        wipe_json_value(&mut manifest);
+        let (first_collection, legacy_encrypted_data) = read?;
+        if let Some(collection) = &first_collection {
             // The name comes from the server and goes into
             // the path and the authenticated context; only
             // the shapes the source mints (a collection
@@ -1643,7 +1678,7 @@ impl<T: PairingTransport> PairingClient<T> {
             // `since=0` keeps newer servers from refusing a
             // collection with appended changes, as in the
             // source.
-            let record = self.send_capped(
+            let mut record = self.send_capped(
                 "GET",
                 &format!("/v1/encrypted_sync/{collection}?since=0"),
                 None,
@@ -1651,16 +1686,24 @@ impl<T: PairingTransport> PairingClient<T> {
                 MAX_ENCRYPTED_SYNC_RESPONSE_BYTES,
                 ENCRYPTED_SYNC_TIMEOUT_SECS,
             )?;
-            let payload = sync_record_payload(&record)?
-                .ok_or(PairingExchangeError::VerificationUnavailable)?;
-            return verify_sync_payload(
-                payload,
-                privacy_key,
-                &format!("collection:{collection}"),
-                false,
-            )
-            .then_some(())
-            .ok_or(PairingExchangeError::PrivacyKeyMismatch);
+            // The record holds the account's encrypted
+            // sync payload; wipe the parsed value once
+            // the check has read it, on refusal as on
+            // success, instead of dropping it.
+            let verified = (|| {
+                let payload = sync_record_payload(&record)?
+                    .ok_or(PairingExchangeError::VerificationUnavailable)?;
+                verify_sync_payload(
+                    payload,
+                    privacy_key,
+                    &format!("collection:{collection}"),
+                    false,
+                )
+                .then_some(())
+                .ok_or(PairingExchangeError::PrivacyKeyMismatch)
+            })();
+            wipe_json_value(&mut record);
+            return verified;
         }
         // With no collection, the legacy flag is the field
         // the decision rests on, so its absence is a
@@ -1668,7 +1711,7 @@ impl<T: PairingTransport> PairingClient<T> {
         let legacy_encrypted_data =
             legacy_encrypted_data.ok_or(PairingExchangeError::InvalidResponse)?;
         if legacy_encrypted_data {
-            let record = self.send_capped(
+            let mut record = self.send_capped(
                 "GET",
                 "/v1/encrypted_sync/legacy",
                 None,
@@ -1676,11 +1719,17 @@ impl<T: PairingTransport> PairingClient<T> {
                 MAX_ENCRYPTED_SYNC_RESPONSE_BYTES,
                 ENCRYPTED_SYNC_TIMEOUT_SECS,
             )?;
-            if let Some(payload) = sync_record_payload(&record)? {
-                return verify_sync_payload(payload, privacy_key, "legacy", true)
+            // As the collection record above: wipe the
+            // parsed value once the check has read it,
+            // whatever the outcome.
+            let verified = (|| match sync_record_payload(&record)? {
+                Some(payload) => verify_sync_payload(payload, privacy_key, "legacy", true)
                     .then_some(())
-                    .ok_or(PairingExchangeError::PrivacyKeyMismatch);
-            }
+                    .ok_or(PairingExchangeError::PrivacyKeyMismatch),
+                None => Err(PairingExchangeError::VerificationUnavailable),
+            })();
+            wipe_json_value(&mut record);
+            return verified;
         }
         Err(PairingExchangeError::VerificationUnavailable)
     }
@@ -2470,12 +2519,34 @@ fn register_recipient<T: PairingTransport>(
     receiver_qr: bool,
     make_transport: &mut impl FnMut(&str) -> T,
 ) -> Result<serde_json::Value, String> {
-    let mut request = create_pairing_request(&recipient, &origin)
-        .ok_or_else(|| INVALID_PAIRING_CODE_MESSAGE.to_owned())?;
-    let mut qr_code = create_pairing_qr_payload(&request)
-        .ok_or_else(|| INVALID_PAIRING_CODE_MESSAGE.to_owned())?;
-    let mut comparison_code =
-        pairing_comparison_code(&request).ok_or_else(|| INVALID_PAIRING_CODE_MESSAGE.to_owned())?;
+    // A failure before `begin` drops the just-minted
+    // recipient (and the request and code built from it)
+    // here; wipe their secrets instead of dropping the
+    // copies, as the busy refusal below does.
+    let mut request = match create_pairing_request(&recipient, &origin) {
+        Some(request) => request,
+        None => {
+            wipe_recipient(&mut recipient);
+            return Err(INVALID_PAIRING_CODE_MESSAGE.to_owned());
+        }
+    };
+    let mut qr_code = match create_pairing_qr_payload(&request) {
+        Some(qr_code) => qr_code,
+        None => {
+            wipe_recipient(&mut recipient);
+            wipe_request(&mut request);
+            return Err(INVALID_PAIRING_CODE_MESSAGE.to_owned());
+        }
+    };
+    let mut comparison_code = match pairing_comparison_code(&request) {
+        Some(comparison_code) => comparison_code,
+        None => {
+            wipe_recipient(&mut recipient);
+            wipe_request(&mut request);
+            wipe_string(&mut qr_code);
+            return Err(INVALID_PAIRING_CODE_MESSAGE.to_owned());
+        }
+    };
     // A busy refusal drops the just-minted recipient,
     // request, and codes here; wipe their secrets
     // instead of dropping the copies.
@@ -2873,6 +2944,11 @@ fn pairing_action_with<T: PairingTransport>(
             let mut request = code
                 .and_then(|code| parse_pairing_qr_payload(code.trim()))
                 .ok_or_else(|| INVALID_PAIRING_CODE_MESSAGE.to_owned())?;
+            // A validation refusal before `begin` drops
+            // the parsed request here; wipe its pairing
+            // secret (and the codes drawn from it) instead
+            // of dropping the copies, as the busy refusal
+            // below does.
             // The renderer must name this device's sync
             // server, and it must be the code's origin: the
             // claim sends the account token to
@@ -2885,6 +2961,7 @@ fn pairing_action_with<T: PairingTransport>(
                 .filter(|origin| !origin.is_empty())
                 .is_none_or(|origin| origin != request.origin)
             {
+                wipe_request(&mut request);
                 return Err("This pairing code is for a different sync server.".to_owned());
             }
             // A retry of the code whose kept claim was
@@ -2893,6 +2970,7 @@ fn pairing_action_with<T: PairingTransport>(
             // would only be refused. A different code is
             // a fresh approval and proceeds.
             if swept_approver_session.as_deref() == Some(request.session_id.as_str()) {
+                wipe_request(&mut request);
                 return Err(PAIRING_EXPIRED.to_owned());
             }
             // Encoded lengths first: the core validators
@@ -2900,15 +2978,18 @@ fn pairing_action_with<T: PairingTransport>(
             // decoded length, so an oversized renderer
             // string must refuse here instead of making
             // the shell allocate its decode and re-encode.
-            let approving_device_id = device_id
-                .map(str::trim)
-                .filter(|id| {
-                    id.len() == (DEVICE_ID_BYTES * 8).div_ceil(6)
-                        && is_canonical_base64_url(id, DEVICE_ID_BYTES)
-                })
-                .ok_or_else(|| {
-                    "Approving a pairing code needs this device's sync device ID.".to_owned()
-                })?;
+            let approving_device_id = match device_id.map(str::trim).filter(|id| {
+                id.len() == (DEVICE_ID_BYTES * 8).div_ceil(6)
+                    && is_canonical_base64_url(id, DEVICE_ID_BYTES)
+            }) {
+                Some(id) => id,
+                None => {
+                    wipe_request(&mut request);
+                    return Err(
+                        "Approving a pairing code needs this device's sync device ID.".to_owned(),
+                    );
+                }
+            };
             // The four approver inputs, each in the shape
             // the source validates: a session token, the
             // privacy key and salt as standard base64 of
@@ -2932,16 +3013,28 @@ fn pairing_action_with<T: PairingTransport>(
             let (Some(account_token), Some(privacy_key), Some(privacy_salt), Some(username)) =
                 (account_token, privacy_key, privacy_salt, username)
             else {
+                wipe_request(&mut request);
                 return Err(PAIRING_UNAVAILABLE.to_owned());
             };
-            let mut comparison_code = pairing_comparison_code(&request)
-                .ok_or_else(|| INVALID_PAIRING_CODE_MESSAGE.to_owned())?;
-            let encrypted_device_info = approver_device_info(
+            let mut comparison_code = match pairing_comparison_code(&request) {
+                Some(comparison_code) => comparison_code,
+                None => {
+                    wipe_request(&mut request);
+                    return Err(INVALID_PAIRING_CODE_MESSAGE.to_owned());
+                }
+            };
+            let mut encrypted_device_info = match approver_device_info(
                 &request.recipient_device_name,
                 privacy_key,
                 &request.recipient_device_id,
-            )
-            .ok_or_else(|| "The pairing approval could not be prepared.".to_owned())?;
+            ) {
+                Some(encrypted_device_info) => encrypted_device_info,
+                None => {
+                    wipe_request(&mut request);
+                    wipe_string(&mut comparison_code);
+                    return Err("The pairing approval could not be prepared.".to_owned());
+                }
+            };
 
             // The code sealed into the transfer, as in the
             // source: the comparison code only when this
@@ -2954,8 +3047,15 @@ fn pairing_action_with<T: PairingTransport>(
             // touched, so an entropy failure refuses
             // without destroying a waiting session; a retry
             // keeps the code its kept claim already chose.
-            let mut random_code = random_pairing_verification_code(&mut OsEntropy)
-                .ok_or_else(|| "The pairing approval could not be prepared.".to_owned())?;
+            let mut random_code = match random_pairing_verification_code(&mut OsEntropy) {
+                Some(random_code) => random_code,
+                None => {
+                    wipe_request(&mut request);
+                    wipe_string(&mut comparison_code);
+                    wipe_string(&mut encrypted_device_info);
+                    return Err("The pairing approval could not be prepared.".to_owned());
+                }
+            };
 
             // A retry of the same code after a failed seal
             // or approve reuses the kept claim, as in the
@@ -7984,6 +8084,29 @@ mod tests {
         wipe_json_value(&mut list);
         assert_eq!(list[0], "\0\0\0\0\0\0");
         assert_eq!(list[1], 1);
+    }
+
+    #[test]
+    fn wipe_helpers_zero_pairing_secrets() {
+        // The early-refusal paths wipe through these
+        // helpers before dropping; the secret fields they
+        // clear must be zeroed in place, length kept.
+        let mut request = vector_request().request;
+        wipe_request(&mut request);
+        assert!(!request.pairing_secret.is_empty());
+        assert!(request.pairing_secret.bytes().all(|byte| byte == 0));
+        let (mut invite, mut code) = create_invite(ORIGIN, ACCOUNT_ID).expect("invite");
+        wipe_invite(&mut invite);
+        wipe_string(&mut code);
+        assert!(invite.pairing_secret.bytes().all(|byte| byte == 0));
+        assert!(invite.recipient_token.bytes().all(|byte| byte == 0));
+        let mut hpke = ShellHpke;
+        let mut recipient =
+            create_pairing_recipient(&mut hpke, &mut OsEntropy, "Phone", None, None)
+                .expect("recipient");
+        wipe_recipient(&mut recipient);
+        assert!(recipient.pairing_secret.bytes().all(|byte| byte == 0));
+        assert!(recipient.recipient_token.bytes().all(|byte| byte == 0));
     }
 
     #[test]

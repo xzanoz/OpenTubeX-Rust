@@ -4362,14 +4362,50 @@ fn deliver_deep_link(app: &tauri::AppHandle, label: &str, url: String) {
     let _ = app.emit_to(label, "deep-link", url);
 }
 
+/// The renderer window a second-instance handoff goes to:
+/// `main` while it lives (the behavior before this fallback),
+/// else the oldest surviving `window-<n>`. `main` can be
+/// destroyed while other windows live: `window_close` and the
+/// menu's close-window close any renderer window, nothing in
+/// `on_window_event` prevents the close (hide-to-tray aside,
+/// which hides instead of destroying), and nothing exits or
+/// recreates `main` when it is destroyed, so a handoff to `main`
+/// alone would focus nothing and queue its deep link where no
+/// renderer can take it. Non-renderer windows (the `po-token`
+/// mint window, `rumble-challenge`) are never targets, the
+/// same label rule `require_renderer` applies. Ids only grow,
+/// so the smallest `n` is the oldest window; canonical digits
+/// compare by length, then lexically, so no parse can overflow.
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
-fn focus_main_window(app: &tauri::AppHandle) {
+fn second_instance_target_label<'a>(labels: impl IntoIterator<Item = &'a str>) -> Option<&'a str> {
+    labels
+        .into_iter()
+        .filter(|label| cast_discovery::renderer_window(label))
+        .min_by_key(|label| match label.strip_prefix("window-") {
+            Some(number) => (1, number.len(), number),
+            None => (0, 0, ""),
+        })
+}
+
+/// Focuses the handoff target and returns its label, or logs
+/// and returns `None` when no renderer window is open, so a
+/// dropped focus or deep link is never silent.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn focus_existing_window(app: &tauri::AppHandle) -> Option<String> {
     use tauri::Manager;
-    if let Some(window) = app.get_webview_window("main") {
-        let _ = window.unminimize();
-        let _ = window.show();
-        let _ = window.set_focus();
-    }
+    let mut windows = app.webview_windows();
+    let Some(label) =
+        second_instance_target_label(windows.keys().map(String::as_str)).map(str::to_owned)
+    else {
+        eprintln!("OpenTubeX: second-instance handoff dropped: no renderer window is open");
+        return None;
+    };
+    // The label came from this map, so the window is in it.
+    let window = windows.remove(&label)?;
+    let _ = window.unminimize();
+    let _ = window.show();
+    let _ = window.set_focus();
+    Some(label)
 }
 
 /// Runs one second-instance handoff like Electron's
@@ -4380,22 +4416,27 @@ fn focus_main_window(app: &tauri::AppHandle) {
 fn handle_second_instance(app: &tauri::AppHandle, args: &[String]) {
     use parity_audit::LaunchAction;
     match parity_audit::classify_launch_args(args, open_deep_links_in_new_window(app)) {
-        LaunchAction::FocusExisting => focus_main_window(app),
+        LaunchAction::FocusExisting => {
+            let _ = focus_existing_window(app);
+        }
         LaunchAction::OpenInExisting(url) => {
-            focus_main_window(app);
-            deliver_deep_link(app, "main", url);
+            if let Some(label) = focus_existing_window(app) {
+                deliver_deep_link(app, &label, url);
+            }
         }
         LaunchAction::NewWindow => {
             if open_app_window(app, "index.html").is_err() {
-                focus_main_window(app);
+                let _ = focus_existing_window(app);
             }
         }
         LaunchAction::OpenInNewWindow(url) => match open_app_window(app, "index.html") {
             Ok(label) => deliver_deep_link(app, &label, url),
-            // At the window limit the link still opens, in main.
+            // At the window limit the link still opens, in the
+            // existing window the handoff would have focused.
             Err(_) => {
-                focus_main_window(app);
-                deliver_deep_link(app, "main", url);
+                if let Some(label) = focus_existing_window(app) {
+                    deliver_deep_link(app, &label, url);
+                }
             }
         },
     }
@@ -5180,6 +5221,28 @@ mod tests {
         let capped = capped_launch_args((0..200).map(|index| OsString::from(index.to_string())));
         assert_eq!(capped.len(), MAX_SECOND_INSTANCE_ARGS);
         assert_eq!(capped[MAX_SECOND_INSTANCE_ARGS - 1], "63");
+    }
+
+    #[test]
+    fn second_instance_target_prefers_main_then_oldest_renderer() {
+        // Main alive: unchanged, whatever else is open.
+        assert_eq!(
+            second_instance_target_label(["window-2", "main", "window-1"]),
+            Some("main")
+        );
+        // Main destroyed: the oldest surviving renderer wins,
+        // numerically, not lexically (`window-10` is newer).
+        assert_eq!(
+            second_instance_target_label(["window-10", "window-2"]),
+            Some("window-2")
+        );
+        // Shell-internal windows are never handoff targets, and
+        // non-canonical labels do not pass the renderer gate.
+        assert_eq!(
+            second_instance_target_label(["po-token", "rumble-challenge", "window-01"]),
+            None
+        );
+        assert_eq!(second_instance_target_label([]), None);
     }
 
     #[test]
