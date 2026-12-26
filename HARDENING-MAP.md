@@ -47,7 +47,7 @@ Status: `belum` belum disentuh, `jalan` sedang dikerjakan,
 | UI/nav/menu/rail/target sentuh | selesai | 26 Des 2026 | menu eksklusif, rail fit, 44px, chip mask; flyout Platform lain fixed + safe-area + fokus `cbd42107`, safe-area atas `89473ed3` |
 | i18n/locale/tema/a11y | antre | 26 Des 2026 | fallback regional, katalog kosong dilewati, BCP47, RTL, cap YAML; generasi fetch locale + fetch paralel slot. Antre: verifikasi visual. Menunggu CI hijau |
 | Tab/session/deep link/incognito | antre | 26 Des 2026 | closed persisten, landing allowlist, pin/title dipertahankan, toggle pin UI tepi blok pinned. Antre: verifikasi visual startup. Menunggu CI hijau |
-| Home/feed/trending/subscriptions | antre | 26 Des 2026 | error parsial banner, cache region, retry, paginasi 100; dedupe feedTypes, baris cacat dibuang, premiere ms, merge linear, kredensial rss cache ditolak, overflow tanggal, grouping linear. Menunggu CI hijau commit ini |
+| Home/feed/trending/subscriptions | antre | 27 Des 2026 | dedupe trim ID/author, banner RSS cap/dedupe, feed cap 10000, tab Trending arrow+aria. Menunggu CI hijau |
 | Search/channel/playlist | antre | 26 Des 2026 | cap continuation 16KiB + merge 10000 + halaman 2000, hashtag tile Innertube, thumbnail kredensial ditolak, dedupe halaman pertama. Antre: saran+filter search keputusan bridge vs Invidious. Menunggu CI hijau |
 | Watch page (deskripsi/chapter/download menu) | antre | 26 Des 2026 | cap format download, bidi/cap teks, URL gate; chapter SponsorBlock fetch wiring app.rs stamp video+setting. Menunggu CI hijau |
 | Player state machine web | antre | 26 Des 2026 | autoplay expiry, hold bertumpuk, seek Ended, error; guard relatedTarget fokus overlay berpasangan hold. Menunggu CI hijau |
@@ -59,7 +59,7 @@ Status: `belum` belum disentuh, `jalan` sedang dikerjakan,
 | Settings/sync/pairing web UI | antre | 26 Des 2026 | Cancel Pairing revoke, guard double-fire, cap nama/kode; sync_deletion prompt renderer + lawan shell (perintah resolve bergerbang, keputusan persisten, seam deliver). Antre: mesin merge sync shell itu sendiri. Menunggu CI hijau |
 | Settings export/sanitizer kredensial | selesai | 26 Des 2026 | protocol-relative, satu sanitizer `945c69b5`, panel kredensial `2be3a754`, generic rows `11241b90` |
 | Import/export backup (storage) | selesai | 26 Des 2026 | dedupe linear, Takeout tanggal, OPML body `11241b90`, offset digit + OPML linear `89473ed3`. Antre: wiring UI, implementasi ganda core/storage |
-| Storage/persist/quota | antre | 26 Des 2026 | debounce+page-hide flush, CAS cek ulang+verifikasi ketat, storage terblokir Failed, cap settings/profile; CAS atomik Web Locks flush debounce + generation guard, fallback sinkron, hooks retry. Antre: verifikasi browser dua tab, load di dalam lock. Menunggu CI hijau |
+| Storage/persist/quota | antre | 27 Des 2026 | Web Locks CAS, load recheck adopsi dokumen baru, preserve corrupt terlaporkan. Antre: banner take_load_notice app.rs, verifikasi browser dua tab. Menunggu CI hijau |
 | Core data/tanggal/normalizer | selesai | 26 Des 2026 | date_timestamp validasi, feed-cache cap, history dedupe. Antre: normalizer ganda, seen marks uncapped |
 | Core/net RSS | selesai | 26 Des 2026 | batas parser core `e9b523ac`; batas parser net shell (kedalaman 32, entri 1000, atribut 64/64KiB, teks terbaca 16KiB) + decode_entities linear core/platform. Pola sama di luar wilayah dicatat pekerja: cast_manifest_rewrite, new_upload_notifications, bilibili, dailymotion, opml |
 | Proxy/Invidious fetch | selesai | 26 Des 2026 | komponen proxy `29edfd43`, kredensial tidak escape path `5e7ea379`; double-encoded dot-segment `%252e` ditolak semua kedalaman, userinfo stream URL tidak bocor ke `host=`, id api_call di-encode satu segmen |
@@ -68,7 +68,7 @@ Status: `belum` belum disentuh, `jalan` sedang dikerjakan,
 | Shell pairing/single-instance/updater | antre | 26 Des 2026 | invite approved tanpa akun pengklaim ditolak tanpa consume, cap encoded kredensial approver. Antre keputusan Zan: plugin vs token, updater, cancel DELETE, Retry-After. Menunggu CI hijau |
 | Shell download/cast/tray | antre | 26 Des 2026 | race cast power-save, RunEvent Exit cleanup, inhibitor polling 200ms, cast lock poisoned pulih+Stop ke host asli, rename TOCTOU klaim atomik, thread spawn gagal jadi error. Antre: SSRF download keputusan Zan. Menunggu CI hijau |
 | Shell yt-dlp/context menu | selesai | 26 Des 2026 | deny flag berbahaya, gerbang context menu renderer, cap 32GiB. Antre: simulate/dump family |
-| Live chat/Twitch/notes/stats | antre | 27 Des 2026 | panel live, allowlist shell, notes/stats, helper replay+availability. Antre wiring replay app.rs, verifikasi browser/Tauri. Menunggu CI hijau |
+| Live chat/Twitch/notes/stats | antre | 27 Des 2026 | panel live+replay wiring, allowlist shell, notes/stats. Antre: verifikasi browser/Tauri. Menunggu CI hijau |
 | CSS/layout mobile+desktop | selesai | 26 Des 2026 | `cbd42107` + `89473ed3`. Verifikasi visual browser masih perlu |
 | CI/build/deploy | antre | 26 Des 2026 | deadline smoke, PNG truncat, session iOS OSError polling aman, Android fallback timeout python. Menunggu CI hijau |
 

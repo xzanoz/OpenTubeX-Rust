@@ -59,6 +59,19 @@
 //! synchronous write in the handler is what survives closing.
 //! That flush, and browsers without Web Locks (insecure
 //! context, older engines), keep the re-check + verify guard.
+//! Loading deliberately stays outside the lock: a lock grant
+//! is an asynchronous callback, while [`load`] is synchronous
+//! startup state the first render already needs, so holding
+//! the lock would mean rendering defaults and swapping state
+//! in later (with edits made in between to reconcile). Instead
+//! [`load`] re-reads the document after decoding it and, when
+//! another tab wrote during the decode, adopts that newer
+//! document (bounded retries) rather than starting stale and
+//! meeting it as a save Conflict; a document deleted during
+//! the decode is adopted as a first run. Side effects (clearing
+//! or preserving the corrupt copy) run only for a document
+//! still current at the re-read, and the save CAS remains the
+//! guard for anything that changes after load returns.
 //! Saves are queued
 //! through [`queue_save`], which coalesces a burst of changes
 //! into one encode and write and flushes on page-hide, instead
@@ -153,6 +166,11 @@ pub const MAX_SETTING_BYTES: usize = 4 * 1024 * 1024;
 /// Generous, like [`MAX_SETTING_BYTES`]: only a blob that
 /// quota-blocks every save is dropped.
 pub const MAX_PROFILE_FIELD_BYTES: usize = 1024 * 1024;
+/// Decode attempts [`load`] makes while another tab keeps
+/// writing under it. Bounded so a contended startup still
+/// renders; the last attempt's state is accepted and the
+/// save CAS reports any further change as a Conflict.
+pub const MAX_LOAD_ATTEMPTS: usize = 3;
 /// How long [`queue_save`] coalesces a burst of changes
 /// before encoding and writing once. Long enough to fold a
 /// tab switch plus its route/title updates, short enough
@@ -676,15 +694,21 @@ fn cap_settings(settings: Value) -> Value {
 /// (a partial document still holds real user data), but a field
 /// present with the wrong type is corruption, not a default:
 /// silently emptying it would let the next save erase the original.
-pub fn decode(raw: &str) -> LoadOutcome {
-    // A failed decode must not leave a previous session behind
-    // for the defaults' first save to write back.
+/// Drops every ride-along stash a decode filled, so defaults
+/// never write a previous document's slices back.
+fn clear_stashes() {
     TAB_STATE.with(|slot| *slot.borrow_mut() = PersistedTabState::default());
     CLOSED_TABS.with(|slot| slot.borrow_mut().clear());
     FEED_CACHE.with(|slot| slot.borrow_mut().clear());
     PLAYLIST_VIDEOS.with(|slot| slot.borrow_mut().clear());
     PLAYLIST_EXTRAS.with(|slot| slot.borrow_mut().clear());
     HISTORY_EXTRAS.with(|slot| slot.borrow_mut().clear());
+}
+
+pub fn decode(raw: &str) -> LoadOutcome {
+    // A failed decode must not leave a previous session behind
+    // for the defaults' first save to write back.
+    clear_stashes();
     let Ok(doc) = serde_json::from_str::<Value>(raw) else {
         return LoadOutcome::Corrupt;
     };
@@ -911,38 +935,203 @@ pub fn decode(raw: &str) -> LoadOutcome {
     )))
 }
 
+/// Something [`load`] could not do that the caller should
+/// tell the user about, instead of losing state silently.
+/// Reported through [`take_load_notice`] (and the console)
+/// because [`load`]'s return shape is the synchronous
+/// startup contract; reading the notice after `load` is
+/// the only wiring a caller needs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LoadNotice {
+    /// The stored document was corrupt and preserving a copy
+    /// under [`CORRUPT_KEY`] failed (quota, or blocked
+    /// storage), so the first save of the defaults will
+    /// overwrite the only copy. Saving still proceeds:
+    /// refusing to save would strand every later change to
+    /// protect a document that cannot be read anyway.
+    CorruptPreserveFailed,
+}
+
+thread_local! {
+    static LOAD_NOTICE: std::cell::Cell<Option<LoadNotice>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Takes the notice the last [`load`] raised, if any. Each
+/// notice is reported once; a later load replaces an unread
+/// one rather than queueing stale warnings.
+pub fn take_load_notice() -> Option<LoadNotice> {
+    LOAD_NOTICE.with(std::cell::Cell::take)
+}
+
+/// Records a load notice and logs it, so the failure is not
+/// silent even before a caller wires [`take_load_notice`]
+/// into its banner. Fixed text only, never document content.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+fn report_load_notice(notice: LoadNotice) {
+    LOAD_NOTICE.with(|slot| slot.set(Some(notice)));
+    #[cfg(target_arch = "wasm32")]
+    {
+        use leptos::web_sys::js_sys::{Function, Reflect};
+        use wasm_bindgen::{JsCast, JsValue};
+        if let Some(console) = leptos::web_sys::window()
+            .map(JsValue::from)
+            .and_then(|window| Reflect::get(&window, &JsValue::from_str("console")).ok())
+        {
+            if let Ok(warn) = Reflect::get(&console, &JsValue::from_str("warn"))
+                .and_then(|warn| warn.dyn_into::<Function>().map_err(|_| JsValue::NULL))
+            {
+                let _ = warn.call1(
+                    &console,
+                    &JsValue::from_str(
+                        "opentubex: corrupt saved state could not be preserved \
+                         (storage quota or blocked storage); defaults will replace it",
+                    ),
+                );
+            }
+        }
+    }
+}
+
+/// What the re-read after a decode says about the document
+/// just decoded. Another tab runs in parallel, so it can
+/// write or delete while this tab decodes a large document.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LoadCheck {
+    /// Still the stored document: act on it, side effects too.
+    Current,
+    /// Another tab wrote a newer document during the decode.
+    Changed,
+    /// The document was deleted during the decode.
+    Deleted,
+    /// The re-read was blocked; the decoded document is all
+    /// this tab has, and the save path reports the blockage.
+    Unverifiable,
+}
+
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+fn load_check(raw: &str, current: Result<Option<&str>, ()>) -> LoadCheck {
+    match current {
+        Ok(Some(current)) if current == raw => LoadCheck::Current,
+        Ok(Some(_)) => LoadCheck::Changed,
+        Ok(None) => LoadCheck::Deleted,
+        Err(()) => LoadCheck::Unverifiable,
+    }
+}
+
+/// Whether a corrupt copy ends up preserved: an earlier copy
+/// already kept (first copy wins), or this tab's write is
+/// readable back (whoever's copy landed, one exists). A
+/// failed write (quota) or a blocked read-back preserves
+/// nothing this tab can vouch for.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+fn preserve_verdict(already_kept: bool, set_ok: bool, readback: Result<Option<&str>, ()>) -> bool {
+    already_kept || (set_ok && matches!(readback, Ok(Some(_))))
+}
+
+/// Preserves the first corrupt copy only; later ones are
+/// most likely this session's own defaults gone wrong.
+/// Returns whether a copy is preserved. A blocked read of
+/// the copy slot never overwrites a copy this tab cannot
+/// see, and a quota-failed write is verified by read-back
+/// instead of trusted.
+#[cfg(target_arch = "wasm32")]
+fn preserve_corrupt(raw: &str) -> bool {
+    match storage_read(CORRUPT_KEY) {
+        Ok(Some(_)) => preserve_verdict(true, false, Err(())),
+        Ok(None) => {
+            let set_ok = storage_set(CORRUPT_KEY, raw);
+            let readback = storage_read(CORRUPT_KEY);
+            preserve_verdict(
+                false,
+                set_ok,
+                readback
+                    .as_ref()
+                    .map(|value| value.as_deref())
+                    .map_err(|()| ()),
+            )
+        }
+        Err(()) => false,
+    }
+}
+
 /// Loads persisted state at startup. Returns the state (if any) and
 /// whether saving is allowed: `false` only for a newer-schema
-/// document, which this build must not overwrite.
+/// document, which this build must not overwrite. Synchronous
+/// by contract (see the module docs for why the Web Lock the
+/// debounced save uses cannot wrap this); the decode is
+/// verified by a re-read instead, adopting a document another
+/// tab wrote or deleted mid-decode, up to [`MAX_LOAD_ATTEMPTS`].
 #[cfg(target_arch = "wasm32")]
 pub fn load() -> (Option<AppData>, bool) {
     // Blocked storage reads as no document; the first save
     // then reports Failed instead of pretending a conflict.
-    let Ok(Some(raw)) = storage_read(STORAGE_KEY) else {
+    let Ok(Some(mut raw)) = storage_read(STORAGE_KEY) else {
         return (None, true);
     };
-    // Even a corrupt document counts as "seen": replacing it
-    // with defaults is this tab's job, not a conflict. A
-    // future-schema document disables saving anyway.
-    LAST_SAVED.with(|slot| *slot.borrow_mut() = Some(raw.clone()));
-    match decode(&raw) {
-        LoadOutcome::Loaded(data) => {
-            // The main document is good again, so a preserved
-            // corrupt copy from an earlier episode is obsolete:
-            // clear it instead of letting it eat quota forever.
-            storage_remove(CORRUPT_KEY);
-            (Some(*data), true)
-        }
-        LoadOutcome::Corrupt => {
-            // Preserve the first corrupt copy only; later ones are
-            // most likely this session's own defaults gone wrong.
-            if storage_read(CORRUPT_KEY) == Ok(None) {
-                let _ = storage_set(CORRUPT_KEY, &raw);
+    for attempt in 0..MAX_LOAD_ATTEMPTS {
+        let outcome = decode(&raw);
+        let current = storage_read(STORAGE_KEY);
+        let check = load_check(
+            &raw,
+            current
+                .as_ref()
+                .map(|value| value.as_deref())
+                .map_err(|()| ()),
+        );
+        match check {
+            LoadCheck::Changed if attempt + 1 < MAX_LOAD_ATTEMPTS => {
+                // Adopt the newer document instead of starting
+                // stale: its decode replaces every stash, and
+                // the CAS baseline below is set from it.
+                if let Ok(Some(newer)) = current {
+                    raw = newer;
+                    continue;
+                }
+                unreachable!("Changed means a newer document was read");
             }
-            (None, true)
+            LoadCheck::Deleted => {
+                // Deleted under the decode (another tab reset
+                // the state): adopt the deletion as a first
+                // run, stashes and CAS baseline included, so
+                // the first save writes instead of conflicting
+                // with a document that no longer exists.
+                clear_stashes();
+                LAST_SAVED.with(|slot| *slot.borrow_mut() = None);
+                return (None, true);
+            }
+            _ => {}
         }
-        LoadOutcome::Future(_) => (None, false),
+        // Even a corrupt document counts as "seen": replacing it
+        // with defaults is this tab's job, not a conflict. A
+        // future-schema document disables saving anyway.
+        LAST_SAVED.with(|slot| *slot.borrow_mut() = Some(raw.clone()));
+        // Side effects only for a document still current (or
+        // unverifiable, where they fail harmlessly): clearing
+        // or preserving the corrupt copy for a document another
+        // tab already replaced could delete the copy that tab
+        // just preserved, or preserve a superseded text.
+        let act = check != LoadCheck::Changed;
+        return match outcome {
+            LoadOutcome::Loaded(data) => {
+                if act {
+                    // The main document is good again, so a preserved
+                    // corrupt copy from an earlier episode is obsolete:
+                    // clear it instead of letting it eat quota forever.
+                    storage_remove(CORRUPT_KEY);
+                }
+                (Some(*data), true)
+            }
+            LoadOutcome::Corrupt => {
+                if act && !preserve_corrupt(&raw) {
+                    report_load_notice(LoadNotice::CorruptPreserveFailed);
+                }
+                (None, true)
+            }
+            LoadOutcome::Future(_) => (None, false),
+        };
     }
+    unreachable!("the last attempt always returns");
 }
 
 /// Host stub: no `localStorage`, defaults render, saves are no-ops.
@@ -2245,6 +2434,42 @@ mod tests {
         flush_pending_save();
         assert_eq!(second_reads.get(), 1);
         assert_eq!(outcomes.borrow().len(), 1);
+    }
+
+    #[test]
+    fn load_recheck_adopts_only_a_still_current_document() {
+        // Unchanged during the decode: act on it.
+        assert_eq!(load_check("a", Ok(Some("a"))), LoadCheck::Current);
+        // Another tab wrote during the decode: adopt theirs,
+        // do not start stale or run side effects for "a".
+        assert_eq!(load_check("a", Ok(Some("b"))), LoadCheck::Changed);
+        // Deleted during the decode: a first run, not a
+        // conflict with a document that no longer exists.
+        assert_eq!(load_check("a", Ok(None)), LoadCheck::Deleted);
+        // Blocked re-read: keep the decoded document; the
+        // save path reports the blockage as Failed.
+        assert_eq!(load_check("a", Err(())), LoadCheck::Unverifiable);
+    }
+
+    #[test]
+    fn corrupt_preserve_failure_is_reported_not_silent() {
+        // First copy already kept: preserved, no notice.
+        assert!(preserve_verdict(true, false, Err(())));
+        // Write landed and reads back: preserved.
+        assert!(preserve_verdict(false, true, Ok(Some("raw"))));
+        // Quota-failed write: nothing preserved, report it
+        // instead of letting defaults overwrite the only copy
+        // silently.
+        assert!(!preserve_verdict(false, false, Ok(None)));
+        // Write claimed success but reads back absent or
+        // blocked: unverified is not preserved.
+        assert!(!preserve_verdict(false, true, Ok(None)));
+        assert!(!preserve_verdict(false, true, Err(())));
+        // The notice channel reports once, then clears.
+        assert_eq!(take_load_notice(), None);
+        report_load_notice(LoadNotice::CorruptPreserveFailed);
+        assert_eq!(take_load_notice(), Some(LoadNotice::CorruptPreserveFailed));
+        assert_eq!(take_load_notice(), None);
     }
 
     #[test]

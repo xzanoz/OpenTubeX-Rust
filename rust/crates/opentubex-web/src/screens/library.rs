@@ -583,13 +583,18 @@ pub fn filter_channels(channels: &[ChannelSummary], query: &str) -> Vec<ChannelS
 }
 
 /// Parses channel documents, dropping records without an ID, in
-/// name order.
+/// name order. IDs compare trimmed, matching `channel_href`: a
+/// whitespace-only ID is no ID (an inert grid row), and
+/// `" UC1"` duplicates `"UC1"`.
 pub fn channels_from_values(docs: &[Value]) -> Vec<ChannelSummary> {
     let mut seen = std::collections::HashSet::new();
     let mut channels: Vec<ChannelSummary> = docs
         .iter()
         .map(ChannelSummary::from_value)
-        .filter(|channel| !channel.id.is_empty() && seen.insert(channel.id.clone()))
+        .filter(|channel| {
+            let id = channel.id.trim();
+            !id.is_empty() && seen.insert(id.to_owned())
+        })
         .collect();
     sort_channels_by_name(&mut channels);
     channels
@@ -1415,6 +1420,8 @@ mod tests {
             json!({ "id": "UC3", "name": "apple", "avatar": "b.png" }),
             json!({ "name": "no id" }),
             json!({ "id": "UC1", "name": "Duplicate" }),
+            json!({ "id": "  ", "name": "blank id" }),
+            json!({ "id": " UC2", "name": "padded duplicate" }),
         ];
         let channels = channels_from_values(&docs);
         let ids: Vec<&str> = channels.iter().map(|c| c.id.as_str()).collect();

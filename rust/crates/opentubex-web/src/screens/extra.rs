@@ -63,9 +63,17 @@ fn array<'a>(doc: &'a Value, key: &str) -> &'a [Value] {
         .map_or(&[], Vec::as_slice)
 }
 
+/// Most rows one feed document may contribute, matching the
+/// search merge cap: trending/popular/hashtag and the cached
+/// home/subscription feeds all read through here, and an
+/// unbounded document would mount/clone without limit.
+pub const FEED_VIDEOS_MAX: usize = 10_000;
+
 /// Videos from a bare array or a `{videos|items|results: [...]}` doc,
 /// dropping entries without an id and collapsing duplicate ids to
-/// the first occurrence, feed order kept.
+/// the first occurrence, feed order kept. Ids compare trimmed,
+/// matching `watch_href`: a whitespace-only id is no id (it
+/// would render an inert card), and `" v1"` duplicates `"v1"`.
 pub fn videos_from_value(doc: &Value) -> Vec<VideoItem> {
     let items = match doc.as_array() {
         Some(items) => items.as_slice(),
@@ -79,7 +87,11 @@ pub fn videos_from_value(doc: &Value) -> Vec<VideoItem> {
     items
         .iter()
         .map(VideoItem::from_value)
-        .filter(|video| !video.video_id.is_empty() && seen.insert(video.video_id.clone()))
+        .filter(|video| {
+            let id = video.video_id.trim();
+            !id.is_empty() && seen.insert(id.to_owned())
+        })
+        .take(FEED_VIDEOS_MAX)
         .collect()
 }
 
@@ -334,6 +346,18 @@ pub fn trending_reload_tab(current: &str, requested: &str) -> Option<&'static st
     (normalize_trending_tab(current) != requested).then_some(requested)
 }
 
+/// Category an arrow key on the `current` tab moves to, wrapping
+/// like [`next_trending_tab`]; other keys keep the tab. Without
+/// this the tablist only answered Tab+Enter, unlike the hashtag
+/// tabs' arrow handling.
+pub fn trending_arrow_tab(current: &str, key: &str) -> Option<&'static str> {
+    match key {
+        "ArrowRight" => Some(next_trending_tab(current, true)),
+        "ArrowLeft" => Some(next_trending_tab(current, false)),
+        _ => None,
+    }
+}
+
 /// Trending: category tabs over the shell-supplied videos for the
 /// `tab` category. Switching tabs reports the new category through
 /// `on_tab` once; the shell reloads it and answers by passing that
@@ -363,14 +387,17 @@ pub fn Trending(
                         let id = id.to_string();
                         let active = id.clone();
                         let pressed = id.clone();
+                        let clicked = id.clone();
                         view! {
                             <button
+                                id=format!("trendingTab-{id}")
                                 role="tab"
+                                aria-controls="trendingPanel"
                                 class:selectedTab=move || tab.get() == active
                                 aria-selected=move || (tab.get() == pressed).to_string()
                                 on:click=move |_| {
                                     let Some(next) =
-                                        trending_reload_tab(&tab.get_untracked(), &id)
+                                        trending_reload_tab(&tab.get_untracked(), &clicked)
                                     else {
                                         return;
                                     };
@@ -380,6 +407,27 @@ pub fn Trending(
                                     set_tab.set(next.to_owned());
                                     on_tab.run(next.to_owned());
                                 }
+                                on:keydown=move |event: leptos::ev::KeyboardEvent| {
+                                    // Arrows move from the focused tab
+                                    // and reload like a click on the
+                                    // target; without `on_tab` nothing
+                                    // can reload, so keep the category.
+                                    let Some(next) =
+                                        trending_arrow_tab(&id, &event.key())
+                                    else {
+                                        return;
+                                    };
+                                    let Some(on_tab) = on_tab else {
+                                        return;
+                                    };
+                                    event.prevent_default();
+                                    if trending_reload_tab(&tab.get_untracked(), next)
+                                        .is_some()
+                                    {
+                                        set_tab.set(next.to_owned());
+                                        on_tab.run(next.to_owned());
+                                    }
+                                }
                             >
                                 {label}
                             </button>
@@ -387,7 +435,11 @@ pub fn Trending(
                     })
                     .collect_view()}
             </div>
-            <div id="trendingPanel" role="tabpanel">
+            <div
+                id="trendingPanel"
+                role="tabpanel"
+                aria-labelledby=move || format!("trendingTab-{}", tab.get())
+            >
                 {move || {
                     if tab.get() == loaded_tab {
                         feed_body(
@@ -9875,6 +9927,21 @@ mod tests {
         assert_eq!(videos.len(), 2);
         assert_eq!(videos[0].title, "One");
         assert_eq!(videos_from_value(&json!([])).len(), 0);
+        // Whitespace-only ids are id-less, padded ids duplicate
+        // their trimmed form, and one document contributes at
+        // most FEED_VIDEOS_MAX rows.
+        let doc = json!([
+            {"videoId": "  "},
+            {"videoId": " a"},
+            {"videoId": "a"},
+        ]);
+        assert_eq!(videos_from_value(&doc).len(), 1);
+        let many = Value::Array(
+            (0..FEED_VIDEOS_MAX + 5)
+                .map(|index| json!({ "videoId": format!("v{index}") }))
+                .collect(),
+        );
+        assert_eq!(videos_from_value(&many).len(), FEED_VIDEOS_MAX);
     }
 
     #[test]
@@ -9890,6 +9957,13 @@ mod tests {
         assert_eq!(trending_reload_tab("music", "music"), None);
         assert_eq!(trending_reload_tab("news", "gaming"), None);
         assert_eq!(trending_reload_tab("music", "news"), Some("gaming"));
+        // Arrow keys wrap from the focused tab; other keys and
+        // stale tab names follow the same normalization.
+        assert_eq!(trending_arrow_tab("podcasts", "ArrowRight"), Some("gaming"));
+        assert_eq!(trending_arrow_tab("gaming", "ArrowLeft"), Some("podcasts"));
+        assert_eq!(trending_arrow_tab("music", "ArrowRight"), Some("sports"));
+        assert_eq!(trending_arrow_tab("music", "Enter"), None);
+        assert_eq!(trending_arrow_tab("news", "ArrowRight"), Some("music"));
     }
 
     #[test]

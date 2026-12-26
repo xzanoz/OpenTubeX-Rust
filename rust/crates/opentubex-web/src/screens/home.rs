@@ -169,7 +169,32 @@ pub fn merge_rss_feeds(
                 is_short: video.is_short,
                 ..Default::default()
             })),
-            Err(error) => errors.push(format!("{channel_id}: {}", error.message())),
+            Err(error) => {
+                // The channel id is shell-supplied text going into
+                // a line-based banner: control/bidi characters
+                // (a newline would forge extra error lines past
+                // the banner cap) become spaces, and the id is
+                // capped like other display ids. The same dead
+                // channel listed twice reports once.
+                let label: String = channel_id
+                    .trim()
+                    .chars()
+                    .map(|c| {
+                        if c.is_control()
+                            || matches!(c, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+                        {
+                            ' '
+                        } else {
+                            c
+                        }
+                    })
+                    .take(64)
+                    .collect();
+                let line = format!("{}: {}", label.trim(), error.message());
+                if !errors.contains(&line) {
+                    errors.push(line);
+                }
+            }
         }
     }
     (videos, errors)
@@ -209,13 +234,19 @@ pub struct FeedGroup {
 
 const DAY_MS: i64 = 86_400_000;
 
-/// First occurrence wins for a repeated non-empty video id; entries
-/// without an id are never treated as duplicates.
+/// First occurrence wins for a repeated video id; entries
+/// without an id are never treated as duplicates. Ids compare
+/// trimmed, matching `watch_href`: a whitespace-only id is no
+/// id, and `" v1"` is the same video as `"v1"`, not a second
+/// card for it.
 fn deduped(videos: Vec<VideoItem>) -> Vec<VideoItem> {
     let mut seen = std::collections::HashSet::new();
     videos
         .into_iter()
-        .filter(|video| video.video_id.is_empty() || seen.insert(video.video_id.clone()))
+        .filter(|video| {
+            let id = video.video_id.trim();
+            id.is_empty() || seen.insert(id.to_owned())
+        })
         .collect()
 }
 
@@ -324,19 +355,25 @@ pub fn group_by_channel(videos: Vec<VideoItem>) -> Vec<FeedGroup> {
     let mut index: std::collections::HashMap<(bool, String), usize> =
         std::collections::HashMap::new();
     for video in sorted_newest_first(deduped(videos)) {
-        let key = if video.author_id.is_empty() {
-            (false, video.author.clone())
+        // Trimmed keys, matching `channel_href`: a whitespace-only
+        // author id is no id (it must not split one unknown
+        // channel into a group per spelling), and a
+        // whitespace-only author is the placeholder, not a name.
+        let author_id = video.author_id.trim();
+        let author = video.author.trim();
+        let key = if author_id.is_empty() {
+            (false, author.to_owned())
         } else {
-            (true, video.author_id.clone())
+            (true, author_id.to_owned())
         };
         match index.get(&key) {
             Some(&slot) => {
                 let (placeholder, group) = &mut channels[slot];
                 if group.href.is_none() {
-                    group.href = channel_href(&video.author_id);
+                    group.href = channel_href(author_id);
                 }
-                if *placeholder && !video.author.is_empty() {
-                    group.label = video.author.clone();
+                if *placeholder && !author.is_empty() {
+                    group.label = author.to_owned();
                     *placeholder = false;
                 }
                 group.videos.push(video);
@@ -344,13 +381,13 @@ pub fn group_by_channel(videos: Vec<VideoItem>) -> Vec<FeedGroup> {
             None => {
                 index.insert(key, channels.len());
                 channels.push((
-                    video.author.is_empty(),
+                    author.is_empty(),
                     FeedGroup {
-                        href: channel_href(&video.author_id),
-                        label: if video.author.is_empty() {
+                        href: channel_href(author_id),
+                        label: if author.is_empty() {
                             tr("Stats.Unknown channel", "Unknown channel")
                         } else {
-                            video.author.clone()
+                            author.to_owned()
                         },
                         videos: vec![video],
                     },
@@ -1089,6 +1126,45 @@ mod tests {
         };
         assert_eq!(message.lines().count(), 6);
         assert!(message.ends_with("\u{2026}and 3 more channel errors"));
+    }
+
+    #[test]
+    fn whitespace_ids_and_authors_group_like_missing_ones() {
+        // `" v1"` is `v1`, a whitespace-only id is id-less (kept,
+        // never a duplicate), and whitespace author/id spellings
+        // do not split one channel into several groups.
+        let groups = group_by_channel(vec![
+            video(" v1", " Alice ", " UC-a ", Some(NOW)),
+            video("v1", "Alice", "UC-a", Some(NOW - DAY_MS)),
+            video(" ", "Alice", "UC-a", Some(NOW - 2 * DAY_MS)),
+            video("  ", "Alice", "UC-a", Some(NOW - 3 * DAY_MS)),
+            video("v2", " ", " ", Some(NOW - 4 * DAY_MS)),
+            video("v3", "", "", Some(NOW - 5 * DAY_MS)),
+        ]);
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0].label, "Alice");
+        assert_eq!(groups[0].href.as_deref(), Some("#/channel/UC-a"));
+        assert_eq!(groups[0].videos.len(), 3);
+        assert_eq!(groups[1].label, "Unknown channel");
+        assert_eq!(groups[1].href, None);
+        assert_eq!(groups[1].videos.len(), 2);
+    }
+
+    #[test]
+    fn rss_error_lines_cannot_forge_banner_lines() {
+        // A channel id carrying newlines/bidi controls or huge
+        // length stays one capped banner line, and the same dead
+        // channel listed twice reports once.
+        let bad = (
+            format!("UC\nforged\u{202e}{}", "x".repeat(200)),
+            "<html>nope</html>".to_owned(),
+        );
+        let (_, errors) = merge_rss_feeds(Vec::new(), &[bad.clone(), bad]);
+        assert_eq!(errors.len(), 1);
+        assert!(!errors[0].contains('\n'));
+        assert!(!errors[0].contains('\u{202e}'));
+        assert!(errors[0].chars().count() < 100);
+        assert!(errors[0].ends_with("Invalid subscription RSS root"));
     }
 
     #[test]

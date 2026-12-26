@@ -76,11 +76,12 @@
 //! app (see `sponsor_fetch`) and merges them into the watch info
 //! the player starts with; SponsorBlock community chapters fetch
 //! after the document is Ready, when its own chapters are known
-//! absent (see `sponsor_chapters_fetch`), and a live video's
-//! YouTube live chat polls its Innertube continuation into the
-//! panel under the player (see `live_chat_fetch`, through
-//! the shell's `innertube_fetch` in Tauri and a direct POST
-//! on the plain web). The watch screen shows the cast menu
+//! absent (see `sponsor_chapters_fetch`), and a live, upcoming,
+//! or ended stream's YouTube live chat polls its Innertube
+//! continuation into the panel under the player, a replay
+//! releasing its messages at the player's position (see
+//! `live_chat_fetch`, through the shell's `innertube_fetch` in
+//! Tauri and a direct POST on the plain web). The watch screen shows the cast menu
 //! when the `castProtocols` setting enables a protocol; DLNA
 //! discovery and sessions use the shell's `cast_discover`,
 //! `cast_start`, and `cast_stop` commands, and Google Cast/FCast
@@ -250,6 +251,10 @@ use crate::screens::external::{
 #[cfg(target_arch = "wasm32")]
 use crate::screens::external::{fetch_external_shell_get, shell_fetch_platform};
 use crate::screens::external_home::ExternalHomeScreen;
+#[cfg(any(target_arch = "wasm32", test))]
+use crate::screens::extra::parse_youtube_live_chat_replay;
+#[cfg(target_arch = "wasm32")]
+use crate::screens::extra::youtube_live_chat_available;
 use crate::screens::extra::{
     append_youtube_live_chat, apply_youtube_live_chat_removal, cast_control_args,
     cast_media_state_from_value, cast_protocols, channel_search_results_from_value,
@@ -260,7 +265,7 @@ use crate::screens::extra::{
     CastOption, CastProtocolState, ChannelCommunity, ChannelSearchPanel, ChannelSearchResult,
     ChannelWatch, Download, Downloads, Hashtag, HashtagInfo, Popular, Post, PostInfo, PostStatus,
     RemovedVideos, Stats, TimestampNote, TimestampNotes, Trending, YoutubeLiveChat,
-    TIMESTAMP_NOTES_MAX,
+    YoutubeLiveChatReplayEvent, TIMESTAMP_NOTES_MAX,
 };
 use crate::screens::home::{FeedStatus, Home, HomeRecommendations, Subscriptions};
 use crate::screens::library::{History, HistoryEntry, SubscribedChannels, UserPlaylists};
@@ -5078,18 +5083,26 @@ fn start_sponsor_chapters_fetch(
     );
 }
 
-/// YouTube live chat for one live watch page: the rows shown,
-/// the failure that stopped polling (rows already shown stay),
-/// and whether a poll is still running. Keyed by video plus
-/// the settings that gate it, like the sponsor cache; leaving
-/// the video clears it (see the expiry effect in `App`), which
-/// is also what stops the poll loop.
+/// YouTube live chat for one watch page: the rows shown, the
+/// failure that stopped polling (rows already shown stay), and
+/// whether a poll is still running. Keyed by video plus the
+/// settings that gate it, like the sponsor cache; leaving the
+/// video clears it (see the expiry effect in `App`), which is
+/// also what stops the poll loop. `expected` is the watch
+/// document saying live or upcoming, so its loading and error
+/// notes show; a replay is only known once `/next` answers
+/// (`is_replay`, then `available`), and until then a probe of
+/// an ordinary video stays silent instead of flashing a panel
+/// it may never fill.
 #[derive(Clone, Debug, Default, PartialEq)]
 struct LiveChatState {
     key: String,
     messages: Vec<opentubex_core::live_chat_message_text::ParsedLiveChatComment>,
     error: Option<String>,
     pending: bool,
+    expected: bool,
+    is_replay: bool,
+    available: bool,
 }
 
 type LiveChatCache = RwSignal<Option<LiveChatState>>;
@@ -5105,10 +5118,34 @@ enum LiveChatEvent {
 
 fn live_chat_key(video_id: &str, snapshot: &AppData) -> String {
     format!(
-        "{video_id}|livechat|{}|{}",
+        "{video_id}|livechat|{}|{}|{}",
         snapshot.setting_bool("hideLiveChat", false),
+        snapshot.setting_bool("hideLiveChatReplay", false),
         snapshot.setting_str("innertubeClientVersion", ""),
     )
+}
+
+/// An upcoming stream per the watch document: Invidious'
+/// `isUpcoming`, or the raw `/player` `videoDetails.isUpcoming`
+/// a document that kept it carries. The normalized Innertube
+/// document drops both, so an upcoming stream there is found
+/// by the `/next` probe instead and only its error note is
+/// lost, never the chat.
+fn live_chat_doc_upcoming(doc: &Value) -> bool {
+    doc.get("isUpcoming").and_then(Value::as_bool) == Some(true)
+        || doc
+            .get("videoDetails")
+            .and_then(|details| details.get("isUpcoming"))
+            .and_then(Value::as_bool)
+            == Some(true)
+}
+
+/// Whether a `/next` `liveChatRenderer` is a replay of an ended
+/// stream (`isReplay`, the flag youtubei.js reads into
+/// `livechat.is_replay`) rather than a live or upcoming chat.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+fn live_chat_renderer_is_replay(renderer: &Value) -> bool {
+    renderer.get("isReplay").and_then(Value::as_bool) == Some(true)
 }
 
 /// A continuation token the shell may hand back to Innertube:
@@ -5123,25 +5160,30 @@ fn valid_live_chat_continuation(token: &str) -> bool {
 }
 
 /// One Innertube POST for live chat, built here because
-/// `crate::data` has no live-chat planner yet: only the two
+/// `crate::data` has no live-chat planner yet: only the three
 /// endpoints the chat needs (`/next` for the first
-/// continuation, `/live_chat/get_live_chat` to poll it), the
-/// session context `innertube_context_from_settings` resolved,
-/// and the caller's fields. In the Tauri shell the request
-/// rides the shell's allowlisted `innertube_fetch` command
-/// (`next` / `live_chat/get_live_chat`, see
-/// [`fetch_live_chat`]); on the plain web the POST below is
-/// the transport, and where CORS stops it the panel shows
-/// that failure instead of an empty chat. An API key outside
-/// the key charset is left off rather than encoded into a
-/// different key, on either transport.
+/// continuation, `/live_chat/get_live_chat` to poll a live or
+/// upcoming chat, `/live_chat/get_live_chat_replay` for an
+/// ended stream's replay), the session context
+/// `innertube_context_from_settings` resolved, and the caller's
+/// fields. In the Tauri shell the request rides the shell's
+/// allowlisted `innertube_fetch` command (`next` /
+/// `live_chat/get_live_chat` / `live_chat/get_live_chat_replay`,
+/// see [`fetch_live_chat`]); on the plain web the POST below is
+/// the transport, and where CORS stops it the panel shows that
+/// failure instead of an empty chat. An API key outside the key
+/// charset is left off rather than encoded into a different
+/// key, on either transport.
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 fn live_chat_request(
     context: &InnertubeContext,
     endpoint: &str,
     fields: Value,
 ) -> Option<crate::data::InnertubeRequest> {
-    if !matches!(endpoint, "/next" | "/live_chat/get_live_chat") {
+    if !matches!(
+        endpoint,
+        "/next" | "/live_chat/get_live_chat" | "/live_chat/get_live_chat_replay"
+    ) {
         return None;
     }
     let mut client = serde_json::Map::new();
@@ -5220,6 +5262,7 @@ fn live_chat_shell_args(
     let endpoint = match endpoint {
         "/next" => "next",
         "/live_chat/get_live_chat" => "live_chat/get_live_chat",
+        "/live_chat/get_live_chat_replay" => "live_chat/get_live_chat_replay",
         _ => return None,
     };
     Some(json!({
@@ -5512,15 +5555,73 @@ fn apply_live_chat_events(
     }
 }
 
-/// The live chat for a live watch page, starting the poll on
-/// first sight of its key. Reading the cache subscribes the
-/// caller, so each polled page re-renders the panel; a
-/// matching key never restarts the poll.
+/// Releases the buffered replay events the player has reached
+/// into the shown rows, in page order; answers how many landed
+/// so the caller only re-renders when something moved.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+fn release_live_chat_replay(
+    messages: &mut Vec<opentubex_core::live_chat_message_text::ParsedLiveChatComment>,
+    pending: &mut Vec<YoutubeLiveChatReplayEvent>,
+    position_secs: f64,
+) -> usize {
+    let due = opentubex_core::live_chat_replay::take_due_replay_comments(
+        pending,
+        position_secs,
+        |event| event.offset_ms(),
+    );
+    let count = due.len();
+    apply_live_chat_events(
+        messages,
+        due.into_iter()
+            .map(|event| match event {
+                YoutubeLiveChatReplayEvent::Add { comment, .. } => LiveChatEvent::Add(comment),
+                YoutubeLiveChatReplayEvent::Remove { removal, .. } => {
+                    LiveChatEvent::Remove(removal)
+                }
+            })
+            .collect(),
+    );
+    count
+}
+
+/// Whether the player position moved like a seek since the
+/// last tick rather than playback: backwards past a jitter
+/// allowance, or forwards faster than four times the elapsed
+/// wall time (past the fastest playback rate, with slack for
+/// a late tick). Only a seek invalidates buffered replay
+/// chat; a delayed tick during ordinary playback must not.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+fn live_chat_replay_seek(last: Option<f64>, position_secs: f64, elapsed_secs: f64) -> bool {
+    last.is_some_and(|last| {
+        position_secs < last - 0.5 || position_secs > last + elapsed_secs.max(0.0) * 4.0 + 1.0
+    })
+}
+
+/// The player's position for this video, from the bridge-event
+/// tap `watch_extras_view` installs; `None` until the player
+/// first reports one (a saved-progress start then reads as a
+/// seek from zero, which re-anchors the replay there).
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+fn live_chat_player_position(video_id: &str) -> Option<f64> {
+    WATCH_TRACKER.with(|slot| {
+        let slot = slot.borrow();
+        (slot.0 == video_id).then(|| slot.1.position_secs).flatten()
+    })
+}
+
+/// The live chat for a watch page, starting the poll on first
+/// sight of its key. Reading the cache subscribes the caller,
+/// so each polled page re-renders the panel; a matching key
+/// never restarts the poll. `is_live`/`is_upcoming` come from
+/// the watch document; a replay is discovered by the `/next`
+/// probe, the only place `isReplay` is said.
 fn live_chat_fetch(
     cache: LiveChatCache,
     video_id: &str,
     channel_id: &str,
     snapshot: &AppData,
+    is_live: bool,
+    is_upcoming: bool,
 ) -> LiveChatState {
     let key = live_chat_key(video_id, snapshot);
     if let Some(state) = cache.get() {
@@ -5528,19 +5629,21 @@ fn live_chat_fetch(
             return state;
         }
     }
+    let expected = is_live || is_upcoming;
     #[cfg(target_arch = "wasm32")]
     let state = LiveChatState {
         key: key.clone(),
         pending: true,
+        expected,
         ..Default::default()
     };
     #[cfg(not(target_arch = "wasm32"))]
     let state = LiveChatState {
         key: key.clone(),
-        error: Some(
-            "Fetching needs the browser or the Tauri shell; this host build has neither."
-                .to_owned(),
-        ),
+        error: expected.then(|| {
+            "Fetching needs the browser or the Tauri shell; this host build has neither.".to_owned()
+        }),
+        expected,
         ..Default::default()
     };
     cache.set(Some(state.clone()));
@@ -5551,9 +5654,19 @@ fn live_chat_fetch(
         video_id.to_owned(),
         channel_id.to_owned(),
         snapshot.clone(),
+        is_live,
+        is_upcoming,
     );
     #[cfg(not(target_arch = "wasm32"))]
-    let _ = (cache, key, video_id, channel_id, snapshot);
+    let _ = (
+        cache,
+        key,
+        video_id,
+        channel_id,
+        snapshot,
+        is_live,
+        is_upcoming,
+    );
     state
 }
 
@@ -5587,11 +5700,27 @@ fn fail_live_chat(cache: LiveChatCache, key: &str, message: String) {
     });
 }
 
+/// Ends the probe without a panel: a chat the settings hide,
+/// or one an ordinary video never had, is silent; only a
+/// live/upcoming stream the document promised says why.
+#[cfg(target_arch = "wasm32")]
+fn unavailable_live_chat(cache: LiveChatCache, key: &str, expected: bool, message: &str) {
+    update_live_chat(cache, key, |state| {
+        state.pending = false;
+        state.available = false;
+        state.error = expected.then(|| message.to_owned());
+    });
+}
+
 /// WASM side of [`live_chat_fetch`]: `/next` for the first
 /// continuation (the watch document is `/player` only and
-/// carries none), then the poll loop. No renderer or no
-/// continuation is a chat that is off or unavailable, said
-/// on the panel rather than shown as an empty chat.
+/// carries none) and the renderer's `isReplay`, then the
+/// matching poll loop, gated by `youtube_live_chat_available`
+/// so a replay answers to `hideLiveChatReplay` alone and a
+/// live/upcoming chat to `hideLiveChat`. No renderer or no
+/// continuation is a chat that is off or unavailable: said on
+/// the panel for a live/upcoming stream, silent for a probe
+/// that found an ordinary video.
 #[cfg(target_arch = "wasm32")]
 fn start_live_chat_fetch(
     cache: LiveChatCache,
@@ -5599,39 +5728,93 @@ fn start_live_chat_fetch(
     video_id: String,
     channel_id: String,
     snapshot: AppData,
+    is_live: bool,
+    is_upcoming: bool,
 ) {
+    let expected = is_live || is_upcoming;
+    let hide_live_chat = snapshot.setting_bool("hideLiveChat", false);
+    let hide_live_chat_replay = snapshot.setting_bool("hideLiveChatReplay", false);
     let Some(context) = innertube_context_from_settings(&snapshot) else {
-        fail_live_chat(
+        unavailable_live_chat(
             cache,
             &key,
-            "Live chat needs the local API session.".to_owned(),
+            expected,
+            "Live chat needs the local API session.",
         );
         return;
     };
     let Some(request) = live_chat_request(
         &context,
         "/next",
-        serde_json::json!({ "videoId": video_id }),
+        serde_json::json!({ "videoId": video_id.clone() }),
     ) else {
-        fail_live_chat(cache, &key, "Live chat is unavailable.".to_owned());
+        unavailable_live_chat(cache, &key, expected, "Live chat is unavailable.");
         return;
     };
     fetch_live_chat(
         live_chat_shell_args(&context, "/next", &request),
         request,
         Box::new(move |result| {
-            let continuation = result.and_then(reject_error_document).ok().and_then(|doc| {
-                live_chat_renderer(&doc).and_then(|renderer| live_chat_continuation(Some(renderer)))
+            let found = result.and_then(reject_error_document).ok().and_then(|doc| {
+                let renderer = live_chat_renderer(&doc)?;
+                let (token, _) = live_chat_continuation(Some(renderer))?;
+                Some((live_chat_renderer_is_replay(renderer), token))
             });
-            match continuation {
-                Some((token, _)) => {
-                    poll_live_chat(cache, key, context, channel_id, token);
-                }
-                None => fail_live_chat(
+            let Some((is_replay, token)) = found else {
+                unavailable_live_chat(
                     cache,
                     &key,
-                    "Live chat is not available for this stream.".to_owned(),
-                ),
+                    expected,
+                    "Live chat is not available for this stream.",
+                );
+                return;
+            };
+            if !youtube_live_chat_available(
+                is_replay,
+                is_live,
+                is_upcoming,
+                hide_live_chat,
+                hide_live_chat_replay,
+            ) {
+                update_live_chat(cache, &key, |state| {
+                    state.pending = false;
+                    state.is_replay = is_replay;
+                });
+                return;
+            }
+            let landed = update_live_chat(cache, &key, |state| {
+                state.pending = true;
+                state.is_replay = is_replay;
+                state.available = true;
+                state.error = None;
+            });
+            if !landed {
+                return;
+            }
+            if is_replay {
+                // A video opened at saved progress starts midway
+                // through the replay, like `seekTo` on start in
+                // the JavaScript; from zero no offset is sent.
+                let position = live_chat_player_position(&video_id).unwrap_or(0.0);
+                LiveChatReplayPoll {
+                    cache,
+                    key,
+                    context,
+                    channel_id,
+                    video_id,
+                    initial_token: token.clone(),
+                    continuation: Some(token),
+                    pending_events: Vec::new(),
+                    fetched_until_ms: 0.0,
+                    last_position: Some(position),
+                    last_tick_ms: now_ms(),
+                    seek_offset_ms: (position > 0.0).then(|| position * 1000.0),
+                    hide_live_chat_replay,
+                    fetches: 0,
+                }
+                .tick();
+            } else {
+                poll_live_chat(cache, key, context, channel_id, token);
             }
         }),
     );
@@ -5693,6 +5876,193 @@ fn poll_live_chat(
             }
         }),
     );
+}
+
+/// The replay poll loop, one tick a second while its key owns
+/// the cache: release the buffered events the player has
+/// reached, prefetch while the fetched stretch does not reach
+/// far enough ahead (`should_prefetch_replay`), and reset on
+/// a seek. One fetch at a time by construction: the tick that
+/// starts a fetch is continued by its answer, so a seek
+/// during a fetch is caught when the answer lands and the
+/// overtaken page is discarded whole, continuation included.
+#[cfg(target_arch = "wasm32")]
+struct LiveChatReplayPoll {
+    cache: LiveChatCache,
+    key: String,
+    context: InnertubeContext,
+    channel_id: String,
+    video_id: String,
+    initial_token: String,
+    continuation: Option<String>,
+    pending_events: Vec<YoutubeLiveChatReplayEvent>,
+    fetched_until_ms: f64,
+    last_position: Option<f64>,
+    last_tick_ms: i64,
+    seek_offset_ms: Option<f64>,
+    hide_live_chat_replay: bool,
+    fetches: usize,
+}
+
+#[cfg(target_arch = "wasm32")]
+impl LiveChatReplayPoll {
+    fn tick(mut self) {
+        if self
+            .cache
+            .get_untracked()
+            .is_none_or(|state| state.key != self.key)
+        {
+            return;
+        }
+        let position = live_chat_player_position(&self.video_id).unwrap_or(0.0);
+        let elapsed = (now_ms() - self.last_tick_ms) as f64 / 1000.0;
+        self.last_tick_ms = now_ms();
+        if live_chat_replay_seek(self.last_position, position, elapsed) {
+            self.reset(position);
+        }
+        self.last_position = Some(position);
+        self.release(position);
+        // Fetch only while the replay does not reach far
+        // enough ahead of the player; a burst cap keeps a
+        // stretch of empty pages from chaining requests
+        // without a tick between them.
+        if self.continuation.is_some()
+            && self.fetches < 10
+            && opentubex_core::live_chat_replay::should_prefetch_replay(
+                self.fetched_until_ms,
+                position,
+            )
+        {
+            self.fetch();
+            return;
+        }
+        self.fetches = 0;
+        after_secs(
+            1.0,
+            Box::new(move || {
+                self.tick();
+            }),
+        );
+    }
+
+    /// A seek invalidates everything buffered or shown: the
+    /// replay re-anchors at the new position by polling the
+    /// initial continuation with `currentPlayerState`, the
+    /// offset youtubei.js sends only on that first request
+    /// after a seek, never on the pages that follow it.
+    fn reset(&mut self, position: f64) {
+        self.pending_events.clear();
+        self.fetched_until_ms = 0.0;
+        self.continuation = Some(self.initial_token.clone());
+        self.seek_offset_ms = Some(position * 1000.0);
+        self.fetches = 0;
+        update_live_chat(self.cache, &self.key, |state| {
+            state.messages.clear();
+            state.pending = true;
+            state.error = None;
+        });
+    }
+
+    /// Lands due events and the pending flag, touching the
+    /// cache only when either actually changed so an idle
+    /// tick never re-renders the panel.
+    fn release(&mut self, position: f64) {
+        // Pending means a fetch is due, not merely that more
+        // replay exists: a sparse stretch already fetched past
+        // the player shows the empty panel, not a loading note.
+        let pending = self.continuation.is_some()
+            && opentubex_core::live_chat_replay::should_prefetch_replay(
+                self.fetched_until_ms,
+                position,
+            );
+        let due = self
+            .pending_events
+            .first()
+            .is_some_and(|event| event.offset_ms() <= position * 1000.0);
+        let shown_pending = self
+            .cache
+            .get_untracked()
+            .is_some_and(|state| state.key == self.key && state.pending);
+        if !due && pending == shown_pending {
+            return;
+        }
+        let mut pending_events = std::mem::take(&mut self.pending_events);
+        update_live_chat(self.cache, &self.key, |state| {
+            release_live_chat_replay(&mut state.messages, &mut pending_events, position);
+            state.pending = pending;
+        });
+        self.pending_events = pending_events;
+    }
+
+    fn fetch(mut self) {
+        let Some(token) = self.continuation.clone() else {
+            return;
+        };
+        let mut fields = serde_json::json!({ "continuation": token });
+        if token == self.initial_token {
+            if let Some(offset_ms) = self.seek_offset_ms {
+                fields["currentPlayerState"] =
+                    serde_json::json!({ "playerOffsetMs": (offset_ms as i64).to_string() });
+            }
+        }
+        let Some(request) =
+            live_chat_request(&self.context, "/live_chat/get_live_chat_replay", fields)
+        else {
+            fail_live_chat(
+                self.cache,
+                &self.key,
+                "Live chat is unavailable.".to_owned(),
+            );
+            return;
+        };
+        self.fetches += 1;
+        let shell_args =
+            live_chat_shell_args(&self.context, "/live_chat/get_live_chat_replay", &request);
+        fetch_live_chat(
+            shell_args,
+            request,
+            Box::new(move |result| match result.and_then(reject_error_document) {
+                Ok(doc) => {
+                    // A seek while this page was in flight
+                    // overtakes it: discard it whole and
+                    // re-anchor, rather than showing the
+                    // position that was left behind.
+                    let now_position = live_chat_player_position(&self.video_id).unwrap_or(0.0);
+                    let elapsed = (now_ms() - self.last_tick_ms) as f64 / 1000.0;
+                    if live_chat_replay_seek(self.last_position, now_position, elapsed) {
+                        self.reset(now_position);
+                        self.last_position = Some(now_position);
+                        self.last_tick_ms = now_ms();
+                        self.tick();
+                        return;
+                    }
+                    let page = parse_youtube_live_chat_replay(
+                        &doc,
+                        &self.channel_id,
+                        self.hide_live_chat_replay,
+                    );
+                    self.fetched_until_ms = self.fetched_until_ms.max(page.fetched_until_ms);
+                    // A continuation handed straight back would
+                    // refetch the same page forever; treat it as
+                    // the end of the replay (a seek still
+                    // revives the loop from the initial token).
+                    self.continuation = page.continuation.filter(|next| *next != token);
+                    if token == self.initial_token {
+                        self.seek_offset_ms = None;
+                    }
+                    self.pending_events.extend(page.events);
+                    self.tick();
+                }
+                Err(message) => {
+                    fail_live_chat(
+                        self.cache,
+                        &self.key,
+                        format!("Live chat failed: {message}"),
+                    );
+                }
+            }),
+        );
+    }
 }
 
 /// One Tauri shell command (`window.__TAURI__.core.invoke`, camelCase
@@ -14108,20 +14478,34 @@ fn render_destination(
                         } else {
                             ().into_any()
                         };
-                        // Live chat under the player, only for a
-                        // live video the setting does not hide;
-                        // the poll starts here, after the
-                        // document said the video is live.
-                        let live_chat = if info.is_live
-                            && !snapshot.setting_bool("hideLiveChat", false)
+                        // Live chat under the player. A live or
+                        // upcoming stream is known from the
+                        // document; a replay is not (the watch
+                        // document carries no such flag), so
+                        // unless both hide settings are on, the
+                        // `/next` probe in `start_live_chat_fetch`
+                        // decides, and a probe that finds an
+                        // ordinary video or a hidden chat renders
+                        // nothing. The JavaScript fetches `/next`
+                        // for every watch page either way.
+                        let live_chat = if !snapshot.setting_bool("hideLiveChat", false)
+                            || !snapshot.setting_bool("hideLiveChatReplay", false)
                         {
                             let state = live_chat_fetch(
                                 live_chat_cache,
                                 &id,
                                 &info.author_id.clone(),
                                 &snapshot,
+                                info.is_live,
+                                live_chat_doc_upcoming(&page.doc),
                             );
-                            if state.messages.is_empty() && state.pending {
+                            if state.messages.is_empty()
+                                && state.error.is_none()
+                                && !state.available
+                                && !(state.pending && state.expected)
+                            {
+                                ().into_any()
+                            } else if state.messages.is_empty() && state.pending {
                                 loading_note("live chat").into_any()
                             } else if state.messages.is_empty() {
                                 match state.error {
@@ -19847,7 +20231,7 @@ mod tests {
         // No other endpoint is built here.
         assert!(live_chat_request(&context, "/player", json!({})).is_none());
 
-        // The shell transport names the same two endpoints
+        // The shell transport names the same three endpoints
         // without the leading slash, body and key riding
         // along; anything else never invokes.
         let args = live_chat_shell_args(&context, "/live_chat/get_live_chat", &request)
@@ -19861,6 +20245,29 @@ mod tests {
             live_chat_shell_args(&context, "/next", &next).expect("next allowlisted")["endpoint"],
             json!("next")
         );
+        // A replay polls its own endpoint, seek offset riding
+        // in `currentPlayerState` on the re-anchoring request.
+        let replay = live_chat_request(
+            &context,
+            "/live_chat/get_live_chat_replay",
+            json!({
+                "continuation": "tok",
+                "currentPlayerState": { "playerOffsetMs": "90000" },
+            }),
+        )
+        .expect("replay endpoint allowed");
+        assert!(replay
+            .url
+            .contains("/youtubei/v1/live_chat/get_live_chat_replay?"));
+        assert_eq!(
+            replay.body["currentPlayerState"]["playerOffsetMs"],
+            json!("90000")
+        );
+        assert_eq!(
+            live_chat_shell_args(&context, "/live_chat/get_live_chat_replay", &replay)
+                .expect("replay endpoint allowlisted")["endpoint"],
+            json!("live_chat/get_live_chat_replay")
+        );
         assert!(live_chat_shell_args(&context, "/player", &next).is_none());
         // A key outside the charset is left off, not forwarded.
         let bad_key = InnertubeContext {
@@ -19871,6 +20278,92 @@ mod tests {
             live_chat_shell_args(&bad_key, "/next", &next).expect("next allowlisted")["apiKey"],
             Value::Null
         );
+    }
+
+    #[test]
+    fn live_chat_replay_detection_key_release_and_seek() {
+        // Replay is the renderer's `isReplay`; upcoming is the
+        // watch document's flag in either backend's shape.
+        assert!(live_chat_renderer_is_replay(&json!({ "isReplay": true })));
+        assert!(!live_chat_renderer_is_replay(&json!({ "isReplay": false })));
+        assert!(!live_chat_renderer_is_replay(&json!({})));
+        assert!(live_chat_doc_upcoming(&json!({ "isUpcoming": true })));
+        assert!(live_chat_doc_upcoming(
+            &json!({ "videoDetails": { "isUpcoming": true } })
+        ));
+        assert!(!live_chat_doc_upcoming(&json!({ "isUpcoming": false })));
+        assert!(!live_chat_doc_upcoming(&json!({})));
+
+        // Either hide setting rekeys the cache, so toggling one
+        // never leaves the other's poll running.
+        let mut data = AppData::default();
+        let shown = live_chat_key("v1", &data);
+        data.settings
+            .insert("hideLiveChatReplay".into(), json!(true));
+        assert_ne!(live_chat_key("v1", &data), shown);
+        data.settings.insert("hideLiveChat".into(), json!(true));
+        assert_ne!(live_chat_key("v1", &data), shown);
+
+        // Buffered replay events land only once the player
+        // reaches them, removals in page order after their add.
+        let doc = json!({
+            "continuationContents": { "liveChatContinuation": {
+                "actions": [
+                    { "replayChatItemAction": {
+                        "videoOffsetTimeMsec": "1500",
+                        "actions": [{ "addChatItemAction": { "item": {
+                            "liveChatTextMessageRenderer": {
+                                "id": "m1",
+                                "authorName": { "simpleText": "@ann" },
+                                "message": { "simpleText": "hi" }
+                            }
+                        }}}]
+                    }},
+                    { "replayChatItemAction": {
+                        "videoOffsetTimeMsec": "9000",
+                        "actions": [
+                            { "addChatItemAction": { "item": {
+                                "liveChatTextMessageRenderer": {
+                                    "id": "m2",
+                                    "authorName": { "simpleText": "@bob" },
+                                    "message": { "simpleText": "later" }
+                                }
+                            }}},
+                            { "removeChatItemAction": { "targetItemId": "m1" } }
+                        ]
+                    }}
+                ]
+            }}
+        });
+        let mut pending = parse_youtube_live_chat_replay(&doc, "chan1", false).events;
+        let mut messages = Vec::new();
+        assert_eq!(
+            release_live_chat_replay(&mut messages, &mut pending, 1.0),
+            0
+        );
+        assert!(messages.is_empty());
+        assert_eq!(
+            release_live_chat_replay(&mut messages, &mut pending, 2.0),
+            1
+        );
+        assert_eq!(messages[0].id, "m1");
+        assert_eq!(
+            release_live_chat_replay(&mut messages, &mut pending, 30.0),
+            2
+        );
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].id, "m2");
+        assert!(pending.is_empty());
+
+        // Playback at any rate and a late tick are not seeks;
+        // jumping either way is.
+        assert!(!live_chat_replay_seek(None, 90.0, 1.0));
+        assert!(!live_chat_replay_seek(Some(10.0), 10.0, 1.0));
+        assert!(!live_chat_replay_seek(Some(10.0), 13.0, 1.0));
+        assert!(!live_chat_replay_seek(Some(10.0), 9.6, 1.0));
+        assert!(live_chat_replay_seek(Some(10.0), 9.0, 1.0));
+        assert!(live_chat_replay_seek(Some(10.0), 90.0, 1.0));
+        assert!(!live_chat_replay_seek(Some(10.0), 90.0, 30.0));
     }
 
     #[test]
