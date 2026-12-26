@@ -2275,3 +2275,67 @@ article:has(> .ft-list-video) .card-meta { margin-top: 3px; color: var(--text-mu
 }
 .side-nav > button, .side-nav > a,
 .platform-menu-button, .nav-more-button { min-height: 44px; }
+
+/* Flyout escapes the rail scroll box; header height is exact. */
+:root { --header-h: 67px; }
+@media (min-width: 1025px), (min-width: 721px) and (pointer: fine) {
+  .platform-menu-list {
+    position: fixed;
+    left: calc(var(--nav-width) + 10px);
+    top: calc(var(--header-h) + 12px);
+    max-height: calc(100dvh - var(--header-h) - 24px);
+    z-index: 25;
+  }
+}
+html { scroll-padding-top: calc(var(--header-h) + 12px); }
+@media (pointer: coarse) {
+  .top-header {
+    padding-inline: max(20px, env(safe-area-inset-left))
+                    max(20px, env(safe-area-inset-right));
+  }
+}
+@media (max-width: 720px) {
+  .top-header {
+    padding-inline: max(12px, env(safe-area-inset-left))
+                    max(12px, env(safe-area-inset-right));
+  }
+}
+@media (max-width: 720px), (max-width: 1024px) and (pointer: coarse) {
+  :root { --bottom-nav-h: calc(70px + env(safe-area-inset-bottom)); }
+  html { scroll-padding-bottom: calc(var(--bottom-nav-h) + 12px); }
+  .app > main {
+    padding-bottom: calc(var(--bottom-nav-h) + 26px);
+    padding-inline: max(14px, env(safe-area-inset-left))
+                    max(14px, env(safe-area-inset-right));
+  }
+  .side-nav {
+    padding-inline: max(4px, env(safe-area-inset-left))
+                    max(4px, env(safe-area-inset-right));
+  }
+  .platform-menu-list, .nav-more-list {
+    bottom: calc(var(--bottom-nav-h) + 8px);
+  }
+}
+input:focus, select:focus, textarea:focus {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+@media (pointer: coarse) {
+  input, select, textarea { font-size: 16px; }
+  input:not([type="checkbox"]):not([type="radio"]):not([type="range"]),
+  select, textarea { min-height: 44px; }
+  button, .subscribe, .play-all,
+  .channel-tabs button, .channel-tabs a,
+  .profileList button, .platform-channels button,
+  .watch-downloads > summary, .watch-downloads a { min-height: 44px; }
+  .channel-tabs button, .channel-tabs a {
+    display: inline-flex;
+    align-items: center;
+  }
+  .tab-bar button { min-width: 44px; }
+  .top-header .header-profile { width: 44px; height: 44px; }
+  .top-header { background: var(--bg-raised); backdrop-filter: none; }
+}
+@media (max-width: 720px) {
+  .side-nav { background: var(--bg-raised); backdrop-filter: none; }
+}
