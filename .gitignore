@@ -49,3 +49,5 @@ ios/App/python-packages/
 browser-extension/_metadata/
 
 dist.new/
+
+.wrangler/
