@@ -192,16 +192,22 @@ impl Format {
             ),
             None => (None, None),
         };
-        // Negative or non-finite numbers are absent, never wrapped casts.
-        let positive = |key: &str| number(doc, key).filter(|n| n.is_finite() && *n > 0.0);
+        // Negative, non-finite or absurd numbers are absent, never
+        // saturating casts: a height of 1e30 must not become
+        // u32::MAX and win every quality pick.
+        let bounded = |key: &str, max: f64| {
+            number(doc, key).filter(|n| n.is_finite() && *n > 0.0 && *n <= max)
+        };
         Self {
-            itag: number(doc, "itag")
-                .filter(|n| n.is_finite())
-                .map(|n| n as i64),
-            height: positive("height").map(|n| n as u32).or(label_height),
-            width: positive("width").map(|n| n as u32),
-            fps: positive("fps").map(|n| n as u32).or(label_fps),
-            bitrate: positive("bitrate").map(|n| n as u64),
+            itag: bounded("itag", 1e9).map(|n| n as i64),
+            height: bounded("height", 16384.0)
+                .map(|n| n as u32)
+                .or(label_height.filter(|height| *height <= 16384)),
+            width: bounded("width", 16384.0).map(|n| n as u32),
+            fps: bounded("fps", 1000.0)
+                .map(|n| n as u32)
+                .or(label_fps.filter(|fps| *fps <= 1000)),
+            bitrate: bounded("bitrate", 1e12).map(|n| n as u64),
             audio_only: flag(doc, "audioOnly") || mime_type.starts_with("audio/"),
             quality_label,
             mime_type,
@@ -3033,7 +3039,7 @@ impl SabrSession {
 fn expiry_ms(now_ms: u64, valid_for_secs: Option<f64>) -> Option<u64> {
     valid_for_secs
         .filter(|secs| secs.is_finite() && *secs > 0.0)
-        .map(|secs| now_ms + (secs * 1000.0) as u64)
+        .map(|secs| now_ms.saturating_add((secs * 1000.0) as u64))
 }
 
 fn innertube_list<'a>(
@@ -3045,7 +3051,7 @@ fn innertube_list<'a>(
         for key in keys {
             if let Some(list) = holder.get(key).and_then(Value::as_array) {
                 if !list.is_empty() {
-                    return list.iter().collect();
+                    return list.iter().take(512).collect();
                 }
             }
         }
@@ -3205,7 +3211,10 @@ fn sabr_manifest_format(format: &Value, live: bool) -> Option<Value> {
     put("height", json!(first_number(format, &["height"])));
     put("segmentDurationSec", json!(segment_duration));
     if let Some(segments) = segments {
-        put("segments", Value::Array(segments.clone()));
+        put(
+            "segments",
+            Value::Array(segments.iter().take(200_000).cloned().collect()),
+        );
     }
     put(
         "frameRate",
@@ -3289,32 +3298,43 @@ fn sabr_manifest_format(format: &Value, live: bool) -> Option<Value> {
 /// srv3 XML, which Shaka's text parser cannot read; Watch.js sets
 /// `fmt=vtt` the same way. Other caption URLs pass through.
 fn caption_url_vtt(url: &str) -> String {
-    if !url.contains("/api/timedtext") {
+    // Only the path names a timedtext endpoint; a query value that
+    // happens to contain the string is another site's caption file.
+    let (base, fragment) = match url.split_once('#') {
+        Some((base, fragment)) => (base, Some(fragment)),
+        None => (url, None),
+    };
+    let (path, query) = match base.split_once('?') {
+        Some((path, query)) => (path, Some(query)),
+        None => (base, None),
+    };
+    if !path.contains("/api/timedtext") {
         return url.to_owned();
     }
-    if url.contains("fmt=") {
-        // Replace the existing fmt value, keep the rest verbatim.
-        let mut out = String::with_capacity(url.len());
-        let mut rest = url;
-        while let Some(index) = rest.find("fmt=") {
-            let (head, tail) = rest.split_at(index);
-            out.push_str(head);
-            out.push_str("fmt=vtt");
-            rest = tail[4..]
-                .find(['&', '#'])
-                .map(|end| &tail[4 + end..])
-                .unwrap_or("");
-            if rest.is_empty() {
-                return out;
+    // Replace the exact `fmt` parameter (not `xfmt=`, not a value
+    // containing `fmt=`), and keep it out of the fragment, where
+    // the server never sees it.
+    let mut params: Vec<String> = query
+        .unwrap_or_default()
+        .split('&')
+        .filter(|param| !param.is_empty())
+        .map(|param| {
+            if param == "fmt" || param.starts_with("fmt=") {
+                "fmt=vtt".to_owned()
+            } else {
+                param.to_owned()
             }
-        }
-        out.push_str(rest);
-        out
-    } else if url.contains('?') {
-        format!("{url}&fmt=vtt")
-    } else {
-        format!("{url}?fmt=vtt")
+        })
+        .collect();
+    if !params.iter().any(|param| param == "fmt=vtt") {
+        params.push("fmt=vtt".to_owned());
     }
+    let mut out = format!("{path}?{}", params.join("&"));
+    if let Some(fragment) = fragment {
+        out.push('#');
+        out.push_str(fragment);
+    }
+    out
 }
 
 /// Manifest MIME type from a manifest URL's shape, for loads that
@@ -3352,6 +3372,7 @@ fn sabr_captions(doc: &Value, live: bool) -> Value {
         .unwrap_or_default();
     json!(tracks
         .iter()
+        .take(512)
         .filter_map(|track| {
             let url = caption_url_vtt(&first_text(track, &["url", "baseUrl"])?);
             let language = first_text(track, &["language", "languageCode", "language_code"])
@@ -3386,6 +3407,15 @@ fn sabr_captions(doc: &Value, live: bool) -> Value {
             Some(Value::Object(out))
         })
         .collect::<Vec<_>>())
+}
+
+/// A manifest list field, capped; a non-array is not the shape the
+/// bridge parser reads, so it crosses as empty, never cloned whole.
+fn capped_manifest_list(value: Option<&Value>) -> Value {
+    match value.and_then(Value::as_array) {
+        Some(list) => Value::Array(list.iter().take(4096).cloned().collect()),
+        None => json!([]),
+    }
 }
 
 /// Builds the SABR source from an Innertube document, strictly: any
@@ -3479,6 +3509,7 @@ pub fn sabr_source_from_innertube(
                 doc.get("basic_info")
                     .and_then(|info| first_number(info, &["duration"]))
             })
+            .filter(|secs| *secs > 0.0)
             .unwrap_or(0.0)
     };
     let live_captions: Vec<Value> = if live {
@@ -3525,12 +3556,38 @@ pub fn sabr_source_from_innertube(
         NEXT_SABR_SCHEME.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     );
     let url = match first_text(doc, &["cpn"]) {
-        Some(cpn) if !raw_url.contains("cpn=") => format!(
-            "{raw_url}{}cpn={}",
-            if raw_url.contains('?') { "&" } else { "?" },
-            encode_uri_component(&cpn)
-        ),
-        _ => raw_url,
+        Some(cpn) => {
+            // Exact query parameter, before any fragment: `xcpn=`
+            // is not a cpn, and one appended after `#` never
+            // reaches the server.
+            let (base, fragment) = match raw_url.split_once('#') {
+                Some((base, fragment)) => (base, Some(fragment)),
+                None => (raw_url.as_str(), None),
+            };
+            let has_cpn = base.split_once('?').is_some_and(|(_, query)| {
+                query
+                    .split('&')
+                    .any(|param| param == "cpn" || param.starts_with("cpn="))
+            });
+            if has_cpn {
+                raw_url.clone()
+            } else {
+                let separator = if base.contains('?') && !base.ends_with(['?', '&']) {
+                    "&"
+                } else if base.contains('?') {
+                    ""
+                } else {
+                    "?"
+                };
+                let mut url = format!("{base}{separator}cpn={}", encode_uri_component(&cpn));
+                if let Some(fragment) = fragment {
+                    url.push('#');
+                    url.push_str(fragment);
+                }
+                url
+            }
+        }
+        None => raw_url,
     };
     let mut manifest = json!({
         "scheme": scheme,
@@ -3538,8 +3595,8 @@ pub fn sabr_source_from_innertube(
         "formats": formats,
         "captions": sabr_captions(doc, live),
         "liveCaptions": live_captions,
-        "chapters": doc.get("chapters").cloned().unwrap_or_else(|| json!([])),
-        "storyboards": doc.get("storyboards").cloned().unwrap_or_else(|| json!([])),
+        "chapters": capped_manifest_list(doc.get("chapters")),
+        "storyboards": capped_manifest_list(doc.get("storyboards")),
     });
     if let Some(target) = live_target {
         manifest["live"] = json!({ "targetDurationSec": target });
@@ -3599,10 +3656,14 @@ pub fn playback_source_from_innertube(
         Ok(sabr) => return Ok(PlaybackSource::Sabr(sabr)),
         Err(error) => error,
     };
+    // Same live test as the SABR builder and `load_from_innertube`:
+    // a document pacing formats with a target duration is live
+    // even when it never sets the flags, and its fallback is HLS.
     let live = flag(doc, "liveNow")
         || doc
             .get("videoDetails")
-            .is_some_and(|details| flag(details, "isLive"));
+            .is_some_and(|details| flag(details, "isLive"))
+        || first_number(doc, &["liveTargetDurationSec"]).is_some_and(|secs| secs > 0.0);
     innertube_fallback_source(doc, streaming, live).ok_or(sabr_error)
 }
 
@@ -4825,7 +4886,10 @@ impl Player {
 
     // ------------------------------------------------------ quality choice
 
-    pub fn set_formats(&mut self, formats: Vec<Format>) {
+    pub fn set_formats(&mut self, mut formats: Vec<Format>) {
+        // A hostile or broken document must not hand the menu an
+        // unbounded list (quality dedupe is pairwise).
+        formats.truncate(512);
         self.formats = formats;
         self.selected_format = None;
     }
@@ -4899,7 +4963,7 @@ impl Player {
             .formats
             .iter()
             .enumerate()
-            .filter(|(_, format)| format.quality_label == label)
+            .filter(|(_, format)| !format.audio_only && format.quality_label == label)
             .max_by_key(|(_, format)| format.bitrate)
             .map(|(index, _)| index)
         {
@@ -4910,7 +4974,8 @@ impl Player {
 
     // ------------------------------------------------------ caption choice
 
-    pub fn set_captions(&mut self, captions: Vec<CaptionTrack>) {
+    pub fn set_captions(&mut self, mut captions: Vec<CaptionTrack>) {
+        captions.truncate(512);
         self.captions = captions;
         self.selected_caption = None;
     }
@@ -5768,6 +5833,19 @@ impl Player {
         if matches!(self.state, PlayerState::Idle | PlayerState::Error(_)) {
             return Vec::new();
         }
+        // Position first: a stale snapshot (previous video, pre-seek)
+        // is dropped whole, so its duration, live window and
+        // buffered ranges never overwrite the current media's.
+        let mut position_accepted = false;
+        if let Some(reported) = snapshot.current_time {
+            match self.corrected_position(reported) {
+                Some(position) => {
+                    self.current_time = position;
+                    position_accepted = true;
+                }
+                None => return Vec::new(),
+            }
+        }
         if let Some(duration) = snapshot.duration {
             self.duration = duration;
             self.ab_repeat_duration_changed();
@@ -5783,16 +5861,6 @@ impl Player {
         }
         if let Some(seeking) = snapshot.seeking {
             self.seeking = seeking;
-        }
-        let mut position_accepted = false;
-        if let Some(reported) = snapshot.current_time {
-            match self.corrected_position(reported) {
-                Some(position) => {
-                    self.current_time = position;
-                    position_accepted = true;
-                }
-                None => return Vec::new(),
-            }
         }
         if snapshot.ended == Some(true)
             && !matches!(self.state, PlayerState::Loading | PlayerState::Ended)
@@ -5887,18 +5955,24 @@ impl Player {
                 current_time,
                 duration,
             } => {
-                if self.state == PlayerState::Idle {
+                // Late ticks after stop/error/end are the old
+                // media reporting; they move nothing.
+                if matches!(
+                    self.state,
+                    PlayerState::Idle | PlayerState::Error(_) | PlayerState::Ended
+                ) {
                     return Vec::new();
+                }
+                // Dropped drift leaves the playhead (and SponsorBlock
+                // decisions) where the seek/load put it, and its
+                // duration is the old media's too.
+                match self.corrected_position(current_time) {
+                    Some(position) => self.current_time = position,
+                    None => return Vec::new(),
                 }
                 if duration > 0.0 {
                     self.duration = duration;
                     self.ab_repeat_duration_changed();
-                }
-                // Dropped drift leaves the playhead (and SponsorBlock
-                // decisions) where the seek/load put it.
-                match self.corrected_position(current_time) {
-                    Some(position) => self.current_time = position,
-                    None => return Vec::new(),
                 }
                 self.position_reactions()
             }
@@ -5990,11 +6064,28 @@ impl Player {
                 Vec::new()
             }
             BridgeEvent::Seeking => {
-                self.seeking = true;
+                if !matches!(
+                    self.state,
+                    PlayerState::Idle | PlayerState::Error(_) | PlayerState::Ended
+                ) {
+                    self.seeking = true;
+                }
                 Vec::new()
             }
             BridgeEvent::Seeked { current_time } => {
+                if matches!(self.state, PlayerState::Idle | PlayerState::Error(_)) {
+                    return Vec::new();
+                }
                 self.seeking = false;
+                // A bridge-native seek back from the end revives
+                // playback state like our own seek does.
+                if self.state == PlayerState::Ended
+                    && current_time.is_finite()
+                    && (self.duration <= 0.0 || current_time < self.duration)
+                {
+                    self.state = PlayerState::Paused;
+                    self.autoplay_countdown = None;
+                }
                 // The bridge confirms where the seek landed, even
                 // when that is not the requested target.
                 self.seek_pending = None;
@@ -6029,14 +6120,16 @@ impl Player {
                     self.formats
                         .iter()
                         .enumerate()
-                        .filter(|(_, format)| format.height == Some(height))
+                        .filter(|(_, format)| !format.audio_only && format.height == Some(height))
                         .max_by_key(|(_, format)| format.bitrate)
                         .map(|(index, _)| index)
                 } else {
                     self.formats
                         .iter()
                         .enumerate()
-                        .filter(|(_, format)| format.quality_label == quality_label)
+                        .filter(|(_, format)| {
+                            !format.audio_only && format.quality_label == quality_label
+                        })
                         .max_by_key(|(_, format)| format.bitrate)
                         .map(|(index, _)| index)
                 };
@@ -8372,6 +8465,111 @@ mod tests {
                 url: Some("https://www.youtube.com/api/timedtext?v=1&fmt=vtt".into()),
             }]
         );
+    }
+
+    #[test]
+    fn playback_caption_quality_live_race_and_caps() {
+        // fmt is an exact query parameter, kept out of fragments.
+        assert_eq!(
+            caption_url_vtt("https://www.youtube.com/api/timedtext?xfmt=srv3#frag"),
+            "https://www.youtube.com/api/timedtext?xfmt=srv3&fmt=vtt#frag"
+        );
+        assert_eq!(
+            caption_url_vtt("https://www.youtube.com/api/timedtext?v=fmt%3Dsrv3"),
+            "https://www.youtube.com/api/timedtext?v=fmt%3Dsrv3&fmt=vtt"
+        );
+        assert_eq!(
+            caption_url_vtt("https://example.invalid/captions?next=/api/timedtext"),
+            "https://example.invalid/captions?next=/api/timedtext"
+        );
+        // Absurd format numbers are absent, not saturating maxima.
+        let bogus = Format::from_value(&json!({
+            "itag": 1e30, "qualityLabel": "999999p9999", "height": 1e30,
+            "width": 1e30, "fps": 1e30, "bitrate": 1e30
+        }));
+        assert_eq!(
+            bogus,
+            Format {
+                quality_label: "999999p9999".into(),
+                ..Format::default()
+            }
+        );
+        // An audio row sharing a label/height never wins quality.
+        let mut player = playing_player();
+        player.set_formats(
+            [
+                json!({"itag": 136, "qualityLabel": "720p", "height": 720, "bitrate": 1500}),
+                json!({"itag": 140, "qualityLabel": "720p", "height": 720,
+                       "bitrate": 999999, "mimeType": "audio/mp4"}),
+            ]
+            .iter()
+            .map(Format::from_value)
+            .collect(),
+        );
+        player.select_quality_label("720p");
+        assert_eq!(player.selected_format, Some(0));
+        player.apply_event(BridgeEvent::QualityChanged {
+            quality_label: "720".into(),
+        });
+        assert_eq!(player.selected_format, Some(0));
+        // Lists are capped at the door.
+        player.set_formats(vec![Format::default(); 600]);
+        player.set_captions(vec![CaptionTrack::default(); 600]);
+        assert_eq!((player.formats.len(), player.captions.len()), (512, 512));
+        // Expiry arithmetic saturates instead of overflowing.
+        assert_eq!(expiry_ms(u64::MAX - 1, Some(1e300)), Some(u64::MAX));
+        // A stale tick/snapshot after a load moves neither position
+        // nor duration/live window of the new media.
+        let mut player = playing_player();
+        player.apply_event(BridgeEvent::TimeUpdate {
+            current_time: 80.0,
+            duration: 100.0,
+        });
+        player.load("b", None, 5.0, true);
+        player.apply_event(BridgeEvent::TimeUpdate {
+            current_time: 80.25,
+            duration: 999.0,
+        });
+        assert_eq!((player.current_time, player.duration), (5.0, 0.0));
+        player.merge_snapshot(PlayerSnapshot {
+            current_time: Some(80.5),
+            duration: Some(999.0),
+            seek_range: Some((0.0, 999.0)),
+            is_live: Some(true),
+            ..PlayerSnapshot::default()
+        });
+        assert_eq!(player.duration, 0.0);
+        assert_eq!(player.seek_range, None);
+        assert!(!player.is_live);
+        // Late events after stop/end move nothing; a seek back
+        // from the end revives to Paused.
+        player.apply_event(BridgeEvent::Loaded { duration: 50.0 });
+        player.autoplay_next = false;
+        player.apply_event(BridgeEvent::Ended);
+        player.apply_event(BridgeEvent::TimeUpdate {
+            current_time: 10.0,
+            duration: 50.0,
+        });
+        assert_eq!(player.current_time, 50.0);
+        player.apply_event(BridgeEvent::Seeked { current_time: 10.0 });
+        assert_eq!(player.state, PlayerState::Paused);
+        player.stop();
+        player.apply_event(BridgeEvent::Seeking);
+        player.apply_event(BridgeEvent::Seeked { current_time: 42.0 });
+        assert!(!player.seeking);
+        assert_eq!(player.current_time, 0.0);
+        // Live by target duration alone falls back to HLS first.
+        let doc = json!({
+            "liveTargetDurationSec": 5,
+            "streamingData": {
+                "dashManifestUrl": "https://example.invalid/dash",
+                "hlsManifestUrl": "https://example.invalid/hls"
+            }
+        });
+        assert!(matches!(
+            playback_source_from_innertube(&doc, SabrUmpHost::Absent),
+            Ok(PlaybackSource::Manifest { url, .. }) if url.ends_with("/hls")
+        ));
     }
 
     #[test]

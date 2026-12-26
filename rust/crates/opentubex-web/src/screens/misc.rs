@@ -2653,8 +2653,10 @@ fn pairing_use_action(
         code,
         origin: parsed.origin.clone(),
         invite: parsed.invite,
-        device_name,
-        device_id,
+        // Same cap as create/receive: a stale stored name
+        // must not ride out unbounded or with bidi controls.
+        device_name: pairing_device_name(&device_name).unwrap_or_default(),
+        device_id: device_id.trim().to_owned(),
         account_id: None,
         account_token: None,
         privacy_key: None,
@@ -3042,6 +3044,254 @@ pub fn pairing_state_from_reply(reply: &Value) -> Result<PairingState, String> {
         Some("waiting") => Err("Pairing is still waiting for approval.".to_owned()),
         _ => Err("Invalid pairing reply.".to_owned()),
     }
+}
+
+/// One display string from stored/shell text: control and
+/// bidi-override characters removed, trimmed, capped by
+/// characters. `None` when nothing printable remains, so a
+/// hostile username or item name cannot spoof the panel.
+fn clean_display_text(raw: &str, max_chars: usize) -> Option<String> {
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| {
+            !c.is_control()
+                && !matches!(
+                    c,
+                    '\u{202a}'..='\u{202e}'
+                        | '\u{2066}'..='\u{2069}'
+                        | '\u{200e}'
+                        | '\u{200f}'
+                        | '\u{feff}'
+                )
+        })
+        .take(max_chars)
+        .collect();
+    let cleaned = cleaned.trim().to_owned();
+    (!cleaned.is_empty()).then_some(cleaned)
+}
+
+/// The device name a pairing request may carry, or `None`
+/// when the stored name is blank once cleaned. The input row
+/// and a stale stored value are both unbounded, so the cap
+/// lives here, at the point the name leaves the panel.
+pub fn pairing_device_name(raw: &str) -> Option<String> {
+    clean_display_text(raw, 120)
+}
+
+/// Sync connection summary for the Sync panel, read from the
+/// same defs the rows render. The token itself is only
+/// checked for presence and never stored here; the server
+/// address goes through the instance normalizer, which
+/// strips any userinfo a pasted URL carried, so credentials
+/// cannot reach the status line.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SyncStatus {
+    pub enabled: bool,
+    pub connected: bool,
+    pub username: Option<String>,
+    pub server: Option<String>,
+    pub auto_sync: bool,
+    pub privacy_enhanced: bool,
+    pub last_sync_ms: Option<i64>,
+}
+
+pub fn sync_status(defs: &[SettingDef]) -> SyncStatus {
+    let last_sync = setting_number(defs, "syncServerLastSyncAt", 0.0);
+    SyncStatus {
+        enabled: setting_flag(defs, "syncServerEnabled", false),
+        connected: !setting_text(defs, "syncServerToken", "").trim().is_empty(),
+        username: clean_display_text(setting_text(defs, "syncServerUsername", ""), 120),
+        server: normalize_invidious_instance(setting_text(defs, "syncServerUrl", "")),
+        auto_sync: setting_flag(defs, "syncServerAutoSync", true),
+        privacy_enhanced: setting_text(defs, "syncServerPrivacyMode", "") == "enhanced",
+        // A corrupt or far-future stamp is no stamp: the
+        // panel omits the line instead of printing a date
+        // the user cannot trust.
+        last_sync_ms: (last_sync.is_finite()
+            && last_sync > 0.0
+            && last_sync < 253_402_300_800_000.0)
+            .then_some(last_sync as i64),
+    }
+}
+
+impl SyncStatus {
+    /// Status lines in panel order. `now_ms` is passed in so
+    /// the age wording is testable off wasm.
+    pub fn lines(&self, now_ms: i64) -> Vec<String> {
+        let mut lines = Vec::new();
+        if !self.enabled {
+            lines.push("Sync is off.".to_owned());
+        } else if self.connected {
+            lines.push(match &self.username {
+                Some(username) => format!("Connected as {username}."),
+                None => "Connected.".to_owned(),
+            });
+        } else {
+            lines.push("Not connected. Pair this device or sign in to sync.".to_owned());
+        }
+        if let Some(server) = &self.server {
+            lines.push(format!("Server: {server}"));
+        }
+        if self.enabled && self.connected {
+            if self.privacy_enhanced {
+                lines.push("Enhanced privacy is on.".to_owned());
+            }
+            if !self.auto_sync {
+                lines.push("Automatic sync is off.".to_owned());
+            }
+            if let Some(last) = self.last_sync_ms {
+                // Small clock skew still reads as just now;
+                // a stamp well in the future is corrupt.
+                let age = now_ms.saturating_sub(last);
+                if age >= -300_000 {
+                    let age = age.max(0);
+                    let when = if age < 60_000 {
+                        "just now".to_owned()
+                    } else if age < 3_600_000 {
+                        format!("{} min ago", age / 60_000)
+                    } else if age < 86_400_000 {
+                        format!("{} h ago", age / 3_600_000)
+                    } else {
+                        format!("{} d ago", age / 86_400_000)
+                    };
+                    lines.push(format!("Last synced {when}."));
+                }
+            }
+        }
+        lines
+    }
+}
+
+/// What the user chose at the deletion review: keep the
+/// items the other side deleted, confirm the deletion, or
+/// dismiss the review (sync stays paused; the shell may
+/// raise it again). Mirrors `resolveDataLoss` /
+/// `dismissDataLossWarning` in `SyncSettings.vue`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SyncDeletionChoice {
+    Keep,
+    Delete,
+    Dismiss,
+}
+
+impl SyncDeletionChoice {
+    /// Legacy `on_action` spelling, for shells that wired
+    /// only the generic callback.
+    pub fn action_payload(&self) -> (String, Value) {
+        let choice = match self {
+            Self::Keep => "keep",
+            Self::Delete => "delete",
+            Self::Dismiss => "dismiss",
+        };
+        (
+            "resolveSyncDeletion".to_owned(),
+            serde_json::json!({ "choice": choice }),
+        )
+    }
+}
+
+/// One item a sync would delete, as the review lists it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SyncDeletionItem {
+    pub id: String,
+    pub name: String,
+}
+
+/// A pending deletion review the shell raised when a merge
+/// hit the data-loss guard (`SyncServerDataLossError`):
+/// Settings renders it and reports the choice through
+/// `on_sync_deletion`; the merge itself stays with the
+/// shell, which records the decision so the same deletion
+/// is not asked about twice.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SyncDeletionPrompt {
+    pub collection: String,
+    pub scope_name: Option<String>,
+    pub deleted: usize,
+    pub previous: usize,
+    pub items: Vec<SyncDeletionItem>,
+}
+
+impl SyncDeletionPrompt {
+    pub fn display_collection(&self) -> &str {
+        self.scope_name.as_deref().unwrap_or(&self.collection)
+    }
+}
+
+/// Parses the shell's pending-deletion document
+/// (`{collection, scopeName?, deleted, previous, items:
+/// [{id, name}]}`). Counts are capped and `previous` is
+/// clamped up to `deleted` rather than rejecting the
+/// prompt: the user still has to decide. At most 50 items
+/// are kept for display, deduplicated by id, names cleaned
+/// like every other shell-supplied label. `None` when the
+/// document names no collection or deletes nothing.
+pub fn sync_deletion_prompt_from_value(doc: &Value) -> Option<SyncDeletionPrompt> {
+    let collection = clean_display_text(doc.get("collection")?.as_str()?, 80)?;
+    let count = |key: &str| {
+        doc.get(key)
+            .and_then(Value::as_u64)
+            .map(|value| value.min(10_000_000) as usize)
+    };
+    let deleted = count("deleted").filter(|deleted| *deleted > 0)?;
+    let previous = count("previous").unwrap_or(deleted).max(deleted);
+    let mut items: Vec<SyncDeletionItem> = Vec::new();
+    if let Some(rows) = doc.get("items").and_then(Value::as_array) {
+        for row in rows.iter().take(200) {
+            if items.len() >= 50 {
+                break;
+            }
+            let Some(id) = row
+                .get("id")
+                .and_then(Value::as_str)
+                .and_then(|id| clean_display_text(id, 200))
+            else {
+                continue;
+            };
+            if items.iter().any(|item| item.id == id) {
+                continue;
+            }
+            let name = row
+                .get("name")
+                .and_then(Value::as_str)
+                .and_then(|name| clean_display_text(name, 200))
+                .unwrap_or_else(|| id.clone());
+            items.push(SyncDeletionItem { id, name });
+        }
+    }
+    Some(SyncDeletionPrompt {
+        collection,
+        scope_name: doc
+            .get("scopeName")
+            .and_then(Value::as_str)
+            .and_then(|name| clean_display_text(name, 120)),
+        deleted,
+        previous,
+        items,
+    })
+}
+
+/// The route a stored `landingPage` value opens at startup,
+/// or `None` for anything outside the setting's own option
+/// list, so a stale or hostile value (a watch path, a
+/// traversal) falls back to Home instead of navigating
+/// somewhere the setting never offered. The shell consumes
+/// this where it currently hardcodes Home for
+/// `loadLandingPage`.
+pub fn landing_page_route(value: &str) -> Option<crate::data::Route> {
+    use crate::data::Route;
+    Some(match value.trim() {
+        "home" => Route::Home,
+        "subscriptions" => Route::Subscriptions,
+        "userplaylists" => Route::UserPlaylists,
+        "history" => Route::History,
+        "subscribedchannels" => Route::SubscribedChannels,
+        "trending" => Route::Trending,
+        "popular" => Route::Popular,
+        "stats" => Route::Stats,
+        "notes" => Route::Notes,
+        _ => return None,
+    })
 }
 
 /// Percent-encodes a text document for a `data:` download link.
@@ -3502,6 +3752,19 @@ pub fn Settings(
     /// shell writes the outcome back. Local when not supplied.
     #[prop(optional)]
     pairing_state: Option<RwSignal<PairingState>>,
+    /// Pending deletion review, owned by the shell: it sets
+    /// the prompt when a sync merge hits the data-loss
+    /// guard, Settings renders it in the Sync panel and
+    /// clears it when the user chooses, reporting the choice
+    /// through `on_sync_deletion` (or `on_action`
+    /// `resolveSyncDeletion`). Local and empty when not
+    /// supplied, so no prompt renders.
+    #[prop(optional)]
+    sync_deletion: Option<RwSignal<Option<SyncDeletionPrompt>>>,
+    /// The user's deletion-review choice; the shell records
+    /// it and re-runs or keeps the sync paused.
+    #[prop(optional)]
+    on_sync_deletion: Option<Callback<SyncDeletionChoice>>,
     /// Custom-control actions the web screen cannot finish alone:
     /// `createCustomTheme` / `editCustomTheme` /
     /// `deleteCustomTheme` (`{id}`),
@@ -3525,6 +3788,7 @@ pub fn Settings(
         invidious_instances.unwrap_or_else(|| RwSignal::new(InvidiousInstancesState::Idle));
     let applied_theme = applied_theme.unwrap_or_else(|| RwSignal::new(None));
     let pairing_state = pairing_state.unwrap_or_else(|| RwSignal::new(PairingState::Idle));
+    let sync_deletion = sync_deletion.unwrap_or_else(|| RwSignal::new(None));
     let mut defs = defs;
     match defs
         .iter_mut()
@@ -3728,6 +3992,11 @@ pub fn Settings(
     // still offer Cancel for the claim the shell may hold.
     // Cleared when another flow is fired instead.
     let (pairing_approver_origin, set_pairing_approver_origin) = signal(None::<String>);
+    // Origin of the create/receive request this panel last
+    // fired, so cancelling a `Created` code can name the
+    // session the shell must revoke instead of only hiding
+    // the code while it stays approvable on the server.
+    let (pairing_created_origin, set_pairing_created_origin) = signal(None::<String>);
     let (theme_status, set_theme_status) = signal(String::new());
     // In-screen custom-theme editor draft, seeded on open.
     let (editor_open, set_editor_open) = signal(false);
@@ -4780,8 +5049,106 @@ pub fn Settings(
                     .then(|| {
                         let device_name =
                             setting_text(&all, "syncServerDeviceName", "").to_owned();
+                        let status_lines = sync_status(&all)
+                            .lines(leptos::web_sys::js_sys::Date::now() as i64);
                         view! {
                             <div class="settings-custom sync-pairing-controls">
+                                <h3>{tr("Settings.Sync Settings.Sync Settings", "Sync")}</h3>
+                                {status_lines
+                                    .into_iter()
+                                    .map(|line| {
+                                        view! {
+                                            <p class="setting-status" role="status">
+                                                {line}
+                                            </p>
+                                        }
+                                    })
+                                    .collect_view()}
+                                {move || {
+                                    sync_deletion.get().map(|prompt| {
+                                        let warning = format!(
+                                            "Sync would delete {} of {} items in {}. Review before continuing.",
+                                            prompt.deleted,
+                                            prompt.previous,
+                                            prompt.display_collection(),
+                                        );
+                                        let items = prompt.items.clone();
+                                        let choose = move |choice: SyncDeletionChoice| {
+                                            // Clear first: a second
+                                            // click cannot report a
+                                            // second, different
+                                            // choice for one prompt.
+                                            if sync_deletion.get_untracked().is_none() {
+                                                return;
+                                            }
+                                            sync_deletion.set(None);
+                                            if let Some(on_sync_deletion) = on_sync_deletion {
+                                                on_sync_deletion.run(choice);
+                                            } else if let Some(action) = on_action {
+                                                action.run(choice.action_payload());
+                                            }
+                                        };
+                                        let keep = choose;
+                                        let delete = choose;
+                                        let dismiss = choose;
+                                        view! {
+                                            <div class="settings-custom sync-deletion-review">
+                                                <h3>
+                                                    {tr(
+                                                        "Settings.Sync Settings.Data Loss Confirmation",
+                                                        "Review Deletions",
+                                                    )}
+                                                </h3>
+                                                <p class="setting-status" role="alert">
+                                                    {warning}
+                                                </p>
+                                                <ul>
+                                                    {items
+                                                        .into_iter()
+                                                        .map(|item| {
+                                                            let label = if item.name == item.id {
+                                                                item.name
+                                                            } else {
+                                                                format!("{} ({})", item.name, item.id)
+                                                            };
+                                                            view! { <li>{label}</li> }
+                                                        })
+                                                        .collect_view()}
+                                                </ul>
+                                                <button
+                                                    type="button"
+                                                    on:click=move |_| {
+                                                        keep(SyncDeletionChoice::Keep)
+                                                    }
+                                                >
+                                                    {tr(
+                                                        "Settings.Sync Settings.Keep Deleted Items",
+                                                        "Keep Deleted Items",
+                                                    )}
+                                                </button>
+                                                <button
+                                                    type="button"
+                                                    on:click=move |_| {
+                                                        delete(SyncDeletionChoice::Delete)
+                                                    }
+                                                >
+                                                    {tr(
+                                                        "Settings.Sync Settings.Confirm Data Loss",
+                                                        "Delete Them",
+                                                    )}
+                                                </button>
+                                                <button
+                                                    type="button"
+                                                    on:click=move |_| {
+                                                        dismiss(SyncDeletionChoice::Dismiss)
+                                                    }
+                                                >
+                                                    {tr("Global.Cancel", "Cancel")}
+                                                </button>
+                                            </div>
+                                        }
+                                    })
+                                }}
                                 <h3>{tr("Settings.Sync Settings.Pair Another Device", "Pair Another Device")}</h3>
                                 <label class="setting-row">
                                     <span class="setting-label">
@@ -4794,7 +5161,12 @@ pub fn Settings(
                                         on:change=move |ev| {
                                             apply(
                                                 "syncServerDeviceName".to_owned(),
-                                                Value::String(event_target_value(&ev)),
+                                                Value::String(
+                                                    pairing_device_name(
+                                                        &event_target_value(&ev),
+                                                    )
+                                                    .unwrap_or_default(),
+                                                ),
                                             );
                                         }
                                     />
@@ -4803,6 +5175,12 @@ pub fn Settings(
                                     type="button"
                                     prop:disabled=move || pairing_state.get().is_pending()
                                     on:click=move |_| {
+                                        // The disabled attribute
+                                        // lags a double click;
+                                        // never fire two flows.
+                                        if pairing_state.get_untracked().is_pending() {
+                                            return;
+                                        }
                                         if on_pairing.is_none() && on_action.is_none() {
                                             set_pairing_status.set(
                                                 "Pairing is not wired in this build.".to_owned(),
@@ -4810,44 +5188,49 @@ pub fn Settings(
                                             return;
                                         }
                                         let current = defs.get_untracked();
-                                        let name = setting_text(
+                                        let name = pairing_device_name(setting_text(
                                             &current,
                                             "syncServerDeviceName",
                                             "",
-                                        )
-                                        .to_owned();
-                                        if name.trim().is_empty() {
+                                        ));
+                                        if name.is_none() {
                                             set_pairing_status.set(tr(
                                                 "Settings.Sync Settings.Device Name Required",
                                                 "Enter a device name first.",
                                             ));
                                             return;
                                         }
+                                        let name = name.unwrap_or_default();
                                         // Non-secret shell inputs from
                                         // the defs; unset ones stay
                                         // empty for the shell to
                                         // reject. The token and
                                         // privacy key never ride along.
                                         set_pairing_approver_origin.set(None);
+                                        let origin = setting_text(
+                                            &current,
+                                            "syncServerUrl",
+                                            "",
+                                        )
+                                        .trim()
+                                        .to_owned();
+                                        set_pairing_created_origin.set(Some(origin.clone()));
                                         let request = PairingAction::Create {
                                             device_name: name,
-                                            origin: setting_text(
-                                                &current,
-                                                "syncServerUrl",
-                                                "",
-                                            )
-                                            .to_owned(),
+                                            origin,
                                             account_id: setting_text(
                                                 &current,
                                                 "syncServerTokenAccountId",
                                                 "",
                                             )
+                                            .trim()
                                             .to_owned(),
                                             device_id: setting_text(
                                                 &current,
                                                 "syncServerDeviceId",
                                                 "",
                                             )
+                                            .trim()
                                             .to_owned(),
                                         };
                                         pairing_state.set(PairingState::pending(&request));
@@ -4868,6 +5251,12 @@ pub fn Settings(
                                     type="button"
                                     prop:disabled=move || pairing_state.get().is_pending()
                                     on:click=move |_| {
+                                        // The disabled attribute
+                                        // lags a double click;
+                                        // never fire two flows.
+                                        if pairing_state.get_untracked().is_pending() {
+                                            return;
+                                        }
                                         if on_pairing.is_none() && on_action.is_none() {
                                             set_pairing_status.set(
                                                 "Pairing is not wired in this build.".to_owned(),
@@ -4875,38 +5264,42 @@ pub fn Settings(
                                             return;
                                         }
                                         let current = defs.get_untracked();
-                                        let name = setting_text(
+                                        let name = pairing_device_name(setting_text(
                                             &current,
                                             "syncServerDeviceName",
                                             "",
-                                        )
-                                        .to_owned();
-                                        if name.trim().is_empty() {
+                                        ));
+                                        if name.is_none() {
                                             set_pairing_status.set(tr(
                                                 "Settings.Sync Settings.Device Name Required",
                                                 "Enter a device name first.",
                                             ));
                                             return;
                                         }
+                                        let name = name.unwrap_or_default();
                                         // Receiver flow: this
                                         // device shows its code
                                         // for a connected device
                                         // to scan; no account
                                         // secret rides along.
                                         set_pairing_approver_origin.set(None);
+                                        let origin = setting_text(
+                                            &current,
+                                            "syncServerUrl",
+                                            "",
+                                        )
+                                        .trim()
+                                        .to_owned();
+                                        set_pairing_created_origin.set(Some(origin.clone()));
                                         let request = PairingAction::Receive {
                                             device_name: name,
-                                            origin: setting_text(
-                                                &current,
-                                                "syncServerUrl",
-                                                "",
-                                            )
-                                            .trim().to_owned(),
+                                            origin,
                                             device_id: setting_text(
                                                 &current,
                                                 "syncServerDeviceId",
                                                 "",
                                             )
+                                            .trim()
                                             .to_owned(),
                                         };
                                         pairing_state.set(PairingState::pending(&request));
@@ -4941,7 +5334,21 @@ pub fn Settings(
                                         )
                                         prop:value=move || pairing_code.get()
                                         on:input=move |ev| {
-                                            set_pairing_code.set(event_target_value(&ev));
+                                            // Real codes are under
+                                            // 1 KiB and the parser
+                                            // rejects past 4096
+                                            // bytes; do not park a
+                                            // huge paste in the
+                                            // signal first.
+                                            let mut code = event_target_value(&ev);
+                                            if code.len() > 4096 {
+                                                let mut end = 4096;
+                                                while !code.is_char_boundary(end) {
+                                                    end -= 1;
+                                                }
+                                                code.truncate(end);
+                                            }
+                                            set_pairing_code.set(code);
                                             // An edited code is a
                                             // different request than
                                             // the one awaiting
@@ -4954,6 +5361,9 @@ pub fn Settings(
                                     type="button"
                                     prop:disabled=move || pairing_state.get().is_pending()
                                     on:click=move |_| {
+                                        if pairing_state.get_untracked().is_pending() {
+                                            return;
+                                        }
                                         let code = pairing_code.get_untracked();
                                         match parse_pairing_code(&code) {
                                             Ok(parsed) if !parsed.invite => {
@@ -5081,6 +5491,9 @@ pub fn Settings(
                                                         pairing_state.get().is_pending()
                                                     }
                                                     on:click=move |_| {
+                                                        if pairing_state.get_untracked().is_pending() {
+                                                            return;
+                                                        }
                                                         set_pairing_confirm.set(None);
                                                         if on_pairing.is_none()
                                                             && on_action.is_none()
@@ -5136,6 +5549,9 @@ pub fn Settings(
                                                 <button
                                                     type="button"
                                                     on:click=move |_| {
+                                                        if pairing_state.get_untracked().is_pending() {
+                                                            return;
+                                                        }
                                                         set_pairing_confirm.set(None);
                                                         set_pairing_status.set(
                                                             "Pairing approval cancelled."
@@ -5194,20 +5610,56 @@ pub fn Settings(
                                                         )
                                                         prop:value=code
                                                     ></textarea>
-                                                    // Local dismiss only: the
-                                                    // shell has no revoke
-                                                    // action for a created
-                                                    // code, so this hides the
-                                                    // secret, it does not
-                                                    // cancel the pairing.
+                                                    // Cancel revokes in the
+                                                    // shell too: hiding the
+                                                    // code alone would leave
+                                                    // its session approvable
+                                                    // on the server until it
+                                                    // expires. An unknown
+                                                    // origin (remount) sends
+                                                    // empty, which the shell
+                                                    // reads as the flow it
+                                                    // still holds.
                                                     <button
                                                         type="button"
                                                         on:click=move |_| {
-                                                            pairing_state
-                                                                .set(PairingState::Idle);
+                                                            if pairing_state
+                                                                .get_untracked()
+                                                                .is_pending()
+                                                            {
+                                                                return;
+                                                            }
+                                                            if on_pairing.is_none()
+                                                                && on_action.is_none()
+                                                            {
+                                                                pairing_state
+                                                                    .set(PairingState::Idle);
+                                                                return;
+                                                            }
+                                                            let request =
+                                                                PairingAction::CancelReceiver {
+                                                                    origin:
+                                                                        pairing_created_origin
+                                                                            .get_untracked()
+                                                                            .unwrap_or_default(),
+                                                                };
+                                                            set_pairing_created_origin.set(None);
+                                                            pairing_state.set(
+                                                                PairingState::pending(&request),
+                                                            );
+                                                            set_pairing_status
+                                                                .set(String::new());
+                                                            if let Some(on_pairing) = on_pairing {
+                                                                on_pairing.run(request);
+                                                            } else if let Some(action) = on_action
+                                                            {
+                                                                action.run(
+                                                                    request.action_payload(),
+                                                                );
+                                                            }
                                                         }
                                                     >
-                                                        {tr("Dismiss", "Dismiss")}
+                                                        {tr("Global.Cancel", "Cancel Pairing")}
                                                     </button>
                                                 }
                                             })}
@@ -5246,6 +5698,9 @@ pub fn Settings(
                                             <button
                                                 type="button"
                                                 on:click=move |_| {
+                                                    if pairing_state.get_untracked().is_pending() {
+                                                        return;
+                                                    }
                                                     if on_pairing.is_none()
                                                         && on_action.is_none()
                                                     {
@@ -5277,6 +5732,9 @@ pub fn Settings(
                                             <button
                                                 type="button"
                                                 on:click=move |_| {
+                                                    if pairing_state.get_untracked().is_pending() {
+                                                        return;
+                                                    }
                                                     if on_pairing.is_none()
                                                         && on_action.is_none()
                                                     {
@@ -5320,6 +5778,9 @@ pub fn Settings(
                                             <button
                                                 type="button"
                                                 on:click=move |_| {
+                                                    if pairing_state.get_untracked().is_pending() {
+                                                        return;
+                                                    }
                                                     set_pairing_approver_origin.set(None);
                                                     let Ok(parsed) = parse_pairing_code(&code)
                                                     else {
@@ -5382,6 +5843,9 @@ pub fn Settings(
                                             <button
                                                 type="button"
                                                 on:click=move |_| {
+                                                    if pairing_state.get_untracked().is_pending() {
+                                                        return;
+                                                    }
                                                     // Cancel in the shell
                                                     // too: resetting
                                                     // locally alone would
@@ -5438,6 +5902,9 @@ pub fn Settings(
                                             <button
                                                 type="button"
                                                 on:click=move |_| {
+                                                    if pairing_state.get_untracked().is_pending() {
+                                                        return;
+                                                    }
                                                     set_pairing_approver_origin.set(None);
                                                     if on_pairing.is_none()
                                                         && on_action.is_none()
@@ -8485,6 +8952,99 @@ mod tests {
         let mut toggle = default_setting_def("autoplayVideos").unwrap();
         assert!(toggle.apply_change(json!(false)));
         assert_eq!(toggle.value, json!(false));
+    }
+
+    #[test]
+    fn sync_status_never_echoes_credentials_or_corrupt_stamps() {
+        let defs = proxy_defs(&[
+            ("syncServerEnabled", json!(true)),
+            ("syncServerToken", json!("secret-token")),
+            ("syncServerUsername", json!("zan\u{202e}evil")),
+            (
+                "syncServerUrl",
+                json!("https://user:pass@sync.example.com/path?token=x"),
+            ),
+            ("syncServerPrivacyMode", json!("enhanced")),
+            ("syncServerAutoSync", json!(false)),
+            // settings_defs carries numbers as JSON text.
+            ("syncServerLastSyncAt", json!("1700000000000")),
+        ]);
+        let status = sync_status(&defs);
+        assert!(status.connected);
+        let lines = status.lines(1_700_000_000_000 + 2 * 3_600_000);
+        let joined = lines.join("\n");
+        assert!(joined.contains("Connected as zanevil."), "{joined}");
+        assert!(!joined.contains("secret-token"), "{joined}");
+        assert!(!joined.contains("pass"), "{joined}");
+        assert!(joined.contains("Last synced 2 h ago."), "{joined}");
+        // A stamp well in the future is omitted, not printed.
+        assert!(!status
+            .lines(1_700_000_000_000 - 3_600_000)
+            .iter()
+            .any(|line| line.contains("Last synced")));
+        // Off and tokenless read honestly.
+        assert_eq!(sync_status(&[]).lines(0)[0], "Sync is off.");
+        let on = proxy_defs(&[("syncServerEnabled", json!(true))]);
+        assert!(sync_status(&on).lines(0)[0].starts_with("Not connected"));
+    }
+
+    #[test]
+    fn sync_deletion_prompt_caps_and_cleans_shell_document() {
+        let items: Vec<Value> = (0..80)
+            .map(|n| json!({"id": format!("id-{n}"), "name": format!("name\u{202e}{n}")}))
+            .chain([
+                json!({"id": "id-0", "name": "dupe"}),
+                json!({"name": "no id"}),
+            ])
+            .collect();
+        let prompt = sync_deletion_prompt_from_value(&json!({
+            "collection": "history",
+            "scopeName": "Watch history",
+            "deleted": 90,
+            "previous": 10,
+            "items": items,
+        }))
+        .expect("prompt");
+        assert_eq!(prompt.display_collection(), "Watch history");
+        assert_eq!(prompt.previous, 90);
+        assert_eq!(prompt.items.len(), 50);
+        assert_eq!(prompt.items[0].name, "name0");
+        assert_eq!(
+            SyncDeletionChoice::Keep.action_payload(),
+            ("resolveSyncDeletion".to_owned(), json!({"choice": "keep"}))
+        );
+        assert!(
+            sync_deletion_prompt_from_value(&json!({"collection": "history", "deleted": 0}))
+                .is_none()
+        );
+        assert!(sync_deletion_prompt_from_value(&json!({"deleted": 3})).is_none());
+    }
+
+    #[test]
+    fn landing_page_route_only_accepts_catalog_values() {
+        use crate::data::Route;
+        assert_eq!(landing_page_route("home"), Some(Route::Home));
+        assert_eq!(
+            landing_page_route(" subscribedchannels "),
+            Some(Route::SubscribedChannels)
+        );
+        assert_eq!(landing_page_route("notes"), Some(Route::Notes));
+        for bad in ["", "watch/abc", "../settings", "HOME", "twitch"] {
+            assert_eq!(landing_page_route(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn pairing_device_name_is_capped_and_cleaned() {
+        assert_eq!(
+            pairing_device_name("  phone\u{202e}  ").as_deref(),
+            Some("phone")
+        );
+        assert_eq!(pairing_device_name(" \u{202e} "), None);
+        assert_eq!(
+            pairing_device_name(&"x".repeat(500)).map(|name| name.len()),
+            Some(120)
+        );
     }
 
     #[test]
