@@ -479,7 +479,7 @@ fn write_download(
     // then describes nothing and must not fake a truncation.
     let chunked = response
         .header("transfer-encoding")
-        .is_some_and(|v| transfer_encoding_chunked(v));
+        .is_some_and(transfer_encoding_chunked);
     let total = if chunked {
         None
     } else {
@@ -706,7 +706,7 @@ fn http_request_deadline(
     // carry a length describing a body that is not sent.
     let chunked = response
         .header("transfer-encoding")
-        .is_some_and(|v| transfer_encoding_chunked(v));
+        .is_some_and(transfer_encoding_chunked);
     if !chunked && method != "HEAD" && !matches!(response.status, 204 | 304) {
         if let Some(length) = response.content_length() {
             if out.len() as u64 != length {
