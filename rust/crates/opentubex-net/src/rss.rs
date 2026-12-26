@@ -1428,9 +1428,10 @@ mod tests {
             entry.repeat(MAX_RSS_ENTRIES + 1)
         );
         assert!(parse_subscription_rss(&many, "UC").is_err());
-        let attributes: String = (0..=MAX_RSS_ATTRIBUTES)
-            .map(|i| format!(" a{i}=\"1\""))
-            .collect();
+        let mut attributes = String::new();
+        for i in 0..=MAX_RSS_ATTRIBUTES {
+            attributes.push_str(&format!(" a{i}=\"1\""));
+        }
         let wide = format!("<feed{attributes}><author><name>C</name></author></feed>");
         assert!(parse_subscription_rss(&wide, "UC").is_err());
         let long_title = format!(
