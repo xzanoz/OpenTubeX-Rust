@@ -797,12 +797,7 @@ impl<T: Transport> InvidiousClient<T> {
         // `decodeURIComponent` on the route param); `api_call`
         // encodes it as one path segment, so a raw space, `#`,
         // `?`, or `/` cannot split or truncate the URL.
-        let response = self.api_call(
-            "hashtag",
-            hashtag,
-            None,
-            &[("page", page.to_string())],
-        )?;
+        let response = self.api_call("hashtag", hashtag, None, &[("page", page.to_string())])?;
         let mut results = response
             .get("results")
             .and_then(Value::as_array)
