@@ -6190,6 +6190,10 @@ pub struct WatchInfo {
     /// description timestamps, or SponsorBlock `chapter` segments
     /// when it carries neither.
     pub chapters: Vec<crate::player::Chapter>,
+    /// The chapters came from embedded SponsorBlock segments, so
+    /// [`WatchInfo::gate_embedded_sponsor`] can drop them when
+    /// SponsorBlock is off.
+    pub chapters_from_sponsor: bool,
     /// Per-category SponsorBlock skip policy from the settings;
     /// `None` (a bare document) keeps the JS defaults.
     pub sponsor_skip_policy: Option<crate::player::SponsorSkipPolicy>,
@@ -6244,6 +6248,28 @@ fn download_extension(format: &Value) -> String {
     .to_owned()
 }
 
+/// An instance base URL safe to build relay/manifest URLs on:
+/// http(s) only, no credentials, query, or fragment, so a
+/// `javascript:` or credential-carrying value from a document or
+/// a stale setting never reaches a download link. The settings
+/// path already normalizes through `invidious_instance`; this is
+/// the second lock at the point of use.
+fn valid_instance(instance: &str) -> bool {
+    let lower = instance.to_ascii_lowercase();
+    let Some(rest) = lower
+        .strip_prefix("https://")
+        .or_else(|| lower.strip_prefix("http://"))
+    else {
+        return false;
+    };
+    let authority = rest.split('/').next().unwrap_or_default();
+    !authority.is_empty()
+        && !authority.contains('@')
+        && !instance
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '\\' | '?' | '#'))
+}
+
 /// Download choices from a watch document: combined formats
 /// first, then audio-only, then (only when no combined format
 /// exists) video-only, labelled as such so nobody downloads a
@@ -6266,17 +6292,39 @@ fn download_options(doc: &Value) -> Vec<DownloadOption> {
             extension: download_extension(format),
         })
     };
+    // Quality labels come from the document: strip control and
+    // bidi-override characters and cap the length before one
+    // reaches a menu row.
+    let clean_label = |label: String| -> String {
+        label
+            .chars()
+            .filter(|c| {
+                !c.is_control()
+                    && !matches!(
+                        c,
+                        '\u{202a}'..='\u{202e}'
+                            | '\u{2066}'..='\u{2069}'
+                            | '\u{200e}'
+                            | '\u{200f}'
+                            | '\u{feff}'
+                    )
+            })
+            .take(32)
+            .collect::<String>()
+            .trim()
+            .to_owned()
+    };
     let quality = |format: &Value| -> String {
-        let label = text(format, "qualityLabel");
-        if !label.trim().is_empty() {
+        let label = clean_label(text(format, "qualityLabel"));
+        if !label.is_empty() {
             return label;
         }
         match number(format, "height") {
             Some(height) if height > 0 => format!("{height}p"),
-            _ => text(format, "quality"),
+            _ => clean_label(text(format, "quality")),
         }
     };
-    let mut combined: Vec<(i64, DownloadOption)> = Vec::new();
+    let mut combined: Vec<(i64, i64, DownloadOption)> = Vec::new();
     for format in rows("formatStreams") {
         let label = format!(
             "{} video+audio {}",
@@ -6284,18 +6332,34 @@ fn download_options(doc: &Value) -> Vec<DownloadOption> {
             download_extension(&format).to_ascii_uppercase()
         );
         if let Some(option) = option(&format, label) {
-            combined.push((number(&format, "height").unwrap_or(0), option));
+            combined.push((
+                number(&format, "height").unwrap_or(0),
+                number(&format, "bitrate").unwrap_or(0).max(0),
+                option,
+            ));
         }
     }
-    combined.sort_by_key(|(height, _)| std::cmp::Reverse(*height));
-    combined.dedup_by(|a, b| a.1.itag == b.1.itag);
+    combined.sort_by_key(|(height, bitrate, _)| {
+        (std::cmp::Reverse(*height), std::cmp::Reverse(*bitrate))
+    });
+    // One row per itag wherever the duplicates sit in the list;
+    // `dedup_by` only removes neighbours.
+    let mut seen_itags: Vec<i64> = Vec::new();
+    combined.retain(|(_, _, option)| {
+        if seen_itags.contains(&option.itag) {
+            false
+        } else {
+            seen_itags.push(option.itag);
+            true
+        }
+    });
 
     let adaptive = rows("adaptiveFormats");
     let mut audio: Vec<(i64, DownloadOption)> = Vec::new();
     for format in adaptive.iter().filter(|format| {
         text(format, "type").starts_with("audio/") || text(format, "mimeType").starts_with("audio/")
     }) {
-        let kbps = number(format, "bitrate").unwrap_or(0) / 1000;
+        let kbps = number(format, "bitrate").unwrap_or(0).max(0) / 1000;
         let label = format!(
             "Audio {kbps} kbps {}",
             download_extension(format).to_ascii_uppercase()
@@ -6313,11 +6377,12 @@ fn download_options(doc: &Value) -> Vec<DownloadOption> {
     }
     audio.sort_by_key(|(kbps, _)| std::cmp::Reverse(*kbps));
 
-    let mut options: Vec<DownloadOption> = combined.into_iter().map(|(_, option)| option).collect();
+    let mut options: Vec<DownloadOption> =
+        combined.into_iter().map(|(_, _, option)| option).collect();
     let has_combined = !options.is_empty();
     options.extend(audio.into_iter().map(|(_, option)| option));
     if !has_combined {
-        let mut video: Vec<(String, i64, DownloadOption)> = Vec::new();
+        let mut video: Vec<(String, (bool, i64), DownloadOption)> = Vec::new();
         for format in adaptive.iter().filter(|format| {
             text(format, "type").starts_with("video/")
                 || text(format, "mimeType").starts_with("video/")
@@ -6333,13 +6398,13 @@ fn download_options(doc: &Value) -> Vec<DownloadOption> {
             let Some(option) = option(format, label) else {
                 continue;
             };
-            // One row per quality: MP4 first, then bitrate.
-            let score = number(format, "bitrate").unwrap_or(0)
-                + if option.extension == "mp4" {
-                    i64::MAX / 2
-                } else {
-                    0
-                };
+            // One row per quality: MP4 first, then bitrate. A
+            // tuple score, so a hostile bitrate near i64::MAX
+            // cannot overflow an MP4 bonus added to it.
+            let score = (
+                option.extension == "mp4",
+                number(format, "bitrate").unwrap_or(0).max(0),
+            );
             match video.iter_mut().find(|(kept, _, _)| *kept == quality) {
                 Some((_, kept_score, kept)) if score > *kept_score => {
                     *kept_score = score;
@@ -6377,28 +6442,82 @@ impl WatchInfo {
     /// title as the file name.
     pub fn resolve_downloads(&mut self, instance: &str) {
         let instance = instance.trim().trim_end_matches('/');
-        if instance.is_empty() || self.video_id.trim().is_empty() {
+        if !valid_instance(instance) || self.video_id.trim().is_empty() {
             return;
         }
-        let title: String = self
-            .title
-            .chars()
-            .map(|c| {
-                if matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
-                    || c.is_control()
-                {
-                    '-'
-                } else {
-                    c
-                }
-            })
-            .collect();
-        let title = title.trim();
-        let title = if title.is_empty() {
-            self.video_id.as_str()
-        } else {
-            title
+        // File name stem: path separators, control and
+        // bidi-override characters (a U+202E can disguise the
+        // real extension) become dashes, the stem is capped
+        // well under filesystem limits, and Windows reserved
+        // device names get a prefix.
+        let stem = |raw: &str| -> String {
+            let cleaned: String = raw
+                .chars()
+                .map(|c| {
+                    if matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
+                        || c.is_control()
+                        || matches!(
+                            c,
+                            '\u{202a}'..='\u{202e}'
+                                | '\u{2066}'..='\u{2069}'
+                                | '\u{200e}'
+                                | '\u{200f}'
+                                | '\u{feff}'
+                        )
+                    {
+                        '-'
+                    } else {
+                        c
+                    }
+                })
+                .collect();
+            let mut stem = cleaned.trim().trim_matches(['.', ' ']).to_owned();
+            while stem.len() > 180 {
+                stem.pop();
+            }
+            let stem = stem.trim_end_matches(['.', ' ']).to_owned();
+            let device = stem
+                .split('.')
+                .next()
+                .unwrap_or_default()
+                .to_ascii_uppercase();
+            if matches!(
+                device.as_str(),
+                "CON"
+                    | "PRN"
+                    | "AUX"
+                    | "NUL"
+                    | "COM1"
+                    | "COM2"
+                    | "COM3"
+                    | "COM4"
+                    | "COM5"
+                    | "COM6"
+                    | "COM7"
+                    | "COM8"
+                    | "COM9"
+                    | "LPT1"
+                    | "LPT2"
+                    | "LPT3"
+                    | "LPT4"
+                    | "LPT5"
+                    | "LPT6"
+                    | "LPT7"
+                    | "LPT8"
+                    | "LPT9"
+            ) {
+                format!("_{stem}")
+            } else {
+                stem
+            }
         };
+        let mut title = stem(&self.title);
+        if title.is_empty() {
+            title = stem(self.video_id.trim());
+        }
+        if title.is_empty() {
+            title = "video".to_owned();
+        }
         for option in &mut self.downloads {
             option.filename = format!("{title}.{}", option.extension);
             option.url = format!(
@@ -6432,6 +6551,25 @@ impl WatchInfo {
         }
     }
 
+    /// Drops SponsorBlock/DeArrow data embedded in the watch
+    /// document when the matching setting is off. A document is
+    /// instance-controlled, so embedded segments, community
+    /// chapters, or a DeArrow title must not auto-skip or rename
+    /// anything without consent; the shell calls this before
+    /// merging its own settings-gated fetch results.
+    pub fn gate_embedded_sponsor(&mut self, use_sponsor_block: bool, use_dearrow: bool) {
+        if !use_sponsor_block {
+            self.segments.clear();
+            if self.chapters_from_sponsor {
+                self.chapters.clear();
+                self.chapters_from_sponsor = false;
+            }
+        }
+        if !use_dearrow {
+            self.correction = None;
+        }
+    }
+
     pub fn from_value(doc: &Value) -> Self {
         let list = |keys: &[&str]| -> Vec<Value> {
             keys.iter()
@@ -6451,23 +6589,62 @@ impl WatchInfo {
                     ..Default::default()
                 })
             });
+        let length_seconds = number(doc, "lengthSeconds").unwrap_or(0);
+        let is_live = flag(doc, "liveNow")
+            || flag(doc, "isLive")
+            || doc
+                .get("videoDetails")
+                .is_some_and(|details| flag(details, "isLive"))
+            || [
+                doc.get("liveTargetDurationSec"),
+                doc.get("streamingData")
+                    .and_then(|data| data.get("liveTargetDurationSec")),
+            ]
+            .into_iter()
+            .flatten()
+            .any(|value| {
+                value
+                    .as_f64()
+                    .or_else(|| value.as_str().and_then(|s| s.trim().parse().ok()))
+                    .is_some_and(|secs: f64| secs.is_finite() && secs > 0.0)
+            });
         // Document chapters win, then the description timestamps
         // a real Invidious/Innertube document carries, then
-        // SponsorBlock community chapters fill in.
-        let mut chapters = crate::player::chapters_from_value(doc, &video_id);
+        // SponsorBlock community chapters fill in. A source whose
+        // chapters all start at or past the duration does not
+        // block the next source: `set_chapters` would only drop
+        // them later, leaving no chapters at all.
+        let usable = |chapters: Vec<crate::player::Chapter>| -> Vec<crate::player::Chapter> {
+            if length_seconds > 0 {
+                chapters
+                    .into_iter()
+                    .filter(|chapter| chapter.start < length_seconds as f64)
+                    .collect()
+            } else {
+                chapters
+            }
+        };
+        let mut chapters = usable(crate::player::chapters_from_value(doc, &video_id));
         if chapters.is_empty() {
             if let Some(value) = doc.get("videoChapters") {
-                chapters = crate::player::chapters_from_value(value, &video_id);
+                chapters = usable(crate::player::chapters_from_value(value, &video_id));
             }
         }
         if chapters.is_empty() {
-            chapters = crate::player::chapters_from_description(&text(doc, "description"));
+            chapters = usable(crate::player::chapters_from_description(&text(
+                doc,
+                "description",
+            )));
         }
-        if chapters.is_empty() {
+        let mut chapters_from_sponsor = false;
+        // Community chapters only for a finished video of known
+        // length, as `getSponsorBlockCommunityChapters` gates.
+        if chapters.is_empty() && !is_live && length_seconds > 0 {
             for key in ["sponsorBlockChapters", "sponsorBlockSegments"] {
                 if let Some(value) = doc.get(key) {
-                    chapters = crate::player::chapters_from_value(value, &video_id);
+                    chapters = usable(crate::player::chapters_from_value(value, &video_id));
                     if !chapters.is_empty() {
+                        chapters_from_sponsor = true;
                         break;
                     }
                 }
@@ -6475,6 +6652,7 @@ impl WatchInfo {
         }
         Self {
             chapters,
+            chapters_from_sponsor,
             sponsor_skip_policy: None,
             manifest_src: ["manifestSrc", "dashUrl", "hlsUrl"]
                 .iter()
@@ -6508,25 +6686,8 @@ impl WatchInfo {
                 }
                 Value::Object(playback)
             }),
-            length_seconds: number(doc, "lengthSeconds").unwrap_or(0),
-            is_live: flag(doc, "liveNow")
-                || flag(doc, "isLive")
-                || doc
-                    .get("videoDetails")
-                    .is_some_and(|details| flag(details, "isLive"))
-                || [
-                    doc.get("liveTargetDurationSec"),
-                    doc.get("streamingData")
-                        .and_then(|data| data.get("liveTargetDurationSec")),
-                ]
-                .into_iter()
-                .flatten()
-                .any(|value| {
-                    value
-                        .as_f64()
-                        .or_else(|| value.as_str().and_then(|s| s.trim().parse().ok()))
-                        .is_some_and(|secs: f64| secs.is_finite() && secs > 0.0)
-                }),
+            length_seconds,
+            is_live,
             hide_chapters: false,
             formats: list(&["adaptiveFormats", "formatStreams", "legacyFormats"])
                 .iter()
@@ -6546,7 +6707,9 @@ impl WatchInfo {
             title: text(doc, "title"),
             author: text(doc, "author"),
             author_id: text(doc, "authorId"),
-            description: text(doc, "description"),
+            // Trimmed, so a whitespace-only description stays
+            // empty and no blank details box renders.
+            description: text(doc, "description").trim().to_owned(),
             view_count: number(doc, "viewCount"),
             like_count: number(doc, "likeCount"),
         }
@@ -6572,7 +6735,7 @@ pub fn next_in_queue<'a>(queue: &'a [VideoRow], current_id: &str) -> Option<&'a 
 /// what makes them readable cross-origin.
 pub fn invidious_manifest_src(instance: &str, video_id: &str, proxy: bool) -> Option<String> {
     let instance = instance.trim().trim_end_matches('/');
-    if instance.is_empty() || video_id.trim().is_empty() {
+    if !valid_instance(instance) || video_id.trim().is_empty() {
         return None;
     }
     let mut url = format!("{instance}/api/manifest/dash/id/{}", video_id.trim());
@@ -9737,6 +9900,106 @@ mod tests {
             }),
             [BridgeCommand::Seek { seconds: 40.0 }]
         );
+    }
+
+    #[test]
+    fn watch_download_and_chapter_hardening() {
+        // Duplicate itags that are not neighbours still dedupe,
+        // keeping the highest bitrate; a hostile quality label
+        // loses control/bidi characters and is capped.
+        let mut info = WatchInfo::from_value(&json!({
+            "videoId": "v1", "title": "CON",
+            "formatStreams": [
+                {"itag": 18, "qualityLabel": "360p\u{202e}gpj\n", "height": 360,
+                 "bitrate": 500000, "type": "video/mp4"},
+                {"itag": 22, "qualityLabel": "720p", "height": 720,
+                 "bitrate": 2000000, "type": "video/mp4"},
+                {"itag": 18, "qualityLabel": "360p", "height": 360,
+                 "bitrate": 900000, "type": "video/mp4"}
+            ]
+        }));
+        let labels: Vec<&str> = info.downloads.iter().map(|o| o.label.as_str()).collect();
+        assert_eq!(labels, ["720p video+audio MP4", "360p video+audio MP4"]);
+        // Reserved Windows stem, and no relay URL on a
+        // javascript:/credential/query instance.
+        info.resolve_downloads("https://inv.example");
+        assert_eq!(info.downloads[0].filename, "_CON.mp4");
+        for bad in [
+            "javascript:alert(1)",
+            "https://user:secret@inv.example",
+            "https://inv.example/?x=1",
+            "https://inv.example/#frag",
+        ] {
+            let mut info = info.clone();
+            info.downloads[0].url.clear();
+            info.resolve_downloads(bad);
+            assert!(info.downloads[0].url.is_empty(), "{bad}");
+        }
+        // Bidi override in the title cannot disguise the
+        // extension, and a long title is capped.
+        let mut info = WatchInfo::from_value(&json!({
+            "videoId": "v1", "title": format!("clip\u{202e}gpj.{}", "x".repeat(400)),
+            "formatStreams": [{"itag": 18, "qualityLabel": "360p", "type": "video/mp4"}]
+        }));
+        info.resolve_downloads("https://inv.example");
+        assert!(!info.downloads[0].filename.contains('\u{202e}'));
+        assert!(info.downloads[0].filename.len() <= 184);
+
+        // Video-only scoring survives a bitrate at i64::MAX.
+        let info = WatchInfo::from_value(&json!({
+            "videoId": "v1",
+            "adaptiveFormats": [
+                {"itag": 248, "qualityLabel": "720p", "type": "video/webm",
+                 "bitrate": "9223372036854775807"},
+                {"itag": 136, "qualityLabel": "720p", "type": "video/mp4",
+                 "bitrate": 1000}
+            ]
+        }));
+        assert_eq!(info.downloads.len(), 1);
+        assert!(info.downloads[0].label.ends_with("MP4"));
+
+        // Chapters at/past the duration do not block the
+        // description fallback; invalid starts never become
+        // 0:00; whitespace description stays empty.
+        let info = WatchInfo::from_value(&json!({
+            "videoId": "v1", "lengthSeconds": 100,
+            "chapters": [
+                {"title": "Bogus", "start": "soon"},
+                {"title": "Past", "start": 100}
+            ],
+            "description": "0:00 Intro\n0:30 Main"
+        }));
+        let titles: Vec<&str> = info.chapters.iter().map(|c| c.title.as_str()).collect();
+        assert_eq!(titles, ["Intro", "Main"]);
+        let info = WatchInfo::from_value(&json!({
+            "videoId": "v1", "description": "  \n\t "
+        }));
+        assert!(info.description.is_empty());
+
+        // Embedded SponsorBlock/DeArrow data is dropped without
+        // consent, kept with it.
+        let doc = json!({
+            "videoId": "v1", "title": "T", "lengthSeconds": 100,
+            "sponsorBlockSegments": [
+                {"UUID": "s1", "category": "sponsor", "segment": [5.0, 15.0]},
+                {"videoID": "v1", "segments": [
+                    {"category": "chapter", "actionType": "chapter",
+                     "description": "Community", "segment": [0.0, 50.0]}
+                ]}
+            ],
+            "deArrowTitle": "Calmer"
+        });
+        let mut info = WatchInfo::from_value(&doc);
+        assert_eq!(info.chapters.len(), 1);
+        info.gate_embedded_sponsor(false, false);
+        assert!(info.segments.is_empty());
+        assert!(info.chapters.is_empty());
+        assert!(info.correction.is_none());
+        let mut info = WatchInfo::from_value(&doc);
+        info.gate_embedded_sponsor(true, true);
+        assert!(!info.segments.is_empty());
+        assert_eq!(info.chapters.len(), 1);
+        assert!(info.correction.is_some());
     }
 
     #[test]

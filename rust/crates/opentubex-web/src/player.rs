@@ -322,23 +322,32 @@ impl Chapter {
     /// Reads the renderer's chapter shape, the SponsorBlock chapter
     /// shape (`description` plus `segment: [start, end]`, as
     /// `sponsorBlockSkipSegments` returns it), and plain
-    /// `start`/`end` seconds.
-    pub fn from_value(doc: &Value) -> Self {
+    /// `start`/`end` seconds. `None` when the start is missing or
+    /// invalid: a bogus row must not become a chapter at 0:00, and
+    /// a `segment` pair must satisfy `end > start`, as
+    /// `getSponsorBlockCommunityChapters` in Watch.js requires.
+    pub fn from_value(doc: &Value) -> Option<Self> {
         let pair = doc.get("segment").and_then(Value::as_array);
         let at = |index: usize, keys: &[&str]| {
             pair.and_then(|values| values.get(index))
                 .and_then(Value::as_f64)
                 .or_else(|| keys.iter().find_map(|key| number(doc, key)))
                 .filter(|value| value.is_finite() && *value >= 0.0)
-                .unwrap_or(0.0)
         };
-        Self {
+        let start = at(0, &["startSeconds", "startTime", "start"])?;
+        let end = at(1, &["endSeconds", "endTime", "end"]).unwrap_or(0.0);
+        if pair.is_some() && end <= start {
+            return None;
+        }
+        Some(Self {
             title: text(doc, &["title", "description", "name"])
                 .trim()
-                .to_owned(),
-            start: at(0, &["startSeconds", "startTime", "start"]),
-            end: at(1, &["endSeconds", "endTime", "end"]),
-        }
+                .chars()
+                .take(200)
+                .collect(),
+            start,
+            end,
+        })
     }
 }
 
@@ -6290,7 +6299,11 @@ pub fn chapters_from_value(doc: &Value, video_id: &str) -> Vec<Chapter> {
         // A SponsorBlock segment row only counts as a chapter when
         // its action type says so; plain chapter rows carry none.
         let action = text(row, &["actionType"]);
-        (action.is_empty() || action == "chapter").then(|| Chapter::from_value(row))
+        if action.is_empty() || action == "chapter" {
+            Chapter::from_value(row)
+        } else {
+            None
+        }
     };
     let rows: Vec<Chapter> = match doc.as_array() {
         Some(rows) => rows
@@ -6334,11 +6347,18 @@ pub fn chapters_from_description(description: &str) -> Vec<Chapter> {
         let (a, rest) = digits(s)?;
         let (b, rest) = digits(rest.strip_prefix(':')?)?;
         // HH:MM:SS wins over MM:SS, as the JS regex's optional
-        // hours group is greedy.
+        // hours group is greedy. Seconds (and minutes beside
+        // hours) stay under 60: `99:99` is not a timestamp,
+        // while `90:00` minutes legitimately pass an hour.
         let (start, rest) = match rest.strip_prefix(':').and_then(digits) {
-            Some((c, rest)) => (a * 3600.0 + b * 60.0 + c, rest),
-            None => (a * 60.0 + b, rest),
+            Some((c, rest)) if b < 60.0 && c < 60.0 => (a * 3600.0 + b * 60.0 + c, rest),
+            Some(_) => return None,
+            None if b < 60.0 => (a * 60.0 + b, rest),
+            None => return None,
         };
+        if !start.is_finite() {
+            return None;
+        }
         // `(?!:\d)`: a fourth field is not a chapter timestamp.
         let fourth = rest
             .strip_prefix(':')
@@ -6382,7 +6402,7 @@ pub fn chapters_from_description(description: &str) -> Vec<Chapter> {
             .or_else(|| separated(original))?;
         let title = title.trim();
         (!title.is_empty()).then(|| Chapter {
-            title: title.to_owned(),
+            title: title.chars().take(200).collect(),
             start,
             end: 0.0,
         })
@@ -10135,6 +10155,25 @@ mod tests {
             ]
         );
         assert!(chapters_from_description("no timestamps here").is_empty());
+        // Seconds/minutes past 59 are not timestamps; minutes
+        // past an hour are.
+        assert!(chapters_from_description("99:99 Nope").is_empty());
+        assert!(chapters_from_description("1:99:00 Nope").is_empty());
+        assert_eq!(chapters_from_description("90:00 Long")[0].start, 5400.0);
+        // Invalid chapter starts and SponsorBlock pairs without
+        // end > start are dropped, never placed at 0:00.
+        let chapters = chapters_from_value(
+            &json!([
+                {"title": "Bogus", "start": "soon"},
+                {"title": "Negative", "start": -5},
+                {"title": "Flat", "actionType": "chapter",
+                 "description": "Flat", "segment": [10.0, 10.0]},
+                {"title": "Real", "start": 0}
+            ]),
+            "a",
+        );
+        assert_eq!(chapters.len(), 1);
+        assert_eq!(chapters[0].title, "Real");
     }
 
     #[test]

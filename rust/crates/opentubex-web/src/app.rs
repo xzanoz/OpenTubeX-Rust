@@ -10962,6 +10962,16 @@ fn render_destination(
                     .into_any(),
                     FetchState::Ready(page) => {
                         let mut info = WatchInfo::from_value(&page.doc);
+                        // Embedded SponsorBlock/DeArrow data is
+                        // instance-controlled: keep it only with
+                        // the matching setting on. The fetched
+                        // sponsor data merged below is already
+                        // settings-gated.
+                        info.gate_embedded_sponsor(
+                            snapshot.setting_bool("useSponsorBlock", false),
+                            snapshot.setting_bool("useDeArrowTitles", false)
+                                || snapshot.setting_bool("useDeArrowThumbnails", false),
+                        );
                         if info.video_id.is_empty() {
                             info.video_id = id.clone();
                         }
