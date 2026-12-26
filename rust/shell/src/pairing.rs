@@ -128,7 +128,21 @@
 //! the username, privacy key, and salt it was claimed
 //! under and to the session's expiry, so a retry after
 //! signing into another account (or past expiry) sends
-//! nothing, and cancelling drops the claim. One honest limit:
+//! nothing, and cancelling drops the claim. A claim whose
+//! answer is lost or unreadable (transport failure, a 5xx,
+//! or a 2xx body that is not the claim record) may already
+//! have been applied, leaving a claimed session whose fresh
+//! token this device never received and so cannot approve:
+//! that uncertain claim is kept like the kept claim, bound
+//! to the account that sent it and to a deadline, retrying
+//! the same code tries the claim once more (recovering if
+//! it never landed or the server answers it again), and a
+//! 409 on that retry is reported as this device's own lost
+//! claim, not another device's. The approve answer is
+//! shape-checked the same way: only an empty answer, an
+//! empty object, or the approved session record itself
+//! counts as approved; any other 2xx shape keeps the claim
+//! for a retry instead of reporting paired. One honest limit:
 //! the approver path is proven only against a fake
 //! transport offline, not against a live sync server.
 //! [`pairing_handler`] is the legacy synchronous entry
@@ -205,6 +219,49 @@ pub const PAIRING_UNAVAILABLE: &str = "Approving a pairing code needs this \
 /// its secrets wiped instead of waiting or being held
 /// for a retry the server can only refuse.
 const PAIRING_EXPIRED: &str = "This pairing code expired. Start pairing again.";
+
+/// Why a claim attempt whose answer was lost refuses, in
+/// words the renderer can show as-is: the claim may have
+/// been applied, so this device cannot tell the user it
+/// simply failed, and retrying the same code is the
+/// recovery the kept uncertain claim allows.
+const CLAIM_OUTCOME_UNKNOWN: &str = "The sync server's answer to claiming this \
+    pairing code was lost, so this device cannot tell whether it was claimed. \
+    Try the same code again, or start pairing again on the other device.";
+
+/// Why a retry of an uncertain claim that the server now
+/// refuses as already claimed refuses: the claim that
+/// stuck was this device's own, its fresh token lost with
+/// the answer, so the session cannot be approved from
+/// here and blaming another device would be a lie.
+const CLAIM_ORPHANED: &str = "This device may have claimed this pairing code, \
+    but the sync server's answer was lost, so it cannot be approved from here. \
+    Start pairing again on the other device.";
+
+/// Why an approve retry refused as already used, after an
+/// earlier approve answer was lost, refuses: that earlier
+/// approve may have landed, so the other device may
+/// already be paired.
+const APPROVE_OUTCOME_UNKNOWN: &str = "This pairing code may already be \
+    approved, but the sync server's answer was lost. Check the other device; \
+    if it did not pair, start pairing again.";
+
+/// Whether a failed exchange may already have been applied
+/// by the server: the answer never arrived (transport), a
+/// 2xx answer was not the record it had to be, or a 5xx
+/// (a proxy's gateway error after the server applied part
+/// of the request, as the busy-retry comment notes). A 429
+/// is not here: the busy retry already resent it while the
+/// server said it rolled back, and a final refusal is a
+/// refusal. Other 4xx answers refused the request itself.
+fn may_have_applied(error: PairingExchangeError) -> bool {
+    matches!(
+        error,
+        PairingExchangeError::Transport
+            | PairingExchangeError::InvalidResponse
+            | PairingExchangeError::Http(500..=599)
+    )
+}
 
 /// The shell's CSPRNG: `getrandom::fill` is the OS source
 /// (BCryptGenRandom on Windows, where `/dev/urandom` does not
@@ -1346,7 +1403,17 @@ impl<T: PairingTransport> PairingClient<T> {
 
     /// Approves with the sealed transfer
     /// (`approvePairingSession`). The payload must already
-    /// be framed wire bytes; sealing is core's.
+    /// be framed wire bytes; sealing is core's. The source
+    /// reads nothing from the answer, but a 2xx shape this
+    /// endpoint does not give (plain text from a proxy, an
+    /// array, a scalar, an object that is not the approved
+    /// session) is not evidence the approval landed, so it
+    /// is refused as an invalid response and the caller
+    /// keeps the claim for a retry instead of reporting
+    /// paired. An empty answer, an empty object, and the
+    /// approved session record for this session and
+    /// approver (extra fields ignored, as everywhere here)
+    /// are the shapes accepted.
     pub fn approve_session(
         &mut self,
         session_id: &str,
@@ -1360,7 +1427,7 @@ impl<T: PairingTransport> PairingClient<T> {
         {
             return Err(PairingExchangeError::InvalidInput);
         }
-        self.send(
+        let answer = self.send(
             "PUT",
             &format!("/v1/pairing/{session_id}"),
             None,
@@ -1369,7 +1436,18 @@ impl<T: PairingTransport> PairingClient<T> {
                 "encrypted_payload": encrypted_payload,
             })),
         )?;
-        Ok(())
+        match &answer {
+            serde_json::Value::Null => Ok(()),
+            serde_json::Value::Object(object) if object.is_empty() => Ok(()),
+            _ => parse_session_record(&answer)
+                .filter(|session| {
+                    session.id == session_id
+                        && session.approved
+                        && session.approving_device_id.as_deref() == Some(approving_device_id)
+                })
+                .map(|_| ())
+                .ok_or(PairingExchangeError::InvalidResponse),
+        }
     }
 
     /// Takes the sealed transfer once (`consumePairingSession`).
@@ -1598,6 +1676,17 @@ enum PairingFlow {
     /// approve. A different code, or any other action,
     /// drops it.
     Approver(Box<ApproverFlow>),
+    /// This device sent a claim whose answer was lost or
+    /// unreadable, so the session may already be claimed
+    /// for this account with a fresh token this device
+    /// never received: it cannot be approved from here,
+    /// and claiming it again is refused once it stuck.
+    /// Kept so retrying the same code tries the claim
+    /// once more (recovering if it never landed) and a
+    /// 409 then is reported as this device's own lost
+    /// claim. A different code, or any other action,
+    /// drops it, as cancelling does.
+    UncertainClaim(Box<UncertainClaimFlow>),
 }
 
 /// A claimed approval awaiting its seal or its approve
@@ -1629,6 +1718,62 @@ struct ApproverFlow {
     privacy_salt: String,
     expires_at_ms: i64,
     encrypted_payload: Option<String>,
+    /// An earlier approve answer was lost or unreadable,
+    /// so that approve may already have landed: a retry
+    /// the server then refuses as already used is
+    /// reported as possibly approved, not as another
+    /// device's pairing.
+    approve_uncertain: bool,
+}
+
+/// A claim whose outcome this device cannot tell, kept
+/// for a retry of the same code. No token, privacy key,
+/// or salt is held: nothing was sealed and the claim's
+/// fresh token never arrived, so only the request (its
+/// pairing secret wiped on drop), the approver and
+/// account it was sent under, and the deadline are kept.
+/// `expires_at_ms` is the claimed session's own expiry
+/// when a readable claim answer carried it, otherwise
+/// one invite TTL from the attempt, the pairing
+/// lifetime this shell already enforces; past it the
+/// marker is swept like a kept claim instead of holding
+/// the pairing secret for a retry that can only fail.
+/// `invite_account_id` preserves the invite binding and
+/// comparison-code choice if the retry claim lands.
+struct UncertainClaimFlow {
+    request: PairingQrRequest,
+    approving_device_id: String,
+    account_id: Option<String>,
+    username: String,
+    invite_account_id: Option<String>,
+    expires_at_ms: i64,
+}
+
+impl Drop for UncertainClaimFlow {
+    fn drop(&mut self) {
+        wipe_string(&mut self.request.pairing_secret);
+        wipe_string(&mut self.username);
+    }
+}
+
+/// The uncertain claim a lost or unusable claim answer
+/// leaves behind, bound to the account that sent it.
+fn uncertain_claim(
+    request: &PairingQrRequest,
+    approving_device_id: &str,
+    account_id: Option<&str>,
+    username: &str,
+    invite_account_id: Option<&str>,
+    expires_at_ms: i64,
+) -> Box<UncertainClaimFlow> {
+    Box::new(UncertainClaimFlow {
+        request: request.clone(),
+        approving_device_id: approving_device_id.to_owned(),
+        account_id: account_id.map(str::to_owned),
+        username: username.to_owned(),
+        invite_account_id: invite_account_id.map(str::to_owned),
+        expires_at_ms,
+    })
 }
 
 impl Drop for ApproverFlow {
@@ -1832,6 +1977,7 @@ impl PairingFlowState {
             Some(PairingFlow::Inviter { expires_at_ms, .. }) => pollable && now >= *expires_at_ms,
             Some(PairingFlow::ReceiverConfirm(flow)) => now >= flow.expires_at_ms,
             Some(PairingFlow::Approver(flow)) => now >= flow.expires_at_ms,
+            Some(PairingFlow::UncertainClaim(flow)) => now >= flow.expires_at_ms,
             _ => false,
         };
         if expired {
@@ -2339,6 +2485,10 @@ fn pairing_action_with<T: PairingTransport>(
             origin: flow.bound.request.origin.clone(),
             session_id: flow.bound.request.session_id.clone(),
         },
+        PairingFlow::UncertainClaim(flow) => SweptExpired::Approver {
+            origin: flow.request.origin.clone(),
+            session_id: flow.request.session_id.clone(),
+        },
         _ => unreachable!("action sweep only takes held flows"),
     });
     if swept.is_some() {
@@ -2557,6 +2707,27 @@ fn pairing_action_with<T: PairingTransport>(
                         "origin": origin,
                     }))
                 }
+                Some(PairingFlow::UncertainClaim(flow))
+                    if action == "cancelReceiverPairing"
+                        && origin
+                            .map(str::trim)
+                            .filter(|origin| !origin.is_empty())
+                            .is_none_or(|origin| origin == flow.request.origin) =>
+                {
+                    // An uncertain claim drops on cancel
+                    // like a kept claim: no recipient token
+                    // here deletes the possibly claimed
+                    // session, so it expires on the server
+                    // unapproved, and the same code claims
+                    // afresh afterwards.
+                    let origin = flow.request.origin.clone();
+                    drop(flow);
+                    state.finish(None);
+                    Ok(serde_json::json!({
+                        "state": "cancelled",
+                        "origin": origin,
+                    }))
+                }
                 other => {
                     state.finish(other);
                     Err("No pairing code is waiting for confirmation.".to_owned())
@@ -2694,7 +2865,7 @@ fn pairing_action_with<T: PairingTransport>(
             // device would wait on a session nobody can
             // approve. Anything else replaces the old flow.
             let replaced = state.begin()?;
-            let (mut approval, invite_account_id) = match replaced {
+            let (mut approval, invite_account_id, had_uncertain) = match replaced {
                 Some(PairingFlow::Approver(flow))
                     if flow.bound.request == request
                         && flow.approving_device_id == approving_device_id =>
@@ -2734,7 +2905,41 @@ fn pairing_action_with<T: PairingTransport>(
                                 .to_owned(),
                         );
                     }
-                    (Some(flow), None)
+                    (Some(flow), None, false)
+                }
+                Some(PairingFlow::UncertainClaim(flow))
+                    if flow.request == request
+                        && flow.approving_device_id == approving_device_id =>
+                {
+                    // A retry of the code whose claim
+                    // answer was lost tries the claim once
+                    // more below: it recovers if the claim
+                    // never landed, and a 409 then proves
+                    // this device's own claim stuck. Past
+                    // the marker deadline it is swept like
+                    // a kept claim, and a retry under
+                    // another account sends nothing, so the
+                    // lost claim is never attributed to (or
+                    // re-claimed for) the wrong account;
+                    // the marker survives for the account
+                    // that sent it, or cancel drops it.
+                    if now_ms() >= flow.expires_at_ms {
+                        state.finish(None);
+                        return Err(PAIRING_EXPIRED.to_owned());
+                    }
+                    if account_id
+                        .map(str::trim)
+                        .filter(|id| !id.is_empty())
+                        .is_some_and(|id| flow.account_id.as_deref().is_some_and(|held| held != id))
+                        || flow.username != username
+                    {
+                        state.finish(Some(PairingFlow::UncertainClaim(flow)));
+                        return Err(
+                            "The signed-in sync account changed since this pairing was claimed. Sign back in to retry, or cancel pairing."
+                                .to_owned(),
+                        );
+                    }
+                    (None, flow.invite_account_id.clone(), true)
                 }
                 other => {
                     // Approving the session this device's own
@@ -2771,9 +2976,14 @@ fn pairing_action_with<T: PairingTransport>(
                             .map(|_| request.session_id.as_str()),
                         &mut make_transport,
                     );
-                    (None, invite_account_id)
+                    (None, invite_account_id, false)
                 }
             };
+            // Set when the claim answer is lost or unusable
+            // but the claim may have landed, so the finish
+            // below keeps the uncertain claim for a retry
+            // of the same code instead of dropping it.
+            let mut uncertain: Option<Box<UncertainClaimFlow>> = None;
             let approved = (|| {
                 let mut client = PairingClient::with_transport(
                     &request.origin,
@@ -2782,24 +2992,83 @@ fn pairing_action_with<T: PairingTransport>(
                 )
                 .ok_or_else(|| INVALID_PAIRING_CODE_MESSAGE.to_owned())?;
                 if approval.is_none() {
-                    let mut claim = client
-                        .claim_session(&request, &encrypted_device_info)
-                        .map_err(exchange_error)?;
+                    let named_account_id = account_id.map(str::trim).filter(|id| !id.is_empty());
+                    let mut claim = match client.claim_session(&request, &encrypted_device_info) {
+                        Ok(claim) => claim,
+                        // The retry of an uncertain claim
+                        // refused as already claimed: the
+                        // claim that stuck is this device's
+                        // own, its fresh token lost, so say
+                        // so instead of blaming another
+                        // device, and keep the marker so a
+                        // further retry reports the same.
+                        Err(PairingExchangeError::Http(409)) if had_uncertain => {
+                            uncertain = Some(uncertain_claim(
+                                &request,
+                                approving_device_id,
+                                named_account_id,
+                                username,
+                                invite_account_id.as_deref(),
+                                now_ms() + INVITE_TTL_MS as i64,
+                            ));
+                            return Err(CLAIM_ORPHANED.to_owned());
+                        }
+                        // A lost or unreadable answer may
+                        // already have claimed the session:
+                        // keep the uncertain claim so the
+                        // same code can retry the claim,
+                        // instead of dropping it and letting
+                        // that retry's 409 blame another
+                        // device for this device's claim.
+                        Err(error) if may_have_applied(error) => {
+                            uncertain = Some(uncertain_claim(
+                                &request,
+                                approving_device_id,
+                                named_account_id,
+                                username,
+                                invite_account_id.as_deref(),
+                                now_ms() + INVITE_TTL_MS as i64,
+                            ));
+                            return Err(CLAIM_OUTCOME_UNKNOWN.to_owned());
+                        }
+                        Err(error) => return Err(exchange_error(error)),
+                    };
                     // The claim must be this request, claimed
                     // for the account the renderer is signed in
                     // to (when it named one), unapproved, and
                     // unexpired, as in the source; anything else
                     // is not the session the user confirmed, and
-                    // nothing is sealed or approved for it. Only
-                    // a claim that passes is kept for a retry.
-                    let claimed_account_id = claim.session.account_id.clone().ok_or_else(|| {
-                        "The pairing request changed on the sync server.".to_owned()
-                    })?;
-                    if account_id
-                        .map(str::trim)
-                        .filter(|id| !id.is_empty())
-                        .is_some_and(|id| id != claimed_account_id)
-                    {
+                    // nothing is sealed or approved for it. The
+                    // claim itself already landed, though, so
+                    // each refusal keeps the uncertain claim:
+                    // retrying the same code then reports the
+                    // orphaned claim honestly instead of
+                    // claiming a claimed session afresh.
+                    let claimed_account_id = match claim.session.account_id.clone() {
+                        Some(account_id) => account_id,
+                        None => {
+                            uncertain = Some(uncertain_claim(
+                                &request,
+                                approving_device_id,
+                                named_account_id,
+                                username,
+                                invite_account_id.as_deref(),
+                                claim.session.expires_at_ms,
+                            ));
+                            return Err(
+                                "The pairing request changed on the sync server.".to_owned()
+                            );
+                        }
+                    };
+                    if named_account_id.is_some_and(|id| id != claimed_account_id) {
+                        uncertain = Some(uncertain_claim(
+                            &request,
+                            approving_device_id,
+                            named_account_id,
+                            username,
+                            invite_account_id.as_deref(),
+                            claim.session.expires_at_ms,
+                        ));
                         return Err("The pairing request changed on the sync server.".to_owned());
                     }
                     // An invite approval binds to the invite's
@@ -2812,15 +3081,45 @@ fn pairing_action_with<T: PairingTransport>(
                         .as_deref()
                         .is_some_and(|id| id != claimed_account_id)
                     {
+                        uncertain = Some(uncertain_claim(
+                            &request,
+                            approving_device_id,
+                            named_account_id,
+                            username,
+                            invite_account_id.as_deref(),
+                            claim.session.expires_at_ms,
+                        ));
                         return Err("The pairing request changed on the sync server.".to_owned());
                     }
                     if claim.session.expires_at_ms <= now_ms() {
                         return Err(PAIRING_EXPIRED.to_owned());
                     }
-                    let bound =
-                        bind_pairing_request_to_account(request.clone(), claimed_account_id)
-                            .ok_or_else(|| INVALID_PAIRING_CODE_MESSAGE.to_owned())?;
+                    let bound = match bind_pairing_request_to_account(
+                        request.clone(),
+                        claimed_account_id,
+                    ) {
+                        Some(bound) => bound,
+                        None => {
+                            uncertain = Some(uncertain_claim(
+                                &request,
+                                approving_device_id,
+                                named_account_id,
+                                username,
+                                invite_account_id.as_deref(),
+                                claim.session.expires_at_ms,
+                            ));
+                            return Err(INVALID_PAIRING_CODE_MESSAGE.to_owned());
+                        }
+                    };
                     if !claim.session.matches_bound_request(&bound, false, now_ms()) {
+                        uncertain = Some(uncertain_claim(
+                            &request,
+                            approving_device_id,
+                            named_account_id,
+                            username,
+                            invite_account_id.as_deref(),
+                            claim.session.expires_at_ms,
+                        ));
                         return Err("The pairing request changed on the sync server.".to_owned());
                     }
                     approval = Some(Box::new(ApproverFlow {
@@ -2837,6 +3136,7 @@ fn pairing_action_with<T: PairingTransport>(
                         privacy_salt: privacy_salt.to_owned(),
                         expires_at_ms: claim.session.expires_at_ms,
                         encrypted_payload: None,
+                        approve_uncertain: false,
                     }));
                 }
                 let flow = approval.as_mut().expect("claimed or kept above");
@@ -2868,24 +3168,60 @@ fn pairing_action_with<T: PairingTransport>(
                         })
                     })?);
                 }
-                let encrypted_payload = flow.encrypted_payload.as_deref().expect("sealed above");
-                client
-                    .approve_session(&request.session_id, approving_device_id, encrypted_payload)
-                    .map_err(exchange_error)?;
+                let approved = {
+                    let encrypted_payload =
+                        flow.encrypted_payload.as_deref().expect("sealed above");
+                    client.approve_session(
+                        &request.session_id,
+                        approving_device_id,
+                        encrypted_payload,
+                    )
+                };
+                if let Err(error) = approved {
+                    // A lost or unreadable approve answer
+                    // (including a 2xx shape this endpoint
+                    // does not give) may already have
+                    // landed, so the kept claim remembers
+                    // it: a retry refused as already used
+                    // then reports possibly approved
+                    // instead of another device's pairing.
+                    // The claim is kept either way, as
+                    // before, so the retry re-sends the
+                    // same sealed payload.
+                    let uncertain_before = flow.approve_uncertain;
+                    if may_have_applied(error) {
+                        flow.approve_uncertain = true;
+                    }
+                    return Err(
+                        if uncertain_before && error == PairingExchangeError::Http(409) {
+                            APPROVE_OUTCOME_UNKNOWN.to_owned()
+                        } else {
+                            exchange_error(error)
+                        },
+                    );
+                }
                 Ok(flow.verification_code.clone())
             })();
             // Success clears the claim; a failure after the
             // claim keeps it so the same code can retry
-            // without claiming again, unless the session
-            // expired while the seal/approve ran: a kept
-            // claim past its expiry would hold the fresh
-            // token and privacy key for a retry that can
-            // only fail, so it drops (wiped) here instead.
+            // without claiming again, and a lost or
+            // unusable claim answer keeps the uncertain
+            // claim so the same code can retry the claim,
+            // unless the session expired while the
+            // seal/approve ran: a kept claim past its
+            // expiry would hold the fresh token and
+            // privacy key for a retry that can only fail,
+            // so it drops (wiped) here instead.
             state.finish(match approved {
                 Ok(_) => None,
                 Err(_) => approval
                     .filter(|flow| now_ms() < flow.expires_at_ms)
-                    .map(PairingFlow::Approver),
+                    .map(PairingFlow::Approver)
+                    .or_else(|| {
+                        uncertain
+                            .filter(|flow| now_ms() < flow.expires_at_ms)
+                            .map(PairingFlow::UncertainClaim)
+                    }),
             });
             let verification_code = approved?;
             Ok(serde_json::json!({
@@ -2902,8 +3238,9 @@ fn pairing_action_with<T: PairingTransport>(
 /// poll, or one that fails transiently before the session
 /// is consumed, restores the flow for the next poll, but
 /// only until the session's expiry: a flow already past
-/// it (recipient, invite, held approver claim, or held
-/// receiver confirm alike) is swept before any poll,
+/// it (recipient, invite, held approver or uncertain
+/// claim, or held receiver confirm alike) is swept
+/// before any poll,
 /// cancelled with the server best-effort where it has a
 /// recipient token, dropped and wiped, and reported as
 /// expired instead of waiting, and a poll that crosses
@@ -4434,7 +4771,10 @@ mod tests {
             client.approve_session(session_id, VECTOR_APPROVING_DEVICE_ID, VECTOR_PAYLOAD),
             Err(PairingExchangeError::InvalidResponse)
         );
-        let mut client = exchange_client(vec![(200, "x".repeat(MAX_EXCHANGE_RESPONSE_BYTES))]);
+        let mut client = exchange_client(vec![(
+            200,
+            format!("{{{} }}", " ".repeat(MAX_EXCHANGE_RESPONSE_BYTES - 3)),
+        )]);
         client
             .approve_session(session_id, VECTOR_APPROVING_DEVICE_ID, VECTOR_PAYLOAD)
             .expect("at the cap");
@@ -4707,6 +5047,59 @@ mod tests {
                 "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
             );
             assert_eq!(record.is_ok(), accepted);
+        }
+    }
+
+    #[test]
+    fn exchange_validates_the_approve_answer_shape() {
+        let request = vector_request().request;
+        // The shapes this endpoint gives: an empty answer,
+        // an empty object, and the approved session record
+        // for this session and approver.
+        for body in [
+            String::new(),
+            "{}".to_owned(),
+            session_json(Some(ACCOUNT_ID), true),
+        ] {
+            let mut client = exchange_client(vec![(200, body)]);
+            client
+                .approve_session(
+                    &request.session_id,
+                    VECTOR_APPROVING_DEVICE_ID,
+                    VECTOR_PAYLOAD,
+                )
+                .expect("known approve shape");
+        }
+        // Any other 2xx shape is not evidence the approval
+        // landed: plain text (a proxy or captive portal),
+        // an array, a scalar, an object naming no session,
+        // and a session record that is unapproved or names
+        // another approver or session.
+        for body in [
+            "OK".to_owned(),
+            "[]".to_owned(),
+            "42".to_owned(),
+            "true".to_owned(),
+            r#"{"ok":true}"#.to_owned(),
+            r#"{"error":"server-secret-text"}"#.to_owned(),
+            session_json(Some(ACCOUNT_ID), false),
+            session_json(Some(ACCOUNT_ID), true)
+                .replace(VECTOR_APPROVING_DEVICE_ID, "AAECAwQFBgcICQoLDA0ODw"),
+            session_json(Some(ACCOUNT_ID), true).replace(
+                "ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8",
+                "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
+            ),
+        ] {
+            let mut client = exchange_client(vec![(200, body)]);
+            let error = client
+                .approve_session(
+                    &request.session_id,
+                    VECTOR_APPROVING_DEVICE_ID,
+                    VECTOR_PAYLOAD,
+                )
+                .expect_err("unknown approve shape");
+            assert_eq!(error, PairingExchangeError::InvalidResponse);
+            assert!(!format!("{error:?}").contains("server-secret-text"));
         }
     }
 
@@ -6420,6 +6813,7 @@ mod tests {
                 privacy_salt: inputs.privacy_salt.expect("salt").to_owned(),
                 expires_at_ms: 1,
                 encrypted_payload: None,
+                approve_uncertain: false,
             }))));
             state
         };
@@ -6860,6 +7254,262 @@ mod tests {
     }
 
     #[test]
+    fn approver_uncertain_claim_recovers_or_reports_the_orphan() {
+        // The claim answer is lost (a 5xx after the server
+        // may have applied it): the error says this device
+        // cannot tell, no approve is sent, and retrying the
+        // same code claims again and recovers when that
+        // claim lands.
+        let state = PairingFlowState::default();
+        let fake = FlowTransport::default();
+        let code = qr_code();
+        fake.queue(vec![FlowResponse::Fixed(500, "{}".to_owned())]);
+        let refused = flow_action_approver(
+            &state,
+            &fake,
+            "usePairingCode",
+            Some(&code),
+            Some(ORIGIN),
+            Some(false),
+            Some(ACCOUNT_ID),
+            approver_inputs(),
+        )
+        .expect_err("claim answer lost");
+        assert!(
+            refused.contains("cannot tell whether it was claimed"),
+            "{refused}"
+        );
+        assert_eq!(fake.sent().len(), 1);
+        fake.queue(vec![
+            FlowResponse::Fixed(200, claim_body()),
+            FlowResponse::Fixed(204, String::new()),
+        ]);
+        let approved = flow_action_approver(
+            &state,
+            &fake,
+            "usePairingCode",
+            Some(&code),
+            Some(ORIGIN),
+            Some(false),
+            Some(ACCOUNT_ID),
+            approver_inputs(),
+        )
+        .expect("retry claim recovered");
+        assert_eq!(approved["state"], "approved");
+        let sent = fake.sent();
+        assert_eq!(sent.len(), 3);
+        assert!(sent[1].1.ends_with("/claim"), "{}", sent[1].1);
+        assert_eq!(sent[2].0, "PUT");
+
+        // The same lost answer, but the retry claim is
+        // refused as already claimed: that claim was this
+        // device's own, so the error says so instead of
+        // blaming another device, and it keeps saying so
+        // on a further retry. Cancelling drops the marker,
+        // after which the same refusal is the generic one.
+        let state = PairingFlowState::default();
+        let fake = FlowTransport::default();
+        fake.queue(vec![FlowResponse::Fixed(200, "not-a-claim".to_owned())]);
+        let refused = flow_action_approver(
+            &state,
+            &fake,
+            "usePairingCode",
+            Some(&code),
+            Some(ORIGIN),
+            Some(false),
+            Some(ACCOUNT_ID),
+            approver_inputs(),
+        )
+        .expect_err("claim answer unreadable");
+        assert!(
+            refused.contains("cannot tell whether it was claimed"),
+            "{refused}"
+        );
+        for _ in 0..2 {
+            fake.queue(vec![FlowResponse::Fixed(409, "{}".to_owned())]);
+            let refused = flow_action_approver(
+                &state,
+                &fake,
+                "usePairingCode",
+                Some(&code),
+                Some(ORIGIN),
+                Some(false),
+                Some(ACCOUNT_ID),
+                approver_inputs(),
+            )
+            .expect_err("orphaned claim");
+            assert!(refused.contains("may have claimed"), "{refused}");
+            assert!(!refused.contains("another device"), "{refused}");
+        }
+        // A retry under another account sends nothing and
+        // keeps the marker for the account that claimed.
+        let changed = ApproverInputs {
+            username: Some("other-user"),
+            ..approver_inputs()
+        };
+        let sent_before = fake.sent().len();
+        let refused = flow_action_approver(
+            &state,
+            &fake,
+            "usePairingCode",
+            Some(&code),
+            Some(ORIGIN),
+            Some(false),
+            None,
+            changed,
+        )
+        .expect_err("changed account");
+        assert!(refused.contains("account changed"), "{refused}");
+        assert_eq!(fake.sent().len(), sent_before);
+        let cancelled = flow_action(
+            &state,
+            &fake,
+            "cancelReceiverPairing",
+            None,
+            Some(ORIGIN),
+            None,
+            None,
+        )
+        .expect("cancelled");
+        assert_eq!(cancelled["state"], "cancelled");
+        fake.queue(vec![FlowResponse::Fixed(409, "{}".to_owned())]);
+        let refused = flow_action_approver(
+            &state,
+            &fake,
+            "usePairingCode",
+            Some(&code),
+            Some(ORIGIN),
+            Some(false),
+            Some(ACCOUNT_ID),
+            approver_inputs(),
+        )
+        .expect_err("generic already claimed");
+        assert!(refused.contains("already used"), "{refused}");
+
+        // A readable claim for another account than the
+        // renderer named also landed, so its retry 409 is
+        // the orphan report, not another device's pairing.
+        let state = PairingFlowState::default();
+        let fake = FlowTransport::default();
+        fake.queue(vec![FlowResponse::Fixed(200, claim_body())]);
+        flow_action_approver(
+            &state,
+            &fake,
+            "usePairingCode",
+            Some(&code),
+            Some(ORIGIN),
+            Some(false),
+            Some("0198e2d4-8ad2-7f73-8d6e-4f076707ce26"),
+            approver_inputs(),
+        )
+        .expect_err("account mismatch");
+        fake.queue(vec![FlowResponse::Fixed(409, "{}".to_owned())]);
+        let refused = flow_action_approver(
+            &state,
+            &fake,
+            "usePairingCode",
+            Some(&code),
+            Some(ORIGIN),
+            Some(false),
+            Some("0198e2d4-8ad2-7f73-8d6e-4f076707ce26"),
+            approver_inputs(),
+        )
+        .expect_err("orphaned mismatch claim");
+        assert!(refused.contains("may have claimed"), "{refused}");
+
+        // An uncertain claim past its deadline is swept
+        // like a kept claim: the retry reports expired and
+        // sends nothing.
+        let state = PairingFlowState::default();
+        let fake = FlowTransport::default();
+        state.finish(Some(PairingFlow::UncertainClaim(Box::new(
+            UncertainClaimFlow {
+                request: vector_request().request,
+                approving_device_id: "MDEyMzQ1Njc4OTo7PD0-Pw".to_owned(),
+                account_id: Some(ACCOUNT_ID.to_owned()),
+                username: "sync-user".to_owned(),
+                invite_account_id: None,
+                expires_at_ms: 1,
+            },
+        ))));
+        let refused = flow_action_approver(
+            &state,
+            &fake,
+            "usePairingCode",
+            Some(&code),
+            Some(ORIGIN),
+            Some(false),
+            Some(ACCOUNT_ID),
+            approver_inputs(),
+        )
+        .expect_err("expired uncertain claim");
+        assert!(refused.contains("expired"), "{refused}");
+        assert!(fake.sent().is_empty());
+        assert!(state.inner.lock().expect("state").is_none());
+    }
+
+    #[test]
+    fn approver_unknown_approve_shape_keeps_the_claim_for_a_retry() {
+        // The approve answer is a shape this endpoint does
+        // not give: not reported approved, and the claim
+        // is kept so the same code re-sends the approval.
+        // That retry refused as already used then reports
+        // possibly approved, because the first approve may
+        // have landed; a later accepted retry still
+        // completes from the kept claim without re-claiming.
+        let state = PairingFlowState::default();
+        let fake = FlowTransport::default();
+        let code = qr_code();
+        fake.queue(vec![
+            FlowResponse::Fixed(200, claim_body()),
+            FlowResponse::Fixed(200, "OK".to_owned()),
+        ]);
+        let refused = flow_action_approver(
+            &state,
+            &fake,
+            "usePairingCode",
+            Some(&code),
+            Some(ORIGIN),
+            Some(false),
+            Some(ACCOUNT_ID),
+            approver_inputs(),
+        )
+        .expect_err("unknown approve shape");
+        assert!(refused.contains("invalid pairing response"), "{refused}");
+        fake.queue(vec![FlowResponse::Fixed(409, "{}".to_owned())]);
+        let refused = flow_action_approver(
+            &state,
+            &fake,
+            "usePairingCode",
+            Some(&code),
+            Some(ORIGIN),
+            Some(false),
+            Some(ACCOUNT_ID),
+            approver_inputs(),
+        )
+        .expect_err("approve may have landed");
+        assert!(refused.contains("may already be approved"), "{refused}");
+        assert!(!refused.contains("another device"), "{refused}");
+        fake.queue(vec![FlowResponse::Fixed(204, String::new())]);
+        let approved = flow_action_approver(
+            &state,
+            &fake,
+            "usePairingCode",
+            Some(&code),
+            Some(ORIGIN),
+            Some(false),
+            Some(ACCOUNT_ID),
+            approver_inputs(),
+        )
+        .expect("retry approved");
+        assert_eq!(approved["state"], "approved");
+        let sent = fake.sent();
+        assert_eq!(sent.len(), 4);
+        assert!(sent[0].1.ends_with("/claim"), "{}", sent[0].1);
+        assert!(sent[1..].iter().all(|request| request.0 == "PUT"));
+    }
+
+    #[test]
     fn approver_retry_reuses_the_claim_after_a_failed_approve() {
         let state = PairingFlowState::default();
         let fake = FlowTransport::default();
@@ -7064,6 +7714,7 @@ mod tests {
             privacy_salt: inputs.privacy_salt.expect("salt").to_owned(),
             expires_at_ms: 1,
             encrypted_payload: None,
+            approve_uncertain: false,
         })));
         let refused = flow_action_approver(
             &state,

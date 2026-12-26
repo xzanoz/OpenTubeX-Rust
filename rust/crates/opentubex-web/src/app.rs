@@ -15417,6 +15417,18 @@ pub fn AppShell(#[prop(optional)] data: Option<AppData>) -> impl IntoView {
         }
     });
 
+    // Whether a shell `tab_session_load` invoke failed,
+    // shown as a banner in `main` instead of silently
+    // starting empty. Defined here because
+    // `reopen_closed_tab` below is its first user; the
+    // startup and RestoreSession loads further down share
+    // it. Separate from the clear and save banners so none
+    // clears another's. A flag, not a message, so the banner
+    // re-renders through `tr` when the locale changes. A
+    // load reply of `null` (no session, corrupt, or read
+    // error alike; see `session_load_reply`) does not set it.
+    let shell_session_load_failed = RwSignal::new(false);
+
     // Reopens the most recently closed tab as the active
     // tab, pin and title kept. With an empty local stack
     // (fresh start) the saved session's closed stack is
@@ -15442,9 +15454,16 @@ pub fn AppShell(#[prop(optional)] data: Option<AppData>) -> impl IntoView {
             "tab_session_load",
             json!({}),
             Box::new(move |reply| {
-                let Some((saved, _active, mut saved_closed)) =
-                    reply.ok().and_then(|session| tabs_from_session(&session))
-                else {
+                let loaded = session_load_reply(reply);
+                if loaded.is_err() {
+                    // Only a rejected invoke banners; a
+                    // successful load (session or none) leaves
+                    // the flag alone, so it cannot clear a
+                    // banner another load path raised.
+                    shell_session_load_failed.set(true);
+                    return;
+                }
+                let Some((saved, _active, mut saved_closed)) = loaded.ok().flatten() else {
                     return;
                 };
                 if saved_closed.is_empty() {
@@ -15649,16 +15668,15 @@ pub fn AppShell(#[prop(optional)] data: Option<AppData>) -> impl IntoView {
     // with, or a tab opened while loading, appends after the
     // restored tabs and stays active instead of being lost.
     // Whether the startup `tab_session_clear` (`emptySession`)
-    // or a `tab_session_load` (startup, or the menu's
-    // RestoreSession) invoke failed, shown as banners in
-    // `main` like the save banner below instead of silently
-    // starting empty. Separate flags so neither path, nor the
-    // save banner, clears another's; a later successful load
-    // clears the load one. Flags, not messages, so the
-    // banners re-render through `tr` when the locale changes.
-    // A load reply of `null` (no session, corrupt, or read
-    // error alike; see `session_load_reply`) sets neither.
-    let shell_session_load_failed = RwSignal::new(false);
+    // invoke failed, shown as a banner in `main` like the
+    // load banner (`shell_session_load_failed`, defined
+    // above `reopen_closed_tab`) and the save banner below
+    // instead of silently starting empty. Separate flags so
+    // no path clears another's; a later successful startup
+    // or RestoreSession load clears the load one, while a
+    // reopen load only ever raises it. A flag, not a
+    // message, so the banner re-renders through `tr` when
+    // the locale changes.
     let shell_session_clear_failed = RwSignal::new(false);
     let session_ready = RwSignal::new(false);
     if in_tauri_shell() {
