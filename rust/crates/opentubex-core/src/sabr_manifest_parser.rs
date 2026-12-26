@@ -1458,7 +1458,10 @@ mod host_tests {
         // window instead of allocating every sequence between.
         let window = LiveWindow::new(head(1_000_000_000.0, 0.0), 5.0);
         assert_eq!(window.segments().len(), 100_000);
-        assert_eq!(window.segments().last().unwrap().sequence_number, 200_000);
+        assert_eq!(
+            window.segments().last().unwrap().sequence_number,
+            1_000_000_000
+        );
     }
 
     #[test]
