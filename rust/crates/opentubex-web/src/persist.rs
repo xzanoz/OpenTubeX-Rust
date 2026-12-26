@@ -20,7 +20,9 @@
 //! `lastModified`) for a conditional refresh, which the JS
 //! source never stored. The tab session mirrors the shell's
 //! `tab_session_save` shape (one `url` route per tab, plus the
-//! `closedTabs` reopen stack) and its sanitizer: at most
+//! `closedTabs` reopen stack) and runs through the one core
+//! sanitizer both sides call
+//! (`opentubex_core::tab_session_store`): at most
 //! [`MAX_TABS`] tabs and the newest [`MAX_CLOSED_TABS`] closed
 //! tabs, duplicate open ids keep the first (closed ids the
 //! newest), a stale `activeTabId` falls back to the first tab,
@@ -69,9 +71,22 @@
 //! like the rest of the shell, because the `web-sys` `Storage`
 //! feature is not enabled. On the host both entry points are no-ops.
 
+use opentubex_core::tab_session_store::{
+    sanitize_closed_tabs, sanitize_persisted_tab_state, sanitize_tab_session, RawPersistedTab,
+};
 use serde_json::{json, Value};
 
 use crate::data::AppData;
+
+/// Closed tabs kept for reopen, the core sanitizer's cap. The
+/// newest entries win: reopen pops from the end.
+pub use opentubex_core::tab_session_store::MAX_CLOSED_TABS;
+/// Tabs kept in the persisted session, the core sanitizer's cap.
+pub use opentubex_core::tab_session_store::MAX_SESSION_TABS as MAX_TABS;
+/// One tab in the persisted session, as the core sanitizer
+/// returns it; `is_incognito` tabs exist only as sanitizer input
+/// and are dropped before anything reaches storage.
+pub use opentubex_core::tab_session_store::{PersistedTab, PersistedTabState};
 
 /// The `localStorage` key holding the persisted web state.
 pub const STORAGE_KEY: &str = "opentubex-web-state";
@@ -87,11 +102,6 @@ pub const CORRUPT_KEY: &str = "opentubex-web-state.corrupt";
 pub const SCHEMA_VERSION: u64 = 3;
 /// History entries kept when a full save hits the storage quota.
 pub const HISTORY_QUOTA_KEEP: usize = 200;
-/// Tabs kept in the persisted session, matching the shell's cap.
-pub const MAX_TABS: usize = 200;
-/// Closed tabs kept for reopen, matching the shell's stack cap.
-/// The newest entries win: reopen pops from the end.
-pub const MAX_CLOSED_TABS: usize = 50;
 /// Feed-cache documents kept, one per followed feed. The
 /// original datastore is unbounded; this only bounds a corrupt
 /// or runaway document, far above any real subscription count.
@@ -150,29 +160,6 @@ pub const MAX_PROFILE_FIELD_BYTES: usize = 1024 * 1024;
 /// page-hide flushes immediately regardless.
 pub const SAVE_DEBOUNCE_MS: u32 = 500;
 
-/// One tab in the persisted session: its route (`url`, a hash route
-/// like `#/watch/…` in this shell), title, and pinned flag.
-/// `is_incognito` tabs exist only in memory; [`set_tab_state`]
-/// drops them, so a stored document never contains one.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct PersistedTab {
-    pub id: String,
-    pub url: String,
-    pub title: String,
-    pub is_pinned: bool,
-    pub is_incognito: bool,
-}
-
-/// The persisted multi-tab session: the tab list in display order
-/// and which tab is active. `active_tab_id` is `None` only when
-/// there are no tabs; sanitizing points a stale or incognito
-/// active id at the first remaining tab.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct PersistedTabState {
-    pub tabs: Vec<PersistedTab>,
-    pub active_tab_id: Option<String>,
-}
-
 thread_local! {
     /// Tab session from the last decoded document, replaced by
     /// [`set_tab_state`] as the tab strip changes. [`AppData`]
@@ -192,10 +179,20 @@ pub fn tab_state() -> PersistedTabState {
 
 /// Records the current tab strip for the next save. Incognito
 /// tabs are dropped here, not at encode time, so they are never
-/// held in the persistence slice at all; the rest is sanitized
-/// like the shell's session store (see the module docs).
+/// held in the persistence slice at all; the rest goes through
+/// the core sanitizer (see the module docs). The closed stack is
+/// re-filtered against the new open list, so a tab reopened
+/// since the stack was recorded leaves it here too.
 pub fn set_tab_state(state: PersistedTabState) {
-    let sanitized = sanitize_persisted_tab_state(state.tabs, state.active_tab_id.as_deref());
+    let sanitized = sanitize_persisted_tab_state(
+        state.tabs.iter().map(PersistedTab::raw),
+        state.active_tab_id.as_deref(),
+    );
+    CLOSED_TABS.with(|slot| {
+        let closed = slot.borrow().clone();
+        *slot.borrow_mut() =
+            sanitize_closed_tabs(closed.iter().rev().map(PersistedTab::raw), &sanitized.tabs);
+    });
     TAB_STATE.with(|slot| *slot.borrow_mut() = sanitized);
 }
 
@@ -218,10 +215,16 @@ pub fn closed_tab_state() -> Vec<PersistedTab> {
 /// Records the current closed-tab stack for the next save.
 /// Incognito entries drop here, like open tabs in
 /// [`set_tab_state`], so a closed incognito tab can never be
-/// reopened after a reload; the stack caps at the newest
-/// [`MAX_CLOSED_TABS`] and a repeated id keeps its newest entry.
+/// reopened after a reload; the core sanitizer filters ids that
+/// are open again before capping at the newest
+/// [`MAX_CLOSED_TABS`], so they never eat a stack slot, and a
+/// repeated id keeps its newest entry.
 pub fn set_closed_tab_state(tabs: Vec<PersistedTab>) {
-    CLOSED_TABS.with(|slot| *slot.borrow_mut() = sanitize_closed_tabs(tabs));
+    let open = tab_state();
+    CLOSED_TABS.with(|slot| {
+        *slot.borrow_mut() =
+            sanitize_closed_tabs(tabs.iter().rev().map(PersistedTab::raw), &open.tabs);
+    });
 }
 
 /// Hash route for the `landingPage` setting, consumed at startup
@@ -245,107 +248,20 @@ pub fn landing_page_hash(setting: Option<&str>) -> &'static str {
     }
 }
 
-/// One tab normalized for storage, or `None` when it must not
-/// reach disk: incognito, or malformed (empty or overlong
-/// id/url, whitespace or control characters in the id, control
-/// characters in the url). Titles lose control characters
-/// (a stored title is shown in the tab strip, where a newline
-/// or escape sequence only spoofs the label) and truncate.
-fn sanitize_tab(mut tab: PersistedTab) -> Option<PersistedTab> {
-    if tab.is_incognito
-        || tab.id.is_empty()
-        || tab.id.len() > 128
-        || tab.id.chars().any(|c| c.is_control() || c.is_whitespace())
-        || tab.url.is_empty()
-        || tab.url.len() > 4096
-        || tab.url.chars().any(char::is_control)
-    {
-        return None;
-    }
-    tab.title = tab
-        .title
-        .chars()
-        .filter(|c| !c.is_control())
-        .take(500)
-        .collect();
-    Some(tab)
-}
-
-/// The shell sanitizer's rules, shared by load and save:
-/// malformed and incognito tabs drop out (see [`sanitize_tab`]),
-/// duplicate ids keep the first, the list caps at [`MAX_TABS`]
-/// keeping the active tab even past the cap (truncating the tail
-/// would silently restore the first tab instead), and a stale
-/// active id falls back to the first tab.
-fn sanitize_persisted_tab_state(
-    tabs: Vec<PersistedTab>,
-    active_tab_id: Option<&str>,
-) -> PersistedTabState {
-    let mut kept: Vec<PersistedTab> = Vec::new();
-    let mut active_overflow: Option<PersistedTab> = None;
-    for tab in tabs {
-        let Some(tab) = sanitize_tab(tab) else {
-            continue;
-        };
-        if kept.iter().any(|seen| seen.id == tab.id) {
-            continue;
-        }
-        if kept.len() >= MAX_TABS {
-            if Some(tab.id.as_str()) == active_tab_id {
-                active_overflow = Some(tab);
-            }
-            continue;
-        }
-        kept.push(tab);
-    }
-    if let Some(active) = active_overflow {
-        *kept.last_mut().expect("capped list is not empty") = active;
-    }
-    let active_tab_id = active_tab_id
-        .filter(|id| kept.iter().any(|tab| tab.id == *id))
-        .map(str::to_owned)
-        .or_else(|| kept.first().map(|tab| tab.id.clone()));
-    PersistedTabState {
-        tabs: kept,
-        active_tab_id,
-    }
-}
-
-/// Closed-stack rules: same per-tab sanitizer as the open list,
-/// but the newest entries win: a repeated id keeps its last
-/// entry and the cap keeps the last [`MAX_CLOSED_TABS`], because
-/// reopen pops from the end and the oldest closes are the ones
-/// worth forgetting.
-fn sanitize_closed_tabs(tabs: Vec<PersistedTab>) -> Vec<PersistedTab> {
-    let mut kept: Vec<PersistedTab> = Vec::new();
-    for tab in tabs {
-        let Some(tab) = sanitize_tab(tab) else {
-            continue;
-        };
-        kept.retain(|seen| seen.id != tab.id);
-        kept.push(tab);
-    }
-    if kept.len() > MAX_CLOSED_TABS {
-        kept.drain(..kept.len() - MAX_CLOSED_TABS);
-    }
-    kept
-}
-
-/// Tab entries from a stored session list; entries without a
-/// string id and url are not tabs and drop here, the rest are
-/// sanitized by the caller.
-fn parse_tabs(entries: &[Value]) -> Vec<PersistedTab> {
+/// Tab entries from a stored session list, borrowed for the
+/// core sanitizer; entries without a string id and url are not
+/// tabs and drop here, the rest are sanitized by the caller.
+fn parse_tabs(entries: &[Value]) -> Vec<RawPersistedTab<'_>> {
     entries
         .iter()
         .filter_map(|entry| {
-            Some(PersistedTab {
-                id: entry.get("id")?.as_str()?.to_owned(),
-                url: entry.get("url")?.as_str()?.to_owned(),
+            Some(RawPersistedTab {
+                id: entry.get("id")?.as_str()?,
+                url: entry.get("url")?.as_str()?,
                 title: entry
                     .get("title")
                     .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_owned(),
+                    .unwrap_or_default(),
                 is_pinned: entry
                     .get("isPinned")
                     .and_then(Value::as_bool)
@@ -856,15 +772,15 @@ pub fn decode(raw: &str) -> LoadOutcome {
                 Some(Value::String(id)) => Some(id.as_str()),
                 Some(_) => return LoadOutcome::Corrupt,
             };
-            let tabs = sanitize_persisted_tab_state(parse_tabs(&entries), active);
-            // A closed entry naming an open tab is stale (or
-            // crafted): restoring it would let reopen duplicate
-            // the open tab under the same id.
-            let closed = sanitize_closed_tabs(parse_tabs(&closed_entries))
-                .into_iter()
-                .filter(|tab| !tabs.tabs.iter().any(|open| open.id == tab.id))
-                .collect();
-            (tabs, closed)
+            // The core sanitizer filters closed entries naming
+            // an open tab (stale, or crafted: restoring one
+            // would let reopen duplicate the open tab) before
+            // capping the stack, so they eat no slot.
+            sanitize_tab_session(
+                parse_tabs(&entries),
+                active,
+                parse_tabs(&closed_entries).into_iter().rev(),
+            )
         }
         Some(_) => return LoadOutcome::Corrupt,
     };
@@ -1874,6 +1790,48 @@ mod tests {
             vec!["y"]
         );
         assert!(!encode(&loaded).contains("hidden"));
+    }
+
+    #[test]
+    fn closed_cap_filters_open_ids_before_capping() {
+        // The newest closed entries name tabs open again. Capping
+        // first and filtering after (the old web order) kept
+        // only 45 of the stack; the shell filtered first and
+        // kept the full 50.
+        set_tab_state(PersistedTabState {
+            tabs: (0..5).map(|index| tab(&index.to_string(), "#/")).collect(),
+            active_tab_id: Some("0".into()),
+        });
+        let mut closed: Vec<PersistedTab> = (0..MAX_CLOSED_TABS + 5)
+            .map(|index| tab(&format!("c{index}"), "#/"))
+            .collect();
+        closed.extend((0..5).map(|index| tab(&index.to_string(), "#/trending")));
+        set_closed_tab_state(closed);
+        let kept = closed_tab_state();
+        assert_eq!(kept.len(), MAX_CLOSED_TABS);
+        assert_eq!(kept.first().map(|tab| tab.id.as_str()), Some("c5"));
+        assert_eq!(
+            kept.last().map(|tab| tab.id.as_str()),
+            Some(format!("c{}", MAX_CLOSED_TABS + 4).as_str())
+        );
+        // A stored document gets the same order on load.
+        let raw = json!({
+            "version": SCHEMA_VERSION,
+            "tabSession": {
+                "tabs": (0..5).map(|index| json!({"id": index.to_string(), "url": "#/"})).collect::<Vec<_>>(),
+                "activeTabId": "0",
+                "closedTabs": (0..MAX_CLOSED_TABS + 5)
+                    .map(|index| json!({"id": format!("c{index}"), "url": "#/"}))
+                    .chain((0..5).map(|index| json!({"id": index.to_string(), "url": "#/trending"})))
+                    .collect::<Vec<_>>(),
+            },
+        })
+        .to_string();
+        let LoadOutcome::Loaded(_) = decode(&raw) else {
+            panic!("document must decode");
+        };
+        assert_eq!(closed_tab_state().len(), MAX_CLOSED_TABS);
+        assert_eq!(closed_tab_state()[0].id, "c5");
     }
 
     #[test]

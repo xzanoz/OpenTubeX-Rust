@@ -438,7 +438,14 @@ def session_contains(udid, needle):
             udid, BUNDLE_ID, "data").strip()
     container = _CONTAINER[udid]
     for found in Path(container).rglob("tab-session.json"):
-        text = found.read_text(errors="replace")
+        try:
+            text = found.read_text(errors="replace")
+        except OSError:
+            # The app rewrites the session file while this
+            # polls; one vanishing between rglob and read is
+            # a miss for this poll, not a traceback that
+            # kills the smoke.
+            continue
         (EVIDENCE / "tab-session.json").write_text(text)
         if needle in text:
             return True

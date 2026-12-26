@@ -5697,6 +5697,27 @@ pub fn external_trending_document(platform: &str, doc: &Value) -> Result<Value, 
     external_trending_document_page(platform, doc, None)
 }
 
+/// The SoundCloud continuation to hand back, or `None` when it
+/// would plan the page just folded again: `current` is that
+/// page's planned URL (`None` on the first page, which no
+/// continuation repeats), and `planned` re-plans `next` through
+/// the same planner, so both sides carry the planner's own
+/// normalization (client ID stripped, page size and linked
+/// partitioning re-applied) before they are compared. A repeat
+/// ends paging instead of looping load-more on one page, the
+/// same repeated-cursor guard `parse_followed_page` in core's
+/// `external_twitch_models` applies, minus its error: the cards
+/// already folded stay usable.
+fn soundcloud_next_continuation(
+    current: Option<&str>,
+    next: Option<String>,
+    planned: impl Fn(&str) -> Option<String>,
+) -> Option<String> {
+    next.filter(|next| {
+        current.is_none_or(|current| planned(next).is_some_and(|url| url != current))
+    })
+}
+
 /// [`external_trending_document`] for the page `continuation`
 /// planned (`None` is the first page): the parsers count the
 /// next token from that page, and a foreign token is the
@@ -5737,9 +5758,18 @@ fn external_trending_document_page(
             if !collection.is_empty() && page.cards.is_empty() {
                 return Err(unreadable());
             }
+            let next = soundcloud_next_continuation(
+                continuation.map(|_| plan.url.as_str()),
+                page.continuation,
+                |next| {
+                    sc::soundcloud_trending_plan(Some(next))
+                        .ok()
+                        .map(|plan| plan.url)
+                },
+            );
             Ok(serde_json::json!({
                 "cards": page.cards.iter().map(screen_card_value).collect::<Vec<_>>(),
-                "continuation": page.continuation,
+                "continuation": next,
             }))
         }
         "peertube" => {
@@ -5842,10 +5872,21 @@ fn external_home_document(
                     .ok_or_else(|| "SoundCloud search needs a query".to_owned())?
             };
             let page = sc::soundcloud_cards_page(&doc, plan.pathname);
-            (
-                page.cards.iter().map(screen_card_value).collect(),
+            let next = soundcloud_next_continuation(
+                continuation.map(|_| plan.url.as_str()),
                 page.continuation,
-            )
+                |next| {
+                    if query.is_empty() {
+                        sc::soundcloud_trending_plan(Some(next)).ok()
+                    } else {
+                        sc::soundcloud_search_plan(query, "tracks", Some(next))
+                            .ok()
+                            .flatten()
+                    }
+                    .map(|plan| plan.url)
+                },
+            );
+            (page.cards.iter().map(screen_card_value).collect(), next)
         }
         "bilibili" => {
             let page = if query.is_empty() {
@@ -14106,6 +14147,55 @@ mod tests {
                 "{answer}"
             );
         }
+    }
+
+    #[test]
+    fn soundcloud_repeated_cursor_ends_paging() {
+        // The answer's next_href names the page just folded,
+        // spelled with the client ID and page size the planner
+        // normalizes away: paging ends instead of looping, on
+        // the trending fold and the search fold alike.
+        let home = |query: &str| ExternalTarget::Home {
+            platform: "soundcloud".to_owned(),
+            query: query.to_owned(),
+        };
+        let repeated = external_home_next_document(
+            &home(""),
+            &[json!({
+                "collection": [],
+                "next_href": "https://api-v2.soundcloud.com/mixed-selections?offset=20&client_id=secret-id&limit=99",
+            })],
+            0,
+            "https://api-v2.soundcloud.com/mixed-selections?offset=20",
+        )
+        .unwrap();
+        assert_eq!(repeated["continuation"], Value::Null);
+        let repeated = external_home_next_document(
+            &home("lofi"),
+            &[json!({
+                "collection": [],
+                "next_href": "https://api-v2.soundcloud.com/search/tracks?q=lofi&offset=20&client_id=secret-id&limit=99",
+            })],
+            0,
+            "https://api-v2.soundcloud.com/search/tracks?q=lofi&offset=20",
+        )
+        .unwrap();
+        assert_eq!(repeated["continuation"], Value::Null);
+        // A cursor that advances still pages on.
+        let advancing = external_home_next_document(
+            &home("lofi"),
+            &[json!({
+                "collection": [],
+                "next_href": "https://api-v2.soundcloud.com/search/tracks?q=lofi&offset=40",
+            })],
+            0,
+            "https://api-v2.soundcloud.com/search/tracks?q=lofi&offset=20",
+        )
+        .unwrap();
+        assert_eq!(
+            advancing["continuation"],
+            json!("https://api-v2.soundcloud.com/search/tracks?q=lofi&offset=40")
+        );
     }
 
     #[test]

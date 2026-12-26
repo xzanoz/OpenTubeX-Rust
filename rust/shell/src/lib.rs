@@ -24,6 +24,9 @@ use opentubex_core::subscription_seen_posts::{
 use opentubex_core::subscription_seen_videos::{
     merge_subscription_seen_videos, RawSeenVideo, MAX_SUBSCRIPTION_SEEN_VIDEOS,
 };
+use opentubex_core::tab_session_store::{
+    sanitize_tab_session as sanitize_core_tab_session, PersistedTab, RawPersistedTab,
+};
 use opentubex_net::http::{Transport as HttpTransport, UreqTransport};
 use opentubex_net::innertube::{
     HttpTransport as InnertubeHttpTransport, Transport as InnertubeTransport,
@@ -2616,150 +2619,68 @@ fn notify_download_finished(app: &tauri::AppHandle, job: &DownloadJob) {
 //   owns the tab strip. Labels are the English locale keys'
 //   last segment until the shell reads locale files.
 
-// The web sanitizer's caps (`MAX_TABS`/`MAX_CLOSED_TABS` in
-// `rust/crates/opentubex-web/src/persist.rs`); the two copies
-// implement the same rules until the sanitizer can move into
-// core, where both sides would call the one implementation.
-const MAX_SESSION_TABS: usize = 200;
-const MAX_CLOSED_TABS: usize = 50;
-
-/// One persisted tab, normalized, or `None` when the entry is not
-/// a restorable tab. Incognito tabs return `None`: they must not
-/// reach disk, matching the Electron session store.
-fn sanitize_session_tab(value: &Value) -> Option<Value> {
-    let object = value.as_object()?;
-    if object
-        .get("isIncognito")
-        .or_else(|| object.get("incognito"))
-        .and_then(Value::as_bool)
-        .unwrap_or(false)
-    {
-        return None;
-    }
-    let id = object.get("id")?.as_str()?;
-    let url = object.get("url")?.as_str()?;
-    if id.is_empty()
-        || id.len() > 128
-        || id.chars().any(|c| c.is_control() || c.is_whitespace())
-        || url.is_empty()
-        || url.len() > 4096
-        || url.chars().any(char::is_control)
-    {
-        return None;
-    }
-    // Titles lose control characters before truncating, like
-    // the web sanitizer: a stored title is shown in the tab
-    // strip, where a newline or escape only spoofs the label,
-    // and controls must not eat the length budget.
-    let title: String = object
-        .get("title")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .chars()
-        .filter(|c| !c.is_control())
-        .take(500)
-        .collect();
-    Some(serde_json::json!({
-        "id": id,
-        "url": url,
-        "title": title,
-        "isPinned": object.get("isPinned").and_then(Value::as_bool).unwrap_or(false),
-    }))
+/// One renderer tab entry as core sanitizer input, borrowed so
+/// a list far past the caps costs no string copies for entries
+/// the sanitizer drops or never reaches. Entries without a
+/// string id and url are not tabs; the core sanitizer decides
+/// the rest (incognito, malformed, duplicates, caps).
+fn raw_session_tab(value: &Value) -> Option<RawPersistedTab<'_>> {
+    Some(RawPersistedTab {
+        id: value.get("id")?.as_str()?,
+        url: value.get("url")?.as_str()?,
+        title: value
+            .get("title")
+            .and_then(Value::as_str)
+            .unwrap_or_default(),
+        is_pinned: value
+            .get("isPinned")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        is_incognito: value
+            .get("isIncognito")
+            .or_else(|| value.get("incognito"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+    })
 }
 
-/// Open tabs, duplicate ids keeping the first, capped at
-/// `cap` but keeping the active tab even past the cap (it
-/// replaces the last kept tab), like the web sanitizer:
-/// truncating the tail would silently restore the first tab
-/// instead of the one that was active.
-fn sanitize_session_tabs(value: Option<&Value>, cap: usize, active_id: Option<&str>) -> Vec<Value> {
-    let mut tabs = Vec::new();
-    let mut seen: Vec<String> = Vec::new();
-    let mut active_overflow: Option<Value> = None;
-    for entry in value.and_then(Value::as_array).into_iter().flatten() {
-        // Skip entries the sanitizer would drop anyway (a
-        // duplicate id, or past the cap and not the active
-        // tab) before paying to sanitize them: a renderer can
-        // hand over a list far past the cap, and only the
-        // active tab beyond it is worth looking at. An id
-        // whose first entry was invalid is not in `seen`, so
-        // a later valid entry with that id still counts.
-        let Some(raw_id) = entry.get("id").and_then(Value::as_str) else {
-            continue;
-        };
-        if seen.iter().any(|held| held == raw_id)
-            || (tabs.len() >= cap && Some(raw_id) != active_id)
-        {
-            continue;
-        }
-        let Some(tab) = sanitize_session_tab(entry) else {
-            continue;
-        };
-        let id = tab["id"].as_str().unwrap_or_default().to_string();
-        if tabs.len() >= cap {
-            active_overflow = Some(tab);
-            continue;
-        }
-        seen.push(id);
-        tabs.push(tab);
-    }
-    if let Some(active) = active_overflow {
-        if let Some(last) = tabs.last_mut() {
-            *last = active;
-        }
-    }
-    tabs
-}
-
-/// Closed tabs are a reopen stack popped from the end, so the
-/// newest entries win, like the web sanitizer: a repeated id
-/// keeps its last entry and the cap keeps the last
-/// [`MAX_CLOSED_TABS`], forgetting the oldest closes first.
-fn sanitize_closed_tabs(value: Option<&Value>, open: &[Value]) -> Vec<Value> {
-    // Scan from the newest close backwards and stop at the
-    // cap: the first entry met for an id is its last (the one
-    // reopening would use), an id open again is not a closed
-    // tab and must not eat a cap slot, and a list far past
-    // the cap never accumulates in memory just to be drained.
-    let mut tabs: Vec<Value> = Vec::new();
-    for entry in value.and_then(Value::as_array).into_iter().flatten().rev() {
-        if tabs.len() >= MAX_CLOSED_TABS {
-            break;
-        }
-        let Some(tab) = sanitize_session_tab(entry) else {
-            continue;
-        };
-        if open.iter().any(|held| held["id"] == tab["id"])
-            || tabs.iter().any(|seen| seen["id"] == tab["id"])
-        {
-            continue;
-        }
-        tabs.push(tab);
-    }
-    tabs.reverse();
-    tabs
+fn session_tab_value(tab: &PersistedTab) -> Value {
+    serde_json::json!({
+        "id": tab.id,
+        "url": tab.url,
+        "title": tab.title,
+        "isPinned": tab.is_pinned,
+    })
 }
 
 /// Normalizes a renderer tab session (`{tabs, activeTabId,
-/// closedTabs}`) for persistence or restore. `None` when no
+/// closedTabs}`) for persistence or restore through the one core
+/// sanitizer the web persist layer also calls. `None` when no
 /// restorable tab remains; a stale `activeTabId` falls back to
 /// the first tab instead of pointing at a dropped incognito tab.
 fn sanitize_tab_session(value: &Value) -> Option<Value> {
     let object = value.as_object()?;
-    let active_id = object.get("activeTabId").and_then(Value::as_str);
-    let tabs = sanitize_session_tabs(object.get("tabs"), MAX_SESSION_TABS, active_id);
-    if tabs.is_empty() {
+    let entries = |key: &str| {
+        object
+            .get(key)
+            .and_then(Value::as_array)
+            .map_or(&[][..], Vec::as_slice)
+    };
+    let (state, closed) = sanitize_core_tab_session(
+        entries("tabs").iter().filter_map(raw_session_tab),
+        object.get("activeTabId").and_then(Value::as_str),
+        entries("closedTabs")
+            .iter()
+            .rev()
+            .filter_map(raw_session_tab),
+    );
+    if state.tabs.is_empty() {
         return None;
     }
-    let active = active_id
-        .filter(|id| tabs.iter().any(|tab| tab["id"].as_str() == Some(id)))
-        .unwrap_or_else(|| tabs[0]["id"].as_str().unwrap_or_default())
-        .to_string();
-    let closed = sanitize_closed_tabs(object.get("closedTabs"), &tabs);
     Some(serde_json::json!({
-        "tabs": tabs,
-        "activeTabId": active,
-        "closedTabs": closed,
+        "tabs": state.tabs.iter().map(session_tab_value).collect::<Vec<_>>(),
+        "activeTabId": state.active_tab_id.unwrap_or_default(),
+        "closedTabs": closed.iter().map(session_tab_value).collect::<Vec<_>>(),
     }))
 }
 
@@ -5005,6 +4926,7 @@ pub fn run() {
 #[cfg(all(test, not(any(target_os = "android", target_os = "ios"))))]
 mod tests {
     use super::*;
+    use opentubex_core::tab_session_store::{MAX_CLOSED_TABS, MAX_SESSION_TABS};
 
     #[test]
     fn cast_lock_recovers_a_poisoned_lock() {

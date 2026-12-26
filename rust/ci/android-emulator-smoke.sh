@@ -26,7 +26,8 @@ metrics="$evidence/metrics.txt"
 # Bound every adb call: a dead emulator can leave adb waiting
 # forever, and the step timeout in CI would only report a
 # generic cancellation. timeout is GNU coreutils (present on
-# the CI runner); without it, fall back to plain adb.
+# the CI runner); without it, adb_t falls back to a python3
+# cap instead of plain, unbounded adb.
 # The per-call caps and poll budgets also sum well past the
 # 25-minute step timeout (which includes emulator boot), so
 # an internal deadline caps each call to the time left and
@@ -52,7 +53,37 @@ adb_t() {
   if command -v timeout >/dev/null 2>&1; then
     timeout "$limit" adb "$@"
   else
-    adb "$@"
+    # No GNU timeout (e.g. macOS): plain adb would hang past
+    # the deadline, which check_deadline only enforces
+    # before the call. python3 is already required for the
+    # PNG tool below, so cap the call with it the same way:
+    # kill the whole process group, so a child holding the
+    # output pipe cannot keep a command substitution
+    # waiting, and report 124 like timeout does. No adb
+    # call here reads stdin, so the heredoc taking it is
+    # harmless.
+    python3 - "$limit" adb "$@" <<'PY'
+import os
+import signal
+import subprocess
+import sys
+
+try:
+    proc = subprocess.Popen(sys.argv[2:], start_new_session=True)
+except OSError as error:
+    print(error, file=sys.stderr)
+    sys.exit(127)
+try:
+    rc = proc.wait(timeout=float(sys.argv[1]))
+except subprocess.TimeoutExpired:
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    proc.wait()
+    sys.exit(124)
+sys.exit(rc if rc >= 0 else 128 - rc)
+PY
   fi
 }
 
