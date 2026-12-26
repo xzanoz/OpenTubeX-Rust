@@ -151,7 +151,9 @@ pub fn bilibili_search_request(
     continuation: Option<&str>,
 ) -> Option<BilibiliRequestPlan> {
     let query = query.trim();
-    if query.is_empty() {
+    // The search box caps at 200 characters; a longer query only
+    // bloats the signed URL, so it plans nothing here too.
+    if query.is_empty() || query.chars().count() > 200 {
         return None;
     }
     let page = continuation_page(continuation)?;
@@ -345,8 +347,9 @@ fn external_item(item: bili::VideoItem, category: &str, category_id: &str) -> Ex
 /// `ExternalPage::from_value` folds a fetched page.
 fn page(results: Vec<ExternalResult>, continuation: Option<String>) -> ExternalPage {
     let mut kept: Vec<ExternalResult> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
     for result in results {
-        if !kept.iter().any(|seen| seen.key() == result.key()) {
+        if seen.insert(result.key()) {
             kept.push(result);
         }
     }
@@ -383,7 +386,7 @@ fn home_item(entry: &Value) -> Option<ExternalResult> {
     let category_id = entry
         .get("tid")
         .and_then(Value::as_f64)
-        .filter(|tid| tid.is_finite() && *tid > 0.0)
+        .filter(|tid| tid.is_finite() && *tid > 0.0 && tid.fract() == 0.0 && *tid <= 1e9)
         .map(|tid| (tid as i64).to_string())
         .unwrap_or_default();
     Some(ExternalResult::Item(external_item(
@@ -689,6 +692,18 @@ mod tests {
             Some("#/external-channel?platform=bilibili&id=42")
         );
         assert_eq!(card.category, "Games");
+        // A fractional tid names no category, and an over-long
+        // query plans no signed request.
+        let mut fractional = home_fixture();
+        fractional["data"]["list"][0]["tid"] = json!(17.5);
+        let cards = parse_bilibili_home(&fractional, BilibiliHomeFeed::Popular, 1)
+            .unwrap()
+            .cards();
+        assert_eq!(cards[0].category_href, None);
+        assert_eq!(
+            bilibili_search_request(&"x".repeat(201), BilibiliSearchKind::Videos, None),
+            None
+        );
         assert_eq!(card.view_count, Some(1234));
         assert_eq!(card.url, "https://www.bilibili.com/video/BV1xx411c7mD");
         assert!(card.href.starts_with("#/external-media?url="));

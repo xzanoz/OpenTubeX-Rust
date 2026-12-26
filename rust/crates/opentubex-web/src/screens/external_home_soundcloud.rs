@@ -142,7 +142,12 @@ fn is_valid_continuation(next: &str, pathname: &str) -> bool {
         return false;
     };
     query.split('&').any(|pair| {
-        !pair.is_empty()
+        // A progress parameter with no value (`offset=`, a bare
+        // `offset`) plans the first page again, not the next.
+        let Some((_, value)) = pair.split_once('=') else {
+            return false;
+        };
+        !value.is_empty()
             && !pair_key(pair).is_empty()
             && !["q", "limit", "linked_partitioning", "client_id"]
                 .iter()
@@ -373,6 +378,7 @@ fn playlist_card(doc: &Value) -> Option<ExternalCard> {
             .and_then(|tracks| {
                 tracks
                     .iter()
+                    .take(100)
                     .map(|track| image(track, "artwork_url"))
                     .find(|artwork| !artwork.is_empty())
             })
@@ -422,7 +428,7 @@ fn entry_cards(entry: &Value) -> Vec<ExternalCard> {
             .and_then(|items| items.get("collection"))
             .and_then(Value::as_array)
         {
-            return items.iter().filter_map(entry_card).collect();
+            return items.iter().take(200).filter_map(entry_card).collect();
         }
     }
     entry_card(entry).into_iter().collect()
@@ -436,7 +442,7 @@ pub fn soundcloud_cards_page(doc: &Value, pathname: &str) -> SoundCloudCardsPage
     let cards = doc
         .get("collection")
         .and_then(Value::as_array)
-        .map(|collection| collection.iter().flat_map(entry_cards).collect())
+        .map(|collection| collection.iter().flat_map(entry_cards).take(200).collect())
         .unwrap_or_default();
     let continuation = doc
         .get("next_href")
@@ -533,6 +539,18 @@ mod tests {
             soundcloud_trending_plan(Some("https://evil.example/mixed-selections?offset=20")),
             Err("Invalid SoundCloud continuation".to_owned())
         );
+        // A progress parameter without a value is the first page
+        // again, not a continuation.
+        for next in [
+            "https://api-v2.soundcloud.com/mixed-selections?offset=",
+            "https://api-v2.soundcloud.com/mixed-selections?offset",
+        ] {
+            assert_eq!(
+                soundcloud_trending_plan(Some(next)),
+                Err("Invalid SoundCloud continuation".to_owned()),
+                "{next}"
+            );
+        }
     }
 
     #[test]

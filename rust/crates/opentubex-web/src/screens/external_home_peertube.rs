@@ -185,7 +185,14 @@ fn pick_image(images: Option<&Value>, min_width: u32, host: &str) -> String {
             ]
             .into_iter()
             .find(|url| !url.is_empty())?;
-            Some((url, count(image, "width").unwrap_or(0) as u32))
+            // Clamp, not cast: a width past `u32::MAX` would wrap
+            // to a small one and win the smallest-fit pick.
+            Some((
+                url,
+                count(image, "width")
+                    .unwrap_or(0)
+                    .clamp(0, i64::from(u32::MAX)) as u32,
+            ))
         })
         .collect();
     core::pick_image(&candidates, min_width)
@@ -674,6 +681,19 @@ mod tests {
         assert_eq!(
             card.published,
             opentubex_core::platform_normalize::date_timestamp(Some("2026-01-10T00:00:00Z"))
+        );
+        // A width past u32::MAX clamps instead of wrapping to a
+        // small width that would win the thumbnail pick.
+        let mut huge = video();
+        huge["thumbnails"] = json!([
+            { "width": 4_294_967_396u64, "path": "/lazy-static/thumbnails/huge.jpg" },
+            { "width": 480, "path": "/lazy-static/thumbnails/fit.jpg" }
+        ]);
+        assert_eq!(
+            peertube_video_card(&huge, "videos.example.org")
+                .unwrap()
+                .thumbnail,
+            "https://videos.example.org/lazy-static/thumbnails/fit.jpg"
         );
         assert!(card
             .play_href()

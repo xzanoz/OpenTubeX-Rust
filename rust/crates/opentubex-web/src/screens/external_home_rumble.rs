@@ -425,7 +425,24 @@ fn opening_tags<'a>(html: &'a str, tag_name: &str) -> Vec<(usize, &'a str)> {
         {
             continue;
         }
-        if let Some(end) = html[at..].find('>') {
+        // A `>` inside a quoted attribute value does not end
+        // the tag; ending there would lose every attribute
+        // after it (href, src, class).
+        let mut quote: Option<u8> = None;
+        let end = html[at..].bytes().position(|byte| match quote {
+            Some(open) => {
+                if byte == open {
+                    quote = None;
+                }
+                false
+            }
+            None if byte == b'"' || byte == b'\'' => {
+                quote = Some(byte);
+                false
+            }
+            None => byte == b'>',
+        });
+        if let Some(end) = end {
             tags.push((at, &html[at..at + end + 1]));
             search_from = at + end + 1;
         }
@@ -528,11 +545,15 @@ fn text_content(html: &str) -> String {
 /// Rumble's own image hosts only; an image elsewhere is not contacted.
 fn image_url(value: Option<&str>) -> String {
     let url = normalize::https_url(value);
-    let host = url
+    let authority = url
         .strip_prefix("https://")
         .and_then(|rest| rest.split(['/', '?', '#']).next())
         .unwrap_or_default();
-    if rum::is_image_host(host) {
+    let (host, port) = match authority.split_once(':') {
+        Some((host, port)) => (host, Some(port)),
+        None => (authority, None),
+    };
+    if port.is_none_or(|port| port.is_empty() || port == "443") && rum::is_image_host(host) {
         url
     } else {
         String::new()
@@ -544,16 +565,21 @@ fn articles(html: &str) -> Vec<(&str, &str)> {
     // Lowercase once: per-article copies made parsing quadratic
     // on large pages.
     let lower = html.to_ascii_lowercase();
-    opening_tags(html, "article")
-        .into_iter()
-        .map(|(start, tag)| {
-            let content_start = start + tag.len();
-            let content_end = lower[content_start..]
-                .find("</article")
-                .map_or(html.len(), |found| content_start + found);
-            (tag, &html[content_start..content_end])
-        })
-        .collect()
+    let mut blocks = Vec::new();
+    for (start, tag) in opening_tags(html, "article").into_iter().take(1000) {
+        let content_start = start + tag.len();
+        let close = lower[content_start..].find("</article");
+        let content_end = close.map_or(html.len(), |found| content_start + found);
+        blocks.push((tag, &html[content_start..content_end]));
+        // An unclosed article swallows the rest of the page;
+        // rescanning it for every later article is quadratic
+        // on a crafted page, and those articles sit inside
+        // this one's content either way.
+        if close.is_none() {
+            break;
+        }
+    }
+    blocks
 }
 
 /// Video result blocks, the source's `parseVideoResults`, shared by
@@ -575,6 +601,9 @@ fn parse_video_results(html: &str) -> Vec<RumbleCard> {
             .any(|card| matches!(card, RumbleCard::Item(seen) if seen.id == item.id));
         if !seen {
             cards.push(RumbleCard::Item(item));
+            if cards.len() >= 500 {
+                break;
+            }
         }
     }
     cards
@@ -591,7 +620,7 @@ fn parse_home_results(html: &str) -> Vec<RumbleCard> {
             (RumbleCard::Item(seen), RumbleCard::Item(item)) => seen.id == item.id,
             _ => false,
         });
-        if !seen {
+        if !seen && cards.len() < 500 {
             cards.push(card);
         }
     }
@@ -629,7 +658,7 @@ fn parse_grid_results(html: &str) -> Vec<RumbleCard> {
             let seen = cards
                 .iter()
                 .any(|card| matches!(card, RumbleCard::Item(seen) if seen.id == item.id));
-            if !seen {
+            if !seen && cards.len() < 500 {
                 cards.push(RumbleCard::Item(item));
             }
         }
@@ -778,7 +807,7 @@ fn parse_video_result(article_tag: &str, block: &str) -> Option<ExternalItem> {
 /// Avatars are background images of classes like
 /// `user-image--img--id-0`, defined in the page's styles.
 fn parse_channel_results(html: &str) -> Vec<RumbleCard> {
-    let mut avatars: Vec<(String, String)> = Vec::new();
+    let mut avatars: std::collections::HashMap<String, String> = Default::default();
     let mut from = 0;
     while let Some(found) = html[from..].find(".user-image--img--id-") {
         let key_start = from + found + ".user-image--img--id-".len();
@@ -806,10 +835,7 @@ fn parse_channel_results(html: &str) -> Vec<RumbleCard> {
             // earlier one, as the source's map and the CSS
             // cascade both read it.
             let url = image_url(Some(url));
-            match avatars.iter_mut().find(|(seen, _)| seen == key) {
-                Some((_, seen_url)) => *seen_url = url,
-                None => avatars.push((key.to_owned(), url)),
-            }
+            avatars.insert(key.to_owned(), url);
         }
         from = key_end.max(from + found + 1);
     }
@@ -837,10 +863,7 @@ fn parse_channel_results(html: &str) -> Vec<RumbleCard> {
                 let end = rest
                     .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'))
                     .unwrap_or(rest.len());
-                avatars
-                    .iter()
-                    .find(|(key, _)| key == &rest[..end])
-                    .map(|(_, url)| url.clone())
+                avatars.get(&rest[..end]).cloned()
             })
             .unwrap_or_default();
         cards.push(RumbleCard::Channel(ExternalChannel {
@@ -854,6 +877,9 @@ fn parse_channel_results(html: &str) -> Vec<RumbleCard> {
             follower_count: follower_count(&text_content(block)),
             id,
         }));
+        if cards.len() >= 500 {
+            break;
+        }
     }
     cards
 }
@@ -977,6 +1003,16 @@ Second line</p></a></article>
         assert!(live.is_live);
         assert_eq!(live.view_count, Some(21));
         assert_eq!(live.duration, None);
+
+        // A `>` inside a quoted attribute does not end the tag,
+        // and the image host's default port still counts as it.
+        let quoted = r#"<article class="video-item" data-note="a > b"><a href="/v1quot1-quoted.html"><img class="video-item--img" src="https://cdn.rumble.cloud:443/q.jpg"><h3 class="video-item--title">Quoted</h3></a></article>"#;
+        let page = parse_rumble_list_page(&plan, quoted).unwrap();
+        assert_eq!(page.cards.len(), 1);
+        assert_eq!(
+            item(&page.cards[0]).thumbnail,
+            "https://cdn.rumble.cloud/q.jpg"
+        );
     }
 
     #[test]

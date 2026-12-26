@@ -81,6 +81,7 @@ pub fn dailymotion_video_cards(
         .map(Vec::as_slice)
         .unwrap_or_default();
     let mut cards: Vec<ExternalCard> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
     for entry in entries {
         let Some(item) = video_item(entry, now_ms) else {
             continue;
@@ -88,10 +89,7 @@ pub fn dailymotion_video_cards(
         let card = ExternalCard::from_result(&ExternalResult::Item(item));
         // Dedupe by video, not the card key: a repeat row may
         // carry thinner owner fields than the first copy.
-        if !cards
-            .iter()
-            .any(|kept| kept.platform == card.platform && kept.id == card.id)
-        {
+        if seen.insert((card.platform.clone(), card.id.clone())) {
             cards.push(card);
         }
     }

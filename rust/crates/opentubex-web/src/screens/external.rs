@@ -154,7 +154,10 @@ fn text(doc: &Value, key: &str) -> String {
 fn count(doc: &Value, key: &str) -> Option<i64> {
     doc.get(key)
         .and_then(Value::as_f64)
-        .filter(|value| value.is_finite() && *value >= 0.0)
+        // Past the JS safe-integer range the value is not a count
+        // this build can name; casting it would saturate to
+        // `i64::MAX` and render as a real duration or date.
+        .filter(|value| value.is_finite() && (0.0..=9_007_199_254_740_991.0).contains(value))
         .map(|value| value as i64)
 }
 
@@ -351,41 +354,49 @@ fn encode_query(value: &str) -> String {
 }
 
 /// `#/external-media?url=...`, the route `ExternalMedia.vue` plays.
+/// Only an http(s) page without credentials becomes a route: the
+/// model fields are public, and a `javascript:` address or one
+/// carrying a password must not ride into the hash route (and
+/// from there into history) unchecked, as in `video_card`.
 pub fn external_media_href(url: &str) -> Option<String> {
-    (!url.trim().is_empty()).then(|| format!("#/external-media?url={}", encode_query(url.trim())))
+    let url = url.trim();
+    let rest = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))?;
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    if authority.is_empty()
+        || authority.contains(['@', '\\'])
+        || url.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return None;
+    }
+    Some(format!("#/external-media?url={}", encode_query(url)))
+}
+
+fn external_id_href(route: &str, platform: &str, id: &str) -> Option<String> {
+    let (platform, id) = (platform.trim(), id.trim());
+    (!platform.is_empty() && !id.is_empty()).then(|| {
+        format!(
+            "#/{route}?platform={}&id={}",
+            encode_query(platform),
+            encode_query(id)
+        )
+    })
 }
 
 /// `#/external-channel?platform=...&id=...` (`getPlatformChannelRoute`).
 pub fn external_channel_href(platform: &str, id: &str) -> Option<String> {
-    (!platform.is_empty() && !id.is_empty()).then(|| {
-        format!(
-            "#/external-channel?platform={}&id={}",
-            encode_query(platform),
-            encode_query(id)
-        )
-    })
+    external_id_href("external-channel", platform, id)
 }
 
 /// `#/external-playlist?platform=...&id=...` (`getPlatformPlaylistRoute`).
 pub fn external_playlist_href(platform: &str, id: &str) -> Option<String> {
-    (!platform.is_empty() && !id.is_empty()).then(|| {
-        format!(
-            "#/external-playlist?platform={}&id={}",
-            encode_query(platform),
-            encode_query(id)
-        )
-    })
+    external_id_href("external-playlist", platform, id)
 }
 
 /// `#/external-category?platform=...&id=...` (`getPlatformCategoryRoute`).
 pub fn external_category_href(platform: &str, id: &str) -> Option<String> {
-    (!platform.is_empty() && !id.is_empty()).then(|| {
-        format!(
-            "#/external-category?platform={}&id={}",
-            encode_query(platform),
-            encode_query(id)
-        )
-    })
+    external_id_href("external-category", platform, id)
 }
 
 // ---------------------------------------------------------------- media.ccc.de
@@ -539,7 +550,9 @@ pub fn mediaccc_conference_from_value(doc: &Value) -> Option<(ExternalChannel, V
                 .collect()
         })
         .unwrap_or_default();
-    items.sort_by_key(|item| std::cmp::Reverse(item.published.unwrap_or(0)));
+    // `Reverse(Option)` keeps undated talks last, even behind a
+    // talk dated just before the epoch by its UTC offset.
+    items.sort_by_key(|item| std::cmp::Reverse(item.published));
     Some((channel, items))
 }
 
@@ -1151,6 +1164,7 @@ fn emote_choice(emote: Option<&Value>) -> Option<(String, String)> {
 /// with the modifications that name a modifier.
 fn unlockable_emotes(variants: Option<&Value>) -> Vec<TwitchUnlockableEmote> {
     let mut emotes: Vec<TwitchUnlockableEmote> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
     for variant in variants.and_then(Value::as_array).into_iter().flatten() {
         if variant.get("isUnlockable").and_then(Value::as_bool) != Some(true) {
             continue;
@@ -1158,7 +1172,7 @@ fn unlockable_emotes(variants: Option<&Value>) -> Vec<TwitchUnlockableEmote> {
         let Some((id, name)) = emote_choice(variant.get("emote")) else {
             continue;
         };
-        if emotes.iter().any(|emote| emote.id == id) {
+        if !seen.insert(id.clone()) {
             continue;
         }
         let modifications = variant
@@ -1464,10 +1478,9 @@ pub fn shell_fetch_platform(url: &str) -> Option<ShellFetchPlatform> {
 /// soundcloud.js does. The ID is the public web-app identifier;
 /// it still never appears in an error this file builds.
 pub fn soundcloud_url_with_client_id(url: &str, client_id: &str) -> String {
-    let (before_fragment, fragment) = match url.split_once('#') {
-        Some((before, fragment)) => (before, format!("#{fragment}")),
-        None => (url, String::new()),
-    };
+    // The fragment never reaches api-v2; dropping it keeps a
+    // `client_id` parked there out of the planned address.
+    let before_fragment = url.split('#').next().unwrap_or_default();
     let (base, query) = match before_fragment.split_once('?') {
         Some((base, query)) => (base, query),
         None => (before_fragment, ""),
@@ -1476,13 +1489,13 @@ pub fn soundcloud_url_with_client_id(url: &str, client_id: &str) -> String {
         .split('&')
         .filter(|pair| {
             !pair.is_empty()
-                && percent_decode_strict(pair.split('=').next().unwrap_or_default()).as_deref()
-                    != Some("client_id")
+                && !percent_decode_strict(pair.split('=').next().unwrap_or_default())
+                    .is_some_and(|key| key.eq_ignore_ascii_case("client_id"))
         })
         .map(str::to_owned)
         .collect();
     pairs.push(format!("client_id={}", encode_query(client_id)));
-    format!("{base}?{}{fragment}", pairs.join("&"))
+    format!("{base}?{}", pairs.join("&"))
 }
 
 /// One Bilibili answer body as the document the data layer folds.
@@ -2168,11 +2181,12 @@ pub fn ExternalItemCard(item: ExternalItem) -> impl IntoView {
         item.title.clone()
     };
     let thumb_label = title.clone();
+    let thumbnail = https_url(&item.thumbnail);
     view! {
         <article class="externalItemCard">
-            {(!item.thumbnail.is_empty()).then(|| {
+            {(!thumbnail.is_empty()).then(|| {
                 let thumb = view! {
-                    <img class="externalThumb" src=item.thumbnail.clone() alt="" loading="lazy" />
+                    <img class="externalThumb" src=thumbnail.clone() alt="" loading="lazy" />
                 };
                 match play.clone() {
                     Some(href) => view! {
@@ -2339,10 +2353,13 @@ pub fn cards_from_value(doc: &Value) -> Vec<ExternalCard> {
 }
 
 fn card_thumb(href: &Option<String>, src: &str, label: &str, class: &'static str) -> AnyView {
+    // Model fields are public; only an https image without
+    // credentials is contacted, whatever a caller put there.
+    let src = https_url(src);
     if src.is_empty() {
         return ().into_any();
     }
-    let thumb = view! { <img class=class src=src.to_owned() alt="" loading="lazy" /> };
+    let thumb = view! { <img class=class src=src alt="" loading="lazy" /> };
     match href {
         Some(href) => view! {
             <a href=href.clone() aria-label=label.to_owned()>{thumb}</a>
@@ -2481,6 +2498,7 @@ pub fn ExternalCardList(
 /// "Open on {platform}" (`Platforms.Open Website`), the original
 /// page one anchor away; nothing without a URL.
 fn original_link(url: &str, platform: &str) -> Option<impl IntoView> {
+    let url = https_url(url);
     (!url.is_empty()).then(|| {
         let label = tr_format(
             "Platforms.Open Website",
@@ -2488,7 +2506,7 @@ fn original_link(url: &str, platform: &str) -> Option<impl IntoView> {
             &[("platform", platform_name(platform))],
         );
         view! {
-            <p><a href=url.to_owned() target="_blank" rel="noreferrer">{label}</a></p>
+            <p><a href=url target="_blank" rel="noreferrer">{label}</a></p>
         }
     })
 }
@@ -2554,7 +2572,7 @@ pub fn ExternalChannelScreen(
                 );
                 view! {
                     <p class="externalResolvedPermalink">
-                        <a href=channel.url.clone() target="_blank" rel="noreferrer">{label}</a>
+                        <a href=https_url(&channel.url) target="_blank" rel="noreferrer">{label}</a>
                     </p>
                 }
             })}
@@ -2563,8 +2581,8 @@ pub fn ExternalChannelScreen(
                     {rumble_session_label(&FeedStatus::Ready)}
                 </p>
             })}
-            {(!channel.avatar.is_empty()).then(|| view! {
-                <img class="externalAvatar" src=channel.avatar.clone() alt="" loading="lazy" />
+            {(!https_url(&channel.avatar).is_empty()).then(|| view! {
+                <img class="externalAvatar" src=https_url(&channel.avatar) alt="" loading="lazy" />
             })}
             {channel.follower_count.map(|followers| view! {
                 <p class="externalFollowers">
@@ -2636,8 +2654,8 @@ pub fn ExternalPlaylistScreen(
         <section class="externalPlaylistPage" aria-busy=busy>
             <h2>{heading.clone()}</h2>
             <p class="externalPlatform">{platform_name(&playlist.platform).to_owned()}</p>
-            {(!playlist.thumbnail.is_empty()).then(|| view! {
-                <img class="externalThumb" src=playlist.thumbnail.clone() alt="" loading="lazy" />
+            {(!https_url(&playlist.thumbnail).is_empty()).then(|| view! {
+                <img class="externalThumb" src=https_url(&playlist.thumbnail) alt="" loading="lazy" />
             })}
             {(!playlist.author.is_empty()).then(|| {
                 let author = playlist.author.clone();
@@ -2690,8 +2708,8 @@ pub fn ExternalCategoryScreen(
         <section class="externalCategoryPage" aria-busy=busy>
             <h2>{heading.clone()}</h2>
             <p class="externalPlatform">{platform_name(&category.platform).to_owned()}</p>
-            {(!category.thumbnail.is_empty()).then(|| view! {
-                <img class="externalThumb" src=category.thumbnail.clone() alt="" loading="lazy" />
+            {(!https_url(&category.thumbnail).is_empty()).then(|| view! {
+                <img class="externalThumb" src=https_url(&category.thumbnail) alt="" loading="lazy" />
             })}
             {category.viewer_count.map(|viewers| view! {
                 <p class="externalItemMeta">
@@ -2970,7 +2988,9 @@ pub fn bilibili_live_hls_url(doc: &Value) -> Result<String, String> {
         let message = doc
             .get("message")
             .and_then(Value::as_str)
-            .filter(|message| !message.trim().is_empty());
+            .map(str::trim)
+            .filter(|message| !message.is_empty())
+            .map(|message| message.chars().take(200).collect::<String>());
         return Err(match message {
             Some(message) => format!("Bilibili live API refused the stream: {message}"),
             None => format!("Bilibili live API refused the stream (code {code})"),
@@ -3026,16 +3046,26 @@ pub fn bilibili_live_hls_url(doc: &Value) -> Result<String, String> {
                 };
                 if !host.starts_with("https://")
                     || !(extra.is_empty() || extra.starts_with('?'))
-                    || [host, base_url, extra]
-                        .iter()
-                        .any(|part| part.chars().any(char::is_whitespace))
+                    || [host, base_url, extra].iter().any(|part| {
+                        part.chars()
+                            .any(|c| c.is_whitespace() || c.is_control() || c == '\\')
+                    })
                 {
                     continue;
                 }
                 let url = format!("{host}{base_url}{extra}");
                 // No credentials or port smuggled in the host
-                // part, as at every other URL boundary here.
-                if site_page(&url, false, |_| true).is_none() {
+                // part, as at every other URL boundary here, and
+                // the stream host is a public name: an IP literal,
+                // `localhost`, or a single label would point the
+                // player at the local network, not a CDN.
+                let public_host = site_page(&url, false, |_| true).is_some_and(|page| {
+                    page.host.contains('.')
+                        && !page.host.ends_with(".local")
+                        && !page.host.ends_with(".localhost")
+                        && page.host.parse::<std::net::IpAddr>().is_err()
+                });
+                if !public_host {
                     continue;
                 }
                 if best.as_ref().is_none_or(|(held, _)| rank > *held) {
@@ -3199,7 +3229,7 @@ pub fn ExternalEmbed(
     } else {
         item.title.clone()
     };
-    let poster = item.thumbnail.clone();
+    let poster = https_url(&item.thumbnail);
     view! {
         <div class="externalEmbed">
             {match playback {
@@ -3578,8 +3608,8 @@ pub fn ExternalMediaScreen(
         <section class="externalMediaPage" aria-busy=busy>
             <h2>{heading.clone()}</h2>
             <p class="externalPlatform">{platform_name(&item.platform).to_owned()}</p>
-            {(!embed_playable && !item.thumbnail.is_empty()).then(|| view! {
-                <img class="externalThumb" src=item.thumbnail.clone() alt="" loading="lazy" />
+            {(!embed_playable && !https_url(&item.thumbnail).is_empty()).then(|| view! {
+                <img class="externalThumb" src=https_url(&item.thumbnail) alt="" loading="lazy" />
             })}
             {(!item.author.is_empty()).then(|| {
                 let author = item.author.clone();
@@ -3912,10 +3942,10 @@ pub fn TwitchScreen(
                                     );
                                     view! {
                                         <li><article class="externalItemCard">
-                                            {(!category.thumbnail.is_empty()).then(|| view! {
+                                            {(!https_url(&category.thumbnail).is_empty()).then(|| view! {
                                                 <img
                                                     class="externalThumb"
-                                                    src=category.thumbnail.clone()
+                                                    src=https_url(&category.thumbnail)
                                                     alt=""
                                                     loading="lazy"
                                                 />
@@ -4945,7 +4975,7 @@ pub fn TwitchRewardsPanel(
                             let reward_id = reward.id.clone();
                             view! {
                                 <li class="twitchReward">
-                                    {reward.image.clone().map(|src| view! {
+                                    {reward.image.as_deref().map(https_url).filter(|src| !src.is_empty()).map(|src| view! {
                                         <img class="twitchRewardImage" src=src alt="" loading="lazy" />
                                     })}
                                     <span class="twitchRewardTitle">{title}</span>
@@ -5147,6 +5177,24 @@ mod tests {
         );
         assert_eq!(external_category_href("twitch", ""), None);
         assert_eq!(external_media_href("  "), None);
+        // A credentialed or script address never becomes a route,
+        // and id hrefs trim like the video card's do.
+        for url in [
+            "javascript:alert(1)",
+            "https://user:pw@example.test/v",
+            "https:///v",
+            "https://example.test\\@evil.example/v",
+            "https://example.test/a b",
+        ] {
+            assert_eq!(external_media_href(url), None, "{url}");
+        }
+        assert_eq!(
+            external_channel_href(" mediaccc ", " 38c3 ").as_deref(),
+            Some("#/external-channel?platform=mediaccc&id=38c3")
+        );
+        assert!(original_link("javascript:alert(1)", "twitch").is_none());
+        assert!(original_link("https://user:pw@example.test/", "twitch").is_none());
+        assert!(original_link("https://www.twitch.tv/example", "twitch").is_some());
     }
 
     #[test]
@@ -6096,6 +6144,15 @@ mod tests {
             ),
             "https://api-v2.soundcloud.com/users/1?x=1&client_id=new"
         );
+        // A differently cased key is replaced too, and a fragment
+        // (with any ID parked in it) does not survive planning.
+        assert_eq!(
+            soundcloud_url_with_client_id(
+                "https://api-v2.soundcloud.com/users/1?Client_Id=old&x=1#client_id=older",
+                "new"
+            ),
+            "https://api-v2.soundcloud.com/users/1?x=1&client_id=new"
+        );
     }
 
     #[test]
@@ -6545,6 +6602,16 @@ mod tests {
                         "codec_name": "avc", "current_qn": 10000,
                         "base_url": "/live/index.m3u8",
                         "url_info": [{ "host": "https://user@evil.example", "extra": "" }],
+                    }]},
+                ]}],
+            }}}}),
+            // A local-network stream host is not a CDN.
+            json!({ "code": 0, "data": { "live_status": 1, "playurl_info": { "playurl": {
+                "stream": [{ "protocol_name": "http_hls", "format": [{
+                    "format_name": "ts", "codec": [{
+                        "codec_name": "avc", "current_qn": 10000,
+                        "base_url": "/live/index.m3u8",
+                        "url_info": [{ "host": "https://127.0.0.1", "extra": "" }],
                     }]},
                 ]}],
             }}}}),

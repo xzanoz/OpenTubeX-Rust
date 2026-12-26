@@ -147,7 +147,7 @@ pub fn ccc_recent_talk_cards(doc: &Value, limit: usize) -> Vec<ExternalCard> {
         .iter()
         .filter_map(|event| mediaccc::parse_event(event.as_ref(), None))
         .collect();
-    items.sort_by_key(|item| std::cmp::Reverse(item.published.unwrap_or(0)));
+    items.sort_by_key(|item| std::cmp::Reverse(item.published));
     items.truncate(limit);
     items
         .iter()

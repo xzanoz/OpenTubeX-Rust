@@ -95,12 +95,18 @@ pub fn odysee_search_ids(hits: &Value) -> Result<Vec<String>, String> {
         .as_array()
         .ok_or_else(|| "Odysee returned no search results".to_owned())?;
     let mut ids: Vec<String> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
     for id in hits
         .iter()
         .filter_map(|hit| hit.get("claimId").and_then(Value::as_str))
         .filter(|id| od::is_claim_id(id))
     {
-        if !ids.iter().any(|kept| kept == id) {
+        // One lighthouse page names at most PAGE_SIZE hits; more
+        // would only bloat the follow-up claim_search body.
+        if ids.len() >= od::PAGE_SIZE as usize {
+            break;
+        }
+        if seen.insert(id) {
             ids.push(id.to_owned());
         }
     }
@@ -146,11 +152,11 @@ fn result(doc: &Value) -> Result<&Value, String> {
         .ok_or_else(|| "Odysee returned no result".to_owned())
 }
 
-fn claims(doc: &Value) -> Result<Vec<Value>, String> {
+fn claims(doc: &Value) -> Result<Vec<&Value>, String> {
     Ok(result(doc)?
         .get("items")
         .and_then(Value::as_array)
-        .cloned()
+        .map(|items| items.iter().collect())
         .unwrap_or_default())
 }
 
@@ -335,8 +341,9 @@ fn channel(claim: &Value) -> Option<ExternalChannel> {
 /// repost and its original can share a page).
 fn page(results: Vec<ExternalResult>, continuation: Option<String>) -> ExternalPage {
     let mut kept: Vec<ExternalResult> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
     for result in results {
-        if !kept.iter().any(|seen| seen.key() == result.key()) {
+        if seen.insert(result.key()) {
             kept.push(result);
         }
     }
@@ -374,7 +381,7 @@ pub fn odysee_home_page(
         .unwrap_or(0.0)
         .ceil() as u32;
     let results = claims(doc)?
-        .iter()
+        .into_iter()
         .filter_map(|claim| item(claim, now_ms))
         .map(ExternalResult::Item)
         .collect();
@@ -414,6 +421,7 @@ pub fn odysee_search_page(
         claims
             .iter()
             .find(|claim| claim.get("claim_id").and_then(Value::as_str) == Some(id.as_str()))
+            .copied()
     });
     let results: Vec<ExternalResult> = if search_type == "channels" {
         ordered
@@ -651,6 +659,11 @@ mod tests {
             odysee_search_ids(&json!({ "hits": [] })),
             Err("Odysee returned no search results".to_owned())
         );
+        // More hits than one lighthouse page cap at PAGE_SIZE.
+        let many: Vec<Value> = (0..30)
+            .map(|n| json!({ "claimId": format!("{n:040x}") }))
+            .collect();
+        assert_eq!(odysee_search_ids(&Value::Array(many)).unwrap().len(), 20);
     }
 
     #[test]
