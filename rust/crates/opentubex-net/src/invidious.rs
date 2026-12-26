@@ -794,12 +794,12 @@ impl<T: Transport> InvidiousClient<T> {
 
     pub fn get_hashtag(&self, hashtag: &str, page: u32, now_ms: i64) -> Result<Vec<Value>> {
         // The caller passes the decoded tag (the JS view runs
-        // `decodeURIComponent` on the route param), so encode it as one
-        // path segment: a raw space, `#`, `?`, or `/` would otherwise
-        // split or truncate the URL the JS builds by concatenation.
+        // `decodeURIComponent` on the route param); `api_call`
+        // encodes it as one path segment, so a raw space, `#`,
+        // `?`, or `/` cannot split or truncate the URL.
         let response = self.api_call(
             "hashtag",
-            &encode_path_segment(hashtag),
+            hashtag,
             None,
             &[("page", page.to_string())],
         )?;
