@@ -573,9 +573,9 @@ fn channel_tab_endpoint(tab: Option<&str>) -> Option<&'static str> {
     Some(match tab? {
         "videos" => "videos",
         "shorts" => "shorts",
-        "live" => "streams",
+        "live" | "streams" => "streams",
         "playlists" => "playlists",
-        "community" => "community",
+        "community" | "posts" => "community",
         "releases" => "releases",
         "shows" => "shows",
         "podcasts" => "podcasts",
@@ -814,7 +814,7 @@ pub fn merge_route_documents(route: &Route, mut docs: Vec<Value>) -> Result<Valu
 /// A document without a `videos` array reads as an empty playlist
 /// instead of failing the route. The net crate's
 /// `parse_playlist_info` is the same normalization for its path.
-fn playlist_document(mut doc: Value) -> Value {
+pub fn playlist_document(mut doc: Value) -> Value {
     let Some(object) = doc.as_object_mut() else {
         return doc;
     };

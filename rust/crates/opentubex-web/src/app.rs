@@ -210,10 +210,12 @@ use crate::data::{
     external_fetch_requests, external_home_next_requests, external_platforms,
     feed_cache_after_response, feed_cache_revalidation, innertube_context_from_settings,
     invidious_instance, merge_external_home_documents, merge_page_items, next_page_url, page_items,
-    paged_route_url, parse_route, route_backend_plan, trending_region, AppData, Backend,
-    ExternalRequest, ExternalTarget, FeedCache, FeedCacheError, FeedRevalidation, InnertubeContext,
-    Route,
+    paged_route_url, parse_route, playlist_document, route_backend_plan, trending_region, AppData,
+    Backend, ExternalRequest, ExternalTarget, FeedCache, FeedCacheError, FeedRevalidation,
+    InnertubeContext, Route,
 };
+#[cfg(target_arch = "wasm32")]
+use crate::data::{innertube_search_document, innertube_search_request};
 use crate::screens::external::cards_from_value;
 use crate::screens::external::{
     categories_from_value, channels_from_value, items_from_value, playlists_from_value,
@@ -5404,10 +5406,25 @@ fn initial_page(route: &Route, doc: Value) -> RoutePage {
             .filter(|token| next_page_url("", route, token).is_some())
             .map(NextPage::Continuation),
         Route::Watch { .. } => continuation_from_document(&doc).map(NextPage::Continuation),
+        // A local (Innertube) search document is an object with
+        // `results` and its own continuation; paging it by
+        // Invidious page number mixes backends. No token means
+        // the local last page, however many rows it held. The
+        // Invidious answer is a bare array and pages by number.
+        Route::Search { .. } if doc.get("results").is_some() => {
+            continuation_from_document(&doc).map(NextPage::Continuation)
+        }
         Route::Search { .. } | Route::Hashtag { .. } if !items.is_empty() => {
             Some(NextPage::Page(2))
         }
-        Route::Playlist { .. } if !items.is_empty() && !playlist_complete(&doc, items.len()) => {
+        // `pageVideoCount` counts rows before unavailable ones
+        // dropped out: an all-unavailable first page still has
+        // a next page, and completeness counts fetched rows,
+        // not the playable ones left.
+        Route::Playlist { .. }
+            if playlist_fetched_rows(&doc, items.len()) > 0
+                && !playlist_complete(&doc, playlist_fetched_rows(&doc, items.len())) =>
+        {
             Some(NextPage::Page(2))
         }
         _ => None,
@@ -5419,6 +5436,17 @@ fn initial_page(route: &Route, doc: Value) -> RoutePage {
         loading_more: false,
         load_error: None,
     }
+}
+
+/// Rows fetched so far for a playlist document, unavailable
+/// included: `fetchedRows` once paging wrote it, else the first
+/// page's `pageVideoCount`, else the rows still held.
+fn playlist_fetched_rows(doc: &Value, held: usize) -> usize {
+    doc.get("fetchedRows")
+        .or_else(|| doc.get("pageVideoCount"))
+        .and_then(Value::as_u64)
+        .map(|rows| rows as usize)
+        .unwrap_or(held)
 }
 
 /// Whether a playlist document's `videoCount` says `held` rows
@@ -5466,20 +5494,38 @@ fn apply_next_page(page: &mut RoutePage, route: &Route, result: Result<Value, St
         }
     };
     page.load_error = None;
-    let fetched = page_items(&doc).len();
+    // Playlist pages normalize like the first (unavailable rows
+    // drop, feed rows normalize); `fetched` stays the raw row
+    // count so an all-unavailable page still advances instead
+    // of looking like the end, and completeness counts every
+    // fetched row against `videoCount`.
+    let doc = if matches!(route, Route::Playlist { .. }) {
+        playlist_document(doc)
+    } else {
+        doc
+    };
+    let fetched = playlist_fetched_rows(&doc, page_items(&doc).len());
+    let fetched_before = playlist_fetched_rows(&page.doc, page.items.len());
     let added = merge_page_items(&mut page.items, page_items(&doc));
+    if matches!(route, Route::Playlist { .. }) {
+        let total = fetched_before + fetched;
+        if let Some(object) = page.doc.as_object_mut() {
+            object.insert("fetchedRows".to_owned(), Value::from(total as u64));
+        }
+    }
     page.next = match &page.next {
         Some(NextPage::Continuation(previous)) if added > 0 => continuation_from_document(&doc)
             .filter(|token| {
                 token != previous
-                    && next_page_api_url("", route, &NextPage::Continuation(token.clone()))
-                        .is_some()
+                    && (matches!(route, Route::Search { .. })
+                        || next_page_api_url("", route, &NextPage::Continuation(token.clone()))
+                            .is_some())
             })
             .map(NextPage::Continuation),
         Some(NextPage::Page(number)) if fetched > 0 => {
+            let held = playlist_fetched_rows(&page.doc, page.items.len());
             let complete = matches!(route, Route::Playlist { .. })
-                && (playlist_complete(&doc, page.items.len())
-                    || playlist_complete(&page.doc, page.items.len()));
+                && (playlist_complete(&doc, held) || playlist_complete(&page.doc, held));
             (!complete).then(|| NextPage::Page(number + 1))
         }
         _ => None,
@@ -8858,7 +8904,13 @@ fn start_route_fetch(
 /// The outcome folds back only while the cache still holds
 /// this route's page awaiting that same next page, so a late
 /// answer never lands on another route.
-fn load_more(cache: RouteFetchCache, route: Route, instance: String, plan: Vec<Backend>) {
+fn load_more(
+    cache: RouteFetchCache,
+    route: Route,
+    instance: String,
+    plan: Vec<Backend>,
+    context: Option<InnertubeContext>,
+) {
     let base = load_more_cache_key(&instance, &plan, &route);
     let mut attempt = None;
     cache.update(|cached| {
@@ -8873,6 +8925,22 @@ fn load_more(cache: RouteFetchCache, route: Route, instance: String, plan: Vec<B
     let Some((key, next)) = attempt else {
         return;
     };
+    // Local search pages by its Innertube continuation, never
+    // by an Invidious page number (mixed plans included).
+    if let (Route::Search { .. }, NextPage::Continuation(token)) = (&route, &next) {
+        start_search_continuation(cache, key, route, next.clone(), token.clone(), context);
+        return;
+    }
+    if instance.is_empty() {
+        finish_load_more(
+            cache,
+            key,
+            route,
+            next,
+            Err("No Invidious instance is configured.".to_owned()),
+        );
+        return;
+    }
     let Some(url) = next_page_api_url(&instance, &route, &next) else {
         finish_load_more(
             cache,
@@ -8939,6 +9007,80 @@ fn start_load_more(
     );
 }
 
+#[cfg(target_arch = "wasm32")]
+fn start_search_continuation(
+    cache: RouteFetchCache,
+    key: String,
+    route: Route,
+    next: NextPage,
+    token: String,
+    context: Option<InnertubeContext>,
+) {
+    let Some(context) = context else {
+        finish_load_more(
+            cache,
+            key,
+            route,
+            next,
+            Err("the local API has no session for this route".to_owned()),
+        );
+        return;
+    };
+    let Some(request) = innertube_search_request(&context, "", None, Some(&token)) else {
+        finish_load_more(
+            cache,
+            key,
+            route,
+            next,
+            Err("the local API has no session for this route".to_owned()),
+        );
+        return;
+    };
+    let finish: Box<dyn FnOnce(Result<Value, String>)> = Box::new(move |result| {
+        finish_load_more(
+            cache,
+            key,
+            route,
+            next,
+            result.and_then(|raw| innertube_search_document(&raw)),
+        )
+    });
+    if in_tauri_shell() {
+        invoke_shell(
+            "innertube_fetch",
+            json!({
+                "endpoint": "search",
+                "body": request.body,
+                "apiKey": context.api_key,
+            }),
+            finish,
+        );
+    } else {
+        fetch_post_json(request, finish);
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn start_search_continuation(
+    cache: RouteFetchCache,
+    key: String,
+    route: Route,
+    next: NextPage,
+    _token: String,
+    _context: Option<InnertubeContext>,
+) {
+    finish_load_more(
+        cache,
+        key,
+        route,
+        next,
+        Err(
+            "Fetching needs the browser or the Tauri shell; this host build has neither."
+                .to_owned(),
+        ),
+    );
+}
+
 /// Load more button plus its error note, under a paginated
 /// route's items. Nothing renders on the last page; a failed
 /// attempt keeps the button as the retry and says why above it.
@@ -8948,14 +9090,14 @@ fn load_more_view(
     snapshot: &AppData,
     page: &RoutePage,
 ) -> AnyView {
-    let Some(instance) = invidious_instance(snapshot) else {
-        return view! { <span></span> }.into_any();
-    };
+    let instance = invidious_instance(snapshot).unwrap_or_default();
     let plan = route_backend_plan(snapshot, &route);
-    // Search pages by Invidious page number here; a local-only
-    // plan has no next page to offer until the Innertube
-    // continuation is wired, so no button instead of a dead one.
-    if matches!(route, Route::Search { .. }) && !plan.contains(&Backend::Invidious) {
+    let context = innertube_context_from_settings(snapshot);
+    // A local search continuation needs no instance; every
+    // other next page does.
+    let local_search = matches!(route, Route::Search { .. })
+        && matches!(page.next, Some(NextPage::Continuation(_)));
+    if instance.is_empty() && !local_search {
         return view! { <span></span> }.into_any();
     }
     let error = page.load_error.clone();
@@ -8978,7 +9120,15 @@ fn load_more_view(
                 class="load-more"
                 disabled=loading
                 aria-busy=loading.then_some("true")
-                on:click=move |_| load_more(cache, route.clone(), instance.clone(), plan.clone())
+                on:click=move |_| {
+                    load_more(
+                        cache,
+                        route.clone(),
+                        instance.clone(),
+                        plan.clone(),
+                        context.clone(),
+                    )
+                }
             >
                 <svg
                     aria-hidden="true"
@@ -9851,7 +10001,7 @@ fn channel_tab_content(
                 view! { <p class="channel-description">{description}</p> }.into_any()
             }
         }
-        Some("playlists") => {
+        Some("playlists" | "releases" | "shows" | "podcasts" | "courses") => {
             if items.is_empty() {
                 return view! { <p class="empty">"No playlists"</p> }.into_any();
             }
@@ -10404,6 +10554,9 @@ fn render_destination(
                                         SearchKind::Playlist => {
                                             Route::Playlist { id: item.id }
                                         }
+                                        SearchKind::Hashtag => {
+                                            Route::Hashtag { tag: item.id }
+                                        }
                                     });
                                 },
                             )
@@ -10436,6 +10589,10 @@ fn render_destination(
                             "shorts",
                             "live",
                             "playlists",
+                            "releases",
+                            "shows",
+                            "podcasts",
+                            "courses",
                             "community",
                             "search",
                             "about",
@@ -10493,6 +10650,7 @@ fn render_destination(
                                                 fetch_route.clone(),
                                                 instance,
                                                 plan.clone(),
+                                                None,
                                             );
                                         }
                                     })
@@ -10503,6 +10661,7 @@ fn render_destination(
                                                 retry_route.clone(),
                                                 instance,
                                                 retry_plan.clone(),
+                                                None,
                                             );
                                         }
                                     })
@@ -10646,6 +10805,12 @@ fn render_destination(
                     ),
                 };
                 let channel_id = id.clone();
+                let subscribe_record = json!({
+                    "id": info.id,
+                    "name": info.name,
+                    "handle": info.handle,
+                    "thumbnail": info.thumbnail_url,
+                });
                 view! {
                     <div>
                         <ChannelHeader
@@ -10661,7 +10826,9 @@ fn render_destination(
                             on_subscribe=Callback::new(move |channel_id: String| {
                                 data.update(|data| {
                                     if !data.remove_subscription(&channel_id) {
-                                        data.add_subscription(json!({ "id": channel_id }));
+                                        let mut record = subscribe_record.clone();
+                                        record["id"] = json!(channel_id);
+                                        data.add_subscription(record);
                                     }
                                 });
                             })
@@ -11347,6 +11514,7 @@ fn render_destination(
                                                 fetch_route.clone(),
                                                 instance,
                                                 plan.clone(),
+                                                None,
                                             );
                                         }
                                     })
@@ -16169,6 +16337,18 @@ mod tests {
             Some(NextPage::Page(2))
         );
         assert_eq!(initial_page(&search, json!([])).next, None);
+        // Local search pages by its own continuation, and a
+        // local document without one is the last page even
+        // with rows held (never an Invidious page 2).
+        let local = initial_page(
+            &search,
+            json!({"results": [{"videoId": "v1"}], "continuation": "tok"}),
+        );
+        assert_eq!(local.next, Some(NextPage::Continuation("tok".into())));
+        assert_eq!(
+            initial_page(&search, json!({"results": [{"videoId": "v1"}]})).next,
+            None
+        );
         // Playlist stops when videoCount says page one is all.
         let playlist = Route::Playlist { id: "p1".into() };
         assert_eq!(
@@ -16186,6 +16366,15 @@ mod tests {
             )
             .next,
             None
+        );
+        // An all-unavailable first page still pages on.
+        assert_eq!(
+            initial_page(
+                &playlist,
+                json!({"videoCount": 3, "pageVideoCount": 2, "videos": []})
+            )
+            .next,
+            Some(NextPage::Page(2))
         );
         // Hashtag pages by number over its `results` rows.
         let hashtag = Route::Hashtag { tag: "x".into() };

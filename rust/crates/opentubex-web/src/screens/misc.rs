@@ -5525,6 +5525,7 @@ pub enum SearchKind {
     Video,
     Channel,
     Playlist,
+    Hashtag,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -5547,15 +5548,29 @@ impl SearchResultItem {
         let kind = match text(doc, "type").trim().to_lowercase().as_str() {
             "channel" => SearchKind::Channel,
             "playlist" => SearchKind::Playlist,
+            "hashtag" => SearchKind::Hashtag,
             _ => SearchKind::Video,
         };
         let id_key = match kind {
             SearchKind::Video => "videoId",
             SearchKind::Channel => "authorId",
             SearchKind::Playlist => "playlistId",
+            // Invidious hashtag rows carry no ID field: the tag
+            // rides `url` (`/hashtag/<tag>`) and `title`.
+            SearchKind::Hashtag => "url",
         };
         let mut id = text(doc, id_key);
-        if id.is_empty() {
+        if kind == SearchKind::Hashtag {
+            id = id
+                .rsplit('/')
+                .next()
+                .unwrap_or_default()
+                .trim_start_matches('#')
+                .to_owned();
+            if id.is_empty() {
+                id = text(doc, "title").trim().trim_start_matches('#').to_owned();
+            }
+        } else if id.is_empty() {
             id = text(doc, "id");
         }
         let mut title = text(doc, "title");
@@ -5582,7 +5597,7 @@ impl SearchResultItem {
                     cover
                 }
             }
-            SearchKind::Video => String::new(),
+            SearchKind::Video | SearchKind::Hashtag => String::new(),
         };
         Self {
             kind,
@@ -5622,14 +5637,15 @@ pub fn search_results_from_value(doc: &Value) -> Vec<SearchResultItem> {
         .unwrap_or_default()
 }
 
-/// `(videos, channels, playlists)` in a result list.
-pub fn count_by_kind(items: &[SearchResultItem]) -> (usize, usize, usize) {
+/// `(videos, channels, playlists, hashtags)` in a result list.
+pub fn count_by_kind(items: &[SearchResultItem]) -> (usize, usize, usize, usize) {
     items
         .iter()
-        .fold((0, 0, 0), |(v, c, p), item| match item.kind {
-            SearchKind::Video => (v + 1, c, p),
-            SearchKind::Channel => (v, c + 1, p),
-            SearchKind::Playlist => (v, c, p + 1),
+        .fold((0, 0, 0, 0), |(v, c, p, h), item| match item.kind {
+            SearchKind::Video => (v + 1, c, p, h),
+            SearchKind::Channel => (v, c + 1, p, h),
+            SearchKind::Playlist => (v, c, p + 1, h),
+            SearchKind::Hashtag => (v, c, p, h + 1),
         })
 }
 
@@ -5673,6 +5689,7 @@ pub fn SearchResults(
                                     SearchKind::Video => "video",
                                     SearchKind::Channel => "channel",
                                     SearchKind::Playlist => "playlist",
+                                    SearchKind::Hashtag => "hashtag",
                                 };
                                 let initial = item
                                     .title
@@ -5741,6 +5758,10 @@ pub const CHANNEL_TABS: &[(&str, &str)] = &[
     ("shorts", "Shorts"),
     ("live", "Live"),
     ("playlists", "Playlists"),
+    ("releases", "Releases"),
+    ("shows", "Shows"),
+    ("podcasts", "Podcasts"),
+    ("courses", "Courses"),
     ("community", "Community"),
     ("about", "About"),
     ("search", "Search"),
@@ -5792,7 +5813,7 @@ impl ChannelInfo {
             id: text(doc, "authorId"),
             name: text(doc, "author"),
             handle: text(doc, "authorHandle"),
-            subscriber_count: number(doc, "subCount"),
+            subscriber_count: number(doc, "subCount").filter(|n| *n >= 0),
             verified: flag(doc, "authorVerified"),
             banner_url: text(doc, "authorBanners"),
             thumbnail_url: text(doc, "authorThumbnails"),
@@ -5964,8 +5985,8 @@ impl PlaylistInfo {
             channel_name: text(doc, "author"),
             channel_id: text(doc, "authorId"),
             description: text(doc, "description"),
-            video_count: number(doc, "videoCount"),
-            view_count: number(doc, "viewCount"),
+            video_count: number(doc, "videoCount").filter(|n| *n >= 0),
+            view_count: number(doc, "viewCount").filter(|n| *n >= 0),
         }
     }
 }
@@ -9022,11 +9043,14 @@ mod tests {
             {"type": "video", "videoId": "a", "title": "One again"},
             {"type": "channel", "authorId": "a", "author": "Chan"},
             {"type": "playlist", "playlistId": "p", "title": "List"},
+            {"type": "hashtag", "url": "/hashtag/rust", "title": "#rust"},
             {"type": "video", "title": "No id"},
             {"type": "video", "videoId": "b"}
         ]}));
-        assert_eq!(items.len(), 3);
-        assert_eq!(count_by_kind(&items), (1, 1, 1));
+        assert_eq!(items.len(), 4);
+        assert_eq!(count_by_kind(&items), (1, 1, 1, 1));
+        assert_eq!(items[3].kind, SearchKind::Hashtag);
+        assert_eq!(items[3].id, "rust");
         assert_eq!(items[1].title, "Chan");
         assert!(search_results_from_value(&json!(null)).is_empty());
         // Whitespace-only ids/titles are incomplete rows too.

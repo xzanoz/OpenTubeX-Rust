@@ -430,8 +430,8 @@ impl HashtagInfo {
         let counts = doc.get("counts").unwrap_or(doc);
         Self {
             tag: normalize_hashtag(&text(doc, "hashtag")),
-            video_count: number(counts, "videoCount"),
-            channel_count: number(counts, "channelCount"),
+            video_count: number(counts, "videoCount").filter(|n| *n >= 0),
+            channel_count: number(counts, "channelCount").filter(|n| *n >= 0),
             videos: videos_from_value(doc.get("videos").unwrap_or(&Value::Null)),
             shorts: videos_from_value(doc.get("shorts").unwrap_or(&Value::Null)),
             has_more: flag(doc, "hasMore"),
@@ -6484,7 +6484,9 @@ pub fn channel_search_results_from_value(doc: &Value) -> Vec<ChannelSearchResult
         .filter(|row| {
             !row.id.is_empty()
                 && !row.title.is_empty()
-                && seen.insert((row.kind.clone(), row.id.clone()))
+                // Same video as shorts and videos is one row;
+                // playlists keep their own ID namespace.
+                && seen.insert((row.kind == "playlists", row.id.clone()))
         })
         .collect()
 }
@@ -6594,7 +6596,7 @@ fn channel_search_meta(row: &ChannelSearchResult) -> String {
     match row.kind.as_str() {
         "live" => parts.push(tr("Global.Live", "Live")),
         "playlists" => {
-            if let Some(count) = row.video_count {
+            if let Some(count) = row.video_count.filter(|n| *n >= 0) {
                 parts.push(tr_count(
                     "Global.Counts.Video Count",
                     "{count} videos",
@@ -10455,13 +10457,23 @@ mod tests {
             {"type": "video", "videoId": "v5", "title": "Saved",
              "channelSearchResultType": "unlisted", "lengthSeconds": 60},
             {"type": "video", "videoId": "v1", "title": "Long again"},
+            {"type": "video", "videoId": "v2", "title": "Short as video", "lengthSeconds": 600},
+            {"type": "playlist", "playlistId": "v2", "title": "Same id playlist"},
             {"type": "channel", "authorId": "c1", "title": "Chan"},
             {"type": "video", "title": "No id"}
         ]));
         let kinds: Vec<&str> = rows.iter().map(|row| row.kind.as_str()).collect();
         assert_eq!(
             kinds,
-            ["videos", "shorts", "live", "live", "playlists", "unlisted"]
+            [
+                "videos",
+                "shorts",
+                "live",
+                "live",
+                "playlists",
+                "unlisted",
+                "playlists"
+            ]
         );
         assert_eq!(rows[4].video_count, Some(9));
         assert!(channel_search_results_from_value(&json!(null)).is_empty());
