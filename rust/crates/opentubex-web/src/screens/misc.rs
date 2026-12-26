@@ -6877,20 +6877,31 @@ fn clean_watch_text(value: &str, max: usize, keep_newlines: bool) -> String {
 /// The one gate every chapter source passes, document or
 /// SponsorBlock fetch alike: chapters at or past a known
 /// duration drop, the list caps at 512 (one button each in the
-/// chapter nav), and titles lose control/bidi characters.
+/// chapter nav), and titles lose control/bidi characters. A
+/// negative or non-finite start drops here too, not only in
+/// `set_chapters`: a source whose chapters are all unusable
+/// must read as empty so the next source (description,
+/// SponsorBlock) still gets its turn, instead of blocking it
+/// and then vanishing in the player. Titles clean before the
+/// cap, so rows that clean to nothing cannot spend the 512
+/// slots ahead of real chapters.
 pub fn sanitize_chapters(
     chapters: Vec<crate::player::Chapter>,
     length_seconds: i64,
 ) -> Vec<crate::player::Chapter> {
     chapters
         .into_iter()
-        .filter(|chapter| length_seconds <= 0 || chapter.start < length_seconds as f64)
-        .take(512)
+        .filter(|chapter| {
+            chapter.start.is_finite()
+                && chapter.start >= 0.0
+                && (length_seconds <= 0 || chapter.start < length_seconds as f64)
+        })
         .map(|mut chapter| {
             chapter.title = clean_watch_text(&chapter.title, 200, false);
             chapter
         })
         .filter(|chapter| !chapter.title.trim().is_empty())
+        .take(512)
         .collect()
 }
 
@@ -7007,19 +7018,15 @@ fn download_extension(format: &Value) -> String {
 /// path already normalizes through `invidious_instance`; this is
 /// the second lock at the point of use.
 fn valid_instance(instance: &str) -> bool {
-    let lower = instance.to_ascii_lowercase();
-    let Some(rest) = lower
-        .strip_prefix("https://")
-        .or_else(|| lower.strip_prefix("http://"))
-    else {
-        return false;
-    };
-    let authority = rest.split('/').next().unwrap_or_default();
-    !authority.is_empty()
-        && !authority.contains('@')
-        && !instance
-            .chars()
-            .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '\\' | '?' | '#'))
+    // Round-trip through the settings normalizer: anything it
+    // would rewrite (credentials it strips) or reject (empty
+    // host, a non-numeric or zero port, query/fragment) is not
+    // a base to build links on, so a stale stored value yields
+    // no download/caption/manifest link instead of a broken
+    // one. Case is the one rewrite that stands, since scheme
+    // and host case do not change the address.
+    normalize_invidious_instance(instance)
+        .is_some_and(|normalized| normalized.eq_ignore_ascii_case(instance))
 }
 
 /// Download choices from a watch document: combined formats
@@ -7314,11 +7321,27 @@ impl WatchInfo {
             return;
         }
         for caption in &mut self.captions {
-            let url = caption.url.trim();
-            if !url.is_empty()
-                && !url.starts_with("http://")
-                && !url.starts_with("https://")
-                && !url.starts_with("data:")
+            let url = caption.url.trim().to_owned();
+            // Schemes are case-insensitive and a
+            // protocol-relative URL names its own host: neither
+            // may be joined onto the instance, which would
+            // silently fetch a path on the wrong host. An
+            // absolute URL still loses its surrounding
+            // whitespace, which the bridge fetch would choke on.
+            let lower = url.to_ascii_lowercase();
+            if lower.starts_with("http://")
+                || lower.starts_with("https://")
+                || lower.starts_with("data:")
+            {
+                caption.url = url;
+            } else if let Some(rest) = url.strip_prefix("//") {
+                if !rest
+                    .chars()
+                    .any(|c| c.is_whitespace() || c.is_control() || c == '\\')
+                {
+                    caption.url = format!("https://{rest}");
+                }
+            } else if !url.is_empty()
                 && !url
                     .chars()
                     .any(|c| c.is_whitespace() || c.is_control() || c == '\\')
@@ -7582,29 +7605,64 @@ pub fn invidious_manifest_src(instance: &str, video_id: &str, proxy: bool) -> Op
 pub fn resolve_manifest_src(instance: &str, src: &str, proxy: bool) -> String {
     let src = src.trim();
     let instance = instance.trim().trim_end_matches('/');
-    let url =
-        if src.starts_with("http://") || src.starts_with("https://") || src.starts_with("data:") {
-            src.to_owned()
-        } else if let Some(rest) = src.strip_prefix("//") {
-            // Protocol-relative names its own host; joining it onto
-            // the instance would silently fetch a different path.
-            format!("https://{rest}")
-        } else if valid_instance(instance)
-            && !src
-                .chars()
-                .any(|c| c.is_whitespace() || c.is_control() || c == '\\')
-        {
-            format!("{instance}/{}", src.trim_start_matches('/'))
-        } else {
-            // No safe base to join onto (a `javascript:` or
-            // credential-carrying instance, a smuggled separator):
-            // hand the relative path back untouched for the bridge
-            // to reject, never a scheme the document chose.
-            src.to_owned()
+    // Schemes are case-insensitive: `HTTPS://…` is absolute,
+    // not a relative path to join onto the instance.
+    let lower = src.to_ascii_lowercase();
+    let url = if lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("data:")
+    {
+        src.to_owned()
+    } else if let Some(rest) = src.strip_prefix("//") {
+        // Protocol-relative names its own host; joining it onto
+        // the instance would silently fetch a different path.
+        format!("https://{rest}")
+    } else if valid_instance(instance)
+        && !src
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || c == '\\')
+    {
+        format!("{instance}/{}", src.trim_start_matches('/'))
+    } else {
+        // No safe base to join onto (a `javascript:` or
+        // credential-carrying instance, a smuggled separator):
+        // hand the relative path back untouched for the bridge
+        // to reject, never a scheme the document chose.
+        src.to_owned()
+    };
+    if proxy && url.contains("/api/manifest/dash/") {
+        // The `local` query parameter itself decides, parsed
+        // as a parameter: `?xlocal=1` must not suppress it, an
+        // explicit `local=false` must not defeat the proxy
+        // (segments would point at googlevideo, unreadable
+        // cross-origin), and the parameter belongs before any
+        // fragment, where the server can see it.
+        let (base, fragment) = match url.split_once('#') {
+            Some((base, fragment)) => (base.to_owned(), format!("#{fragment}")),
+            None => (url.clone(), String::new()),
         };
-    if proxy && url.contains("/api/manifest/dash/") && !url.contains("local=") {
-        let separator = if url.contains('?') { '&' } else { '?' };
-        return format!("{url}{separator}local=true");
+        let (path, query) = match base.split_once('?') {
+            Some((path, query)) => (path.to_owned(), Some(query.to_owned())),
+            None => (base, None),
+        };
+        let mut params: Vec<String> = query
+            .as_deref()
+            .map(|query| {
+                query
+                    .split('&')
+                    .filter(|param| !param.is_empty())
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        match params
+            .iter_mut()
+            .find(|param| param.split('=').next() == Some("local"))
+        {
+            Some(param) => *param = "local=true".to_owned(),
+            None => params.push("local=true".to_owned()),
+        }
+        return format!("{path}?{}{fragment}", params.join("&"));
     }
     url
 }
@@ -7869,12 +7927,28 @@ pub fn WatchShell(
                     &request,
                     None,
                     Box::new(move |result| {
+                        // The mint answer is a promise callback:
+                        // it can land after unmount, when the
+                        // signals are disposed (updating one
+                        // panics) and Stop already went out, so
+                        // a late reload command would restart
+                        // playback off-page. Drop it whole.
+                        if alive.try_get_value() != Some(true) {
+                            return;
+                        }
                         let now = leptos::web_sys::js_sys::Date::now().max(0.0) as u64;
                         let mut commands = Vec::new();
-                        player.update(|player| match &result {
-                            Ok(token) => commands = player.sabr_mint_result(Some(token), now, None),
-                            Err(_) => player.sabr_mint_failed(now),
-                        });
+                        if player
+                            .try_update(|player| match &result {
+                                Ok(token) => {
+                                    commands = player.sabr_mint_result(Some(token), now, None)
+                                }
+                                Err(_) => player.sabr_mint_failed(now),
+                            })
+                            .is_none()
+                        {
+                            return;
+                        }
                         for command in &commands {
                             crate::player::bridge::dispatch(command);
                         }
@@ -7924,13 +7998,19 @@ pub fn WatchShell(
         // same signal.
         #[cfg(target_arch = "wasm32")]
         crate::player::bridge::po_token_status(Box::new(move |status| {
+            // Same late-answer guard as the mint callback: the
+            // shell invoke can resolve after unmount, past
+            // signal disposal.
+            if alive.try_get_value() != Some(true) {
+                return;
+            }
             if status
                 .as_ref()
                 .is_some_and(|status| status.play_without_po_token())
             {
-                player.update(|player| player.sabr_po_token_unsupported());
+                player.try_update(|player| player.sabr_po_token_unsupported());
             }
-            po_token_status.set(status);
+            let _ = po_token_status.try_set(status);
         }));
         dispatch.run(initial_commands.clone());
     });
@@ -11279,6 +11359,101 @@ mod tests {
             },
         ];
         assert_eq!(total_duration(&rows), i64::MAX);
+    }
+
+    #[test]
+    fn watch_chapter_gate_and_url_resolution_edges() {
+        // Chapters whose starts can never play (negative,
+        // non-finite) drop at the gate, so they cannot block
+        // the description fallback and then vanish in
+        // `set_chapters`; titles that clean to nothing do not
+        // spend the 512 cap ahead of a real chapter.
+        let info = WatchInfo::from_value(&json!({
+            "videoId": "v1", "lengthSeconds": 100,
+            "chapters": [{"title": "Bogus", "start": -5}],
+            "description": "0:00 Intro\n0:30 Main"
+        }));
+        let titles: Vec<&str> = info.chapters.iter().map(|c| c.title.as_str()).collect();
+        assert_eq!(titles, ["Intro", "Main"]);
+        let mut chapters: Vec<crate::player::Chapter> = (0..512)
+            .map(|i| crate::player::Chapter {
+                title: "\u{202e}".into(),
+                start: i as f64,
+                end: 0.0,
+            })
+            .collect();
+        chapters.push(crate::player::Chapter {
+            title: "Real".into(),
+            start: 600.0,
+            end: 0.0,
+        });
+        chapters.push(crate::player::Chapter {
+            title: "Never".into(),
+            start: f64::NAN,
+            end: 0.0,
+        });
+        let kept = sanitize_chapters(chapters, 0);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].title, "Real");
+
+        // Caption URLs: an uppercase scheme and a
+        // protocol-relative host are absolute, never joined
+        // onto the instance; surrounding whitespace goes.
+        let mut info = WatchInfo::from_value(&json!({
+            "videoId": "v1",
+            "captions": [
+                {"label": "A", "url": "  HTTPS://cdn.example/en.vtt  "},
+                {"label": "B", "url": "//cdn.example/de.vtt"},
+                {"label": "C", "url": "/api/v1/captions/v1"}
+            ]
+        }));
+        info.resolve_captions("https://inv.example");
+        assert_eq!(info.captions[0].url, "HTTPS://cdn.example/en.vtt");
+        assert_eq!(info.captions[1].url, "https://cdn.example/de.vtt");
+        assert_eq!(
+            info.captions[2].url,
+            "https://inv.example/api/v1/captions/v1"
+        );
+
+        // Manifest URLs: same scheme rule, and the proxy
+        // `local` parameter is parsed as a parameter, so
+        // `xlocal` cannot suppress it, `local=false` cannot
+        // defeat the proxy, and it lands before the fragment.
+        assert_eq!(
+            resolve_manifest_src("https://inv.example", "HTTPS://cdn.example/x.mpd", false),
+            "HTTPS://cdn.example/x.mpd"
+        );
+        assert_eq!(
+            resolve_manifest_src(
+                "https://inv.example",
+                "https://inv.example/api/manifest/dash/id/v1?xlocal=1",
+                true
+            ),
+            "https://inv.example/api/manifest/dash/id/v1?xlocal=1&local=true"
+        );
+        assert_eq!(
+            resolve_manifest_src(
+                "https://inv.example",
+                "https://inv.example/api/manifest/dash/id/v1?local=false#frag",
+                true
+            ),
+            "https://inv.example/api/manifest/dash/id/v1?local=true#frag"
+        );
+
+        // The instance second lock round-trips the settings
+        // normalizer: an empty host or a bad port is no base
+        // for links, while scheme/host case stands.
+        assert!(valid_instance("https://inv.example"));
+        assert!(valid_instance("HTTPS://INV.EXAMPLE:8443/invidious"));
+        for bad in [
+            "https://:8080",
+            "https://inv.example:abc",
+            "https://inv.example:0",
+            "https://user:secret@inv.example",
+            "javascript:alert(1)",
+        ] {
+            assert!(!valid_instance(bad), "{bad}");
+        }
     }
 
     #[test]

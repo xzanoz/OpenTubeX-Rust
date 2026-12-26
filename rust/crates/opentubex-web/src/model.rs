@@ -113,6 +113,19 @@ impl VideoItem {
             .or_else(|| duration_text(&text(&["lengthText", "durationText", "duration"])))
             .unwrap_or(0)
             .max(0);
+        // Thumbnails are gated at parse time like the card's
+        // `image_src`, so an unusable URL falls through to the
+        // next alias instead of being stored and only rejected
+        // at render, where no fallback alias remains.
+        let image = |keys: &[&str]| {
+            keys.iter()
+                .find_map(|key| match doc.get(key) {
+                    Some(Value::String(value)) => gated_image_url(value),
+                    Some(Value::Number(value)) => gated_image_url(&value.to_string()),
+                    _ => None,
+                })
+                .unwrap_or_default()
+        };
         Self {
             video_id: text(&["videoId", "id"]),
             title: text(&["title"]),
@@ -123,9 +136,9 @@ impl VideoItem {
             published_ms,
             published_text: text(&["publishedText", "publishedTimeText"]),
             thumbnail_url: widest_image(doc, "videoThumbnails")
-                .unwrap_or_else(|| text(&["thumbnailUrl", "thumbnail"])),
+                .unwrap_or_else(|| image(&["thumbnailUrl", "thumbnail"])),
             author_thumbnail_url: widest_image(doc, "authorThumbnails")
-                .unwrap_or_else(|| text(&["authorThumbnailUrl"])),
+                .unwrap_or_else(|| image(&["authorThumbnailUrl"])),
             is_live: flag(&["liveNow", "isLive"]),
             is_upcoming,
             is_short: flag(&["isShort"])
@@ -148,18 +161,64 @@ fn duration_text(raw: &str) -> Option<i64> {
     Some(seconds)
 }
 
-/// The widest entry's URL from a `[{url, width, height}]` array.
+/// The widest usable entry's URL from a `[{url, width, height}]`
+/// array: an unusable widest entry does not shadow a smaller
+/// usable one.
 fn widest_image(doc: &Value, key: &str) -> Option<String> {
     doc.get(key)?
         .as_array()?
         .iter()
         .filter_map(|image| {
-            let url = image.get("url")?.as_str().filter(|url| !url.is_empty())?;
+            let url = gated_image_url(image.get("url")?.as_str()?)?;
             let width = image.get("width").and_then(Value::as_f64).unwrap_or(0.0);
             Some((width, url))
         })
         .max_by(|a, b| a.0.total_cmp(&b.0))
-        .map(|(_, url)| url.to_owned())
+        .map(|(_, url)| url)
+}
+
+/// An image URL from a document, safe to put in `src`, or `None`:
+/// the card's `image_src` gate, applied where documents are
+/// parsed. http(s), protocol-relative and relative URLs, plus
+/// inline `data:image/`; other schemes (`javascript:`, `file:`,
+/// `blob:`), credentialed authorities, and raw
+/// whitespace/control/backslash are rejected, surrounding
+/// whitespace trimmed.
+pub(crate) fn gated_image_url(url: &str) -> Option<String> {
+    let url = url.trim();
+    if url.is_empty()
+        || url
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || c == '\\')
+    {
+        return None;
+    }
+    let lower = url.to_ascii_lowercase();
+    if lower.starts_with("data:image/") {
+        return Some(url.to_owned());
+    }
+    let authority = ["https://", "http://", "//"]
+        .iter()
+        .find_map(|prefix| lower.strip_prefix(prefix).map(|_| &url[prefix.len()..]))
+        .map(|rest| rest.split(['/', '?', '#']).next().unwrap_or_default());
+    match authority {
+        // Absolute or protocol-relative: needs a real,
+        // credential-free authority, like `external_media_href`.
+        Some(authority) => {
+            (!authority.is_empty() && !authority.contains('@')).then(|| url.to_owned())
+        }
+        // Relative unless it carries some other scheme: a colon
+        // before any `/`, `?` or `#` is a scheme, not a path.
+        None => {
+            let scheme_end = url.find(':');
+            let path_end = url.find(['/', '?', '#']);
+            match (scheme_end, path_end) {
+                (Some(colon), Some(end)) if colon > end => Some(url.to_owned()),
+                (None, _) => Some(url.to_owned()),
+                _ => None,
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -222,6 +281,42 @@ mod tests {
             "videoId": "v6", "viewCountText": "No views"
         }));
         assert_eq!(item.view_count, Some(0));
+    }
+
+    #[test]
+    fn thumbnail_urls_are_gated_with_alias_fallback() {
+        // The widest entry is unusable, so the smaller usable
+        // one wins; padded URLs are stored trimmed.
+        let item = VideoItem::from_value(&json!({
+            "videoId": "v7",
+            "videoThumbnails": [
+                {"url": "javascript:alert(1)", "width": 1280},
+                {"url": " https://example.test/small.jpg ", "width": 120}
+            ],
+            "authorThumbnails": [
+                {"url": "https://user:pw@example.test/avatar.jpg", "width": 96},
+                {"url": "//example.test/avatar.jpg", "width": 48}
+            ]
+        }));
+        assert_eq!(item.thumbnail_url, "https://example.test/small.jpg");
+        assert_eq!(item.author_thumbnail_url, "//example.test/avatar.jpg");
+
+        // Flattened aliases fall through the same way, and a
+        // document with only unusable URLs stores none.
+        let item = VideoItem::from_value(&json!({
+            "videoId": "v8",
+            "thumbnailUrl": "file:///etc/passwd",
+            "thumbnail": "https://example.test/thumb.jpg",
+            "authorThumbnailUrl": "  "
+        }));
+        assert_eq!(item.thumbnail_url, "https://example.test/thumb.jpg");
+        assert_eq!(item.author_thumbnail_url, "");
+        let item = VideoItem::from_value(&json!({
+            "videoId": "v9",
+            "videoThumbnails": [{"url": "https:///thumb.jpg", "width": 1280}],
+            "thumbnailUrl": "data:text/html,<script>1</script>"
+        }));
+        assert_eq!(item.thumbnail_url, "");
     }
 
     #[test]

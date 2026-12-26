@@ -57,6 +57,18 @@ fn optional_text(doc: &Value, keys: &[&str]) -> Option<String> {
     (!value.is_empty()).then(|| value.to_owned())
 }
 
+/// First usable image URL among the aliases, gated like the
+/// video card's `image_src` (via the model): a blank or unusable
+/// earlier alias falls through instead of shadowing a usable
+/// later one, which `optional_text`'s first-present pick did.
+fn optional_image(doc: &Value, keys: &[&str]) -> Option<String> {
+    keys.iter().find_map(|key| {
+        doc.get(key)
+            .and_then(Value::as_str)
+            .and_then(crate::model::gated_image_url)
+    })
+}
+
 /// One watch-history record (`timeWatched` is epoch milliseconds).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct HistoryEntry {
@@ -396,10 +408,10 @@ impl PlaylistSummary {
             .map(Vec::len)
             .or_else(|| number(doc, "videoCount").map(|n| n.max(0) as usize))
             .unwrap_or(0);
-        let thumbnail = optional_text(doc, &["customThumbnail", "thumbnail", "thumbnailUrl"])
+        let thumbnail = optional_image(doc, &["customThumbnail", "thumbnail", "thumbnailUrl"])
             .or_else(|| {
                 let first = videos.and_then(|videos| videos.first())?;
-                optional_text(first, &["thumbnail", "thumbnailUrl"]).or_else(|| {
+                optional_image(first, &["thumbnail", "thumbnailUrl"]).or_else(|| {
                     let video_id = text(first, &["videoId"]);
                     (!video_id.trim().is_empty())
                         .then(|| crate::components::video_card::thumbnail_url(&video_id, false))
@@ -488,12 +500,18 @@ pub fn filter_playlists(playlists: &[PlaylistSummary], query: &str) -> Vec<Playl
 }
 
 /// Parses playlist documents in the order given; the screen
-/// applies the sort (`sortUserPlaylists` in the Vue view).
+/// applies the sort (`sortUserPlaylists` in the Vue view). IDs
+/// compare trimmed, matching `playlist_href` and
+/// [`channels_from_values`]: a whitespace-only ID is no ID, and
+/// `" p1"` duplicates `"p1"`.
 pub fn playlists_from_values(docs: &[Value]) -> Vec<PlaylistSummary> {
     let mut seen = std::collections::HashSet::new();
     docs.iter()
         .map(PlaylistSummary::from_value)
-        .filter(|playlist| !playlist.id.is_empty() && seen.insert(playlist.id.clone()))
+        .filter(|playlist| {
+            let id = playlist.id.trim();
+            !id.is_empty() && seen.insert(id.to_owned())
+        })
         .collect()
 }
 
@@ -506,8 +524,10 @@ pub fn video_count_label(count: usize) -> String {
     )
 }
 
-/// Hash-route href for a playlist, or `None` without an id.
+/// Hash-route href for a playlist, or `None` without an id,
+/// trimmed like `watch_href`/`channel_href`.
 pub fn playlist_href(playlist_id: &str) -> Option<String> {
+    let playlist_id = playlist_id.trim();
     (!playlist_id.is_empty()).then(|| {
         format!(
             "#{}",
@@ -1289,6 +1309,11 @@ mod tests {
         assert_eq!(playlist_href("PLabc").as_deref(), Some("#/playlist/PLabc"));
         assert_eq!(playlist_href("a/b").as_deref(), Some("#/playlist/a%2Fb"));
         assert_eq!(playlist_href(""), None);
+        assert_eq!(playlist_href("  "), None);
+        assert_eq!(
+            playlist_href(" PLabc ").as_deref(),
+            Some("#/playlist/PLabc")
+        );
     }
 
     #[test]
@@ -1309,6 +1334,8 @@ mod tests {
             json!({ "playlistName": "no id", "videos": [{}] }),
             json!({ "id": "p3", "name": "Bookmarked", "videoCount": 7 }),
             json!({ "_id": "p1", "playlistName": "Duplicate", "videos": [] }),
+            json!({ "_id": " p2", "playlistName": "Padded duplicate", "videos": [] }),
+            json!({ "_id": "  ", "playlistName": "blank id", "videos": [] }),
         ];
         let playlists = playlists_from_values(&docs);
         let names: Vec<&str> = playlists.iter().map(|p| p.name.as_str()).collect();
@@ -1339,6 +1366,28 @@ mod tests {
                 "videos": [{ "videoId": "ext", "thumbnail": "https://example.test/ext.jpg" }]
             }),
             json!({ "_id": "p4", "playlistName": "Empty", "videos": [] }),
+            // An unusable custom thumbnail falls through to the
+            // next alias, then to the first video's aliases, then
+            // to the synthesized ytimg URL.
+            json!({
+                "_id": "p5", "playlistName": "Bad custom",
+                "customThumbnail": "javascript:alert(1)",
+                "thumbnail": " https://example.test/alias.jpg ",
+                "videos": [{ "videoId": "abc" }]
+            }),
+            json!({
+                "_id": "p6", "playlistName": "Bad first",
+                "customThumbnail": "  ",
+                "videos": [{
+                    "videoId": "ext", "thumbnail": "https://user:pw@example.test/ext.jpg",
+                    "thumbnailUrl": "https://example.test/first.jpg"
+                }]
+            }),
+            json!({
+                "_id": "p7", "playlistName": "Synthesized",
+                "customThumbnail": "file:///etc/passwd",
+                "videos": [{ "videoId": " abc ", "thumbnail": "blob:https://example.test/id" }]
+            }),
         ];
         let playlists = playlists_from_values(&docs);
         assert_eq!(
@@ -1358,6 +1407,18 @@ mod tests {
         );
         assert_eq!(playlists[3].thumbnail, None);
         assert_eq!(playlists[3].last_played_ms, None);
+        assert_eq!(
+            playlists[4].thumbnail.as_deref(),
+            Some("https://example.test/alias.jpg")
+        );
+        assert_eq!(
+            playlists[5].thumbnail.as_deref(),
+            Some("https://example.test/first.jpg")
+        );
+        assert_eq!(
+            playlists[6].thumbnail.as_deref(),
+            Some("https://i.ytimg.com/vi/abc/maxresdefault.jpg")
+        );
     }
 
     #[test]

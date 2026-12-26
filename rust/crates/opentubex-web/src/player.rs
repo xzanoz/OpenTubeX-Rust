@@ -4204,6 +4204,22 @@ impl Player {
         }
     }
 
+    /// A load that never starts (no id, unplayable source, failed
+    /// resolve) is the visible error, with nothing left running
+    /// behind it: no countdown advancing past the error screen,
+    /// no seeking spinner or stale-tick filter from the load it
+    /// replaced, the same cleanup the `Error` event does.
+    fn enter_load_error(&mut self, message: String) {
+        self.source = None;
+        self.clear_sabr();
+        self.autoplay_countdown = None;
+        self.seeking = false;
+        self.seek_pending = None;
+        self.stale_ticks = 0;
+        self.state = PlayerState::Error(message);
+        self.sync_power_save();
+    }
+
     /// Drops the SABR session and every per-load SABR counter;
     /// the old session is cleaned up first so no mint can start
     /// for a stream that is gone.
@@ -4414,8 +4430,12 @@ impl Player {
     /// A failed bridge load is being attempted again; the queued
     /// commands flush when it reports ready.
     pub fn bridge_retry(&mut self) {
+        // Only a bridge failure retries into Loading; a media
+        // error with a ready bridge has no load coming, and
+        // flipping it to Loading would strand it there silently.
+        let failed = matches!(self.bridge.state, BridgeState::Failed(_));
         self.bridge.retry();
-        if matches!(self.state, PlayerState::Error(_)) {
+        if failed && matches!(self.state, PlayerState::Error(_)) {
             self.state = PlayerState::Loading;
         }
     }
@@ -4579,6 +4599,12 @@ impl Player {
         start_time: f64,
         autoplay: bool,
     ) -> Vec<BridgeCommand> {
+        if video_id.trim().is_empty() {
+            // Same honest error as `load_source`; a silent empty
+            // command list left the old state up.
+            self.enter_load_error("no video id to load".to_owned());
+            return Vec::new();
+        }
         let index = self.queue.iter().position(|item| item.video_id == video_id);
         self.load_at(video_id, index, manifest_src, start_time, autoplay)
     }
@@ -4651,12 +4677,7 @@ impl Player {
         autoplay: bool,
     ) -> Vec<BridgeCommand> {
         if video_id.trim().is_empty() {
-            // Same honest error the document loaders report; a
-            // silent empty command list left the old state up.
-            self.source = None;
-            self.clear_sabr();
-            self.state = PlayerState::Error("no video id to load".to_owned());
-            self.sync_power_save();
+            self.enter_load_error("no video id to load".to_owned());
             return Vec::new();
         }
         let mut source = source;
@@ -4667,10 +4688,7 @@ impl Player {
                     "external source is not a playable URL: {}",
                     redact_urls(url)
                 );
-                self.source = None;
-                self.clear_sabr();
-                self.state = PlayerState::Error(error);
-                self.sync_power_save();
+                self.enter_load_error(error);
                 return Vec::new();
             }
         }
@@ -4700,10 +4718,7 @@ impl Player {
     ) -> Result<Vec<BridgeCommand>, String> {
         if video_id.trim().is_empty() {
             let error = "no video id to load".to_owned();
-            self.source = None;
-            self.clear_sabr();
-            self.state = PlayerState::Error(error.clone());
-            self.sync_power_save();
+            self.enter_load_error(error.clone());
             return Err(error);
         }
         match playback_source_from_innertube(doc, ump_host) {
@@ -4753,10 +4768,7 @@ impl Player {
                 Ok(commands)
             }
             Err(error) => {
-                self.source = None;
-                self.clear_sabr();
-                self.state = PlayerState::Error(error.clone());
-                self.sync_power_save();
+                self.enter_load_error(error.clone());
                 Err(error)
             }
         }
@@ -4778,10 +4790,7 @@ impl Player {
     ) -> Result<Vec<BridgeCommand>, String> {
         if video_id.trim().is_empty() {
             let error = "no video id to load".to_owned();
-            self.source = None;
-            self.clear_sabr();
-            self.state = PlayerState::Error(error.clone());
-            self.sync_power_save();
+            self.enter_load_error(error.clone());
             return Err(error);
         }
         match playback_source_from_external(doc) {
@@ -4800,10 +4809,7 @@ impl Player {
                 Ok(commands)
             }
             Err(error) => {
-                self.source = None;
-                self.clear_sabr();
-                self.state = PlayerState::Error(error.clone());
-                self.sync_power_save();
+                self.enter_load_error(error.clone());
                 Err(error)
             }
         }
@@ -4877,8 +4883,14 @@ impl Player {
         match self.state {
             PlayerState::Paused | PlayerState::Buffering => vec![BridgeCommand::Play],
             PlayerState::Ended => {
-                self.autoplay_countdown = None;
-                vec![BridgeCommand::Seek { seconds: 0.0 }, BridgeCommand::Play]
+                // Through `seek`, not a bare command pair: the
+                // playhead goes home, the countdown drops, and
+                // stale end-position reports are filtered until
+                // the replay lands instead of pinning progress
+                // at the end.
+                let mut commands = self.seek(0.0);
+                commands.push(BridgeCommand::Play);
+                commands
             }
             // Nothing loaded yet but a queue row is current: start it.
             PlayerState::Idle | PlayerState::Error(_) => match self.current() {
@@ -4917,8 +4929,19 @@ impl Player {
         self.state = PlayerState::Idle;
         self.source = None;
         self.clear_sabr();
+        self.current_video_id.clear();
         self.current_time = 0.0;
+        self.duration = 0.0;
         self.buffered.clear();
+        // Per-video lists go with the media; leaving them would
+        // offer the stopped video's quality/captions/chapters.
+        self.formats.clear();
+        self.selected_format = None;
+        self.captions.clear();
+        self.selected_caption = None;
+        self.segments.clear();
+        self.chapters.clear();
+        self.clear_ab_repeat();
         self.seek_range = None;
         self.is_live = false;
         self.seek_pending = None;
@@ -5038,7 +5061,13 @@ impl Player {
     /// Previous playable row; past the first seconds, restarts instead,
     /// matching the media-key behavior users expect.
     pub fn previous(&mut self) -> Vec<BridgeCommand> {
-        if self.current_time > 3.0 && self.state != PlayerState::Idle && !self.is_embed() {
+        // Restart-instead only where `seek` can act; from an
+        // error (or idle/embed) it would refuse and strand the
+        // viewer instead of reaching the previous row.
+        if self.current_time > 3.0
+            && !matches!(self.state, PlayerState::Idle | PlayerState::Error(_))
+            && !self.is_embed()
+        {
             return self.seek(0.0);
         }
         let end = self.index.unwrap_or(0);
@@ -5460,6 +5489,10 @@ impl Player {
         }
         self.ab_repeat_enabled = true;
         self.loop_video = false;
+        // Repeating replaces advancing, as in `set_loop_video`:
+        // a countdown armed at the end drops at once instead of
+        // overlaying the repeat until the next tick aborts it.
+        self.autoplay_countdown = None;
         true
     }
 
@@ -5487,6 +5520,7 @@ impl Player {
         } else if !was_available {
             self.ab_repeat_enabled = true;
             self.loop_video = false;
+            self.autoplay_countdown = None;
         }
         None
     }
@@ -5499,6 +5533,7 @@ impl Player {
         self.ab_repeat_enabled = !self.ab_repeat_enabled;
         if self.ab_repeat_enabled {
             self.loop_video = false;
+            self.autoplay_countdown = None;
         }
     }
 
@@ -6085,8 +6120,14 @@ impl Player {
                 Vec::new()
             }
             BridgeEvent::Loaded { duration } => {
-                // `waiting` can precede `loaded`; keep buffering then.
-                if matches!(self.state, PlayerState::Loading | PlayerState::Buffering) {
+                // `waiting` can precede `loaded`; keep buffering
+                // then. A `pause` can beat it too (autoplay off):
+                // the duration is still this load's, and dropping
+                // it left progress at 0 until a timeupdate.
+                if matches!(
+                    self.state,
+                    PlayerState::Loading | PlayerState::Buffering | PlayerState::Paused
+                ) {
                     // New media confirmed; its reports are the position.
                     self.seek_pending = None;
                     self.stale_ticks = 0;
@@ -6155,7 +6196,14 @@ impl Player {
                 self.position_reactions()
             }
             BridgeEvent::Ended => {
-                if self.state == PlayerState::Idle {
+                // Idle has no media, Loading is the next video
+                // already (a late `ended` from the previous one
+                // must not skip it), and nothing autoplays past
+                // an error screen.
+                if matches!(
+                    self.state,
+                    PlayerState::Idle | PlayerState::Loading | PlayerState::Error(_)
+                ) {
                     return Vec::new();
                 }
                 self.state = PlayerState::Ended;
@@ -6230,6 +6278,13 @@ impl Player {
                 Vec::new()
             }
             BridgeEvent::Error { message } => {
+                // No media loaded: a late error from the stopped
+                // or previous video, like the stale ticks above.
+                // A bridge load failure reports through
+                // `bridge_failed`, which still errors from idle.
+                if self.state == PlayerState::Idle {
+                    return Vec::new();
+                }
                 self.state = PlayerState::Error(message);
                 // Nothing autoplays past an error screen, and no
                 // seek is still in flight: an error mid-seek must
@@ -11532,5 +11587,62 @@ mod tests {
         );
         assert!(commands.is_empty());
         assert!(matches!(player.state, PlayerState::Error(_)));
+    }
+
+    #[test]
+    fn stale_end_and_error_events_never_move_the_state_machine() {
+        // A late `ended` from the previous video must not skip
+        // the load already in flight, nor autoplay past an error.
+        let mut player = playing_player();
+        player.load("b", None, 0.0, true);
+        assert!(player.apply_event(BridgeEvent::Ended).is_empty());
+        assert_eq!(player.state, PlayerState::Loading);
+        assert_eq!(player.current_video_id, "b");
+        player.apply_event(BridgeEvent::Error {
+            message: "network".into(),
+        });
+        assert!(player.apply_event(BridgeEvent::Ended).is_empty());
+        assert!(matches!(player.state, PlayerState::Error(_)));
+        assert!(player.autoplay_countdown.is_none());
+        // Previous still reaches the row before from an error.
+        player.current_time = 30.0;
+        player.previous();
+        assert_eq!(player.current().unwrap().video_id, "a");
+        // A media error with a ready bridge is not a bridge retry.
+        player.apply_event(BridgeEvent::Error {
+            message: "network".into(),
+        });
+        player.bridge.mark_ready();
+        player.bridge_retry();
+        assert!(matches!(player.state, PlayerState::Error(_)));
+        // Stop drops the per-video state, and a late error after
+        // it does not resurrect an error screen.
+        let mut player = playing_player();
+        player.set_formats(vec![Format::default()]);
+        player.stop();
+        assert_eq!(player.duration, 0.0);
+        assert!(player.formats.is_empty());
+        assert!(player.current_video_id.is_empty());
+        player.apply_event(BridgeEvent::Error {
+            message: "late".into(),
+        });
+        assert_eq!(player.state, PlayerState::Idle);
+        // An empty load id is an error, not a silent no-op, and
+        // a failed load drops an armed countdown.
+        let mut player = playing_player();
+        player.autoplay_interval_secs = 5.0;
+        player.apply_event(BridgeEvent::Ended);
+        assert!(player.autoplay_countdown.is_some());
+        assert!(player.load("  ", None, 0.0, true).is_empty());
+        assert!(matches!(player.state, PlayerState::Error(_)));
+        assert!(player.autoplay_countdown.is_none());
+        // Turning A-B repeat on at the end drops the countdown
+        // at once, like turning loop on.
+        let mut player = playing_player();
+        player.autoplay_interval_secs = 5.0;
+        player.apply_event(BridgeEvent::Ended);
+        assert!(player.autoplay_countdown.is_some());
+        assert!(player.set_ab_repeat(10.0, 20.0));
+        assert!(player.autoplay_countdown.is_none());
     }
 }
