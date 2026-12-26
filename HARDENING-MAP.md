@@ -22,6 +22,13 @@ sama yang dulu pernah dibuat.
    sampai Zan menyuruh lain.
 7. Tiap penemuan dilaporkan koordinator ke Zan lewat agen utama,
    tidak menunggu semua pekerja selesai.
+8. Berhenti total pada 100% (perintah Zan 26 Des 2026 09.27 MYT):
+   bila semua wilayah di peta ini statusnya `selesai` dikeraskan
+   100%, pengerasan berhenti total. Jangan buat ronde baru, jangan
+   spawn pekerja baru. Laporkan selesai ke agen utama untuk Zan,
+   dan jadwal pantau tiap jam dihapus sesudahnya. Berlaku juga
+   bila 100% tercapai di tengah ronde: selesaikan commit yang
+   sedang jalan, perbarui peta, lalu berhenti.
 
 Status: `belum` belum disentuh, `jalan` sedang dikerjakan,
 `selesai` sudah dikeraskan (tanggal = audit terakhir),
