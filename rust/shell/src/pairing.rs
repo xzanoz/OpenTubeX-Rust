@@ -79,7 +79,15 @@
 //! this device to an account on a stale approval, as the
 //! source's receiver confirm stage does, so whoever
 //! scanned the code cannot silently join this device to
-//! their account. Cancelling drops a waiting receiver
+//! their account. Every flow carries its session expiry
+//! (the invite its TTL) and expiry is enforced at every
+//! command, not only at confirm or retry: a status poll
+//! sweeps any expired flow and reports it expired, an
+//! action sweeps a held claim or confirm, and a poll
+//! that fails transiently (404 included) or crosses the
+//! expiry while it runs restores and holds nothing, so
+//! no private key, token, or transfer outlives its
+//! session in memory. Cancelling drops a waiting receiver
 //! or invite session with the server best-effort (the
 //! source `closeReceiver` / `releaseInvite`), so a
 //! cancelled invite cannot still be approved.
@@ -191,6 +199,12 @@ const PSK_ID_BYTES: usize = 43;
 /// input, not a rejected code; no secret value is echoed.
 pub const PAIRING_UNAVAILABLE: &str = "Approving a pairing code needs this \
     device's signed-in sync account and privacy key. Sign in to sync first.";
+
+/// Why a flow past its session expiry refuses, in words
+/// the renderer can show as-is: the flow is dropped and
+/// its secrets wiped instead of waiting or being held
+/// for a retry the server can only refuse.
+const PAIRING_EXPIRED: &str = "This pairing code expired. Start pairing again.";
 
 /// The shell's CSPRNG: `getrandom::fill` is the OS source
 /// (BCryptGenRandom on Windows, where `/dev/urandom` does not
@@ -1630,6 +1644,16 @@ impl Drop for ApproverFlow {
 
 struct RecipientFlow {
     origin: String,
+    /// The registered session's own expiry, from the
+    /// create echo and refreshed from every matched poll
+    /// record. A poll at or past it, or a transient poll
+    /// failure (404 included) that lands past it, drops
+    /// the flow instead of restoring it: without the
+    /// deadline a server that keeps failing the poll
+    /// would hold the recipient private key and token
+    /// in memory without bound, waiting forever on a
+    /// session that can no longer be approved.
+    expires_at_ms: i64,
     /// The inviting account for an invite recipient;
     /// `None` for a receiver showing its own code, whose
     /// account is only known once a connected device
@@ -1781,6 +1805,39 @@ impl PairingFlowState {
                 .replace(PairingFlow::Busy)
                 .expect("checked pollable above")),
             _ => Err("No pairing session is waiting for approval.".to_owned()),
+        }
+    }
+
+    /// Takes the held flow out if it is past its expiry
+    /// at `now`, so the caller drops (and wipes) it
+    /// instead of holding its secrets for a confirm,
+    /// retry, or poll that can only fail. Pollable flows
+    /// (recipient, inviter) are included only when
+    /// `pollable` is set: a status poll sweeps every
+    /// variant, while an action sweeps only the held
+    /// approver claim and receiver confirm, whose own
+    /// retry/confirm paths would otherwise be the only
+    /// moments their expiry is enforced, and leaves a
+    /// pollable flow to the action's replace/cancel
+    /// handling. A running step (`Busy`) owns its flow
+    /// and is never swept from under it. The slot is
+    /// left `Busy`, as `begin`/`take_pollable` leave it,
+    /// so a concurrent command refuses while the caller
+    /// cancels and drops the swept flow; the caller
+    /// finishes `None` into the slot.
+    fn take_expired(&self, now: i64, pollable: bool) -> Option<PairingFlow> {
+        let mut slot = self.lock();
+        let expired = match slot.as_ref() {
+            Some(PairingFlow::Recipient(flow)) => pollable && now >= flow.expires_at_ms,
+            Some(PairingFlow::Inviter { expires_at_ms, .. }) => pollable && now >= *expires_at_ms,
+            Some(PairingFlow::ReceiverConfirm(flow)) => now >= flow.expires_at_ms,
+            Some(PairingFlow::Approver(flow)) => now >= flow.expires_at_ms,
+            _ => false,
+        };
+        if expired {
+            slot.replace(PairingFlow::Busy)
+        } else {
+            None
         }
     }
 }
@@ -2215,14 +2272,18 @@ fn register_recipient<T: PairingTransport>(
             let _ = client.cancel_session(&recipient.session_id, &recipient.recipient_token);
             return Err("The sync server sent an invalid pairing response.".to_owned());
         }
-        Ok(())
+        Ok(session.expires_at_ms)
     })();
-    if let Err(error) = registered {
-        state.finish(None);
-        return Err(error);
-    }
+    let expires_at_ms = match registered {
+        Ok(expires_at_ms) => expires_at_ms,
+        Err(error) => {
+            state.finish(None);
+            return Err(error);
+        }
+    };
     state.finish(Some(PairingFlow::Recipient(Box::new(RecipientFlow {
         origin,
+        expires_at_ms,
         account_id,
         receiver_qr,
         recipient,
@@ -2241,7 +2302,13 @@ fn register_recipient<T: PairingTransport>(
 /// runs before the active flow is touched, so a rejected
 /// action never destroys a waiting session; once a valid
 /// action starts, it replaces the old flow even if the
-/// server then refuses it.
+/// server then refuses it. The one exception is a held
+/// approver claim or receiver confirm already past its
+/// session expiry: it is swept (dropped and wiped) at
+/// entry whatever the action, so its secrets are not
+/// held until a retry or confirm happens to arrive, and
+/// a confirm, cancel, or retry naming it reports the
+/// expiry instead of acting on the stale flow.
 #[allow(clippy::too_many_arguments)]
 fn pairing_action_with<T: PairingTransport>(
     state: &PairingFlowState,
@@ -2255,6 +2322,63 @@ fn pairing_action_with<T: PairingTransport>(
     approver: ApproverInputs<'_>,
     mut make_transport: impl FnMut(&str) -> T,
 ) -> Result<serde_json::Value, String> {
+    // Sweep a held claim/confirm past its expiry before
+    // anything else; dropping it wipes its secrets. What
+    // remains is only what the replies below need: which
+    // kind it was, its origin, and, for a claim, the
+    // session a retry of the same code must not re-claim.
+    enum SweptExpired {
+        ReceiverConfirm { origin: String },
+        Approver { origin: String, session_id: String },
+    }
+    let swept = state.take_expired(now_ms(), false).map(|flow| match flow {
+        PairingFlow::ReceiverConfirm(flow) => SweptExpired::ReceiverConfirm {
+            origin: flow.origin.clone(),
+        },
+        PairingFlow::Approver(flow) => SweptExpired::Approver {
+            origin: flow.bound.request.origin.clone(),
+            session_id: flow.bound.request.session_id.clone(),
+        },
+        _ => unreachable!("action sweep only takes held flows"),
+    });
+    if swept.is_some() {
+        state.finish(None);
+    }
+    if let Some(swept) = &swept {
+        let swept_origin = match swept {
+            SweptExpired::ReceiverConfirm { origin } | SweptExpired::Approver { origin, .. } => {
+                origin
+            }
+        };
+        match action {
+            "confirmReceiverPairing" => {
+                return Err(match swept {
+                    SweptExpired::ReceiverConfirm { .. } => {
+                        "This pairing code expired before it was confirmed. Start pairing again."
+                            .to_owned()
+                    }
+                    SweptExpired::Approver { .. } => PAIRING_EXPIRED.to_owned(),
+                });
+            }
+            "cancelReceiverPairing"
+                if origin
+                    .map(str::trim)
+                    .filter(|origin| !origin.is_empty())
+                    .is_none_or(|origin| origin == swept_origin) =>
+            {
+                return Ok(serde_json::json!({
+                    "state": "cancelled",
+                    "origin": swept_origin,
+                }));
+            }
+            "cancelReceiverPairing" => return Err(PAIRING_EXPIRED.to_owned()),
+            _ => {}
+        }
+    }
+    let swept_approver_session = match &swept {
+        Some(SweptExpired::Approver { session_id, .. }) => Some(session_id.clone()),
+        _ => None,
+    };
     match action {
         "createPairingCode" => {
             // The renderer passes the settings sync server
@@ -2493,6 +2617,14 @@ fn pairing_action_with<T: PairingTransport>(
             {
                 return Err("This pairing code is for a different sync server.".to_owned());
             }
+            // A retry of the code whose kept claim was
+            // just swept past its expiry sends nothing:
+            // the session is dead, and claiming it again
+            // would only be refused. A different code is
+            // a fresh approval and proceeds.
+            if swept_approver_session.as_deref() == Some(request.session_id.as_str()) {
+                return Err(PAIRING_EXPIRED.to_owned());
+            }
             // Encoded lengths first: the core validators
             // decode the whole string before checking its
             // decoded length, so an oversized renderer
@@ -2574,7 +2706,7 @@ fn pairing_action_with<T: PairingTransport>(
                     // an approve the server can only refuse.
                     if now_ms() >= flow.expires_at_ms {
                         state.finish(None);
-                        return Err("The pairing request changed on the sync server.".to_owned());
+                        return Err(PAIRING_EXPIRED.to_owned());
                     }
                     // A retry naming another account, or
                     // carrying another username, privacy
@@ -2682,6 +2814,9 @@ fn pairing_action_with<T: PairingTransport>(
                     {
                         return Err("The pairing request changed on the sync server.".to_owned());
                     }
+                    if claim.session.expires_at_ms <= now_ms() {
+                        return Err(PAIRING_EXPIRED.to_owned());
+                    }
                     let bound =
                         bind_pairing_request_to_account(request.clone(), claimed_account_id)
                             .ok_or_else(|| INVALID_PAIRING_CODE_MESSAGE.to_owned())?;
@@ -2741,10 +2876,16 @@ fn pairing_action_with<T: PairingTransport>(
             })();
             // Success clears the claim; a failure after the
             // claim keeps it so the same code can retry
-            // without claiming again.
+            // without claiming again, unless the session
+            // expired while the seal/approve ran: a kept
+            // claim past its expiry would hold the fresh
+            // token and privacy key for a retry that can
+            // only fail, so it drops (wiped) here instead.
             state.finish(match approved {
                 Ok(_) => None,
-                Err(_) => approval.map(PairingFlow::Approver),
+                Err(_) => approval
+                    .filter(|flow| now_ms() < flow.expires_at_ms)
+                    .map(PairingFlow::Approver),
             });
             let verification_code = approved?;
             Ok(serde_json::json!({
@@ -2759,12 +2900,19 @@ fn pairing_action_with<T: PairingTransport>(
 /// The `pairing_status` command body, generic over the
 /// transport so tests drive it against a fake. A waiting
 /// poll, or one that fails transiently before the session
-/// is consumed, restores the flow for the next poll; a
-/// completed pairing, an expired invite, a session that
-/// no longer matches the invite or the recipient flow,
-/// and any failure after a successful consume clear it,
-/// because the spent or changed session must not be
-/// consumed under a swapped payload or approval.
+/// is consumed, restores the flow for the next poll, but
+/// only until the session's expiry: a flow already past
+/// it (recipient, invite, held approver claim, or held
+/// receiver confirm alike) is swept before any poll,
+/// cancelled with the server best-effort where it has a
+/// recipient token, dropped and wiped, and reported as
+/// expired instead of waiting, and a poll that crosses
+/// the expiry while it runs restores and holds nothing.
+/// A completed pairing, a session that no longer matches
+/// the invite or the recipient flow, and any failure
+/// after a successful consume clear it, because the
+/// spent or changed session must not be consumed under
+/// a swapped payload or approval.
 fn pairing_status_with<T: PairingTransport>(
     state: &PairingFlowState,
     make_transport: impl FnMut(&str) -> T,
@@ -2777,7 +2925,17 @@ fn pairing_status_at<T: PairingTransport>(
     now: i64,
     mut make_transport: impl FnMut(&str) -> T,
 ) -> Result<serde_json::Value, String> {
-    let flow = match state.take_pollable()? {
+    // Expiry first, for every variant: an expired flow
+    // is not polled, restored, or held, and the renderer
+    // is told it expired instead of waiting forever or
+    // hearing that no session is waiting while a held
+    // claim/confirm's secrets sit past their deadline.
+    if let Some(flow) = state.take_expired(now, true) {
+        cancel_replaced(Some(flow), None, &mut make_transport);
+        state.finish(None);
+        return Err(PAIRING_EXPIRED.to_owned());
+    }
+    let mut flow = match state.take_pollable()? {
         PairingFlow::Recipient(flow) => flow,
         PairingFlow::Inviter {
             invite,
@@ -2846,8 +3004,19 @@ fn pairing_status_at<T: PairingTransport>(
         };
         if !matches {
             changed = true;
-            return Err("The pairing request changed on the sync server.".to_owned());
+            // A record whose own expiry has passed (the
+            // server shortened it past the stored
+            // deadline) is expired, not merely changed;
+            // either way it is terminal and cancelled.
+            return Err(if session.expires_at_ms <= now {
+                PAIRING_EXPIRED.to_owned()
+            } else {
+                "The pairing request changed on the sync server.".to_owned()
+            });
         }
+        // The matched record's expiry is the deadline
+        // the restore/hold decisions below enforce.
+        flow.expires_at_ms = session.expires_at_ms;
         if !session.approved {
             return Ok(None);
         }
@@ -2963,10 +3132,33 @@ fn pairing_status_at<T: PairingTransport>(
         }
         Ok(Some((transfer, session.expires_at_ms)))
     })();
+    // The poll may have crossed the session expiry while
+    // it ran (a slow server, a busy retry): nothing is
+    // restored or held past the deadline, whatever the
+    // outcome was.
+    let expired = now.max(now_ms()) >= flow.expires_at_ms;
     match outcome {
+        Ok(None) if expired => {
+            cancel_replaced(
+                Some(PairingFlow::Recipient(flow)),
+                None,
+                &mut make_transport,
+            );
+            state.finish(None);
+            Err(PAIRING_EXPIRED.to_owned())
+        }
         Ok(None) => {
             state.finish(Some(PairingFlow::Recipient(flow)));
             Ok(serde_json::json!({ "state": "waiting", "origin": origin }))
+        }
+        Ok(Some((mut transfer, _))) if flow.receiver_qr && expired => {
+            // Verified after the session expired: holding
+            // it for a confirm would keep the token and
+            // key past the approval's deadline, so it
+            // drops wiped and the user pairs again.
+            wipe_transfer(&mut transfer);
+            state.finish(None);
+            Err(PAIRING_EXPIRED.to_owned())
         }
         Ok(Some((transfer, expires_at_ms))) if flow.receiver_qr => {
             // Verified, but not saved: the transfer waits
@@ -3018,13 +3210,22 @@ fn pairing_status_at<T: PairingTransport>(
             // session, the source `closeReceiver`), so the
             // session the user was just refused cannot
             // still be approved under the other account.
-            if changed && !consumed {
+            // A transient failure (404 included) that
+            // lands past the session expiry is terminal
+            // the same way, reported as expired: restoring
+            // it would hold the private key and recipient
+            // token past the deadline, poll after poll,
+            // on a session that can no longer be approved.
+            if (changed || expired) && !consumed {
                 cancel_replaced(
                     Some(PairingFlow::Recipient(flow)),
                     None,
                     &mut make_transport,
                 );
                 state.finish(None);
+                if expired && !changed {
+                    return Err(PAIRING_EXPIRED.to_owned());
+                }
             } else {
                 state.finish(if consumed {
                     None
@@ -3050,8 +3251,11 @@ fn pairing_status_at<T: PairingTransport>(
 /// sent back if the user approves. The inviter flow is
 /// restored on waiting, confirm, and transient failure,
 /// so approving that session (or replacing the flow,
-/// which cancels it) stays possible; an expired invite
-/// or a changed session cancels best-effort and clears.
+/// which cancels it) stays possible, but only until the
+/// invite TTL: a poll that lands past it, transient
+/// failure included, cancels best-effort, wipes the
+/// invite secrets, clears, and reports the expiry, as
+/// does a changed session.
 fn inviter_poll<T: PairingTransport>(
     state: &PairingFlowState,
     mut invite: PairingInvite,
@@ -3069,13 +3273,19 @@ fn inviter_poll<T: PairingTransport>(
     let mut client = match PairingClient::with_transport(&origin, None, make_transport(&origin)) {
         Some(client) => client,
         None => {
+            if now.max(now_ms()) >= expires_at_ms {
+                wipe_string(&mut invite.pairing_secret);
+                wipe_string(&mut invite.recipient_token);
+                state.finish(None);
+                return Err(PAIRING_EXPIRED.to_owned());
+            }
             restore(state, invite);
             return Err(INVALID_PAIRING_CODE_MESSAGE.to_owned());
         }
     };
     let session = match client.get_session(&invite.session_id, &invite.recipient_token) {
         Ok(session) => session,
-        Err(PairingExchangeError::Http(404)) if now < expires_at_ms => {
+        Err(PairingExchangeError::Http(404)) if now < expires_at_ms && now_ms() < expires_at_ms => {
             restore(state, invite);
             return Ok(serde_json::json!({ "state": "waiting", "origin": origin }));
         }
@@ -3087,9 +3297,19 @@ fn inviter_poll<T: PairingTransport>(
             wipe_string(&mut invite.pairing_secret);
             wipe_string(&mut invite.recipient_token);
             state.finish(None);
-            return Err("The pairing request changed on the sync server.".to_owned());
+            return Err(PAIRING_EXPIRED.to_owned());
         }
         Err(error) => {
+            // A transient failure past the TTL restores
+            // nothing: the invite secrets would otherwise
+            // be held poll after poll past the deadline.
+            if now.max(now_ms()) >= expires_at_ms {
+                let _ = client.cancel_session(&invite.session_id, &invite.recipient_token);
+                wipe_string(&mut invite.pairing_secret);
+                wipe_string(&mut invite.recipient_token);
+                state.finish(None);
+                return Err(PAIRING_EXPIRED.to_owned());
+            }
             restore(state, invite);
             return Err(exchange_error(error));
         }
@@ -3110,6 +3330,17 @@ fn inviter_poll<T: PairingTransport>(
                 "comparisonCode": comparison_code,
                 "recipientDeviceName": request.recipient_device_name,
             });
+            // Registered, but the TTL ran out while the
+            // poll ran: restoring would hold the invite
+            // secrets past the deadline for an approval
+            // of a session that is already dead.
+            if now.max(now_ms()) >= expires_at_ms {
+                let _ = client.cancel_session(&invite.session_id, &invite.recipient_token);
+                wipe_string(&mut invite.pairing_secret);
+                wipe_string(&mut invite.recipient_token);
+                state.finish(None);
+                return Err(PAIRING_EXPIRED.to_owned());
+            }
             restore(state, invite);
             Ok(value)
         }
@@ -3121,7 +3352,13 @@ fn inviter_poll<T: PairingTransport>(
             wipe_string(&mut invite.pairing_secret);
             wipe_string(&mut invite.recipient_token);
             state.finish(None);
-            Err("The pairing request changed on the sync server.".to_owned())
+            Err(
+                if session.expires_at_ms <= now || now.max(now_ms()) >= expires_at_ms {
+                    PAIRING_EXPIRED.to_owned()
+                } else {
+                    "The pairing request changed on the sync server.".to_owned()
+                },
+            )
         }
     }
 }
@@ -3239,9 +3476,10 @@ pub async fn pairing_action(
 /// only its confirm returns `paired`);
 /// a minted invite is `waiting` until the other device
 /// registers, then `confirm` with its request and
-/// comparison code for the user to approve. Without a
-/// pollable flow this refuses instead of inventing a
-/// state.
+/// comparison code for the user to approve. A flow past
+/// its session expiry is dropped and reported expired
+/// instead of waiting. Without a pollable flow this
+/// refuses instead of inventing a state.
 #[tauri::command]
 pub async fn pairing_status(
     window: tauri::WebviewWindow,
@@ -5114,7 +5352,8 @@ mod tests {
             .contains("No pairing session"));
 
         // Nobody registers before the invite TTL: the poll
-        // stops waiting, cancels, and clears.
+        // stops waiting, cancels, and clears, reporting
+        // the expiry instead of polling a dead invite.
         let state = PairingFlowState::default();
         let fake = FlowTransport::default();
         flow_action(
@@ -5127,16 +5366,21 @@ mod tests {
             Some(ACCOUNT_ID),
         )
         .expect("created");
-        fake.queue(vec![
-            FlowResponse::Fixed(404, "{}".to_owned()),
-            FlowResponse::Fixed(404, "{}".to_owned()),
-        ]);
+        fake.queue(vec![FlowResponse::Fixed(404, "{}".to_owned())]);
         let fake_clone = fake.clone();
         let refused = pairing_status_at(&state, now_ms() + INVITE_TTL_MS as i64 + 1, move |_| {
             fake_clone.clone()
         })
         .expect_err("expired");
-        assert!(refused.contains("changed"), "{refused}");
+        assert!(refused.contains("expired"), "{refused}");
+        assert_eq!(
+            fake.requests()
+                .iter()
+                .map(|(method, _)| method.as_str())
+                .collect::<Vec<_>>(),
+            ["DELETE"],
+            "swept and cancelled, never polled"
+        );
         assert!(flow_status(&state, &fake)
             .expect_err("cleared")
             .contains("No pairing session"));
@@ -6071,6 +6315,158 @@ mod tests {
     }
 
     #[test]
+    fn recipient_poll_past_session_expiry_clears_instead_of_waiting() {
+        // A transient poll failure (404 included) that
+        // lands past the session expiry restores nothing:
+        // the private key and recipient token drop with
+        // the flow, the session is cancelled best-effort,
+        // and the renderer hears expired, not a transient
+        // refusal it would keep polling through.
+        for status in [404, 503] {
+            let state = PairingFlowState::default();
+            let fake = FlowTransport::default();
+            register_recipient(&state, &fake);
+            let expires_at_ms = now_ms() - 1;
+            match &mut *state.inner.lock().expect("state") {
+                Some(PairingFlow::Recipient(flow)) => flow.expires_at_ms = expires_at_ms,
+                _ => panic!("recipient flow"),
+            }
+            fake.queue(vec![
+                FlowResponse::Fixed(status, "{}".to_owned()),
+                FlowResponse::Fixed(200, "{}".to_owned()),
+            ]);
+            let fake_clone = fake.clone();
+            // The poll clock starts before the deadline;
+            // the failure lands after it.
+            let refused =
+                pairing_status_at(&state, expires_at_ms - 1_000, move |_| fake_clone.clone())
+                    .expect_err("expired");
+            assert!(refused.contains("expired"), "{refused}");
+            assert_eq!(
+                fake.requests()
+                    .iter()
+                    .map(|(method, _)| method.as_str())
+                    .collect::<Vec<_>>(),
+                ["GET", "POST", "GET", "DELETE"]
+            );
+            assert!(state.inner.lock().expect("state").is_none());
+            let sent = fake.requests().len();
+            assert!(flow_status(&state, &fake)
+                .expect_err("cleared")
+                .contains("No pairing session"));
+            assert_eq!(fake.requests().len(), sent);
+        }
+
+        // Already past expiry when the poll starts: swept
+        // and cancelled without polling the dead session.
+        let state = PairingFlowState::default();
+        let fake = FlowTransport::default();
+        register_recipient(&state, &fake);
+        match &mut *state.inner.lock().expect("state") {
+            Some(PairingFlow::Recipient(flow)) => flow.expires_at_ms = now_ms() - 1,
+            _ => panic!("recipient flow"),
+        }
+        fake.queue(vec![FlowResponse::Fixed(200, "{}".to_owned())]);
+        let refused = flow_status(&state, &fake).expect_err("expired");
+        assert!(refused.contains("expired"), "{refused}");
+        assert_eq!(
+            fake.requests()
+                .iter()
+                .map(|(method, _)| method.as_str())
+                .collect::<Vec<_>>(),
+            ["GET", "POST", "DELETE"]
+        );
+        assert!(state.inner.lock().expect("state").is_none());
+    }
+
+    #[test]
+    fn expired_held_flows_are_swept_by_status_and_action() {
+        // A receiver confirm past its session expiry is
+        // swept by a status poll, not held until a
+        // confirm happens to arrive, and reported expired
+        // instead of "no session waiting".
+        let state = PairingFlowState::default();
+        state.finish(Some(PairingFlow::ReceiverConfirm(Box::new(
+            ReceiverConfirmFlow {
+                origin: ORIGIN.to_owned(),
+                recipient_device_id: "MDEyMzQ1Njc4OTo7PD0-Pw".to_owned(),
+                recipient_device_name: "Phone".to_owned(),
+                expires_at_ms: now_ms() - 1,
+                transfer: transfer(),
+            },
+        ))));
+        let fake = FlowTransport::default();
+        let refused = flow_status(&state, &fake).expect_err("expired confirm");
+        assert!(refused.contains("expired"), "{refused}");
+        assert!(!refused.contains(&transfer().key));
+        assert!(!refused.contains(&transfer().token));
+        assert!(fake.requests().is_empty());
+        assert!(state.inner.lock().expect("state").is_none());
+
+        // The same for a kept approver claim: status
+        // sweeps it, and an unrelated action sweeps it
+        // and proceeds instead of holding the fresh token
+        // and privacy key past the deadline.
+        let held_claim = || {
+            let state = PairingFlowState::default();
+            let inputs = approver_inputs();
+            state.finish(Some(PairingFlow::Approver(Box::new(ApproverFlow {
+                bound: vector_request(),
+                approving_device_id: "MDEyMzQ1Njc4OTo7PD0-Pw".to_owned(),
+                verification_code: "123456".to_owned(),
+                token: "fresh.pairing.token".to_owned(),
+                username: inputs.username.expect("username").to_owned(),
+                privacy_key: inputs.privacy_key.expect("key").to_owned(),
+                privacy_salt: inputs.privacy_salt.expect("salt").to_owned(),
+                expires_at_ms: 1,
+                encrypted_payload: None,
+            }))));
+            state
+        };
+        let state = held_claim();
+        let refused = flow_status(&state, &fake).expect_err("expired claim");
+        assert!(refused.contains("expired"), "{refused}");
+        assert!(fake.requests().is_empty());
+        assert!(state.inner.lock().expect("state").is_none());
+
+        let state = held_claim();
+        let created = flow_action(
+            &state,
+            &fake,
+            "createPairingCode",
+            None,
+            Some(ORIGIN),
+            None,
+            Some(ACCOUNT_ID),
+        )
+        .expect("created after sweeping the claim");
+        assert_eq!(created["state"], "created");
+        assert!(matches!(
+            &*state.inner.lock().expect("state"),
+            Some(PairingFlow::Inviter { .. })
+        ));
+
+        // An invite poll whose transient failure lands
+        // past the TTL likewise restores nothing.
+        let fake_clone = fake.clone();
+        fake.queue(vec![FlowResponse::Fixed(503, "busy".to_owned())]);
+        let refused = pairing_status_at(&state, now_ms() + INVITE_TTL_MS as i64 + 1, move |_| {
+            fake_clone.clone()
+        })
+        .expect_err("expired invite");
+        assert!(refused.contains("expired"), "{refused}");
+        assert_eq!(
+            fake.requests()
+                .iter()
+                .map(|(method, _)| method.as_str())
+                .collect::<Vec<_>>(),
+            ["DELETE"],
+            "swept and cancelled, never polled"
+        );
+        assert!(state.inner.lock().expect("state").is_none());
+    }
+
+    #[test]
     fn approver_unknown_and_bad_code_refuse_without_touching_the_flow() {
         let state = PairingFlowState::default();
         let fake = FlowTransport::default();
@@ -6680,7 +7076,7 @@ mod tests {
             approver_inputs(),
         )
         .expect_err("expired claim");
-        assert!(refused.contains("changed on the sync server"), "{refused}");
+        assert!(refused.contains("expired"), "{refused}");
         assert!(fake.sent().is_empty());
         assert!(state.inner.lock().expect("state").is_none());
     }

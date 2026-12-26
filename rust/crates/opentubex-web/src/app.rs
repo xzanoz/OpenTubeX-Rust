@@ -998,6 +998,10 @@ fn tab_from_persisted(tab: crate::persist::PersistedTab) -> TabState {
     }
 }
 
+/// A restored session: open tabs, the active tab id, and the
+/// closed stack.
+type RestoredSession = (Vec<TabState>, String, Vec<TabState>);
+
 /// A saved session as renderer state: open tabs, the active
 /// tab id, and the closed stack, through the one core
 /// sanitizer the shell and the web persist layer also call
@@ -1008,7 +1012,7 @@ fn tab_from_persisted(tab: crate::persist::PersistedTab) -> TabState {
 /// active id falls back to the first tab). `None` when no
 /// tab restores. The stored closed stack is oldest first;
 /// the core takes it newest first.
-fn tabs_from_session(session: &Value) -> Option<(Vec<TabState>, String, Vec<TabState>)> {
+fn tabs_from_session(session: &Value) -> Option<RestoredSession> {
     let entries = |key: &str| {
         session
             .get(key)
@@ -1032,6 +1036,19 @@ fn tabs_from_session(session: &Value) -> Option<(Vec<TabState>, String, Vec<TabS
         state.active_tab_id?,
         closed.into_iter().map(tab_from_persisted).collect(),
     ))
+}
+
+/// A `tab_session_load` reply as renderer state, keeping a
+/// failed invoke apart from "nothing to restore": `Err` only
+/// when the invoke itself rejected. The shell command returns
+/// `null` alike for no saved session, a corrupt file, and a
+/// read error (its return type is `Option`, not `Result`), so
+/// an `Ok` reply with no restorable tab cannot honestly be
+/// reported as a read failure; it stays `Ok(None)` and raises
+/// no banner. Only the rejected invoke is a failure the
+/// renderer can see and report.
+fn session_load_reply(reply: Result<Value, String>) -> Result<Option<RestoredSession>, String> {
+    reply.map(|session| tabs_from_session(&session))
 }
 
 /// One tab as the persisted session stores it, pin and title
@@ -15631,6 +15648,18 @@ pub fn AppShell(#[prop(optional)] data: Option<AppData>) -> impl IntoView {
     // whole session. A hash the window was explicitly opened
     // with, or a tab opened while loading, appends after the
     // restored tabs and stays active instead of being lost.
+    // Whether the startup `tab_session_clear` (`emptySession`)
+    // or a `tab_session_load` (startup, or the menu's
+    // RestoreSession) invoke failed, shown as banners in
+    // `main` like the save banner below instead of silently
+    // starting empty. Separate flags so neither path, nor the
+    // save banner, clears another's; a later successful load
+    // clears the load one. Flags, not messages, so the
+    // banners re-render through `tr` when the locale changes.
+    // A load reply of `null` (no session, corrupt, or read
+    // error alike; see `session_load_reply`) sets neither.
+    let shell_session_load_failed = RwSignal::new(false);
+    let shell_session_clear_failed = RwSignal::new(false);
     let session_ready = RwSignal::new(false);
     if in_tauri_shell() {
         let behavior = data
@@ -15643,7 +15672,11 @@ pub fn AppShell(#[prop(optional)] data: Option<AppData>) -> impl IntoView {
             StartupTabAction::Clear => invoke_shell(
                 "tab_session_clear",
                 json!({}),
-                Box::new(move |_| {
+                Box::new(move |reply| {
+                    // `Ok(false)` (nothing was saved) is not a
+                    // failure; only a rejected clear banners,
+                    // and startup still proceeds either way.
+                    shell_session_clear_failed.set(reply.is_err());
                     closed_tabs.set(Vec::new());
                     session_ready.set(true);
                     if restore_replaces(&destination.get_untracked()) {
@@ -15662,7 +15695,9 @@ pub fn AppShell(#[prop(optional)] data: Option<AppData>) -> impl IntoView {
                     json!({}),
                     Box::new(move |reply| {
                         session_ready.set(true);
-                        match reply.ok().and_then(|session| tabs_from_session(&session)) {
+                        let loaded = session_load_reply(reply);
+                        shell_session_load_failed.set(loaded.is_err());
+                        match loaded.ok().flatten() {
                             Some((saved, active, saved_closed)) => {
                                 let (saved, active) = if restore_replaces(&initial)
                                     && destination.get_untracked() == initial
@@ -15702,9 +15737,9 @@ pub fn AppShell(#[prop(optional)] data: Option<AppData>) -> impl IntoView {
                     "tab_session_load",
                     json!({}),
                     Box::new(move |reply| {
-                        if let Some((saved, active, saved_closed)) =
-                            reply.ok().and_then(|session| tabs_from_session(&session))
-                        {
+                        let loaded = session_load_reply(reply);
+                        shell_session_load_failed.set(loaded.is_err());
+                        if let Some((saved, active, saved_closed)) = loaded.ok().flatten() {
                             // A deep link (or any navigation) that
                             // landed while the session loaded
                             // keeps its tab through the merge path
@@ -15769,9 +15804,9 @@ pub fn AppShell(#[prop(optional)] data: Option<AppData>) -> impl IntoView {
                 "tab_session_load",
                 json!({}),
                 Box::new(move |reply| {
-                    if let Some((saved, active, saved_closed)) =
-                        reply.ok().and_then(|session| tabs_from_session(&session))
-                    {
+                    let loaded = session_load_reply(reply);
+                    shell_session_load_failed.set(loaded.is_err());
+                    if let Some((saved, active, saved_closed)) = loaded.ok().flatten() {
                         // Merge, never replace: restoring must not
                         // drop open tabs (incognito included,
                         // duplicates included).
@@ -16074,6 +16109,29 @@ pub fn AppShell(#[prop(optional)] data: Option<AppData>) -> impl IntoView {
                         let message = crate::i18n::tr(
                             "Global.Tab Session Save Failed",
                             "Your open tabs could not be saved, so they may not be restored next time.",
+                        );
+                        view! {
+                            <p class="persist-banner" role="alert">{message}</p>
+                        }
+                    })
+                }}
+                {move || {
+                    shell_session_load_failed.get().then(|| {
+                        // Same key pattern as the banners above.
+                        let message = crate::i18n::tr(
+                            "Global.Tab Session Load Failed",
+                            "Your saved tabs could not be loaded, so they were not restored.",
+                        );
+                        view! {
+                            <p class="persist-banner" role="alert">{message}</p>
+                        }
+                    })
+                }}
+                {move || {
+                    shell_session_clear_failed.get().then(|| {
+                        let message = crate::i18n::tr(
+                            "Global.Tab Session Clear Failed",
+                            "Your saved tabs could not be cleared, so they may come back next time.",
                         );
                         view! {
                             <p class="persist-banner" role="alert">{message}</p>
@@ -18333,6 +18391,27 @@ mod tests {
         ] {
             assert_eq!(tabs_from_session(&bad), None, "{bad}");
         }
+    }
+
+    #[test]
+    fn session_load_reply_separates_failed_invoke_from_no_session() {
+        // No saved session: the shell replies `null`, which is
+        // not a failure and must not banner.
+        assert_eq!(session_load_reply(Ok(json!(null))), Ok(None));
+        // Nothing restorable is likewise `Ok(None)`: the shell
+        // returns `null` for corrupt and unreadable files too,
+        // so the renderer cannot call this a read failure.
+        assert_eq!(session_load_reply(Ok(json!({ "tabs": [] }))), Ok(None));
+        // Only a rejected invoke is a visible failure.
+        assert!(session_load_reply(Err("invoke failed".into())).is_err());
+        let session = json!({
+            "tabs": [{ "id": "a", "url": "#/trending" }],
+            "activeTabId": "a",
+        });
+        assert_eq!(
+            session_load_reply(Ok(session)).map(|loaded| loaded.map(|(_, active, _)| active)),
+            Ok(Some("a".to_owned()))
+        );
     }
 
     #[test]

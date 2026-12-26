@@ -903,6 +903,20 @@ struct TrayMenuState {
     signature: Mutex<Option<String>>,
 }
 
+/// Locks the menu signature, recovering a poisoned lock like
+/// `lock_inner` below: the value is a plain `Option<String>`
+/// a panic can only leave stale, never invalid, and honoring
+/// the poison would make `refresh` rebuild the menu on every
+/// call (interrupting an open menu, the thing the signature
+/// exists to prevent) and never store the new signature.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn lock_signature(state: &TrayMenuState) -> std::sync::MutexGuard<'_, Option<String>> {
+    state
+        .signature
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 /// The OS inhibitor behind the power save blocker. Linux keeps
 /// the `systemd-inhibit` child, macOS the IOKit assertion id,
 /// Windows nothing (the execution state is the hold).
@@ -1495,9 +1509,7 @@ pub fn setup(app: &tauri::App) -> tauri::Result<()> {
         let entries = window_entries(handle);
         let menu = build_tray_menu(handle, &entries)?;
         if let Some(state) = handle.try_state::<TrayMenuState>() {
-            if let Ok(mut signature) = state.signature.lock() {
-                *signature = Some(tray_menu_signature(&entries));
-            }
+            *lock_signature(&state) = Some(tray_menu_signature(&entries));
         }
         // Linux may not show the icon at all without a menu, so
         // the menu above is load-bearing there, not decoration.
@@ -1711,18 +1723,13 @@ fn refresh(app: &tauri::AppHandle) {
     let signature = tray_menu_signature(&entries);
     // The lock is not held across `set_menu`, which blocks on
     // the main thread; a racing refresh just rebuilds again.
-    let unchanged = state
-        .signature
-        .lock()
-        .is_ok_and(|current| current.as_deref() == Some(signature.as_str()));
+    let unchanged = lock_signature(&state).as_deref() == Some(signature.as_str());
     if unchanged {
         return;
     }
     if let Ok(menu) = build_tray_menu(app, &entries) {
         if tray.set_menu(Some(menu)).is_ok() {
-            if let Ok(mut current) = state.signature.lock() {
-                *current = Some(signature);
-            }
+            *lock_signature(&state) = Some(signature);
         }
     }
 }
@@ -2641,6 +2648,30 @@ mod tests {
         // of trusting a possibly mismatched holder/inhibitor
         // pair; only `cleanup_on_exit` releases that hold.
         assert!(state.inner.lock().is_err());
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    #[test]
+    fn menu_signature_lock_recovers_poison_and_still_stores() {
+        let state = std::sync::Arc::new(TrayMenuState::default());
+        *lock_signature(&state) = Some("before".to_string());
+        // Poison the lock the way a panic under it would.
+        let poisoner = std::sync::Arc::clone(&state);
+        let _ = std::thread::spawn(move || {
+            let _guard = poisoner.signature.lock().unwrap();
+            panic!("poison the menu signature lock");
+        })
+        .join();
+        // The stored signature still reads back, so an
+        // unchanged menu is not rebuilt, and a rebuilt
+        // menu's signature still stores instead of being
+        // dropped on every refresh.
+        assert_eq!(lock_signature(&state).as_deref(), Some("before"));
+        *lock_signature(&state) = Some("after".to_string());
+        assert_eq!(lock_signature(&state).as_deref(), Some("after"));
+        // Recovery does not clear the poison; it just keeps
+        // working through it, like `lock_inner`.
+        assert!(state.signature.lock().is_err());
     }
 
     #[test]
