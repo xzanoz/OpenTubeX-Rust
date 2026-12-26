@@ -65,7 +65,7 @@ Status: `belum` belum disentuh, `jalan` sedang dikerjakan,
 | Proxy/Invidious fetch | selesai | 26 Des 2026 | komponen proxy `29edfd43`, kredensial tidak escape path `5e7ea379`; double-encoded dot-segment `%252e` ditolak semua kedalaman, userinfo stream URL tidak bocor ke `host=`, id api_call di-encode satu segmen |
 | Innertube/SABR/PO token core+net | antre | 26 Des 2026 | transport tanpa cap/timeout/header-safe, budget timeline DASH, proxy kosong PO token |
 | Shell gerbang jendela perintah Tauri | antre | 26 Des 2026 | 19 perintah tanpa gerbang + 3 setengah bergerbang kini require_renderer kanonis, inventory test 79 perintah, injeksi renderer + window-state + window_list difilter label renderer. Menunggu CI shell hijau (kompilasi lokal tak bisa) sebelum selesai |
-| Shell pairing/single-instance/updater | antre | 26 Des 2026 | port 47821 tanpa auth, AES handroll lambat, pairing abaikan proxy, updater mati |
+| Shell pairing/single-instance/updater | antre | 26 Des 2026 | AES-GCM crate ganti handroll, pairing ikut session proxy fail-closed + socks5h, Busy bersih saat panic, wipe diratakan. Antre keputusan: single-instance plugin resmi, updater hapus vs penuh, cancel DELETE blokir, Retry-After |
 | Shell download/cast/tray | antre | 26 Des 2026 | DLNA tanpa single-flight/deadline, download SSRF redirect privat, proxy_enable kredensial ke endpoint lain |
 | Shell yt-dlp/context menu | selesai | 26 Des 2026 | deny flag berbahaya, gerbang context menu renderer, cap 32GiB. Antre: simulate/dump family |
 | Live chat/Twitch/notes/stats | antre | 26 Des 2026 | live chat YouTube absen, Twitch reconnect tanpa backoff, notes markdown javascript: |

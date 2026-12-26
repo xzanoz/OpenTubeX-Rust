@@ -73,6 +73,14 @@ tauri-plugin-deep-link = "2"
 # must draw all randomness from the handed EntropySource, so only
 # the *_with_rng entry points are compiled in.
 hpke = { version = "0.15", default-features = false, features = ["alloc", "x25519", "aes"] }
+# Raw AES-256-GCM for the pairing device-info seal and the
+# privacy-key verification open (src/pairing.rs), replacing the
+# hand-written block cipher there. Already in the tree through
+# hpke (0.11.1 in Cargo.lock), so this adds no new crates.
+# No default features: `getrandom` must stay out (the IV comes
+# from the handed entropy source, as with hpke above);
+# `zeroize` clears the expanded key and GHASH state on drop.
+aes-gcm = { version = "0.11", default-features = false, features = ["aes", "alloc", "zeroize"] }
 
 # Tray is desktop-only: the feature stays out of mobile builds,
 # where src/tray.rs compiles to the notification helper alone.

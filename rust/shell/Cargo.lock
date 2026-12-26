@@ -41,6 +41,7 @@ dependencies = [
  "ctr",
  "ctutils",
  "ghash",
+ "zeroize",
 ]
 
 [[package]]
@@ -2572,6 +2573,7 @@ dependencies = [
 name = "opentubex-shell"
 version = "0.1.0"
 dependencies = [
+ "aes-gcm",
  "getrandom 0.4.4",
  "hpke",
  "opentubex-core",

@@ -913,6 +913,13 @@ struct TrayInner {
     /// renderer's enable/disable, read when a window is
     /// created. `None` is system/no proxy.
     proxy: Option<ProxySettings>,
+    /// Why the last configured proxy could not be
+    /// applied, when the settings asked for one. The
+    /// windows keep the previous proxy (or none), but a
+    /// caller that must not go direct around a
+    /// configured proxy (pairing) reads this through
+    /// `session_proxy` and refuses instead.
+    proxy_error: Option<String>,
 }
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -1023,12 +1030,26 @@ pub fn configure_proxy(
 ) -> Result<Option<tauri::Url>, String> {
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {
-        let url = settings.proxy_url()?;
         ensure_state(app);
-        with_inner(app, (), |inner| {
-            inner.proxy = settings.use_proxy.then_some(settings);
-        });
-        Ok(url)
+        match settings.proxy_url() {
+            Ok(url) => {
+                with_inner(app, (), |inner| {
+                    inner.proxy = settings.use_proxy.then_some(settings);
+                    inner.proxy_error = None;
+                });
+                Ok(url)
+            }
+            Err(error) => {
+                // Remember the refusal: the previous proxy
+                // stays in force for windows, but
+                // `session_proxy` must not report "no
+                // proxy" for a setting that asked for one.
+                with_inner(app, (), |inner| {
+                    inner.proxy_error = Some(error.clone());
+                });
+                Err(error)
+            }
+        }
     }
     #[cfg(any(target_os = "android", target_os = "ios"))]
     {
@@ -1057,6 +1078,45 @@ pub fn session_proxy_url(app: &tauri::AppHandle) -> Option<tauri::Url> {
     {
         let _ = app;
         None
+    }
+}
+
+/// The session proxy for a shell network hop that must
+/// not bypass a configured proxy (pairing): `Ok(None)`
+/// only when the proxy is off, `Ok(Some(url))` when one
+/// is in force, and `Err` when the stored setting asked
+/// for a proxy that cannot be applied (or the tray state
+/// is unreadable), so the caller refuses instead of
+/// connecting direct around it. Unlike
+/// `session_proxy_url`, which windows use and which
+/// falls back to no proxy, this never reports a
+/// configured-but-unusable proxy as "off". Mobile has
+/// no session proxy in the shell, so pairing there runs
+/// direct as the windows do.
+pub fn session_proxy(app: &tauri::AppHandle) -> Result<Option<String>, String> {
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        ensure_state(app);
+        with_inner(
+            app,
+            Err("session proxy state is unavailable".to_string()),
+            |inner| {
+                if let Some(error) = &inner.proxy_error {
+                    return Err(error.clone());
+                }
+                match &inner.proxy {
+                    None => Ok(None),
+                    Some(settings) => settings
+                        .proxy_url()
+                        .map(|url| url.map(|url| url.to_string())),
+                }
+            },
+        )
+    }
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        let _ = app;
+        Ok(None)
     }
 }
 

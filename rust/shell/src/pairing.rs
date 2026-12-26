@@ -566,8 +566,62 @@ pub trait PairingTransport {
 /// as the source allows), and a per-request response cap
 /// far above the largest record it reads so a hostile or
 /// broken server cannot make the shell buffer without
-/// bound.
-pub struct UreqPairingTransport;
+/// bound. It follows the shell's session proxy (the one
+/// the windows are built with), never the environment:
+/// pairing carries account and recipient tokens, so a
+/// configured proxy must not be bypassed by a direct
+/// connection, and a proxy setting that cannot be applied
+/// refuses the exchange instead of falling back to direct
+/// (`proxy_unusable`). Local steps that send nothing
+/// (confirm, cancel) still run under an unusable proxy;
+/// only the network hop refuses.
+#[derive(Default)]
+pub struct UreqPairingTransport {
+    proxy: Option<String>,
+    proxy_unusable: bool,
+}
+
+impl UreqPairingTransport {
+    /// The transport for one command, from the session
+    /// proxy in force: `Ok(None)` is proxy off (direct, as
+    /// the windows run), `Ok(Some(url))` routes through
+    /// it, and `Err` is a configured proxy that cannot be
+    /// applied, which fails closed in `send`.
+    pub fn with_session_proxy(proxy: Result<Option<String>, String>) -> Self {
+        match proxy {
+            Ok(proxy) => Self {
+                proxy,
+                proxy_unusable: false,
+            },
+            Err(_) => Self {
+                proxy: None,
+                proxy_unusable: true,
+            },
+        }
+    }
+}
+
+impl Drop for UreqPairingTransport {
+    fn drop(&mut self) {
+        // The proxy URL carries its credentials in userinfo.
+        if let Some(proxy) = &mut self.proxy {
+            wipe_string(proxy);
+        }
+    }
+}
+
+/// The session proxy URL as `ureq` must take it: a
+/// `socks5://` proxy resolves the target locally in ureq,
+/// leaking the sync server's name to the local resolver
+/// the proxy was configured to avoid; `socks5h://` hands
+/// resolution to the proxy, as the webview does. Other
+/// schemes pass through unchanged.
+fn ureq_proxy_url(url: &str) -> String {
+    match url.strip_prefix("socks5://") {
+        Some(rest) => format!("socks5h://{rest}"),
+        None => url.to_owned(),
+    }
+}
 
 const MAX_EXCHANGE_RESPONSE_BYTES: usize = 64 * 1024;
 /// An encrypted sync collection is padded to 64 KiB
@@ -617,10 +671,20 @@ impl PairingTransport for UreqPairingTransport {
         request: &PairingHttpRequest,
     ) -> Result<PairingHttpResponse, PairingExchangeError> {
         use std::io::Read as _;
+        if self.proxy_unusable {
+            return Err(PairingExchangeError::Transport);
+        }
+        let proxy = match &self.proxy {
+            Some(url) => Some(
+                ureq::Proxy::new(&ureq_proxy_url(url))
+                    .map_err(|_| PairingExchangeError::Transport)?,
+            ),
+            None => None,
+        };
         let config = ureq::Agent::config_builder()
             .max_redirects(0)
             .http_status_as_error(false)
-            .proxy(None)
+            .proxy(proxy)
             .timeout_global(Some(std::time::Duration::from_secs(request.timeout_secs)))
             .build();
         let agent = ureq::Agent::new_with_config(config);
@@ -932,8 +996,16 @@ impl PairingClient {
     /// origin (the form a QR/invite payload carries); an
     /// account token, when given, must be a valid session
     /// token. Anything else constructs nothing.
-    pub fn new(origin: &str, account_token: Option<&str>) -> Option<Self> {
-        Self::with_transport(origin, account_token, UreqPairingTransport)
+    pub fn new(
+        origin: &str,
+        account_token: Option<&str>,
+        session_proxy: Result<Option<String>, String>,
+    ) -> Option<Self> {
+        Self::with_transport(
+            origin,
+            account_token,
+            UreqPairingTransport::with_session_proxy(session_proxy),
+        )
     }
 }
 
@@ -1004,7 +1076,7 @@ impl<T: PairingTransport> PairingClient<T> {
         // Nothing from the body reaches the error, so a
         // server cannot smuggle a secret or its own text
         // into a log through a refusal.
-        let body = body.map(|body| body.to_string());
+        let mut body = body.map(|body| body.to_string());
         // The source client's busy retry, enforced here so
         // every transport gets it: a 429/503 that asked for
         // a delay is resent at most twice, waiting the
@@ -1014,14 +1086,25 @@ impl<T: PairingTransport> PairingClient<T> {
         // delay, and every other answer, is final.
         let mut retries = 0;
         let response = loop {
-            let response = match self.transport.send(&PairingHttpRequest {
+            let mut request = PairingHttpRequest {
                 method,
                 url: format!("{}{path}", self.origin),
                 headers: headers.clone(),
                 body: body.clone(),
                 max_response_bytes,
                 timeout_secs,
-            }) {
+            };
+            let sent = self.transport.send(&request);
+            // The request clone carries the tokens and the
+            // sealed payload; wipe it instead of dropping
+            // the copies the retry loop made.
+            for (_, value) in &mut request.headers {
+                wipe_string(value);
+            }
+            if let Some(body) = &mut request.body {
+                wipe_string(body);
+            }
+            let response = match sent {
                 Ok(response) => response,
                 Err(PairingExchangeError::Http(status)) if (400..600).contains(&status) => {
                     return Err(PairingExchangeError::Http(status));
@@ -1046,6 +1129,12 @@ impl<T: PairingTransport> PairingClient<T> {
                 delay_secs.min(SERVER_BUSY_MAX_DELAY_SECS),
             ));
         };
+        for (_, value) in &mut headers {
+            wipe_string(value);
+        }
+        if let Some(body) = &mut body {
+            wipe_string(body);
+        }
         match response.status {
             200..300 => {}
             300..400 => return Err(PairingExchangeError::Transport),
@@ -1496,6 +1585,7 @@ struct ApproverFlow {
 
 impl Drop for ApproverFlow {
     fn drop(&mut self) {
+        wipe_string(&mut self.verification_code);
         wipe_string(&mut self.token);
         wipe_string(&mut self.username);
         wipe_string(&mut self.privacy_key);
@@ -1518,6 +1608,18 @@ struct RecipientFlow {
     recipient: PairingRecipient<PairingPrivateKey>,
     request: PairingQrRequest,
     comparison_code: String,
+}
+
+impl Drop for RecipientFlow {
+    fn drop(&mut self) {
+        // The pairing secret rides twice (the recipient
+        // and the request built from it) and the recipient
+        // token once; the private key wipes itself.
+        wipe_string(&mut self.recipient.pairing_secret);
+        wipe_string(&mut self.recipient.recipient_token);
+        wipe_string(&mut self.request.pairing_secret);
+        wipe_string(&mut self.comparison_code);
+    }
 }
 
 /// A verified receiver-QR transfer awaiting the user's
@@ -1543,6 +1645,8 @@ struct ReceiverConfirmFlow {
 
 impl Drop for ReceiverConfirmFlow {
     fn drop(&mut self) {
+        wipe_string(&mut self.transfer.username);
+        wipe_string(&mut self.transfer.verification_code);
         wipe_string(&mut self.transfer.token);
         wipe_string(&mut self.transfer.key);
         wipe_string(&mut self.transfer.salt);
@@ -1610,6 +1714,18 @@ impl PairingFlowState {
         *self.lock() = flow;
     }
 
+    /// Clears a `Busy` placeholder a panicked step left
+    /// behind, and nothing else: a flow the step already
+    /// finished into the slot before panicking (a kept
+    /// approver claim, a waiting recipient) is the state
+    /// the user was shown and stays.
+    fn clear_busy(&self) {
+        let mut slot = self.lock();
+        if matches!(*slot, Some(PairingFlow::Busy)) {
+            *slot = None;
+        }
+    }
+
     /// Takes the pollable flow (recipient or inviter) out
     /// for a status step, marking the state busy. An
     /// approver claim is not pollable: it waits on the
@@ -1622,6 +1738,28 @@ impl PairingFlowState {
                 .replace(PairingFlow::Busy)
                 .expect("checked pollable above")),
             _ => Err("No pairing session is waiting for approval.".to_owned()),
+        }
+    }
+}
+
+/// Runs one pairing step, recovering the flow state if
+/// it panics. A step marks the state `Busy` while it
+/// runs and finishes the next flow into the slot before
+/// returning; a panic between the two (a bug in a parser
+/// or the transport, on input the server chose) would
+/// otherwise leave `Busy` in the slot for the life of
+/// the process, refusing every later pairing command
+/// with "already in progress" and keeping the replaced
+/// flow's session uncancelled. The panic is reported as
+/// the step failing, and only the placeholder is
+/// cleared, so the next command starts from no flow
+/// instead of a stuck one.
+fn guarded<T>(state: &PairingFlowState, step: impl FnOnce() -> T) -> Option<T> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(step)) {
+        Ok(outcome) => Some(outcome),
+        Err(_) => {
+            state.clear_busy();
+            None
         }
     }
 }
@@ -1677,25 +1815,43 @@ fn cancel_replaced<T: PairingTransport>(
     keep_session_id: Option<&str>,
     make_transport: &mut impl FnMut(&str) -> T,
 ) {
+    // Cloned, not moved out: the recipient flow wipes its
+    // secrets on drop, and the invite's are wiped below
+    // once the cancel target is taken from it.
     let target = match replaced {
         Some(PairingFlow::Recipient(flow)) => Some((
-            flow.origin,
-            flow.recipient.session_id,
-            flow.recipient.recipient_token,
+            flow.origin.clone(),
+            flow.recipient.session_id.clone(),
+            flow.recipient.recipient_token.clone(),
         )),
-        Some(PairingFlow::Inviter { invite, .. })
+        Some(PairingFlow::Inviter { mut invite, .. })
             if keep_session_id != Some(invite.session_id.as_str()) =>
         {
-            Some((invite.origin, invite.session_id, invite.recipient_token))
+            let target = (
+                invite.origin.clone(),
+                invite.session_id.clone(),
+                invite.recipient_token.clone(),
+            );
+            wipe_string(&mut invite.pairing_secret);
+            wipe_string(&mut invite.recipient_token);
+            Some(target)
+        }
+        Some(PairingFlow::Inviter { mut invite, .. }) => {
+            // The session this replacement approves: no
+            // cancel, but the invite copy still dies here.
+            wipe_string(&mut invite.pairing_secret);
+            wipe_string(&mut invite.recipient_token);
+            None
         }
         _ => None,
     };
-    if let Some((origin, session_id, recipient_token)) = target {
+    if let Some((origin, session_id, mut recipient_token)) = target {
         if let Some(mut client) =
             PairingClient::with_transport(&origin, None, make_transport(&origin))
         {
             let _ = client.cancel_session(&session_id, &recipient_token);
         }
+        wipe_string(&mut recipient_token);
     }
 }
 
@@ -1728,227 +1884,59 @@ impl std::fmt::Debug for ApproverInputs<'_> {
     }
 }
 
-/// AES-256 block encryption (FIPS 197), written out here
-/// because the shell has no direct `aes-gcm` dependency
-/// and this file is the whole scope; the `hpke` crate's
-/// AES-256-GCM is reachable only as its HPKE suite, not
-/// as a raw AEAD. No operation branches on, or indexes
-/// memory by, a key or state byte: the S-box is computed
-/// per byte (GF(2^8) inverse by a fixed addition chain
-/// for a^254, 0 maps to 0, plus the affine transform)
-/// instead of looked up in a table, and every multiply
-/// runs a fixed number of masked steps. That removes the
-/// secret-dependent branches and cache lookups a table
-/// S-box would leak through; it is not a formal
-/// constant-time guarantee (the compiler owes us none),
-/// so swap this for the `aes-gcm` crate, already in the
-/// tree through `hpke`, if the shell ever takes it as a
-/// direct dependency. The offline interop vector below
-/// pins correctness.
-fn aes256_encrypt_block(key: &[u8; AES_256_KEY_BYTES], block: &[u8; 16]) -> [u8; 16] {
-    fn xtime(value: u8) -> u8 {
-        // 0xff when the high bit is set, else 0x00.
-        let mask = 0u8.wrapping_sub(value >> 7);
-        (value << 1) ^ (0x1b & mask)
-    }
-    fn gf_mul(mut a: u8, mut b: u8) -> u8 {
-        let mut product = 0u8;
-        for _ in 0..8 {
-            // 0xff when this bit of b is set, else 0x00.
-            let mask = 0u8.wrapping_sub(b & 1);
-            product ^= a & mask;
-            a = xtime(a);
-            b >>= 1;
-        }
-        product
-    }
-    fn sbox(value: u8) -> u8 {
-        // a^254 by addition chain: 2, 3, 6, 7, 14, 15, 30,
-        // 31, 62, 63, 126, 127, 254. Zero stays zero.
-        let a2 = gf_mul(value, value);
-        let a3 = gf_mul(a2, value);
-        let a6 = gf_mul(a3, a3);
-        let a7 = gf_mul(a6, value);
-        let a14 = gf_mul(a7, a7);
-        let a15 = gf_mul(a14, value);
-        let a30 = gf_mul(a15, a15);
-        let a31 = gf_mul(a30, value);
-        let a62 = gf_mul(a31, a31);
-        let a63 = gf_mul(a62, value);
-        let a126 = gf_mul(a63, a63);
-        let a127 = gf_mul(a126, value);
-        let inverse = gf_mul(a127, a127);
-        0x63 ^ inverse
-            ^ inverse.rotate_left(1)
-            ^ inverse.rotate_left(2)
-            ^ inverse.rotate_left(3)
-            ^ inverse.rotate_left(4)
-    }
-    // Key expansion: 60 words for Nk=8, Nr=14.
-    let mut round_keys = [0u8; 240];
-    round_keys[..AES_256_KEY_BYTES].copy_from_slice(key);
-    let mut rcon = 1u8;
-    for word in 8..60 {
-        let mut temp = [
-            round_keys[4 * (word - 1)],
-            round_keys[4 * (word - 1) + 1],
-            round_keys[4 * (word - 1) + 2],
-            round_keys[4 * (word - 1) + 3],
-        ];
-        if word % 8 == 0 {
-            temp = [
-                sbox(temp[1]) ^ rcon,
-                sbox(temp[2]),
-                sbox(temp[3]),
-                sbox(temp[0]),
-            ];
-            rcon = xtime(rcon);
-        } else if word % 8 == 4 {
-            temp = temp.map(sbox);
-        }
-        for index in 0..4 {
-            round_keys[4 * word + index] = round_keys[4 * (word - 8) + index] ^ temp[index];
-        }
-    }
-    let mut state = *block;
-    for round in 0..=14 {
-        for index in 0..16 {
-            state[index] ^= round_keys[16 * round + index];
-        }
-        if round == 14 {
-            break;
-        }
-        for byte in &mut state {
-            *byte = sbox(*byte);
-        }
-        // ShiftRows: row r rotates left by r (state is
-        // column-major, index = row + 4 * column).
-        let before = state;
-        for row in 0..4 {
-            for column in 0..4 {
-                state[row + 4 * column] = before[row + 4 * ((column + row) % 4)];
-            }
-        }
-        // MixColumns, skipped in the final round.
-        if round == 13 {
-            continue;
-        }
-        for column in 0..4 {
-            let a = [
-                state[4 * column],
-                state[4 * column + 1],
-                state[4 * column + 2],
-                state[4 * column + 3],
-            ];
-            state[4 * column] = gf_mul(a[0], 2) ^ gf_mul(a[1], 3) ^ a[2] ^ a[3];
-            state[4 * column + 1] = a[0] ^ gf_mul(a[1], 2) ^ gf_mul(a[2], 3) ^ a[3];
-            state[4 * column + 2] = a[0] ^ a[1] ^ gf_mul(a[2], 2) ^ gf_mul(a[3], 3);
-            state[4 * column + 3] = gf_mul(a[0], 3) ^ a[1] ^ a[2] ^ gf_mul(a[3], 2);
-        }
-    }
-    wipe(&mut round_keys);
-    state
-}
-
-/// GHASH multiplication in GF(2^128) with the GCM
-/// polynomial (SP 800-38D), bit-reflected as specified.
-/// Branchless like the block cipher above: the hash key
-/// is secret, so no step may branch on its bits.
-fn ghash_mul(x: u128, y: u128) -> u128 {
-    const R: u128 = 0xe100_0000_0000_0000_0000_0000_0000_0000;
-    let mut product = 0u128;
-    let mut shifted = y;
-    for bit in (0..128).rev() {
-        // All ones when this bit of x is set, else zero.
-        let mask = 0u128.wrapping_sub((x >> bit) & 1);
-        product ^= shifted & mask;
-        let reduce = 0u128.wrapping_sub(shifted & 1);
-        shifted = (shifted >> 1) ^ (R & reduce);
-    }
-    product
-}
-
-/// The GCM counter keystream XOR, symmetric for seal
-/// and open; the counter starts at IV||2 (IV||1 masks
-/// the tag).
-fn aes256_gcm_crypt(key: &[u8; AES_256_KEY_BYTES], iv: &[u8; IV_BYTES], input: &[u8]) -> Vec<u8> {
-    let mut counter = [0u8; 16];
-    counter[..IV_BYTES].copy_from_slice(iv);
-    counter[15] = 1;
-    let mut output = Vec::with_capacity(input.len());
-    for chunk in input.chunks(16) {
-        let next = u32::from_be_bytes(counter[12..].try_into().expect("counter")) + 1;
-        counter[12..].copy_from_slice(&next.to_be_bytes());
-        let keystream = aes256_encrypt_block(key, &counter);
-        output.extend(
-            chunk
-                .iter()
-                .zip(keystream)
-                .map(|(byte, stream)| byte ^ stream),
-        );
-    }
-    output
-}
-
-/// The GCM tag over `aad` and `ciphertext` (without the
-/// tag itself), as SP 800-38D computes it.
-fn aes256_gcm_tag(
-    key: &[u8; AES_256_KEY_BYTES],
-    iv: &[u8; IV_BYTES],
-    aad: &[u8],
-    ciphertext: &[u8],
-) -> [u8; 16] {
-    let hash_key = u128::from_be_bytes(aes256_encrypt_block(key, &[0u8; 16]));
-    let mut counter = [0u8; 16];
-    counter[..IV_BYTES].copy_from_slice(iv);
-    counter[15] = 1;
-    let tag_mask = aes256_encrypt_block(key, &counter);
-    let mut hash = 0u128;
-    for data in [aad, ciphertext] {
-        for chunk in data.chunks(16) {
-            let mut block = [0u8; 16];
-            block[..chunk.len()].copy_from_slice(chunk);
-            hash = ghash_mul(hash ^ u128::from_be_bytes(block), hash_key);
-        }
-    }
-    let lengths = ((aad.len() as u128 * 8) << 64) | (ciphertext.len() as u128 * 8);
-    hash = ghash_mul(hash ^ lengths, hash_key);
-    (hash ^ u128::from_be_bytes(tag_mask)).to_be_bytes()
-}
-
 /// AES-256-GCM seal with a 96-bit IV, returning
 /// ciphertext with the 16-byte tag appended, as
-/// WebCrypto's `subtle.encrypt` returns it.
+/// WebCrypto's `subtle.encrypt` returns it. Through the
+/// `aes-gcm` crate, already in the tree through `hpke`:
+/// the hand-written block cipher this replaces computed
+/// its S-box per byte and multiplied GHASH bit by bit,
+/// which made opening a multi-megabyte encrypted sync
+/// collection (the privacy-key verification) the slowest
+/// step of pairing by orders of magnitude, for no
+/// constant-time guarantee the compiler owed it. The
+/// crate's hardware AES/GHASH paths are the audited
+/// ones; `zeroize` clears its expanded key on drop, and
+/// the key copy here is wiped by the caller as before.
+/// `None` only when the crate refuses the lengths, which
+/// the callers' caps already keep inside its limits, so
+/// a refusal fails the step instead of sealing nothing.
 fn aes256_gcm_seal(
     key: &[u8; AES_256_KEY_BYTES],
     iv: &[u8; IV_BYTES],
     aad: &[u8],
     plaintext: &[u8],
-) -> Vec<u8> {
-    let mut ciphertext = aes256_gcm_crypt(key, iv, plaintext);
-    let tag = aes256_gcm_tag(key, iv, aad, &ciphertext);
-    ciphertext.extend(tag);
-    ciphertext
+) -> Option<Vec<u8>> {
+    use aes_gcm::aead::{Aead as _, Payload};
+    use aes_gcm::{Aes256Gcm, KeyInit as _};
+    let cipher = Aes256Gcm::new(key.into());
+    cipher
+        .encrypt(
+            iv.into(),
+            Payload {
+                msg: plaintext,
+                aad,
+            },
+        )
+        .ok()
 }
 
 /// AES-256-GCM open of ciphertext with the tag appended,
-/// as WebCrypto's `subtle.decrypt` takes it. The tag is
-/// checked (every byte, no early exit) before any
-/// plaintext is produced, so a wrong key or a tampered
-/// payload yields nothing.
+/// as WebCrypto's `subtle.decrypt` takes it. The crate
+/// verifies the tag before producing plaintext, so a
+/// wrong key or a tampered payload yields nothing.
 fn aes256_gcm_open(
     key: &[u8; AES_256_KEY_BYTES],
     iv: &[u8; IV_BYTES],
     aad: &[u8],
     sealed: &[u8],
 ) -> Option<Vec<u8>> {
-    let (ciphertext, tag) = sealed.split_at_checked(sealed.len().checked_sub(16)?)?;
-    let expected = aes256_gcm_tag(key, iv, aad, ciphertext);
-    let difference = tag
-        .iter()
-        .zip(expected)
-        .fold(0u8, |acc, (byte, want)| acc | (byte ^ want));
-    (difference == 0).then(|| aes256_gcm_crypt(key, iv, ciphertext))
+    use aes_gcm::aead::{Aead as _, Payload};
+    use aes_gcm::{Aes256Gcm, KeyInit as _};
+    if sealed.len() < 16 {
+        return None;
+    }
+    let cipher = Aes256Gcm::new(key.into());
+    cipher.decrypt(iv.into(), Payload { msg: sealed, aad }).ok()
 }
 
 /// The claim's `encrypted_device_info`, exactly the
@@ -1987,6 +1975,7 @@ fn encrypt_device_info(
     let ciphertext = aes256_gcm_seal(&key, iv, &aad, &plaintext);
     wipe(&mut key);
     wipe(&mut plaintext);
+    let ciphertext = ciphertext?;
     Some(
         serde_json::json!({
             "version": SESSION_INFO_VERSION,
@@ -3105,28 +3094,37 @@ pub async fn pairing_action(
         return Err("unknown window".to_string());
     }
     let flow_state = state.inner().clone();
+    // The session proxy in force, read before the step:
+    // pairing follows it or refuses, never goes direct
+    // around a configured proxy.
+    let session_proxy = {
+        use tauri::Manager as _;
+        crate::tray::session_proxy(window.app_handle())
+    };
     tauri::async_runtime::spawn_blocking(move || {
         let mut account_token = account_token;
         let mut privacy_key = privacy_key;
         let mut privacy_salt = privacy_salt;
         let mut username = username;
-        let outcome = pairing_action_with(
-            &flow_state,
-            &action,
-            &device_name,
-            code.as_deref(),
-            origin.as_deref(),
-            invite,
-            account_id.as_deref(),
-            device_id.as_deref(),
-            ApproverInputs {
-                account_token: account_token.as_deref(),
-                privacy_key: privacy_key.as_deref(),
-                privacy_salt: privacy_salt.as_deref(),
-                username: username.as_deref(),
-            },
-            |_| UreqPairingTransport,
-        );
+        let outcome = guarded(&flow_state, || {
+            pairing_action_with(
+                &flow_state,
+                &action,
+                &device_name,
+                code.as_deref(),
+                origin.as_deref(),
+                invite,
+                account_id.as_deref(),
+                device_id.as_deref(),
+                ApproverInputs {
+                    account_token: account_token.as_deref(),
+                    privacy_key: privacy_key.as_deref(),
+                    privacy_salt: privacy_salt.as_deref(),
+                    username: username.as_deref(),
+                },
+                |_| UreqPairingTransport::with_session_proxy(session_proxy.clone()),
+            )
+        });
         for secret in [
             &mut account_token,
             &mut privacy_key,
@@ -3138,7 +3136,7 @@ pub async fn pairing_action(
         {
             wipe_string(secret);
         }
-        outcome
+        outcome.ok_or_else(|| "The pairing step failed.".to_owned())?
     })
     .await
     .map_err(|_| "The pairing step failed.".to_owned())?
@@ -3163,8 +3161,17 @@ pub async fn pairing_status(
         return Err("unknown window".to_string());
     }
     let flow_state = state.inner().clone();
+    let session_proxy = {
+        use tauri::Manager as _;
+        crate::tray::session_proxy(window.app_handle())
+    };
     tauri::async_runtime::spawn_blocking(move || {
-        pairing_status_with(&flow_state, |_| UreqPairingTransport)
+        guarded(&flow_state, || {
+            pairing_status_with(&flow_state, |_| {
+                UreqPairingTransport::with_session_proxy(session_proxy.clone())
+            })
+        })
+        .ok_or_else(|| "The pairing step failed.".to_owned())?
     })
     .await
     .map_err(|_| "The pairing step failed.".to_owned())?
@@ -4028,9 +4035,9 @@ mod tests {
         // A plaintext or unnormalized origin constructs no
         // client; the source's HTTP LAN server is refused
         // here so tokens never cross a plaintext hop.
-        assert!(PairingClient::new("http://192.168.1.2:8080", None).is_none());
-        assert!(PairingClient::new("https://sync.example.com/", None).is_none());
-        assert!(PairingClient::new(ORIGIN, Some("bad token")).is_none());
+        assert!(PairingClient::new("http://192.168.1.2:8080", None, Ok(None)).is_none());
+        assert!(PairingClient::new("https://sync.example.com/", None, Ok(None)).is_none());
+        assert!(PairingClient::new(ORIGIN, Some("bad token"), Ok(None)).is_none());
         let mut client = exchange_client(vec![]);
         let request = vector_request().request;
         assert_eq!(
@@ -4201,7 +4208,7 @@ mod tests {
         // or binary error body replace it with
         // `InvalidResponse`; the body itself is dropped.
         for (status_line, status) in [("404 Not Found", 404), ("409 Conflict", 409)] {
-            let response = UreqPairingTransport
+            let response = UreqPairingTransport::default()
                 .send(&request(serve_once(status_line, "")))
                 .expect("error status kept");
             assert_eq!(response.status, status);
@@ -4211,7 +4218,7 @@ mod tests {
         // A busy refusal carries its asked delay off the
         // header, so the client can resend it; the same
         // header on a non-busy status asks for nothing.
-        let response = UreqPairingTransport
+        let response = UreqPairingTransport::default()
             .send(&request(serve_once(
                 "503 Service Unavailable",
                 "Retry-After: 30\r\n",
@@ -4219,13 +4226,13 @@ mod tests {
             .expect("busy status kept");
         assert_eq!(response.status, 503);
         assert_eq!(response.retry_after_secs, Some(30));
-        let response = UreqPairingTransport
+        let response = UreqPairingTransport::default()
             .send(&request(serve_once("404 Not Found", "Retry-After: 30\r\n")))
             .expect("error status kept");
         assert_eq!(response.retry_after_secs, None);
         // The same body on a 2xx is still refused.
         assert_eq!(
-            UreqPairingTransport
+            UreqPairingTransport::default()
                 .send(&request(serve_once("200 OK", "")))
                 .expect_err("oversized binary 2xx body"),
             PairingExchangeError::InvalidResponse
@@ -5138,7 +5145,7 @@ mod tests {
         let iv: [u8; IV_BYTES] = std::array::from_fn(|index| 12 + index as u8);
         let mut padded = plaintext.to_vec();
         padded.resize(128, b' ');
-        let sealed = aes256_gcm_seal(&key, &iv, aad, &padded);
+        let sealed = aes256_gcm_seal(&key, &iv, aad, &padded).expect("seal");
         let mut envelope = serde_json::json!({
             "version": version,
             "kdf": {
@@ -6006,24 +6013,11 @@ mod tests {
 
     #[test]
     fn aes256_gcm_matches_published_vectors() {
-        // FIPS 197 AES-256 example: key 00..1f over block
-        // 00112233..eeff. Exercises the computed S-box and
-        // key expansion against a second key and block
-        // besides the device-info vector below.
-        let key: [u8; AES_256_KEY_BYTES] = std::array::from_fn(|index| index as u8);
-        let block: [u8; 16] = std::array::from_fn(|index| (index * 0x11) as u8);
-        assert_eq!(
-            aes256_encrypt_block(&key, &block),
-            [
-                0x8e, 0xa2, 0xb7, 0xca, 0x51, 0x67, 0x45, 0xbf, 0xea, 0xfc, 0x49, 0x90, 0x4b, 0x49,
-                0x60, 0x89,
-            ]
-        );
         // AES-256-GCM with zero key and IV over empty
         // plaintext and additional data is the tag alone
         // (Node WebCrypto-equivalent `aes-256-gcm`).
         assert_eq!(
-            aes256_gcm_seal(&[0u8; AES_256_KEY_BYTES], &[0u8; IV_BYTES], &[], &[]),
+            aes256_gcm_seal(&[0u8; AES_256_KEY_BYTES], &[0u8; IV_BYTES], &[], &[]).expect("seal"),
             [
                 0x53, 0x0f, 0x8a, 0xfb, 0xc7, 0x45, 0x36, 0xb9, 0xa9, 0x63, 0xb4, 0xf1, 0xc4, 0xcb,
                 0x73, 0x8b,
@@ -6031,7 +6025,9 @@ mod tests {
         );
         // Open is seal's inverse and refuses a flipped
         // tag, ciphertext, or additional-data byte.
-        let sealed = aes256_gcm_seal(&key, &[7u8; IV_BYTES], b"context", b"document");
+        let key: [u8; AES_256_KEY_BYTES] = std::array::from_fn(|index| index as u8);
+        let sealed =
+            aes256_gcm_seal(&key, &[7u8; IV_BYTES], b"context", b"document").expect("seal");
         assert_eq!(
             aes256_gcm_open(&key, &[7u8; IV_BYTES], b"context", &sealed).as_deref(),
             Some(b"document".as_slice())
@@ -6605,6 +6601,70 @@ mod tests {
         assert!(flow_status(&state, &fake)
             .expect_err("busy")
             .contains("already in progress"));
+    }
+
+    #[test]
+    fn a_panicked_step_clears_busy_instead_of_sticking() {
+        let state = PairingFlowState::default();
+        // A step that marks Busy and then panics: the
+        // placeholder is cleared, so the next step can
+        // begin instead of refusing forever.
+        let outcome: Option<()> = guarded(&state, || {
+            let _ = state.begin().expect("begin");
+            panic!("step bug");
+        });
+        assert!(outcome.is_none());
+        assert!(state.begin().expect("begin after panic").is_none());
+        state.finish(None);
+        // A step that finished a flow into the slot and
+        // then panics keeps that flow: only the Busy
+        // placeholder is cleared.
+        let (invite, _) = create_invite(ORIGIN, ACCOUNT_ID).expect("invite");
+        let outcome: Option<()> = guarded(&state, || {
+            let _ = state.begin().expect("begin");
+            state.finish(Some(PairingFlow::Inviter {
+                invite,
+                expires_at_ms: now_ms() + 60_000,
+            }));
+            panic!("late bug");
+        });
+        assert!(outcome.is_none());
+        assert!(matches!(&*state.lock(), Some(PairingFlow::Inviter { .. })));
+    }
+
+    #[test]
+    fn pairing_transport_follows_the_session_proxy_or_refuses() {
+        // socks5 resolves at the proxy, not locally.
+        assert_eq!(
+            ureq_proxy_url("socks5://user:pass@127.0.0.1:9050"),
+            "socks5h://user:pass@127.0.0.1:9050"
+        );
+        assert_eq!(
+            ureq_proxy_url("http://127.0.0.1:3128"),
+            "http://127.0.0.1:3128"
+        );
+        let request = PairingHttpRequest {
+            method: "GET",
+            url: format!("{ORIGIN}/health"),
+            headers: Vec::new(),
+            body: None,
+            max_response_bytes: 16,
+            timeout_secs: 5,
+        };
+        // A configured proxy that cannot be applied
+        // refuses before any connection, never direct.
+        let mut unusable = UreqPairingTransport::with_session_proxy(Err("bad proxy".to_owned()));
+        assert_eq!(
+            unusable.send(&request).expect_err("unusable proxy"),
+            PairingExchangeError::Transport
+        );
+        // So does a proxy URL ureq cannot parse.
+        let mut invalid =
+            UreqPairingTransport::with_session_proxy(Ok(Some("socks5://".to_owned())));
+        assert_eq!(
+            invalid.send(&request).expect_err("invalid proxy"),
+            PairingExchangeError::Transport
+        );
     }
 
     #[test]
