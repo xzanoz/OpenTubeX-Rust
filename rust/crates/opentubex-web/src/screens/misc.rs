@@ -1465,7 +1465,8 @@ pub fn setting_visible(key: &str, defs: &[SettingDef]) -> bool {
         // Account credentials: never generic rows either.
         | "invidiousInstanceCredentials"
         | "youTubeAccount"
-        | "twitchAccount" => false,
+        | "twitchAccount"
+        | "settingsPassword" => false,
         // Platform-only in Vue.
         "capacitorLayoutMode"
         | "customTitleBar"
@@ -5457,7 +5458,7 @@ pub fn Settings(
                                     // not plain text rows.
                                     let input_type = if matches!(
                                         def.key.as_str(),
-                                        "proxyPassword" | "yatteePassword"
+                                        "proxyPassword" | "yatteePassword" | "sponsorBlockUserId"
                                     ) {
                                         "password"
                                     } else {
@@ -7872,6 +7873,7 @@ mod tests {
             "invidiousInstanceCredentials",
             "youTubeAccount",
             "twitchAccount",
+            "settingsPassword",
         ] {
             assert!(!setting_visible(key, &[]), "{key}");
         }
