@@ -2402,20 +2402,36 @@ fn encode_second_instance(args: &[String]) -> String {
 /// An overlong argument is dropped rather than truncated, so a
 /// mangled link never opens; the count and encoded-line caps
 /// keep a launch this process accepts from being one the first
-/// instance would reject (which would run a duplicate app).
+/// instance would reject (which would run a duplicate app). A
+/// dropped argument spends neither cap and does not end the
+/// scan: a small deep link after overlong or line-filling
+/// arguments still hands off instead of vanishing silently.
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn capped_launch_args(args: impl IntoIterator<Item = std::ffi::OsString>) -> Vec<String> {
     let mut capped = Vec::new();
-    for arg in args.into_iter().take(MAX_SECOND_INSTANCE_ARGS) {
+    // Encoded length so far, tracked per accepted argument so
+    // scanning past dropped ones never re-encodes the line.
+    let mut line_len = encode_second_instance(&[]).len();
+    for arg in args {
+        if capped.len() >= MAX_SECOND_INSTANCE_ARGS {
+            break;
+        }
         let arg = arg.to_string_lossy().into_owned();
         if arg.len() > MAX_SECOND_INSTANCE_ARG_LEN {
             continue;
         }
-        capped.push(arg);
-        if encode_second_instance(&capped).len() > MAX_SECOND_INSTANCE_LINE {
-            capped.pop();
-            break;
+        // The argument's JSON spelling, plus its separating
+        // comma once the list is non-empty: exactly what
+        // `encode_second_instance` would add for it.
+        let added = serde_json::to_string(&arg)
+            .map(|encoded| encoded.len())
+            .unwrap_or(usize::MAX)
+            .saturating_add(usize::from(!capped.is_empty()));
+        if line_len.saturating_add(added) > MAX_SECOND_INSTANCE_LINE {
+            continue;
         }
+        line_len += added;
+        capped.push(arg);
     }
     capped
 }
@@ -5134,6 +5150,31 @@ mod tests {
             decode_second_instance(&encode_second_instance(&many)),
             Some(many)
         );
+        // Dropped arguments spend no slot: a deep link after a
+        // full count's worth of overlong arguments still hands
+        // off, and one after line-filling arguments is not lost
+        // to the first argument that no longer fits the line.
+        let mut raw = vec![
+            OsString::from("x".repeat(MAX_SECOND_INSTANCE_ARG_LEN + 1));
+            MAX_SECOND_INSTANCE_ARGS
+        ];
+        raw.push(OsString::from("https://example.com/watch?v=abc"));
+        assert_eq!(
+            capped_launch_args(raw),
+            vec!["https://example.com/watch?v=abc".to_string()]
+        );
+        let mut raw: Vec<OsString> = (0..4)
+            .map(|_| OsString::from("y".repeat(MAX_SECOND_INSTANCE_ARG_LEN)))
+            .collect();
+        raw.push(OsString::from("--new-window"));
+        let capped = capped_launch_args(raw);
+        assert_eq!(capped.len(), 4);
+        assert_eq!(capped[3], "--new-window");
+        assert!(encode_second_instance(&capped).len() <= MAX_SECOND_INSTANCE_LINE);
+        // The count cap still binds accepted arguments, in order.
+        let capped = capped_launch_args((0..200).map(|index| OsString::from(index.to_string())));
+        assert_eq!(capped.len(), MAX_SECOND_INSTANCE_ARGS);
+        assert_eq!(capped[MAX_SECOND_INSTANCE_ARGS - 1], "63");
     }
 
     #[test]

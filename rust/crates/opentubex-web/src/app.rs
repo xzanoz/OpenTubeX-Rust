@@ -662,6 +662,21 @@ pub fn destination_from_deep_link(url: &str) -> Option<Destination> {
     }
 }
 
+/// What a deep-link event's acknowledgement still owes the
+/// user: the ack takes the shell's queued link so a reload
+/// does not replay it, but a second link delivered between
+/// the event and the ack has replaced that queue entry, and
+/// discarding the taken value would drop it silently. A
+/// taken link that differs from the event's is that second
+/// link, so it navigates too (its own event, if it still
+/// arrives, lands on the same destination). The same link,
+/// an empty queue, or an unmappable taken link owes nothing.
+fn deep_link_ack_destination(event_url: &str, taken: Option<&str>) -> Option<Destination> {
+    taken
+        .filter(|taken| *taken != event_url)
+        .and_then(destination_from_deep_link)
+}
+
 /// One open tab: a stable id plus the destination it shows.
 /// The active tab's destination is also the shell's current
 /// destination; inactive tabs keep theirs for switching back.
@@ -14990,16 +15005,31 @@ fn nav_more_menu(
 
 /// Where the header search box goes: a pasted YouTube URL
 /// opens that video/channel/playlist, anything else searches.
-/// Blank input goes nowhere.
+/// Blank input goes nowhere. The search fallback carries the
+/// deep-link search cap (512 bytes, no control characters):
+/// past it the query would bloat the tab title, the hash, and
+/// the saved session, whose sanitizer drops the tab silently.
+/// A pasted URL keeps the deep link's own 4096-byte allowance,
+/// so the cap applies only once the input is a plain query.
 fn header_search_destination(input: &str) -> Option<Destination> {
     let input = input.trim();
     if input.is_empty() {
         return None;
     }
     destination_from_deep_link(input).or_else(|| {
-        Some(Destination::Route(Route::Search {
-            query: input.to_owned(),
-        }))
+        let mut query = String::new();
+        for character in input.chars().map(|c| if c.is_control() { ' ' } else { c }) {
+            if query.len() + character.len_utf8() > 512 {
+                break;
+            }
+            query.push(character);
+        }
+        let query = query.trim();
+        (!query.is_empty()).then(|| {
+            Destination::Route(Route::Search {
+                query: query.to_owned(),
+            })
+        })
     })
 }
 
@@ -15775,7 +15805,22 @@ pub fn AppShell(#[prop(optional)] data: Option<AppData>) -> impl IntoView {
             // next reload's deep_link_take replays this link
             // over the session. An unmappable link left queued
             // would replay (and be ignored) on every reload.
-            invoke_shell("deep_link_take", json!({}), Box::new(|_| {}));
+            // The taken value is not discarded blindly: a
+            // second link queued since this event is in it,
+            // and `deep_link_ack_destination` navigates it
+            // instead of dropping it.
+            invoke_shell(
+                "deep_link_take",
+                json!({}),
+                Box::new(move |reply| {
+                    let taken = reply
+                        .ok()
+                        .and_then(|value| value.as_str().map(str::to_owned));
+                    if let Some(target) = deep_link_ack_destination(&url, taken.as_deref()) {
+                        navigate.run(target);
+                    }
+                }),
+            );
         });
         invoke_shell(
             "deep_link_take",
@@ -15850,6 +15895,19 @@ pub fn AppShell(#[prop(optional)] data: Option<AppData>) -> impl IntoView {
             }
         });
     }
+    // Whether the last shell tab-session save (or clear)
+    // failed, shown as a banner in `main` like the web
+    // persist outcome below instead of losing the session
+    // silently. Separate from that outcome so neither save
+    // path clears the other's banner; a later successful
+    // save clears this one. The flag (not a message) is
+    // stored, so the banner re-renders through `tr` when
+    // the locale changes.
+    let shell_session_save_failed = RwSignal::new(false);
+    // Saves are issued without waiting for the last reply, so
+    // only the newest save's outcome may set the banner: a
+    // slow failure must not overwrite a later success.
+    let shell_session_save_seq = RwSignal::new(0u64);
     Effect::new(move |previous: Option<String>| {
         let session = tabs_session_value(&tabs.get(), &active_tab.get(), &closed_tabs.get());
         let encoded = session.as_ref().map(Value::to_string).unwrap_or_default();
@@ -15861,16 +15919,23 @@ pub fn AppShell(#[prop(optional)] data: Option<AppData>) -> impl IntoView {
             return String::new();
         }
         if previous.as_deref() != Some(encoded.as_str()) {
+            let seq = shell_session_save_seq.get_untracked() + 1;
+            shell_session_save_seq.set(seq);
+            let report = move |reply: Result<Value, String>| {
+                if shell_session_save_seq.get_untracked() == seq {
+                    shell_session_save_failed.set(reply.is_err());
+                }
+            };
             match session {
                 Some(session) => invoke_shell(
                     "tab_session_save",
                     json!({ "session": session }),
-                    Box::new(|_| {}),
+                    Box::new(report),
                 ),
                 // Only incognito or unknown tabs are open:
                 // clear the saved session instead of leaving
                 // a stale one to restore next startup.
-                None => invoke_shell("tab_session_clear", json!({}), Box::new(|_| {})),
+                None => invoke_shell("tab_session_clear", json!({}), Box::new(report)),
             }
         }
         encoded
@@ -15995,6 +16060,21 @@ pub fn AppShell(#[prop(optional)] data: Option<AppData>) -> impl IntoView {
                             ),
                             SaveOutcome::Saved => String::new(),
                         };
+                        view! {
+                            <p class="persist-banner" role="alert">{message}</p>
+                        }
+                    })
+                }}
+                {move || {
+                    shell_session_save_failed.get().then(|| {
+                        // Same key pattern as the persist
+                        // banner above: the English fallback
+                        // renders until the locale files carry
+                        // this string.
+                        let message = crate::i18n::tr(
+                            "Global.Tab Session Save Failed",
+                            "Your open tabs could not be saved, so they may not be restored next time.",
+                        );
                         view! {
                             <p class="persist-banner" role="alert">{message}</p>
                         }
@@ -17494,6 +17574,27 @@ mod tests {
     }
 
     #[test]
+    fn deep_link_ack_keeps_a_second_queued_link() {
+        let first = "https://www.youtube.com/watch?v=dQw4w9WgXcQ";
+        // The ack took a different link than the event's: a
+        // second link queued in between, kept, not dropped.
+        assert_eq!(
+            deep_link_ack_destination(first, Some("https://www.youtube.com/watch?v=aqz-KE-bpKQ"),),
+            Some(Destination::Route(Route::Watch {
+                id: "aqz-KE-bpKQ".to_owned(),
+            }))
+        );
+        // The event's own queued copy, an empty queue, and an
+        // unmappable taken link owe no navigation.
+        assert_eq!(deep_link_ack_destination(first, Some(first)), None);
+        assert_eq!(deep_link_ack_destination(first, None), None);
+        assert_eq!(
+            deep_link_ack_destination(first, Some("https://example.com/watch?v=abc")),
+            None
+        );
+    }
+
+    #[test]
     fn feed_state_banners_partial_channel_errors_above_the_rows() {
         let page = |doc| {
             FetchState::Ready(RoutePage {
@@ -18946,6 +19047,28 @@ mod tests {
             header_search_destination("https://www.youtube.com/watch?v=dQw4w9WgXcQ"),
             Some(Destination::Route(Route::Watch {
                 id: "dQw4w9WgXcQ".to_owned(),
+            }))
+        );
+        // The plain-query fallback caps at the deep-link
+        // search bound, by bytes: a multibyte query stops at
+        // a character boundary inside 512 bytes, and control
+        // characters never reach the tab title.
+        assert_eq!(
+            header_search_destination(&"a".repeat(600)),
+            Some(Destination::Route(Route::Search {
+                query: "a".repeat(512),
+            }))
+        );
+        assert_eq!(
+            header_search_destination(&"é".repeat(300)),
+            Some(Destination::Route(Route::Search {
+                query: "é".repeat(256),
+            }))
+        );
+        assert_eq!(
+            header_search_destination("lofi\nbeats"),
+            Some(Destination::Route(Route::Search {
+                query: "lofi beats".to_owned(),
             }))
         );
     }

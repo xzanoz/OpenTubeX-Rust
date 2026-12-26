@@ -964,24 +964,47 @@ fn ensure_state(app: &tauri::AppHandle) {
     }
 }
 
+/// Locks the tray state, recovering a poisoned lock like the
+/// cast locks in `cast_discovery.rs` and `lib.rs` and
+/// `cleanup_on_exit` below: honoring the poison would
+/// silently drop every later preference update and
+/// hide-on-close for the app's lifetime, and the fields the
+/// `with_inner` callers touch are plain data a panic can
+/// only leave partially updated, never invalid. Recovery
+/// does not clear the poison, so `try_with_inner` below
+/// still refuses the power save blocker, whose
+/// holder/inhibitor pair a panic mid-transition could
+/// leave mismatched; and no `with_inner` caller touches the
+/// inhibitor, its holders, or `quitting`, so recovering
+/// here can neither drop a hold still needed nor keep one
+/// already released.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn lock_inner(state: &TrayState) -> std::sync::MutexGuard<'_, TrayInner> {
+    state
+        .inner
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 /// Runs `f` on the tray state, or returns `fallback` when the
-/// state was never managed or its lock is poisoned. Tray work
+/// state was never managed. A poisoned lock is recovered by
+/// `lock_inner` instead of silently falling back. Tray work
 /// must never take the app down with it.
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn with_inner<T>(app: &tauri::AppHandle, fallback: T, f: impl FnOnce(&mut TrayInner) -> T) -> T {
     let Some(state) = app.try_state::<TrayState>() else {
         return fallback;
     };
-    let result = match state.inner.lock() {
-        Ok(mut inner) => f(&mut inner),
-        Err(_) => fallback,
-    };
-    result
+    f(&mut lock_inner(&state))
 }
 
 /// `with_inner` for callers that must not silently do nothing:
 /// the power save blocker reports a missing or poisoned state
 /// as an error instead of claiming a hold it never recorded.
+/// `lock_inner` recovery does not clear the poison, so this
+/// still refuses after a panic until the app restarts;
+/// `cleanup_on_exit` is what releases an inhibitor such a
+/// panic left held.
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn try_with_inner<T>(
     app: &tauri::AppHandle,
@@ -2567,6 +2590,56 @@ mod tests {
         assert!(closing.cancel("main"));
         assert!(closing.cancel("window-1"));
         assert!(!closing.is_closing("window-1"));
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    #[test]
+    fn tray_lock_recovers_poison_without_touching_power_save() {
+        let state = std::sync::Arc::new(TrayState::default());
+        {
+            let mut inner = lock_inner(&state);
+            inner.preferences.configure(TrayPreferences {
+                hide_to_tray_on_close: Some(true),
+                ..Default::default()
+            });
+            let _ = inner.power_holders.acquire("main", false);
+        }
+        // Poison the lock the way a panic under it would.
+        let poisoner = std::sync::Arc::clone(&state);
+        let _ = std::thread::spawn(move || {
+            let _guard = poisoner.inner.lock().unwrap();
+            panic!("poison the tray lock");
+        })
+        .join();
+        // Preferences read and write again instead of falling
+        // back to defaults: hide-on-close still sees the
+        // stored preference, and a later update still lands.
+        assert!(lock_inner(&state)
+            .preferences
+            .should_hide_on_close(false, false));
+        lock_inner(&state).preferences.configure(TrayPreferences {
+            hide_to_tray_on_minimize: Some(true),
+            ..Default::default()
+        });
+        assert!(lock_inner(&state).preferences.hide_on_minimize);
+        // Recovery left the power save state exactly as it
+        // was: the holder still holds, no inhibitor was
+        // taken or dropped, and quit cleanup has not run.
+        let inner = lock_inner(&state);
+        assert!(
+            inner
+                .power_holders
+                .status(false, Some("main"))
+                .held_by_caller
+        );
+        assert!(inner.inhibitor.is_none());
+        assert!(!inner.quitting);
+        drop(inner);
+        // The poison itself is not cleared, so the power
+        // save path (`try_with_inner`) still refuses instead
+        // of trusting a possibly mismatched holder/inhibitor
+        // pair; only `cleanup_on_exit` releases that hold.
+        assert!(state.inner.lock().is_err());
     }
 
     #[test]
