@@ -70,7 +70,11 @@
 //! rows. Watch
 //! fetches DeArrow branding and SponsorBlock segments from the
 //! app (see `sponsor_fetch`) and merges them into the watch info
-//! the player starts with. The watch screen shows the cast menu
+//! the player starts with; SponsorBlock community chapters fetch
+//! after the document is Ready, when its own chapters are known
+//! absent (see `sponsor_chapters_fetch`), and a live video's
+//! YouTube live chat polls its Innertube continuation into the
+//! panel under the player (see `live_chat_fetch`). The watch screen shows the cast menu
 //! when the `castProtocols` setting enables a protocol; DLNA
 //! discovery and sessions use the shell's `cast_discover`,
 //! `cast_start`, and `cast_stop` commands, and Google Cast/FCast
@@ -202,10 +206,11 @@ use crate::data::merge_route_documents;
 use crate::data::route_api_urls;
 #[cfg(target_arch = "wasm32")]
 use crate::data::{
-    branding_response, dearrow_branding_request, feed_document_outcome, feed_retry_plan,
-    innertube_subscription_requests, innertube_trending_document, innertube_trending_request,
-    merge_feed_documents, segments_response, sponsor_segments_request, subscription_channels,
-    subscription_feed_document, subscription_feed_urls, FeedChannel,
+    branding_response, chapters_response, dearrow_branding_request, feed_document_outcome,
+    feed_retry_plan, innertube_subscription_requests, innertube_trending_document,
+    innertube_trending_request, merge_feed_documents, segments_response, sponsor_chapters_request,
+    sponsor_segments_request, subscription_channels, subscription_feed_document,
+    subscription_feed_urls, FeedChannel,
 };
 use crate::data::{
     channel_search_url, comment_replies_url, comments_next_continuation, comments_next_page_url,
@@ -230,13 +235,14 @@ use crate::screens::external::{
 use crate::screens::external::{fetch_external_shell_get, shell_fetch_platform};
 use crate::screens::external_home::ExternalHomeScreen;
 use crate::screens::extra::{
-    cast_control_args, cast_media_state_from_value, cast_protocols,
-    channel_search_results_from_value, community_page_from_value, date_key, downloads_from_value,
-    normalize_hashtag, normalize_timestamp_notes, normalize_trending_tab, select_dlna_source,
-    stats_from_value, videos_from_value, watch_cast_power_save, About, AboutInfo, CastControls,
-    CastFormat, CastMediaState, CastMenu, CastOption, CastProtocolState, ChannelCommunity,
-    ChannelSearchPanel, ChannelSearchResult, Download, Downloads, Hashtag, HashtagInfo, Popular,
-    Post, PostInfo, PostStatus, RemovedVideos, Stats, TimestampNotes, Trending,
+    append_youtube_live_chat, apply_youtube_live_chat_removal, cast_control_args,
+    cast_media_state_from_value, cast_protocols, channel_search_results_from_value,
+    community_page_from_value, date_key, downloads_from_value, normalize_hashtag,
+    normalize_timestamp_notes, normalize_trending_tab, select_dlna_source, stats_from_value,
+    videos_from_value, watch_cast_power_save, About, AboutInfo, CastControls, CastFormat,
+    CastMediaState, CastMenu, CastOption, CastProtocolState, ChannelCommunity, ChannelSearchPanel,
+    ChannelSearchResult, Download, Downloads, Hashtag, HashtagInfo, Popular, Post, PostInfo,
+    PostStatus, RemovedVideos, Stats, TimestampNotes, Trending, YoutubeLiveChat,
 };
 use crate::screens::home::{FeedStatus, Home, HomeRecommendations, Subscriptions};
 use crate::screens::library::{History, HistoryEntry, SubscribedChannels, UserPlaylists};
@@ -3989,6 +3995,11 @@ struct SponsorData {
     correction: Option<crate::player::Correction>,
     segments: Vec<crate::player::SponsorSegment>,
     policy: crate::player::SponsorSkipPolicy,
+    /// Community chapters fetched after the watch document was
+    /// Ready, and the video+setting stamp that asked for them:
+    /// a late answer whose stamp no longer matches is dropped.
+    chapters: Vec<crate::player::Chapter>,
+    chapters_key: Option<String>,
 }
 
 type SponsorCache = RwSignal<Option<(String, SponsorData)>>;
@@ -4090,12 +4101,12 @@ fn sponsor_fetch(cache: SponsorCache, video_id: &str, snapshot: &AppData) -> Spo
     }
 }
 
-/// WASM side of [`sponsor_fetch`]: digest the video id with
-/// WebCrypto (`getVideoHash`), build the requests `crate::data`
-/// allows, fetch both as text, and merge each parsed answer into
-/// the cache entry while it is still this video's.
+/// The SponsorBlock/DeArrow hash prefix of a video id
+/// (`getVideoHash`): WebCrypto SHA-256, handed to `done` as the
+/// prefix `crate::data` builds its requests from. No window or
+/// no WebCrypto means no fetch, like a failed request.
 #[cfg(target_arch = "wasm32")]
-fn start_sponsor_fetch(cache: SponsorCache, key: String, video_id: String, snapshot: AppData) {
+fn video_hash_prefix(video_id: String, done: Box<dyn FnOnce(String)>) {
     use leptos::web_sys::js_sys::Uint8Array;
     use wasm_bindgen::JsValue;
 
@@ -4116,10 +4127,27 @@ fn start_sponsor_fetch(cache: SponsorCache, key: String, video_id: String, snaps
     let Some(digest) = digest else {
         return;
     };
+    let done = promise::share(done);
     promise::then(
         &digest,
         Box::new(move |buffer| {
             let prefix = crate::player::hash_prefix(&Uint8Array::new(&buffer).to_vec());
+            promise::finish(&done, prefix);
+            JsValue::UNDEFINED
+        }),
+        Box::new(|_| {}),
+    );
+}
+
+/// WASM side of [`sponsor_fetch`]: digest the video id, build
+/// the requests `crate::data` allows, fetch both as text, and
+/// merge each parsed answer into the cache entry while it is
+/// still this video's.
+#[cfg(target_arch = "wasm32")]
+fn start_sponsor_fetch(cache: SponsorCache, key: String, video_id: String, snapshot: AppData) {
+    video_hash_prefix(
+        video_id.clone(),
+        Box::new(move |prefix| {
             if let Some(request) = dearrow_branding_request(&snapshot, &prefix) {
                 let (cache, key, video_id) = (cache, key.clone(), video_id.clone());
                 fetch_body(
@@ -4166,9 +4194,717 @@ fn start_sponsor_fetch(cache: SponsorCache, key: String, video_id: String, snaps
                     }),
                 );
             }
-            JsValue::UNDEFINED
         }),
-        Box::new(|_| {}),
+    );
+}
+
+/// The stamp a community-chapters fetch is keyed by: the video
+/// plus every setting that can change its answer, so toggling
+/// SponsorBlock, hiding chapters, or pointing at another
+/// SponsorBlock server asks again instead of serving the old
+/// answer, and another video never inherits it.
+fn sponsor_chapters_key(video_id: &str, snapshot: &AppData) -> String {
+    format!(
+        "{video_id}|chapters|{}|{}|{}",
+        snapshot.setting_bool("useSponsorBlock", false),
+        snapshot.setting_bool("hideChapters", false),
+        snapshot.setting_str("sponsorBlockUrl", ""),
+    )
+}
+
+/// Marks `key` as the chapters fetch in flight (or done) on
+/// this entry; `false` when it already was, so a re-render
+/// never refetches. A new stamp clears the old chapters: they
+/// belonged to the old video or setting.
+fn begin_sponsor_chapters(data: &mut SponsorData, key: &str) -> bool {
+    if data.chapters_key.as_deref() == Some(key) {
+        return false;
+    }
+    data.chapters_key = Some(key.to_owned());
+    data.chapters.clear();
+    true
+}
+
+/// Lands a chapters answer only while its stamp is still the
+/// entry's: the user moved to another video or changed a
+/// setting meanwhile, and the stale answer is dropped whole.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+fn finish_sponsor_chapters(
+    data: &mut SponsorData,
+    key: &str,
+    chapters: Vec<crate::player::Chapter>,
+) -> bool {
+    if data.chapters_key.as_deref() != Some(key) {
+        return false;
+    }
+    data.chapters = chapters;
+    true
+}
+
+/// SponsorBlock community chapters for a Ready watch document
+/// (`getSponsorBlockCommunityChapters`), fetched only now that
+/// the document says whether it has chapters of its own, is
+/// live, and how long it is: the planner in `crate::data`
+/// refuses every case the document already answers, and
+/// `WatchInfo::apply_fetched_chapters` re-checks on merge.
+/// Reading the cache subscribes the caller, so the answer
+/// re-renders the watch page with the chapters merged; a
+/// failed fetch leaves the page chapterless, like the JS.
+fn sponsor_chapters_fetch(
+    cache: SponsorCache,
+    video_id: &str,
+    snapshot: &AppData,
+    info: &WatchInfo,
+) -> Vec<crate::player::Chapter> {
+    let key = sponsor_chapters_key(video_id, snapshot);
+    // The document gates, before any digest or request: a page
+    // with chapters, a live video, hidden chapters, or an
+    // unknown length never asks. Nothing is stamped, so a
+    // setting change that opens a gate asks on that render.
+    if !info.chapters.is_empty() || info.is_live || info.hide_chapters || info.length_seconds <= 0 {
+        return Vec::new();
+    }
+    let mut start = false;
+    let chapters = match cache.get() {
+        Some((sponsor_key, mut data)) => {
+            start = begin_sponsor_chapters(&mut data, &key);
+            if start {
+                // The sponsor entry keeps its own key; only
+                // the chapters stamp inside it moved.
+                cache.set(Some((sponsor_key, data)));
+                Vec::new()
+            } else {
+                data.chapters
+            }
+        }
+        None => Vec::new(),
+    };
+    if start {
+        #[cfg(target_arch = "wasm32")]
+        start_sponsor_chapters_fetch(
+            cache,
+            key,
+            video_id.to_owned(),
+            snapshot.clone(),
+            info.length_seconds,
+        );
+        #[cfg(not(target_arch = "wasm32"))]
+        let _ = (cache, key, video_id, snapshot);
+    }
+    chapters
+}
+
+/// WASM side of [`sponsor_chapters_fetch`]: digest, the
+/// planner's request, and the parsed answer back under its
+/// stamp. `chapters_response` also gets the requested video as
+/// the current one: the stamp check in
+/// [`finish_sponsor_chapters`] is the stale guard here, since
+/// the entry it lands on is replaced whole on navigation.
+#[cfg(target_arch = "wasm32")]
+fn start_sponsor_chapters_fetch(
+    cache: SponsorCache,
+    key: String,
+    video_id: String,
+    snapshot: AppData,
+    length_seconds: i64,
+) {
+    video_hash_prefix(
+        video_id.clone(),
+        Box::new(move |prefix| {
+            let Some(request) =
+                sponsor_chapters_request(&snapshot, &prefix, false, false, false, length_seconds)
+            else {
+                return;
+            };
+            fetch_body(
+                request.url,
+                "text",
+                None,
+                Box::new(move |result| {
+                    let Ok((status, body)) = result else { return };
+                    let Some(body) = body.as_string() else { return };
+                    if let Ok(chapters) = chapters_response(
+                        status as u16,
+                        "",
+                        &body,
+                        &video_id,
+                        &video_id,
+                        length_seconds,
+                    ) {
+                        cache.update(|cached| {
+                            if let Some((_, data)) = cached {
+                                finish_sponsor_chapters(data, &key, chapters);
+                            }
+                        });
+                    }
+                }),
+            );
+        }),
+    );
+}
+
+/// YouTube live chat for one live watch page: the rows shown,
+/// the failure that stopped polling (rows already shown stay),
+/// and whether a poll is still running. Keyed by video plus
+/// the settings that gate it, like the sponsor cache; leaving
+/// the video clears it (see the expiry effect in `App`), which
+/// is also what stops the poll loop.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct LiveChatState {
+    key: String,
+    messages: Vec<opentubex_core::live_chat_message_text::ParsedLiveChatComment>,
+    error: Option<String>,
+    pending: bool,
+}
+
+type LiveChatCache = RwSignal<Option<LiveChatState>>;
+
+/// One thing a live-chat page said, in page order: a removal
+/// after an add in the same page must land after it.
+#[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+enum LiveChatEvent {
+    Add(Box<opentubex_core::live_chat_message_text::ParsedLiveChatComment>),
+    Remove(opentubex_core::live_chat_removal::LiveChatRemoval),
+}
+
+fn live_chat_key(video_id: &str, snapshot: &AppData) -> String {
+    format!(
+        "{video_id}|livechat|{}|{}",
+        snapshot.setting_bool("hideLiveChat", false),
+        snapshot.setting_str("innertubeClientVersion", ""),
+    )
+}
+
+/// A continuation token the shell may hand back to Innertube:
+/// the same bound `crate::data` puts on paging tokens (16 KiB,
+/// no whitespace or controls an oversized or smuggled token
+/// would carry).
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+fn valid_live_chat_continuation(token: &str) -> bool {
+    !token.is_empty()
+        && token.len() <= 16 * 1024
+        && !token.chars().any(|c| c.is_whitespace() || c.is_control())
+}
+
+/// One Innertube POST for live chat, built here because
+/// `crate::data` has no live-chat planner yet: only the two
+/// endpoints the chat needs (`/next` for the first
+/// continuation, `/live_chat/get_live_chat` to poll it), the
+/// session context `innertube_context_from_settings` resolved,
+/// and the caller's fields. The shell's `innertube_fetch`
+/// allowlist does not carry these endpoints yet, so the web
+/// POST is the transport in both builds; where CORS or the
+/// shell stops it, the panel shows that failure instead of an
+/// empty chat. An API key outside the key charset is left off
+/// rather than encoded into a different key.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+fn live_chat_request(
+    context: &InnertubeContext,
+    endpoint: &str,
+    fields: Value,
+) -> Option<crate::data::InnertubeRequest> {
+    if !matches!(endpoint, "/next" | "/live_chat/get_live_chat") {
+        return None;
+    }
+    let mut client = serde_json::Map::new();
+    client.insert(
+        "clientName".into(),
+        Value::String(context.client_name.clone()),
+    );
+    client.insert(
+        "clientVersion".into(),
+        Value::String(context.client_version.clone()),
+    );
+    client.insert("hl".into(), Value::String(context.hl.clone()));
+    client.insert("gl".into(), Value::String(context.gl.clone()));
+    if let Some(visitor) = &context.visitor_data {
+        client.insert("visitorData".into(), Value::String(visitor.clone()));
+    }
+    let mut body = serde_json::Map::new();
+    body.insert("context".into(), serde_json::json!({ "client": client }));
+    if let Value::Object(fields) = fields {
+        body.extend(fields);
+    }
+    let mut url =
+        format!("https://www.youtube.com/youtubei/v1{endpoint}?prettyPrint=false&alt=json");
+    if let Some(api_key) = context.api_key.as_deref().filter(|key| {
+        !key.is_empty()
+            && key
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+    }) {
+        url.push_str("&key=");
+        url.push_str(api_key);
+    }
+    let mut headers = vec![
+        ("Accept".to_owned(), "*/*".to_owned()),
+        ("Content-Type".to_owned(), "application/json".to_owned()),
+        (
+            "X-Youtube-Client-Version".to_owned(),
+            context.client_version.clone(),
+        ),
+    ];
+    if let Some(name_id) = context
+        .client_name_id
+        .clone()
+        .or_else(|| (context.client_name == "WEB").then(|| "1".to_owned()))
+    {
+        headers.push(("X-Youtube-Client-Name".to_owned(), name_id));
+    }
+    if let Some(visitor) = &context.visitor_data {
+        headers.push(("X-Goog-Visitor-Id".to_owned(), visitor.clone()));
+    }
+    Some(crate::data::InnertubeRequest {
+        url,
+        headers,
+        body: Value::Object(body),
+    })
+}
+
+/// Innertube text as plain text for the chat rows: `simpleText`,
+/// or runs joined (an emoji run contributes its shortcut, the
+/// text form a plain row can show).
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+fn live_chat_text(value: Option<&Value>) -> String {
+    let Some(value) = value else {
+        return String::new();
+    };
+    if let Some(text) = value.get("simpleText").and_then(Value::as_str) {
+        return text.to_owned();
+    }
+    value
+        .get("runs")
+        .and_then(Value::as_array)
+        .map(|runs| {
+            runs.iter()
+                .take(100)
+                .map(|run| {
+                    run.get("text")
+                        .and_then(Value::as_str)
+                        .or_else(|| {
+                            run.get("emoji")
+                                .and_then(|emoji| emoji.get("shortcuts"))
+                                .and_then(Value::as_array)
+                                .and_then(|shortcuts| shortcuts.first())
+                                .and_then(Value::as_str)
+                        })
+                        .unwrap_or_default()
+                })
+                .collect::<String>()
+        })
+        .unwrap_or_default()
+}
+
+/// The first continuation a `continuations` array hands on,
+/// with its poll delay: any `*ContinuationData` entry
+/// (`reload`, `timed`, `invalidation`, `playerSeek`) carrying
+/// a token that passes the bound. The delay clamps to
+/// 1-30 seconds; a missing one polls at 5, youtubei.js's
+/// live-chat cadence.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+fn live_chat_continuation(value: Option<&Value>) -> Option<(String, u32)> {
+    value?
+        .get("continuations")?
+        .as_array()?
+        .iter()
+        .take(10)
+        .find_map(|entry| {
+            let data = entry.as_object()?.values().next()?;
+            let token = data.get("continuation")?.as_str()?;
+            valid_live_chat_continuation(token).then(|| {
+                let timeout = data
+                    .get("timeoutMs")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(5_000)
+                    .clamp(1_000, 30_000) as u32;
+                (token.to_owned(), timeout)
+            })
+        })
+}
+
+/// The `liveChatRenderer` of a `/next` answer, searched
+/// bounded (depth and nodes) instead of by one exact path:
+/// the conversation bar's nesting moves between layouts, and
+/// the answer is network input.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+fn live_chat_renderer(doc: &Value) -> Option<&Value> {
+    fn search<'a>(value: &'a Value, depth: usize, budget: &mut usize) -> Option<&'a Value> {
+        if depth == 0 || *budget == 0 {
+            return None;
+        }
+        *budget -= 1;
+        match value {
+            Value::Object(map) => {
+                if let Some(renderer) = map.get("liveChatRenderer") {
+                    return Some(renderer);
+                }
+                map.values()
+                    .find_map(|child| search(child, depth - 1, budget))
+            }
+            Value::Array(rows) => rows
+                .iter()
+                .take(200)
+                .find_map(|child| search(child, depth - 1, budget)),
+            _ => None,
+        }
+    }
+    search(doc, 12, &mut 5_000)
+}
+
+/// One chat row from its renderer, plain text throughout: the
+/// panel renders text, so the core parser's HTML form would
+/// show its entities. Length caps beyond the append helper's
+/// (thumbnail, badge) land here, where the network shape is
+/// read. `None` without an id, which could neither key nor
+/// be removed.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+fn live_chat_comment(
+    renderer: &Value,
+    channel_id: &str,
+    super_chat: bool,
+) -> Option<opentubex_core::live_chat_message_text::ParsedLiveChatComment> {
+    use opentubex_core::live_chat_message_text::{
+        ParsedBadge, ParsedLiveChatAuthor, ParsedLiveChatComment, ParsedSuperChat,
+    };
+    let id = renderer.get("id").and_then(Value::as_str)?.to_owned();
+    if id.is_empty() {
+        return None;
+    }
+    let author_id = renderer
+        .get("authorExternalChannelId")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let badges: Vec<&Value> = renderer
+        .get("authorBadges")
+        .and_then(Value::as_array)
+        .map(|rows| {
+            rows.iter()
+                .take(10)
+                .filter_map(|row| row.get("liveChatAuthorBadgeRenderer"))
+                .collect()
+        })
+        .unwrap_or_default();
+    fn icon(badge: &Value) -> Option<&str> {
+        badge
+            .get("icon")
+            .and_then(|icon| icon.get("iconType"))
+            .and_then(Value::as_str)
+    }
+    let member_badge = badges.iter().find(|badge| {
+        badge
+            .get("customThumbnail")
+            .and_then(|thumbnail| thumbnail.get("thumbnails"))
+            .and_then(Value::as_array)
+            .is_some_and(|rows| !rows.is_empty())
+    });
+    let capped_url = |value: Option<&Value>| {
+        value
+            .and_then(Value::as_str)
+            .filter(|url| url.starts_with("https://"))
+            .map(|url| url.chars().take(2048).collect::<String>())
+            .unwrap_or_default()
+    };
+    let message = live_chat_text(renderer.get("message"));
+    Some(ParsedLiveChatComment {
+        id,
+        timestamp_text: live_chat_text(renderer.get("timestampText")),
+        translatable: message.chars().any(|c| c.is_alphabetic()),
+        translation_text: message.clone(),
+        message,
+        author: ParsedLiveChatAuthor {
+            is_owner: !channel_id.is_empty() && author_id == channel_id,
+            is_moderator: badges.iter().any(|badge| icon(badge) == Some("MODERATOR")),
+            is_verified: badges.iter().any(|badge| icon(badge) == Some("VERIFIED")),
+            is_member: member_badge.is_some(),
+            id: author_id,
+            name: live_chat_text(renderer.get("authorName")),
+            thumbnail_url: capped_url(
+                renderer
+                    .get("authorPhoto")
+                    .and_then(|photo| photo.get("thumbnails"))
+                    .and_then(Value::as_array)
+                    .and_then(|rows| rows.last())
+                    .and_then(|row| row.get("url")),
+            ),
+        },
+        badge: member_badge.map(|badge| ParsedBadge {
+            url: Some(capped_url(
+                badge
+                    .get("customThumbnail")
+                    .and_then(|thumbnail| thumbnail.get("thumbnails"))
+                    .and_then(Value::as_array)
+                    .and_then(|rows| rows.last())
+                    .and_then(|row| row.get("url")),
+            ))
+            .filter(|url| !url.is_empty()),
+            tooltip: live_chat_text(badge.get("tooltip")),
+        }),
+        super_chat: super_chat.then(|| ParsedSuperChat {
+            amount: live_chat_text(renderer.get("purchaseAmountText")),
+            color_class: String::new(),
+        }),
+    })
+}
+
+/// One polled live-chat page: its events in order (adds,
+/// Super Chats, moderator removals through the core removal
+/// rule) and the continuation that polls the next one, `None`
+/// when the stream's chat ended. Actions cap at 500, the
+/// append helper's batch bound.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+fn live_chat_page(doc: &Value, channel_id: &str) -> (Vec<LiveChatEvent>, Option<(String, u32)>) {
+    use opentubex_core::live_chat_removal::{get_live_chat_removal, LiveChatAction};
+    let Some(continuation) = doc
+        .get("continuationContents")
+        .and_then(|contents| contents.get("liveChatContinuation"))
+    else {
+        return (Vec::new(), None);
+    };
+    let text_field =
+        |action: &Value, key: &str| action.get(key).and_then(Value::as_str).map(str::to_owned);
+    let mut events = Vec::new();
+    if let Some(actions) = continuation.get("actions").and_then(Value::as_array) {
+        for action in actions.iter().take(500) {
+            if let Some(item) = action
+                .get("addChatItemAction")
+                .and_then(|add| add.get("item"))
+            {
+                let comment = item
+                    .get("liveChatTextMessageRenderer")
+                    .and_then(|renderer| live_chat_comment(renderer, channel_id, false))
+                    .or_else(|| {
+                        item.get("liveChatPaidMessageRenderer")
+                            .and_then(|renderer| live_chat_comment(renderer, channel_id, true))
+                    });
+                if let Some(comment) = comment {
+                    events.push(LiveChatEvent::Add(Box::new(comment)));
+                }
+                continue;
+            }
+            let removal_action = if let Some(mark) = action.get("markChatItemAsDeletedAction") {
+                Some(LiveChatAction::MarkChatItemAsDeleted {
+                    target_item_id: text_field(mark, "targetItemId"),
+                    deleted_message: live_chat_text(mark.get("deletedStateMessage")),
+                })
+            } else if let Some(mark) = action.get("markChatItemsByAuthorAsDeletedAction") {
+                Some(LiveChatAction::MarkChatItemsByAuthorAsDeleted {
+                    external_channel_id: text_field(mark, "externalChannelId"),
+                    deleted_message: live_chat_text(mark.get("deletedStateMessage")),
+                })
+            } else if let Some(remove) = action.get("removeChatItemAction") {
+                Some(LiveChatAction::RemoveChatItem {
+                    target_item_id: text_field(remove, "targetItemId"),
+                })
+            } else {
+                action.get("removeChatItemByAuthorAction").map(|remove| {
+                    LiveChatAction::RemoveChatItemByAuthor {
+                        external_channel_id: text_field(remove, "externalChannelId"),
+                    }
+                })
+            };
+            if let Some(removal) = removal_action.and_then(get_live_chat_removal) {
+                events.push(LiveChatEvent::Remove(removal));
+            }
+        }
+    }
+    (events, live_chat_continuation(Some(continuation)))
+}
+
+/// Folds one page's events into the shown rows in order,
+/// through the screen helpers (dedupe, row cap, removal).
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+fn apply_live_chat_events(
+    messages: &mut Vec<opentubex_core::live_chat_message_text::ParsedLiveChatComment>,
+    events: Vec<LiveChatEvent>,
+) {
+    for event in events {
+        match event {
+            LiveChatEvent::Add(comment) => append_youtube_live_chat(messages, vec![*comment]),
+            LiveChatEvent::Remove(removal) => apply_youtube_live_chat_removal(messages, &removal),
+        }
+    }
+}
+
+/// The live chat for a live watch page, starting the poll on
+/// first sight of its key. Reading the cache subscribes the
+/// caller, so each polled page re-renders the panel; a
+/// matching key never restarts the poll.
+fn live_chat_fetch(
+    cache: LiveChatCache,
+    video_id: &str,
+    channel_id: &str,
+    snapshot: &AppData,
+) -> LiveChatState {
+    let key = live_chat_key(video_id, snapshot);
+    if let Some(state) = cache.get() {
+        if state.key == key {
+            return state;
+        }
+    }
+    #[cfg(target_arch = "wasm32")]
+    let state = LiveChatState {
+        key: key.clone(),
+        pending: true,
+        ..Default::default()
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    let state = LiveChatState {
+        key: key.clone(),
+        error: Some(
+            "Fetching needs the browser or the Tauri shell; this host build has neither."
+                .to_owned(),
+        ),
+        ..Default::default()
+    };
+    cache.set(Some(state.clone()));
+    #[cfg(target_arch = "wasm32")]
+    start_live_chat_fetch(
+        cache,
+        key,
+        video_id.to_owned(),
+        channel_id.to_owned(),
+        snapshot.clone(),
+    );
+    #[cfg(not(target_arch = "wasm32"))]
+    let _ = (cache, key, video_id, channel_id, snapshot);
+    state
+}
+
+/// Lands a live-chat outcome only while its key still owns
+/// the cache: a late answer for a video already left (or a
+/// setting already changed) is dropped, and `false` tells
+/// the poll loop to stop.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+fn update_live_chat(
+    cache: LiveChatCache,
+    key: &str,
+    update: impl FnOnce(&mut LiveChatState),
+) -> bool {
+    let mut landed = false;
+    cache.update(|cached| {
+        if let Some(state) = cached {
+            if state.key == key {
+                update(state);
+                landed = true;
+            }
+        }
+    });
+    landed
+}
+
+#[cfg(target_arch = "wasm32")]
+fn fail_live_chat(cache: LiveChatCache, key: &str, message: String) {
+    update_live_chat(cache, key, |state| {
+        state.pending = false;
+        state.error = Some(message.chars().take(300).collect());
+    });
+}
+
+/// WASM side of [`live_chat_fetch`]: `/next` for the first
+/// continuation (the watch document is `/player` only and
+/// carries none), then the poll loop. No renderer or no
+/// continuation is a chat that is off or unavailable, said
+/// on the panel rather than shown as an empty chat.
+#[cfg(target_arch = "wasm32")]
+fn start_live_chat_fetch(
+    cache: LiveChatCache,
+    key: String,
+    video_id: String,
+    channel_id: String,
+    snapshot: AppData,
+) {
+    let Some(context) = innertube_context_from_settings(&snapshot) else {
+        fail_live_chat(
+            cache,
+            &key,
+            "Live chat needs the local API session.".to_owned(),
+        );
+        return;
+    };
+    let Some(request) = live_chat_request(
+        &context,
+        "/next",
+        serde_json::json!({ "videoId": video_id }),
+    ) else {
+        fail_live_chat(cache, &key, "Live chat is unavailable.".to_owned());
+        return;
+    };
+    fetch_post_json(
+        request,
+        Box::new(move |result| {
+            let continuation = result.and_then(reject_error_document).ok().and_then(|doc| {
+                live_chat_renderer(&doc).and_then(|renderer| live_chat_continuation(Some(renderer)))
+            });
+            match continuation {
+                Some((token, _)) => {
+                    poll_live_chat(cache, key, context, channel_id, token);
+                }
+                None => fail_live_chat(
+                    cache,
+                    &key,
+                    "Live chat is not available for this stream.".to_owned(),
+                ),
+            }
+        }),
+    );
+}
+
+/// One poll of the continuation, rescheduling itself at the
+/// page's own delay while its key still owns the cache. A
+/// repeated token waits at least 5 seconds, so a chat that
+/// hands the same token back cannot spin; a failure stops
+/// the loop and says so, keeping the rows already shown.
+#[cfg(target_arch = "wasm32")]
+fn poll_live_chat(
+    cache: LiveChatCache,
+    key: String,
+    context: InnertubeContext,
+    channel_id: String,
+    token: String,
+) {
+    if cache.get_untracked().is_none_or(|state| state.key != key) {
+        return;
+    }
+    let Some(request) = live_chat_request(
+        &context,
+        "/live_chat/get_live_chat",
+        serde_json::json!({ "continuation": token }),
+    ) else {
+        fail_live_chat(cache, &key, "Live chat is unavailable.".to_owned());
+        return;
+    };
+    fetch_post_json(
+        request,
+        Box::new(move |result| match result.and_then(reject_error_document) {
+            Ok(doc) => {
+                let (events, next) = live_chat_page(&doc, &channel_id);
+                let landed = update_live_chat(cache, &key, |state| {
+                    apply_live_chat_events(&mut state.messages, events);
+                    state.pending = next.is_some();
+                });
+                if !landed {
+                    return;
+                }
+                if let Some((next_token, timeout_ms)) = next {
+                    let delay_ms = if next_token == token {
+                        timeout_ms.max(5_000)
+                    } else {
+                        timeout_ms
+                    };
+                    after_secs(
+                        f64::from(delay_ms) / 1000.0,
+                        Box::new(move || {
+                            poll_live_chat(cache, key, context, channel_id, next_token);
+                        }),
+                    );
+                }
+            }
+            Err(message) => {
+                fail_live_chat(cache, &key, format!("Live chat failed: {message}"));
+            }
+        }),
     );
 }
 
@@ -10984,6 +11720,7 @@ fn render_destination(
     comments_sort_newest: RwSignal<bool>,
     comment_replies_cache: CommentRepliesCache,
     sponsor_cache: SponsorCache,
+    live_chat_cache: LiveChatCache,
     attestation_cache: AttestationCache,
     channel_search_cache: ChannelSearchCache,
     invidious_instances: RwSignal<InvidiousInstancesState>,
@@ -11840,6 +12577,13 @@ fn render_destination(
                         }
                         info.sponsor_skip_policy = Some(sponsor.policy.clone());
                         info.hide_chapters = snapshot.setting_bool("hideChapters", false);
+                        // Community chapters only now, with the
+                        // document Ready: its own chapters, live
+                        // state, and length gate the fetch, and
+                        // the merge re-checks them.
+                        let fetched_chapters =
+                            sponsor_chapters_fetch(sponsor_cache, &id, &snapshot, &info);
+                        info.apply_fetched_chapters(fetched_chapters);
                         // Watching records history (persisted by
                         // the save effect). Probe a clone first so
                         // a no-op re-render never touches the
@@ -12344,6 +13088,41 @@ fn render_destination(
                         } else {
                             ().into_any()
                         };
+                        // Live chat under the player, only for a
+                        // live video the setting does not hide;
+                        // the poll starts here, after the
+                        // document said the video is live.
+                        let live_chat = if info.is_live
+                            && !snapshot.setting_bool("hideLiveChat", false)
+                        {
+                            let state = live_chat_fetch(
+                                live_chat_cache,
+                                &id,
+                                &info.author_id.clone(),
+                                &snapshot,
+                            );
+                            if state.messages.is_empty() && state.pending {
+                                loading_note("live chat").into_any()
+                            } else if state.messages.is_empty() {
+                                match state.error {
+                                    Some(message) => error_note(&message).into_any(),
+                                    None => view! {
+                                        <YoutubeLiveChat messages=state.messages/>
+                                    }
+                                    .into_any(),
+                                }
+                            } else {
+                                view! {
+                                    <div>
+                                        <YoutubeLiveChat messages=state.messages/>
+                                        {state.error.map(|message| error_note(&message))}
+                                    </div>
+                                }
+                                .into_any()
+                            }
+                        } else {
+                            ().into_any()
+                        };
                         view! {
                             <div>
                                 {ump_notice}
@@ -12385,6 +13164,7 @@ fn render_destination(
                                         }
                                     })
                                 }}
+                                {live_chat}
                                 {(!hide_comments).then(|| view! {
                                     <section class="comments">
                                         <h3>
@@ -12954,6 +13734,7 @@ pub fn AppShell(#[prop(optional)] data: Option<AppData>) -> impl IntoView {
     let comments_sort_newest = RwSignal::new(false);
     let comment_replies_cache: CommentRepliesCache = RwSignal::new(Vec::new());
     let sponsor_cache: SponsorCache = RwSignal::new(None);
+    let live_chat_cache: LiveChatCache = RwSignal::new(None);
     let attestation_cache: AttestationCache = RwSignal::new(None);
     // A failed attestation produce belongs to the visit that
     // asked: leaving that video clears the failure, so the
@@ -12968,6 +13749,15 @@ pub fn AppShell(#[prop(optional)] data: Option<AppData>) -> impl IntoView {
             current_video.as_deref(),
         ) {
             attestation_cache.set(None);
+        }
+        // Leaving the live video ends its chat poll: clearing
+        // the cache is what the loop checks before each poll
+        // and each answer, so no timer outlives the page.
+        let chat_video = live_chat_cache
+            .get_untracked()
+            .map(|state| state.key.split('|').next().unwrap_or_default().to_owned());
+        if chat_video.is_some() && chat_video != current_video {
+            live_chat_cache.set(None);
         }
     });
     let channel_search_cache: ChannelSearchCache = RwSignal::new(None);
@@ -13815,6 +14605,7 @@ pub fn AppShell(#[prop(optional)] data: Option<AppData>) -> impl IntoView {
                         comments_sort_newest,
                         comment_replies_cache,
                         sponsor_cache,
+                        live_chat_cache,
                         attestation_cache,
                         channel_search_cache,
                         invidious_instances,
@@ -17608,6 +18399,143 @@ mod tests {
         assert!(policy.prompt.contains(&"sponsor".to_owned()));
         assert!(!policy.prompt.contains(&"outro".to_owned()));
         assert!(!policy.auto.contains(&"outro".to_owned()));
+    }
+
+    #[test]
+    fn sponsor_chapters_stamp_gates_stale_answers() {
+        let mut data = AppData::default();
+        data.settings
+            .insert("useSponsorBlock".to_owned(), json!(true));
+        let key = sponsor_chapters_key("v1", &data);
+        // Another video, or a setting that changes the answer,
+        // stamps differently.
+        assert_ne!(key, sponsor_chapters_key("v2", &data));
+        data.settings.insert("hideChapters".to_owned(), json!(true));
+        assert_ne!(key, sponsor_chapters_key("v1", &data));
+
+        let chapter = crate::player::Chapter {
+            title: "Intro".to_owned(),
+            start: 0.0,
+            end: 10.0,
+        };
+        let mut entry = SponsorData::default();
+        assert!(begin_sponsor_chapters(&mut entry, &key));
+        assert!(!begin_sponsor_chapters(&mut entry, &key), "no refetch");
+        assert!(finish_sponsor_chapters(
+            &mut entry,
+            &key,
+            vec![chapter.clone()]
+        ));
+        assert_eq!(entry.chapters, [chapter]);
+        // A new stamp clears the old answer, and the old
+        // stamp's late answer is dropped whole.
+        assert!(begin_sponsor_chapters(&mut entry, "v2|chapters"));
+        assert!(entry.chapters.is_empty());
+        assert!(!finish_sponsor_chapters(
+            &mut entry,
+            &key,
+            vec![crate::player::Chapter::default()]
+        ));
+        assert!(entry.chapters.is_empty());
+    }
+
+    #[test]
+    fn live_chat_page_parses_adds_super_chats_and_removals_in_order() {
+        let doc = json!({
+            "continuationContents": { "liveChatContinuation": {
+                "continuations": [{ "invalidationContinuationData": {
+                    "continuation": "next-token", "timeoutMs": 2500
+                }}],
+                "actions": [
+                    { "addChatItemAction": { "item": { "liveChatTextMessageRenderer": {
+                        "id": "m1",
+                        "message": { "runs": [{ "text": "hi " }, { "text": "<all>" }] },
+                        "authorName": { "simpleText": "@ann" },
+                        "authorExternalChannelId": "chan1",
+                        "timestampText": { "simpleText": "1:02" },
+                        "authorBadges": [{ "liveChatAuthorBadgeRenderer": {
+                            "icon": { "iconType": "VERIFIED" }
+                        }}]
+                    }}}},
+                    { "addChatItemAction": { "item": { "liveChatPaidMessageRenderer": {
+                        "id": "m2",
+                        "message": { "simpleText": "thanks" },
+                        "authorName": { "simpleText": "@bob" },
+                        "authorExternalChannelId": "chan2",
+                        "purchaseAmountText": { "simpleText": "$5.00" }
+                    }}}},
+                    { "markChatItemAsDeletedAction": {
+                        "targetItemId": "m1",
+                        "deletedStateMessage": { "simpleText": "[message deleted]" }
+                    }},
+                    { "removeChatItemByAuthorAction": { "externalChannelId": "chan2" } },
+                    { "addChatItemAction": { "item": { "liveChatTextMessageRenderer": {
+                        "message": { "simpleText": "no id, dropped" }
+                    }}}}
+                ]
+            }}
+        });
+        let (events, next) = live_chat_page(&doc, "chan1");
+        assert_eq!(next, Some(("next-token".to_owned(), 2500)));
+        let mut messages = Vec::new();
+        apply_live_chat_events(&mut messages, events);
+        // m1 stays with its deleted text, m2 was removed by
+        // author, the id-less row never landed.
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].id, "m1");
+        assert_eq!(messages[0].message, "[message deleted]");
+        assert!(messages[0].author.is_owner);
+        assert!(messages[0].author.is_verified);
+
+        // A page without the continuation shape ended the chat.
+        let (events, next) = live_chat_page(&json!({}), "chan1");
+        assert!(events.is_empty());
+        assert_eq!(next, None);
+    }
+
+    #[test]
+    fn live_chat_continuation_and_request_are_bounded() {
+        // The first continuation rides the /next renderer.
+        let doc = json!({ "contents": { "conversationBar": { "liveChatRenderer": {
+            "continuations": [{ "reloadContinuationData": { "continuation": "tok" } }]
+        }}}});
+        let renderer = live_chat_renderer(&doc).expect("renderer found");
+        assert_eq!(
+            live_chat_continuation(Some(renderer)),
+            Some(("tok".to_owned(), 5_000))
+        );
+        // Oversized or whitespace tokens never poll.
+        for token in ["", "a b", &"x".repeat(16 * 1024 + 1)] {
+            assert!(!valid_live_chat_continuation(token));
+        }
+        assert!(valid_live_chat_continuation("abc-DEF_123"));
+
+        let context = InnertubeContext {
+            client_name: "WEB".to_owned(),
+            client_version: "2.20260623.01.00".to_owned(),
+            hl: "en".to_owned(),
+            gl: "US".to_owned(),
+            visitor_data: None,
+            api_key: Some("key_1".to_owned()),
+            client_name_id: None,
+        };
+        let request = live_chat_request(
+            &context,
+            "/live_chat/get_live_chat",
+            json!({ "continuation": "tok" }),
+        )
+        .expect("chat endpoint allowed");
+        assert!(request
+            .url
+            .contains("/youtubei/v1/live_chat/get_live_chat?"));
+        assert!(request.url.ends_with("&key=key_1"));
+        assert_eq!(request.body["continuation"], json!("tok"));
+        assert_eq!(
+            request.body["context"]["client"]["clientVersion"],
+            json!("2.20260623.01.00")
+        );
+        // No other endpoint is built here.
+        assert!(live_chat_request(&context, "/player", json!({})).is_none());
     }
 
     #[test]

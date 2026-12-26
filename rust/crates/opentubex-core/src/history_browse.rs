@@ -9,6 +9,7 @@
 //! dates are real calendar days, is decided here.
 
 use std::cmp::Ordering;
+use std::collections::{HashMap, HashSet};
 
 /// The fields of a history entry this module reads. An empty string is
 /// missing, as a falsy value is in JavaScript; `time_watched` is epoch
@@ -25,17 +26,19 @@ fn present(value: &Option<String>) -> Option<&str> {
 }
 
 /// Associate names with known IDs, marking names shared by different IDs as
-/// ambiguous (`None`), in first-seen order.
-fn channel_ids_by_name(videos: &[HistoryEntry]) -> Vec<(String, Option<String>)> {
-    let mut ids: Vec<(String, Option<String>)> = Vec::new();
+/// ambiguous (`None`).
+fn channel_ids_by_name(videos: &[HistoryEntry]) -> HashMap<String, Option<String>> {
+    let mut ids: HashMap<String, Option<String>> = HashMap::new();
     for video in videos {
         let (Some(author), Some(author_id)) = (present(&video.author), present(&video.author_id))
         else {
             continue;
         };
-        match ids.iter_mut().find(|(name, _)| name == author) {
-            None => ids.push((author.to_string(), Some(author_id.to_string()))),
-            Some((_, known)) if known.as_deref() != Some(author_id) => *known = None,
+        match ids.get_mut(author) {
+            None => {
+                ids.insert(author.to_string(), Some(author_id.to_string()));
+            }
+            Some(known) if known.as_deref() != Some(author_id) => *known = None,
             Some(_) => {}
         }
     }
@@ -46,13 +49,12 @@ fn channel_ids_by_name(videos: &[HistoryEntry]) -> Vec<(String, Option<String>)>
 /// channel.
 pub fn history_channel_key(
     video: &HistoryEntry,
-    channel_ids_by_name: Option<&[(String, Option<String>)]>,
+    channel_ids_by_name: Option<&HashMap<String, Option<String>>>,
 ) -> String {
     let resolved = present(&video.author).and_then(|author| {
         channel_ids_by_name?
-            .iter()
-            .find(|(name, _)| name == author)
-            .and_then(|(_, id)| id.as_deref())
+            .get(author)
+            .and_then(|id| id.as_deref())
     });
     if let Some(id) = present(&video.author_id).or(resolved) {
         return format!("id:{id}");
@@ -78,19 +80,24 @@ pub fn history_channels(
 ) -> Vec<HistoryChannel> {
     let ids_by_name = channel_ids_by_name(videos);
     let mut channels: Vec<(String, String)> = Vec::new();
+    let mut seen_keys: HashSet<String> = HashSet::new();
     for video in videos {
         let key = history_channel_key(video, Some(&ids_by_name));
-        if !key.is_empty() && !channels.iter().any(|(value, _)| *value == key) {
+        if !key.is_empty() && seen_keys.insert(key.clone()) {
             let name = present(&video.author)
                 .or_else(|| present(&video.author_id))
                 .unwrap_or_default();
             channels.push((key, name.to_string()));
         }
     }
+    let mut name_counts: HashMap<&str, usize> = HashMap::new();
+    for (_, name) in &channels {
+        *name_counts.entry(name.as_str()).or_default() += 1;
+    }
     let mut result: Vec<HistoryChannel> = channels
         .iter()
         .map(|(value, name)| {
-            let shared = channels.iter().filter(|(_, other)| other == name).count() > 1;
+            let shared = name_counts.get(name.as_str()).copied().unwrap_or(0) > 1;
             HistoryChannel {
                 value: value.clone(),
                 name: if shared && value.starts_with("id:") {
@@ -223,7 +230,7 @@ pub fn filter_history_by_date_and_channel<'a>(
     videos
         .iter()
         .filter(|video| {
-            (channel.is_empty() || history_channel_key(video, ids_by_name.as_deref()) == channel)
+            (channel.is_empty() || history_channel_key(video, ids_by_name.as_ref()) == channel)
                 && ((from_date.is_empty() && to_date.is_empty())
                     || video
                         .time_watched

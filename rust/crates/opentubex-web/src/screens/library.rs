@@ -263,101 +263,43 @@ fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
 /// (`parseHistoryDate` in `helpers/historyBrowse.js`, with the
 /// viewer's offset supplied instead of read from `Date`).
 pub fn parse_history_date(value: &str, utc_offset_minutes: i64) -> Option<i64> {
-    let bytes = value.as_bytes();
-    if bytes.len() != 10 || bytes[4] != b'-' || bytes[7] != b'-' {
-        return None;
-    }
-    let part = |range: std::ops::Range<usize>| value.get(range)?.parse::<i64>().ok();
-    let days = days_from_civil(part(0..4)?, part(5..7)?, part(8..10)?);
-    // Rolled-over dates (Feb 30) do not round-trip.
-    (iso_date(days) == value).then(|| {
-        days.saturating_mul(DAY_MS)
-            .saturating_sub(utc_offset_minutes.saturating_mul(60_000))
-    })
+    // Date validation is core's (`history_browse`); this screen only
+    // turns the validated day into local midnight at its fixed offset.
+    let date = opentubex_core::history_browse::parse_history_date(Some(value))?;
+    Some(
+        days_from_civil(date.year, i64::from(date.month), i64::from(date.day))
+            .saturating_mul(DAY_MS)
+            .saturating_sub(utc_offset_minutes.saturating_mul(60_000)),
+    )
 }
 
-/// Name to channel ID, `None` where different IDs share the name
-/// (`getChannelIdsByName`).
-fn channel_ids_by_name(entries: &[HistoryEntry]) -> std::collections::HashMap<&str, Option<&str>> {
-    let mut ids: std::collections::HashMap<&str, Option<&str>> = std::collections::HashMap::new();
-    for entry in entries {
-        if entry.author.is_empty() || entry.author_id.is_empty() {
-            continue;
-        }
-        match ids.get(entry.author.as_str()) {
-            None => {
-                ids.insert(&entry.author, Some(&entry.author_id));
-            }
-            Some(Some(known)) if *known != entry.author_id => {
-                ids.insert(&entry.author, None);
-            }
-            _ => {}
-        }
-    }
-    ids
-}
-
-/// Channel identity of an entry: `id:<id>`, resolving ID-less
-/// records by name only when the name identifies one known
-/// channel, else `name:<author>`, else empty
-/// (`getHistoryChannelKey`).
-fn history_channel_key(
-    entry: &HistoryEntry,
-    ids_by_name: &std::collections::HashMap<&str, Option<&str>>,
-) -> String {
-    let id = if entry.author_id.is_empty() {
-        ids_by_name
-            .get(entry.author.as_str())
-            .copied()
-            .flatten()
-            .unwrap_or_default()
-    } else {
-        &entry.author_id
-    };
-    if !id.is_empty() {
-        format!("id:{id}")
-    } else if !entry.author.is_empty() {
-        format!("name:{}", entry.author)
-    } else {
-        String::new()
+/// Core's view of one entry for the history browse filters: empty
+/// strings are missing there, as in the JavaScript.
+fn core_history_entry(entry: &HistoryEntry) -> opentubex_core::history_browse::HistoryEntry {
+    opentubex_core::history_browse::HistoryEntry {
+        author: Some(entry.author.clone()),
+        author_id: Some(entry.author_id.clone()),
+        time_watched: Some(entry.time_watched_ms as f64),
     }
 }
 
 /// Channel filter options `(value, name)` from the entries,
-/// duplicate names disambiguated by ID, in name order
-/// (`getHistoryChannels`; plain lowercase order instead of a
-/// locale collator, like [`sort_channels_by_name`]).
+/// duplicate names disambiguated by ID, in name order. Identity and
+/// disambiguation are core's (`history_browse`); the order is plain
+/// lowercase with the value as tie-break instead of a locale
+/// collator, like [`sort_channels_by_name`].
 pub fn history_channels(entries: &[HistoryEntry]) -> Vec<(String, String)> {
-    let ids_by_name = channel_ids_by_name(entries);
-    let mut channels: Vec<(String, String)> = Vec::new();
-    let mut seen_keys = std::collections::HashSet::new();
-    for entry in entries {
-        let key = history_channel_key(entry, &ids_by_name);
-        if !key.is_empty() && seen_keys.insert(key.clone()) {
-            let name = if entry.author.is_empty() {
-                entry.author_id.clone()
-            } else {
-                entry.author.clone()
-            };
-            channels.push((key, name));
-        }
-    }
-    let mut name_counts: std::collections::HashMap<&str, usize> = Default::default();
-    for (_, name) in &channels {
-        *name_counts.entry(name.as_str()).or_default() += 1;
-    }
-    let mut options: Vec<(String, String)> = channels
-        .iter()
-        .map(|(value, name)| {
-            let shared = name_counts.get(name.as_str()).copied().unwrap_or(0) > 1;
-            let label = if shared && value.starts_with("id:") {
-                format!("{name} ({})", &value[3..])
-            } else {
-                name.clone()
-            };
-            (value.clone(), label)
+    let core_entries: Vec<_> = entries.iter().map(core_history_entry).collect();
+    let mut options: Vec<(String, String)> =
+        opentubex_core::history_browse::history_channels(&core_entries, |a, b| {
+            a.to_lowercase().cmp(&b.to_lowercase())
         })
+        .into_iter()
+        .map(|channel| (channel.value, channel.name))
         .collect();
+    // Core's stable sort keeps first-seen order between equal names;
+    // the value tie-break keeps the option order deterministic when
+    // the same channels arrive in a different history order.
     options.sort_by(|a, b| {
         a.1.to_lowercase()
             .cmp(&b.1.to_lowercase())
@@ -382,19 +324,35 @@ pub fn filter_history(
     channel: &str,
     utc_offset_minutes: i64,
 ) -> Vec<HistoryEntry> {
-    let ids_by_name = channel_ids_by_name(entries);
-    let start = parse_history_date(from_date, utc_offset_minutes).unwrap_or(i64::MIN);
-    let end = parse_history_date(to_date, utc_offset_minutes)
-        .map(|day| day + DAY_MS)
-        .unwrap_or(i64::MAX);
+    // Date/channel browsing is core's (`history_browse`); the fixed
+    // offset makes local midnight a plain shift, so the inclusive
+    // end is the next local midnight core asks for. Core returns
+    // references into the mapped entries, so kept rows map back by
+    // address: identical entries stay distinct rows.
+    let core_entries: Vec<_> = entries.iter().map(core_history_entry).collect();
+    let kept: std::collections::HashSet<*const _> =
+        opentubex_core::history_browse::filter_history_by_date_and_channel(
+            &core_entries,
+            opentubex_core::history_browse::HistoryFilters {
+                from_date,
+                to_date,
+                channel,
+            },
+            |date| {
+                (days_from_civil(date.year, i64::from(date.month), i64::from(date.day))
+                    .saturating_mul(DAY_MS)
+                    .saturating_sub(utc_offset_minutes.saturating_mul(60_000)))
+                    as f64
+            },
+        )
+        .into_iter()
+        .map(|entry| entry as *const _)
+        .collect();
     let browsed: Vec<HistoryEntry> = entries
         .iter()
-        .filter(|entry| {
-            (channel.is_empty() || history_channel_key(entry, &ids_by_name) == channel)
-                && ((from_date.is_empty() && to_date.is_empty())
-                    || (entry.time_watched_ms >= start && entry.time_watched_ms < end))
-        })
-        .cloned()
+        .zip(&core_entries)
+        .filter(|(_, core_entry)| kept.contains(&(*core_entry as *const _)))
+        .map(|(entry, _)| entry.clone())
         .collect();
     opentubex_core::local_search::filter_by_search(
         &browsed,

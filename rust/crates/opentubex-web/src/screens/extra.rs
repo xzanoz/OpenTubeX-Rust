@@ -1859,61 +1859,65 @@ pub fn queue_place(queued: &[Download], index: usize) -> QueuePlace {
     }
 }
 
-/// `downloadFormats`: file extensions plus destination extensions,
-/// lowercased and deduplicated in first-seen order.
-pub fn download_formats(download: &Download) -> Vec<String> {
-    let paths: Vec<&str> = if download.destinations.is_empty() {
-        vec![download.destination.as_str()]
-    } else {
-        download.destinations.iter().map(String::as_str).collect()
-    };
-    let mut formats: Vec<String> = Vec::new();
-    for format in download
-        .files
-        .iter()
-        .filter_map(|file| {
-            let ext = file.extension.to_lowercase();
-            (ext.len() <= 16 && ext.chars().all(|c| c.is_ascii_alphanumeric())).then_some(ext)
-        })
-        .chain(paths.iter().filter_map(|path| {
-            let clean = path.split(['?', '#']).next().unwrap_or(path);
-            clean
-                .rsplit_once('.')
-                .map(|(_, ext)| ext.to_lowercase())
-                .filter(|ext| !ext.is_empty() && ext.chars().all(|c| c.is_ascii_alphanumeric()))
-        }))
-        .filter(|format| !format.is_empty())
-    {
-        if !formats.contains(&format) {
-            formats.push(format);
-        }
+/// Core's view of one download for the completed-download filter
+/// (`download_filters`): the fields the search, format and period
+/// logic reads, nothing else.
+fn core_download(download: &Download) -> opentubex_core::download_filters::Download {
+    opentubex_core::download_filters::Download {
+        id: download.id,
+        title: download.title.clone(),
+        files: download
+            .files
+            .iter()
+            .map(|file| opentubex_core::download_filters::DownloadFile {
+                title: Some(file.title.clone()),
+                author: Some(file.author.clone()),
+                extension: Some(file.extension.clone()),
+                path: None,
+            })
+            .collect(),
+        destinations: download.destinations.clone(),
+        destination: Some(download.destination.clone()),
+        completed_at: download.completed_at_ms,
+        size_bytes: download.size_bytes,
     }
-    formats
+}
+
+/// `downloadFormats`: file extensions plus destination extensions,
+/// lowercased and deduplicated in first-seen order, junk extensions
+/// dropped. The logic is core's (`download_filters`).
+pub fn download_formats(download: &Download) -> Vec<String> {
+    opentubex_core::download_filters::download_formats(&core_download(download))
 }
 
 /// Start of the current week (Monday), month or year containing
-/// `now_ms`, in UTC; the shell clock offset is not applied here.
+/// `now_ms`, in UTC; the shell clock offset is not applied here. An
+/// unknown period reads as the month, as in `downloadFilters.js`
+/// and core's filter.
 pub fn download_period_start_ms(now_ms: i64, period: &str) -> i64 {
     let day = now_ms.div_euclid(86_400_000);
     let start_day = match period {
         // 1970-01-01 was a Thursday; Monday is (day + 3) mod 7 back.
         "week" => day - (day + 3).rem_euclid(7),
-        "month" => {
-            let (year, month, _) = civil_from_days(day);
-            days_from_civil(year, month, 1)
-        }
         "year" => {
             let (year, _, _) = civil_from_days(day);
             days_from_civil(year, 1, 1)
         }
-        _ => return i64::MIN,
+        _ => {
+            let (year, month, _) = civil_from_days(day);
+            days_from_civil(year, month, 1)
+        }
     };
-    start_day * 86_400_000
+    start_day.saturating_mul(86_400_000)
 }
 
 /// `filterCompletedDownloads`: query over title and file
 /// title/author, format, completion period, and the four sort
-/// orders with their id tie-breaks.
+/// orders with their id tie-breaks. Query, period and sort are
+/// core's (`download_filters`, fuzzy per-term search like
+/// `localSearch.js`); this screen only restricts the input to
+/// completed rows, as the section it feeds shows the other
+/// finished rows unfiltered after them.
 pub fn filter_completed_downloads(
     downloads: &[Download],
     query: &str,
@@ -1922,52 +1926,32 @@ pub fn filter_completed_downloads(
     sort: &str,
     now_ms: i64,
 ) -> Vec<Download> {
-    let start = download_period_start_ms(now_ms, period);
-    let mut visible: Vec<Download> = downloads
+    let completed: Vec<&Download> = downloads
         .iter()
         .filter(|download| download.status == "completed")
-        .filter(|download| {
-            let mut fields = vec![download.title.as_str()];
-            for file in &download.files {
-                fields.push(file.title.as_str());
-                fields.push(file.author.as_str());
-            }
-            matches(query, &fields)
-        })
-        .filter(|download| {
-            format.is_empty() || download_formats(download).iter().any(|f| f == format)
-        })
-        .filter(|download| {
-            period.is_empty()
-                || download
-                    .completed_at_ms
-                    .is_some_and(|completed| completed >= start)
-        })
-        .cloned()
         .collect();
-    visible.sort_by(|a, b| match sort {
-        "size-desc" => b
-            .size_bytes
-            .unwrap_or(-1)
-            .cmp(&a.size_bytes.unwrap_or(-1))
-            .then(b.id.cmp(&a.id)),
-        "size-asc" => a
-            .size_bytes
-            .unwrap_or(i64::MAX)
-            .cmp(&b.size_bytes.unwrap_or(i64::MAX))
-            .then(b.id.cmp(&a.id)),
-        "date-asc" => a
-            .completed_at_ms
-            .unwrap_or(i64::MAX)
-            .cmp(&b.completed_at_ms.unwrap_or(i64::MAX))
-            .then(a.id.cmp(&b.id)),
-        _ => b
-            .completed_at_ms
-            .unwrap_or(-1)
-            .cmp(&a.completed_at_ms.unwrap_or(-1))
-            .then(b.id.cmp(&a.id)),
-    });
-    visible
+    let core_downloads: Vec<_> = completed.iter().map(|d| core_download(d)).collect();
+    // Core returns references into the mapped rows; map back by
+    // address so duplicate ids keep their own row. `now_ms` clamps
+    // to the JavaScript Date range core's period math assumes.
+    let index_by_ptr: std::collections::HashMap<*const _, usize> = core_downloads
+        .iter()
+        .enumerate()
+        .map(|(index, download)| (download as *const _, index))
+        .collect();
+    opentubex_core::download_filters::filter_completed_downloads(
+        &core_downloads,
+        &opentubex_core::download_filters::FilterOptions {
+            query,
+            format,
+            period,
+            sort,
+        },
+        now_ms.clamp(-8_640_000_000_000_000, 8_640_000_000_000_000),
+    )
+    .into_iter()
+    .map(|download| completed[index_by_ptr[&(download as *const _)]].clone())
+    .collect()
 }
 
 /// Format filter values (Downloads.vue `formatValues`): the empty
@@ -2285,43 +2269,41 @@ fn resume_requested_text() -> String {
 }
 
 /// Log text from a `ytdlp_download_log` reply: the string itself,
-/// or a `log`/`text`/`output` field. `None` when the shell reports
-/// no such download (`false`/`null`); an empty string is a real
-/// reply with nothing recorded.
+/// a `lines` array, or a `log`/`text`/`output` field. `None` when
+/// the shell reports no such download (`false`/`null`) or the reply
+/// carries no log at all; an empty string is a real reply with
+/// nothing recorded.
 pub fn download_log_text(reply: &Value) -> Option<String> {
     // The shell caps its log at 200 lines; cap again here so a
-    // reply of any shape cannot mount an unbounded text node.
+    // reply of any shape cannot mount an unbounded text node. A
+    // reply that is neither the log text nor an object carrying it
+    // is unreadable (`None`), not an empty log: the row must not
+    // report "no log recorded" for a reply it never understood.
     const MAX_LOG_CHARS: usize = 65_536;
     let text = match reply {
-        Value::Bool(false) | Value::Null => None,
         Value::String(text) => Some(text.clone()),
-        Value::Object(fields) => Some(
-            fields
-                .get("lines")
-                .and_then(Value::as_array)
-                .map(|lines| {
-                    lines
-                        .iter()
-                        .filter_map(Value::as_str)
-                        .collect::<Vec<_>>()
-                        .join("\n")
-                })
-                .or_else(|| {
-                    ["log", "text", "output"]
-                        .iter()
-                        .find_map(|key| fields.get(*key).and_then(Value::as_str))
-                        .map(str::to_owned)
-                })
-                .unwrap_or_default(),
-        ),
-        _ => Some(String::new()),
-    };
-    text.map(|text| {
-        if text.chars().count() > MAX_LOG_CHARS {
-            format!("{}…", text.chars().take(MAX_LOG_CHARS).collect::<String>())
-        } else {
-            text
-        }
+        Value::Object(fields) => fields
+            .get("lines")
+            .and_then(Value::as_array)
+            .map(|lines| {
+                lines
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })
+            .or_else(|| {
+                ["log", "text", "output"]
+                    .iter()
+                    .find_map(|key| fields.get(*key).and_then(Value::as_str))
+                    .map(str::to_owned)
+            }),
+        _ => None,
+    }?;
+    Some(if text.chars().count() > MAX_LOG_CHARS {
+        format!("{}…", text.chars().take(MAX_LOG_CHARS).collect::<String>())
+    } else {
+        text
     })
 }
 
@@ -2449,153 +2431,103 @@ fn invoke_shell_command(
         }
         JsValue::UNDEFINED
     });
+    let call_shared = shared.clone();
     let err = wasm_bindgen::closure::Closure::once_into_js(move |error: JsValue| {
         if let Some(done) = shared.borrow_mut().take() {
             done(Err(error_text(&error)));
         }
         JsValue::UNDEFINED
     });
-    let _ = then.call2(&promise, &ok, &err);
+    // A synchronous throw from `then` itself never reaches either
+    // callback; without this the row would stay busy forever with
+    // no error shown.
+    if let Err(error) = then.call2(&promise, &ok, &err) {
+        if let Some(done) = call_shared.borrow_mut().take() {
+            done(Err(error_text(&error)));
+        }
+    }
+}
+
+/// Core's borrowed view of one download for the activity logic
+/// (`download_activity`).
+fn core_activity_download(download: &Download) -> opentubex_core::download_activity::Download<'_> {
+    opentubex_core::download_activity::Download {
+        status: &download.status,
+        step: Some(&download.step),
+        output: Some(&download.output),
+        has_log: Some(download.has_log),
+        live: Some(download.live),
+        percent: Some(download.percent),
+        speed: Some(&download.speed),
+        eta: Some(&download.eta),
+        step_started_at: download.step_started_at_ms.map(|ms| ms as f64),
+    }
 }
 
 /// What a running download is doing, more precisely than its status
 /// (`downloadActivityText`): yt-dlp retries and sleeps from its last
-/// output line, the transfer step, or the post-processor name.
+/// output line, the transfer step, or the post-processor name. The
+/// decision is core's (`download_activity`, with the JavaScript
+/// matchers' word boundaries and search past a malformed first
+/// retry line); this screen only supplies the localized strings.
 pub fn download_activity_text(download: &Download) -> String {
-    if download.status == "queued" {
-        return if download.step == "setup" {
-            tr(
-                "Downloads.Activity.Setting Up Tools",
-                "Setting up yt-dlp and FFmpeg…",
-            )
-        } else {
-            String::new()
-        };
-    }
-    if !matches!(
-        download.status.as_str(),
-        "preparing" | "downloading" | "processing"
-    ) || download.is_recording()
-    {
-        return String::new();
-    }
-    if let Some(attempt) = retry_attempt(&download.output) {
-        return tr_format(
-            "Downloads.Activity.Retrying",
-            "Retrying after an error (attempt {attempt})…",
-            &[("attempt", &attempt.to_string())],
-        );
-    }
-    if let Some(seconds) = sleep_seconds(&download.output) {
-        let seconds = seconds.round().max(1.0) as i64;
-        // The locale string names the placeholder {seconds}, where
-        // tr_count only fills {count}.
-        return tr_count(
-            "Downloads.Activity.Waiting",
-            "Waiting {seconds} second… | Waiting {seconds} seconds…",
-            seconds,
-            &seconds.to_string(),
-        )
-        .replace("{seconds}", &seconds.to_string());
-    }
-    match download.status.as_str() {
-        "preparing" => {
-            if download.output.contains("Solving JS challenges") {
-                tr(
-                    "Downloads.Activity.Solving Challenge",
-                    "Solving YouTube's challenge…",
+    use opentubex_core::download_activity::ActivityValue;
+    opentubex_core::download_activity::download_activity_text(
+        &core_activity_download(download),
+        |key, value| match value {
+            Some(ActivityValue::Attempt(attempt)) => tr_format(
+                key,
+                "Retrying after an error (attempt {attempt})…",
+                &[("attempt", &attempt.to_string())],
+            ),
+            Some(ActivityValue::Seconds(seconds)) => {
+                // The locale string names the placeholder {seconds},
+                // where tr_count only fills {count}.
+                tr_count(
+                    key,
+                    "Waiting {seconds} second… | Waiting {seconds} seconds…",
+                    seconds,
+                    &seconds.to_string(),
                 )
-            } else {
-                tr("Downloads.Activity.Fetching Info", "Fetching video info…")
+                .replace("{seconds}", &seconds.to_string())
             }
-        }
-        "downloading" => match download.step.as_str() {
-            "video" => tr("Downloads.Activity.Downloading Video", "Downloading video"),
-            "audio" => tr("Downloads.Activity.Downloading Audio", "Downloading audio"),
-            _ => String::new(),
+            // Activity text never carries a time value; the transfer
+            // line below owns that placeholder.
+            Some(ActivityValue::Time(time)) => tr_format(key, "{time} left", &[("time", time)]),
+            None => tr(
+                key,
+                match key {
+                    "Downloads.Activity.Setting Up Tools" => "Setting up yt-dlp and FFmpeg…",
+                    "Downloads.Activity.Solving Challenge" => "Solving YouTube's challenge…",
+                    "Downloads.Activity.Fetching Info" => "Fetching video info…",
+                    "Downloads.Activity.Downloading Video" => "Downloading video",
+                    "Downloads.Activity.Downloading Audio" => "Downloading audio",
+                    "Downloads.Activity.Fixing File" => "Fixing the media file…",
+                    "Downloads.Activity.Merging" => "Merging video and audio…",
+                    "Downloads.Activity.Converting Audio" => "Converting audio…",
+                    "Downloads.Activity.Converting Video" => "Converting video…",
+                    "Downloads.Activity.Embedding Subtitles" => "Embedding subtitles…",
+                    "Downloads.Activity.Embedding Cover Art" => "Embedding cover art…",
+                    "Downloads.Activity.Adding Metadata" => "Adding metadata…",
+                    "Downloads.Activity.Fetching Segments" => "Fetching segments…",
+                    "Downloads.Activity.Removing Segments" => "Removing segments…",
+                    "Downloads.Activity.Splitting Chapters" => "Splitting chapters…",
+                    "Downloads.Activity.Converting Subtitles" => "Converting subtitles…",
+                    "Downloads.Activity.Converting Cover Art" => "Converting cover art…",
+                    "Downloads.Activity.Joining Files" => "Joining files…",
+                    "Downloads.Activity.Moving Files" => "Moving files…",
+                    "Downloads.Activity.Saving" => "Saving…",
+                    _ => "Processing",
+                },
+            ),
         },
-        _ => {
-            if download.step.starts_with("Fixup") {
-                return tr("Downloads.Activity.Fixing File", "Fixing the media file…");
-            }
-            let (key, fallback) = match download.step.as_str() {
-                "Merger" => ("Downloads.Activity.Merging", "Merging video and audio…"),
-                "ExtractAudio" => ("Downloads.Activity.Converting Audio", "Converting audio…"),
-                "VideoConvertor" | "VideoRemuxer" => {
-                    ("Downloads.Activity.Converting Video", "Converting video…")
-                }
-                "EmbedSubtitle" => (
-                    "Downloads.Activity.Embedding Subtitles",
-                    "Embedding subtitles…",
-                ),
-                "EmbedThumbnail" => (
-                    "Downloads.Activity.Embedding Cover Art",
-                    "Embedding cover art…",
-                ),
-                "Metadata" => ("Downloads.Activity.Adding Metadata", "Adding metadata…"),
-                "SponsorBlock" => ("Downloads.Activity.Fetching Segments", "Fetching segments…"),
-                "ModifyChapters" => ("Downloads.Activity.Removing Segments", "Removing segments…"),
-                "SplitChapters" => (
-                    "Downloads.Activity.Splitting Chapters",
-                    "Splitting chapters…",
-                ),
-                "SubtitlesConvertor" => (
-                    "Downloads.Activity.Converting Subtitles",
-                    "Converting subtitles…",
-                ),
-                "ThumbnailsConvertor" => (
-                    "Downloads.Activity.Converting Cover Art",
-                    "Converting cover art…",
-                ),
-                "Concat" => ("Downloads.Activity.Joining Files", "Joining files…"),
-                "MoveFiles" => ("Downloads.Activity.Moving Files", "Moving files…"),
-                "Save" => ("Downloads.Activity.Saving", "Saving…"),
-                _ => ("Downloads.Processing", "Processing"),
-            };
-            tr(key, fallback)
-        }
-    }
-}
-
-/// yt-dlp's `Retrying (2/10)...` or `Retrying fragment 3 (2/inf)...`.
-fn retry_attempt(output: &str) -> Option<i64> {
-    let rest = output.split("Retrying").nth(1)?;
-    let open = rest.find('(')?;
-    let between = &rest[..open];
-    if !(between.trim().is_empty()
-        || between
-            .trim()
-            .strip_prefix("fragment ")
-            .is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit())))
-    {
-        return None;
-    }
-    let inside = &rest[open + 1..];
-    let (attempt, total) = inside.split_once('/')?;
-    let total = total.split(')').next()?;
-    if total != "inf" && (total.is_empty() || !total.chars().all(|c| c.is_ascii_digit())) {
-        return None;
-    }
-    attempt.parse::<i64>().ok().filter(|attempt| *attempt > 0)
-}
-
-/// yt-dlp's `Sleeping 5.0 seconds`.
-fn sleep_seconds(output: &str) -> Option<f64> {
-    let rest = output.split("Sleeping ").nth(1)?;
-    let (number, _) = rest.split_once(" seconds")?;
-    number
-        .parse::<f64>()
-        .ok()
-        .filter(|seconds| seconds.is_finite() && *seconds >= 0.0)
+    )
 }
 
 /// Whether the row keeps a second line for yt-dlp's output or the
-/// transfer numbers (`hasDownloadDetailLine`).
+/// transfer numbers (`hasDownloadDetailLine`, core's decision).
 pub fn has_download_detail_line(download: &Download) -> bool {
-    matches!(
-        download.status.as_str(),
-        "preparing" | "downloading" | "processing"
-    ) && !download.is_recording()
+    opentubex_core::download_activity::has_download_detail_line(&core_activity_download(download))
 }
 
 /// The line yt-dlp printed last, while progress does not show work.
@@ -2610,13 +2542,8 @@ pub fn download_output_line(download: &Download) -> &str {
 /// When the current phase started, for the elapsed time beside it.
 /// Transfers show progress and remaining time instead.
 pub fn download_activity_start(download: &Download) -> Option<i64> {
-    let timed = matches!(download.status.as_str(), "preparing" | "processing")
-        || (download.status == "queued" && download.step == "setup");
-    if timed && !download.is_recording() {
-        download.step_started_at_ms
-    } else {
-        None
-    }
+    opentubex_core::download_activity::download_activity_start(&core_activity_download(download))
+        .map(|ms| ms as i64)
 }
 
 /// Progress with one decimal, as `formatDownloadPercent` renders it
@@ -3085,7 +3012,10 @@ fn download_row(
                 busy.set(None);
                 match reply {
                     Err(message) => failure.set(Some((action_id, message))),
-                    Ok(Value::Bool(false)) => failure.set(Some((
+                    // A null reply confirms nothing: claiming the
+                    // file opened or was removed would be a lie the
+                    // row cannot take back.
+                    Ok(Value::Bool(false) | Value::Null) => failure.set(Some((
                         action_id,
                         tr(
                             "Downloads.No Such Download",
@@ -3093,13 +3023,22 @@ fn download_row(
                         ),
                     ))),
                     Ok(reply) => match action_id {
-                        "log" => log_text.set(Some(
-                            download_log_text(&reply)
-                                .filter(|text| !text.trim().is_empty())
-                                .unwrap_or_else(|| {
-                                    tr("Downloads.Log.Empty", "No log was recorded.")
-                                }),
-                        )),
+                        "log" => match download_log_text(&reply) {
+                            Some(text) => log_text.set(Some(
+                                Some(text)
+                                    .filter(|text| !text.trim().is_empty())
+                                    .unwrap_or_else(|| {
+                                        tr("Downloads.Log.Empty", "No log was recorded.")
+                                    }),
+                            )),
+                            None => failure.set(Some((
+                                action_id,
+                                tr(
+                                    "Downloads.Log.Unreadable",
+                                    "The shell reply could not be read.",
+                                ),
+                            ))),
+                        },
                         "open" => file_status.set(tr(
                             "Downloads.Opened In Folder",
                             "Opened in the file manager.",
@@ -9999,7 +9938,12 @@ mod tests {
             download_log_text(&json!({ "log": "tail" })),
             Some("tail".to_owned())
         );
-        assert_eq!(download_log_text(&json!(true)), Some(String::new()));
+        assert_eq!(download_log_text(&json!(true)), None);
+        assert_eq!(download_log_text(&json!({})), None);
+        assert_eq!(
+            download_log_text(&json!({ "lines": [] })),
+            Some(String::new())
+        );
         assert_eq!(download_log_text(&json!(false)), None);
         assert_eq!(download_log_text(&Value::Null), None);
         // A finished status never reads as a resume request, and
@@ -10039,6 +9983,9 @@ mod tests {
             extension: "../mp4".to_owned(),
             ..Default::default()
         }];
+        assert!(download_formats(&junk).is_empty());
+        junk.files.clear();
+        junk.destination = format!("/tmp/movie.{}", "a".repeat(64));
         assert!(download_formats(&junk).is_empty());
         let mut huge = download(3, "completed");
         huge.size_bytes = Some(i64::MAX);
@@ -10101,6 +10048,19 @@ mod tests {
         assert_eq!(
             filter_completed_downloads(&[done.clone()], "", "webm", "", "date-desc", now).len(),
             0
+        );
+        // Search terms may split across title and file author, as
+        // localSearch does; a whole-phrase substring would miss it.
+        assert_eq!(
+            filter_completed_downloads(&[done.clone()], "singer song", "", "", "date-desc", now)
+                .len(),
+            1
+        );
+        // An unknown period reads as the current month, not as an
+        // open window that keeps every completed row.
+        assert_eq!(
+            filter_completed_downloads(&[done.clone()], "", "", "bogus", "date-desc", now).len(),
+            1
         );
         // Completed in December, so a January "month" window drops it.
         let january = now + 20 * 86_400_000;
@@ -10397,6 +10357,15 @@ mod tests {
             download_activity_text(&preparing),
             "Retrying after an error (attempt 2)…"
         );
+        // A malformed first retry line does not hide a later real
+        // one, and a forged prefix glued to the word is no retry.
+        preparing.output = "Retrying soon. Retrying (3/5)...".to_owned();
+        assert_eq!(
+            download_activity_text(&preparing),
+            "Retrying after an error (attempt 3)…"
+        );
+        preparing.output = "xRetrying (3/5)...".to_owned();
+        assert_eq!(download_activity_text(&preparing), "Fetching video info…");
         preparing.output = "Sleeping 4.6 seconds".to_owned();
         assert_eq!(download_activity_text(&preparing), "Waiting 5 seconds…");
         let mut processing = download(6, "processing");

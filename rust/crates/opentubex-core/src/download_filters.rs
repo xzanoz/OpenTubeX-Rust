@@ -1,7 +1,10 @@
 //! `src/renderer/helpers/downloadFilters.js`. Timestamps are epoch
 //! milliseconds read as UTC (the JS reads local time; the caller can
 //! shift `now_ms` by its offset). Search terms must each occur in the
-//! title or a file title/author, as in `localSearch.js`.
+//! title or a file title/author, as in `localSearch.js`. One hardening
+//! deviation from the JS: a format is at most 16 alphanumeric
+//! characters, so a synced or imported record cannot mount a junk
+//! extension (or a whole path tail) as a filter value.
 //! Tests mirror `tests/unit/download-filters.test.mjs`.
 
 #[derive(Debug, Clone, Default)]
@@ -45,7 +48,11 @@ pub fn download_formats(download: &Download) -> Vec<String> {
     let mut formats: Vec<String> = Vec::new();
     let mut push = |format: &str| {
         let format = format.to_lowercase();
-        if !format.is_empty() && !formats.contains(&format) {
+        if !format.is_empty()
+            && format.len() <= 16
+            && format.chars().all(|c| c.is_ascii_alphanumeric())
+            && !formats.contains(&format)
+        {
             formats.push(format);
         }
     };

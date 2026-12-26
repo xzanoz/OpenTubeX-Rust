@@ -17,6 +17,13 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use opentubex_core::subscription_seen_mark_settings::SCOPED_SEEN_MARK_SETTINGS;
+use opentubex_core::subscription_seen_posts::{
+    merge_subscription_seen_posts, RawSeenPost, MAX_SUBSCRIPTION_SEEN_POSTS,
+};
+use opentubex_core::subscription_seen_videos::{
+    merge_subscription_seen_videos, RawSeenVideo, MAX_SUBSCRIPTION_SEEN_VIDEOS,
+};
 use opentubex_net::http::{Transport as HttpTransport, UreqTransport};
 use opentubex_net::innertube::{
     HttpTransport as InnertubeHttpTransport, Transport as InnertubeTransport,
@@ -225,27 +232,42 @@ impl twitch_account::FollowedChannelsStore for SettingsFollowStore {
         sign_in_id: &str,
     ) -> Result<(), String> {
         with_datastore(&self.data_dir, &self.opened, "settings", |entry| {
+            // A stored document that no longer parses is an
+            // error, not an empty value: treating it as empty
+            // would silently overwrite the saved follows and
+            // sync state with just this one change.
+            let current = |entry: &OpenedDatastore, key: &str| -> Result<Value, String> {
+                match entry
+                    .store
+                    .get(&DocId::Text(key.into()))
+                    .map_err(|e| e.to_string())?
+                {
+                    None => Ok(Value::Null),
+                    Some(doc) => serde_json::from_str::<Value>(&doc.data)
+                        .map(|parsed| parsed.get("value").cloned().unwrap_or(Value::Null))
+                        .map_err(|e| format!("stored {key} is corrupt: {e}")),
+                }
+            };
             for (key, next) in [
-                ("followedChannels", {
-                    let cur = entry
-                        .store
-                        .get(&DocId::Text("followedChannels".into()))
-                        .map_err(|e| e.to_string())?
-                        .and_then(|d| serde_json::from_str::<Value>(&d.data).ok())
-                        .and_then(|v| v.get("value").cloned())
-                        .unwrap_or(Value::Null);
-                    twitch_account::followed_channels_after(&cur, channel_id, login, name, follow)
-                }),
-                ("twitchAccountSyncState", {
-                    let cur = entry
-                        .store
-                        .get(&DocId::Text("twitchAccountSyncState".into()))
-                        .map_err(|e| e.to_string())?
-                        .and_then(|d| serde_json::from_str::<Value>(&d.data).ok())
-                        .and_then(|v| v.get("value").cloned())
-                        .unwrap_or(Value::Null);
-                    twitch_account::twitch_sync_state_after(&cur, sign_in_id, channel_id, follow)
-                }),
+                (
+                    "followedChannels",
+                    twitch_account::followed_channels_after(
+                        &current(entry, "followedChannels")?,
+                        channel_id,
+                        login,
+                        name,
+                        follow,
+                    ),
+                ),
+                (
+                    "twitchAccountSyncState",
+                    twitch_account::twitch_sync_state_after(
+                        &current(entry, "twitchAccountSyncState")?,
+                        sign_in_id,
+                        channel_id,
+                        follow,
+                    ),
+                ),
             ] {
                 let id = DocId::Text(key.into());
                 let has_children = entry
@@ -304,6 +326,106 @@ fn doc_id(value: &Value) -> Result<DocId, String> {
     }
 }
 
+/// Caps one settings document's seen marks at the core merge's
+/// limit (newest kept), for the shared and per-profile scoped
+/// `subscriptionSeenVideos`/`subscriptionSeenPosts` settings.
+/// The renderer merges through the same core functions, but a
+/// direct `datastore_upsert` (or a document stored before the
+/// cap) could otherwise grow the list without bound and every
+/// load would hand it all back. At or under the cap the stored
+/// value is left byte-for-byte alone; over it, the core merge
+/// also drops invalid and duplicate marks, exactly as a
+/// renderer merge would. A value that is not a JSON array is
+/// left alone: the renderer already reads it as no marks.
+fn cap_seen_marks_doc(name: &str, doc: &mut Value) {
+    if name != "settings" {
+        return;
+    }
+    let Some(id) = doc.get("_id").and_then(Value::as_str) else {
+        return;
+    };
+    let Some(kind) = SCOPED_SEEN_MARK_SETTINGS.iter().position(|setting| {
+        id == *setting
+            || id
+                .strip_prefix(setting)
+                .is_some_and(|rest| rest.starts_with('.'))
+    }) else {
+        return;
+    };
+    let Some(value) = doc.get_mut("value") else {
+        return;
+    };
+    let (entries, was_string) = match &*value {
+        Value::String(text) => match serde_json::from_str::<Value>(text) {
+            Ok(Value::Array(entries)) => (entries, true),
+            _ => return,
+        },
+        Value::Array(entries) => (entries.clone(), false),
+        _ => return,
+    };
+    let cap = if kind == 0 {
+        MAX_SUBSCRIPTION_SEEN_VIDEOS
+    } else {
+        MAX_SUBSCRIPTION_SEEN_POSTS
+    };
+    if entries.len() <= cap {
+        return;
+    }
+    let capped: Vec<Value> = if kind == 0 {
+        let raw: Vec<RawSeenVideo> = entries
+            .iter()
+            .map(|entry| RawSeenVideo {
+                video_id: entry
+                    .get("videoId")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+                seen_at: entry.get("seenAt").and_then(Value::as_f64),
+                unseen_at: entry.get("unseenAt").and_then(Value::as_f64),
+                is_members_only: entry.get("isMembersOnly").and_then(Value::as_bool),
+            })
+            .collect();
+        merge_subscription_seen_videos(&raw, &[], &HashSet::new())
+            .into_iter()
+            .map(|mark| {
+                let mut object = serde_json::json!({
+                    "videoId": mark.video_id,
+                    "seenAt": mark.seen_at,
+                    "isMembersOnly": mark.is_members_only,
+                });
+                if let Some(unseen_at) = mark.unseen_at {
+                    object["unseenAt"] = serde_json::json!(unseen_at);
+                }
+                object
+            })
+            .collect()
+    } else {
+        let raw: Vec<RawSeenPost> = entries
+            .iter()
+            .map(|entry| RawSeenPost {
+                post_id: entry
+                    .get("postId")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+                seen_at: entry.get("seenAt").and_then(Value::as_f64),
+            })
+            .collect();
+        merge_subscription_seen_posts(&raw, &[])
+            .into_iter()
+            .map(|mark| {
+                serde_json::json!({
+                    "postId": mark.post_id,
+                    "seenAt": mark.seen_at,
+                })
+            })
+            .collect()
+    };
+    *value = if was_string {
+        Value::String(Value::Array(capped).to_string())
+    } else {
+        Value::Array(capped)
+    };
+}
+
 // Datastore commands are async with the SQLite work on
 // `spawn_blocking`: a synchronous command runs on the main thread,
 // where a find-all or a write would stall the window.
@@ -318,10 +440,14 @@ async fn datastore_documents(
     let opened = Arc::clone(&state.opened);
     tauri::async_runtime::spawn_blocking(move || {
         with_datastore(&data_dir, &opened, &name, |entry| {
-            entry
+            let mut docs = entry
                 .store
                 .find(&serde_json::json!({}))
-                .map_err(|e| e.to_string())
+                .map_err(|e| e.to_string())?;
+            for doc in &mut docs {
+                cap_seen_marks_doc(&name, doc);
+            }
+            Ok(docs)
         })
     })
     .await
@@ -338,9 +464,10 @@ async fn datastore_upsert(
     app: tauri::AppHandle,
     state: tauri::State<'_, AppState>,
     name: String,
-    doc: Value,
+    mut doc: Value,
 ) -> Result<Value, String> {
     require_renderer(&window)?;
+    cap_seen_marks_doc(&name, &mut doc);
     // A tray preference written to the settings datastore applies
     // at once, like Electron's settings IPC calling
     // `tray.configure` + `updateEnabled` on change. A non-boolean
@@ -2319,6 +2446,10 @@ fn notify_download_finished(app: &tauri::AppHandle, job: &DownloadJob) {
 //   owns the tab strip. Labels are the English locale keys'
 //   last segment until the shell reads locale files.
 
+// The web sanitizer's caps (`MAX_TABS`/`MAX_CLOSED_TABS` in
+// `rust/crates/opentubex-web/src/persist.rs`); the two copies
+// implement the same rules until the sanitizer can move into
+// core, where both sides would call the one implementation.
 const MAX_SESSION_TABS: usize = 200;
 const MAX_CLOSED_TABS: usize = 50;
 
@@ -2376,17 +2507,27 @@ fn sanitize_session_tabs(value: Option<&Value>, cap: usize, active_id: Option<&s
     let mut seen: Vec<String> = Vec::new();
     let mut active_overflow: Option<Value> = None;
     for entry in value.and_then(Value::as_array).into_iter().flatten() {
+        // Skip entries the sanitizer would drop anyway (a
+        // duplicate id, or past the cap and not the active
+        // tab) before paying to sanitize them: a renderer can
+        // hand over a list far past the cap, and only the
+        // active tab beyond it is worth looking at. An id
+        // whose first entry was invalid is not in `seen`, so
+        // a later valid entry with that id still counts.
+        let Some(raw_id) = entry.get("id").and_then(Value::as_str) else {
+            continue;
+        };
+        if seen.iter().any(|held| held == raw_id)
+            || (tabs.len() >= cap && Some(raw_id) != active_id)
+        {
+            continue;
+        }
         let Some(tab) = sanitize_session_tab(entry) else {
             continue;
         };
         let id = tab["id"].as_str().unwrap_or_default().to_string();
-        if seen.contains(&id) {
-            continue;
-        }
         if tabs.len() >= cap {
-            if Some(id.as_str()) == active_id {
-                active_overflow = Some(tab);
-            }
+            active_overflow = Some(tab);
             continue;
         }
         seen.push(id);
@@ -2405,22 +2546,27 @@ fn sanitize_session_tabs(value: Option<&Value>, cap: usize, active_id: Option<&s
 /// keeps its last entry and the cap keeps the last
 /// [`MAX_CLOSED_TABS`], forgetting the oldest closes first.
 fn sanitize_closed_tabs(value: Option<&Value>, open: &[Value]) -> Vec<Value> {
+    // Scan from the newest close backwards and stop at the
+    // cap: the first entry met for an id is its last (the one
+    // reopening would use), an id open again is not a closed
+    // tab and must not eat a cap slot, and a list far past
+    // the cap never accumulates in memory just to be drained.
     let mut tabs: Vec<Value> = Vec::new();
-    for entry in value.and_then(Value::as_array).into_iter().flatten() {
+    for entry in value.and_then(Value::as_array).into_iter().flatten().rev() {
+        if tabs.len() >= MAX_CLOSED_TABS {
+            break;
+        }
         let Some(tab) = sanitize_session_tab(entry) else {
             continue;
         };
-        // An id open again is not a closed tab; skipping it
-        // here keeps it from eating a cap slot.
-        if open.iter().any(|held| held["id"] == tab["id"]) {
+        if open.iter().any(|held| held["id"] == tab["id"])
+            || tabs.iter().any(|seen| seen["id"] == tab["id"])
+        {
             continue;
         }
-        tabs.retain(|seen| seen["id"] != tab["id"]);
         tabs.push(tab);
     }
-    if tabs.len() > MAX_CLOSED_TABS {
-        tabs.drain(..tabs.len() - MAX_CLOSED_TABS);
-    }
+    tabs.reverse();
     tabs
 }
 
@@ -2473,17 +2619,28 @@ fn tab_session_path(data_dir: &Path, label: &str) -> Option<PathBuf> {
 }
 
 /// Whether this load must discard a stale session file: first
-/// touch of a non-`main` label in this process.
-fn discard_stale_window_session(claimed: &mut HashSet<String>, label: &str) -> bool {
-    label != "main" && claimed.insert(label.to_owned())
+/// touch of a non-`main` label in this process. Peeking only;
+/// the caller claims the label once the stale file is gone, so
+/// a failed removal is retried on the next load instead of
+/// resurrecting the previous process's tabs.
+fn stale_window_session(claimed: &HashSet<String>, label: &str) -> bool {
+    label != "main" && !claimed.contains(label)
+}
+
+/// Locks the claimed-session set, recovering a poisoned lock
+/// like [`cast_lock`]: the set is plain data, and honoring the
+/// poison would silently discard a session this process saved.
+fn claimed_sessions(state: &AppState) -> std::sync::MutexGuard<'_, HashSet<String>> {
+    state
+        .claimed_tab_sessions
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 /// Marks a label's session as owned by this process, so a later
 /// load in the same process restores what it saved or cleared.
 fn claim_tab_session(state: &AppState, label: &str) {
-    if let Ok(mut claimed) = state.claimed_tab_sessions.lock() {
-        claimed.insert(label.to_owned());
-    }
+    claimed_sessions(state).insert(label.to_owned());
 }
 
 /// Saves the calling window's tab session for restore on relaunch.
@@ -2512,8 +2669,15 @@ fn tab_session_save(
             Ok(true)
         }
         None => {
-            let _ = std::fs::remove_file(&path);
-            Ok(false)
+            // A session with nothing restorable must not leave
+            // the previous list on disk to resurrect at the
+            // next launch; a failed removal is an error the
+            // renderer hears about, not a silent `false`.
+            match std::fs::remove_file(&path) {
+                Ok(()) => Ok(false),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+                Err(error) => Err(error.to_string()),
+            }
         }
     }
 }
@@ -2529,16 +2693,26 @@ fn tab_session_load(
     if require_renderer(&window).is_err() {
         return None;
     }
-    let stale = state
-        .claimed_tab_sessions
-        .lock()
-        .map(|mut claimed| discard_stale_window_session(&mut claimed, window.label()))
-        .unwrap_or(false);
-    if stale {
-        if let Some(path) = tab_session_path(&state.data_dir, window.label()) {
-            let _ = std::fs::remove_file(path);
+    {
+        // Hold the claim lock across the removal so a second
+        // load cannot slip in and read the stale file first.
+        let mut claimed = claimed_sessions(&state);
+        if stale_window_session(&claimed, window.label()) {
+            let removed = match tab_session_path(&state.data_dir, window.label()) {
+                Some(path) => match std::fs::remove_file(path) {
+                    Ok(()) => true,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+                    Err(_) => false,
+                },
+                None => true,
+            };
+            if removed {
+                claimed.insert(window.label().to_owned());
+            }
+            // Removed or not, this load restores nothing; an
+            // unclaimed label retries the removal next load.
+            return None;
         }
-        return None;
     }
     let text = std::fs::read_to_string(tab_session_path(&state.data_dir, window.label())?).ok()?;
     sanitize_tab_session(&serde_json::from_str(&text).ok()?)
@@ -5012,12 +5186,63 @@ mod tests {
     #[test]
     fn new_window_discards_previous_process_session_once() {
         let mut claimed = HashSet::new();
-        assert!(discard_stale_window_session(&mut claimed, "window-1"));
+        assert!(stale_window_session(&claimed, "window-1"));
+        // Peeking does not claim: a failed stale-file removal
+        // leaves the label stale for the next load to retry.
+        assert!(stale_window_session(&claimed, "window-1"));
+        claimed.insert("window-1".to_string());
         // Reload in the same process restores what it saved.
-        assert!(!discard_stale_window_session(&mut claimed, "window-1"));
-        assert!(discard_stale_window_session(&mut claimed, "window-2"));
+        assert!(!stale_window_session(&claimed, "window-1"));
+        assert!(stale_window_session(&claimed, "window-2"));
         // Main always restores across launches.
-        assert!(!discard_stale_window_session(&mut claimed, "main"));
+        assert!(!stale_window_session(&claimed, "main"));
+    }
+
+    #[test]
+    fn seen_marks_cap_at_the_core_limit_newest_kept() {
+        let marks: Vec<Value> = (0..MAX_SUBSCRIPTION_SEEN_VIDEOS + 2)
+            .map(|n| {
+                serde_json::json!({
+                    "videoId": format!("v{n}"),
+                    "seenAt": n + 1,
+                    "isMembersOnly": false,
+                })
+            })
+            .collect();
+        let mut doc = serde_json::json!({
+            "_id": "subscriptionSeenVideos.profile-7365706172617465",
+            "value": Value::Array(marks).to_string(),
+        });
+        cap_seen_marks_doc("settings", &mut doc);
+        let kept: Vec<Value> =
+            serde_json::from_str(doc["value"].as_str().expect("string value")).expect("array");
+        assert_eq!(kept.len(), MAX_SUBSCRIPTION_SEEN_VIDEOS);
+        // The two oldest marks are the ones evicted.
+        assert!(kept
+            .iter()
+            .all(|mark| mark["videoId"] != "v0" && mark["videoId"] != "v1"));
+        assert!(kept
+            .iter()
+            .any(|mark| mark["videoId"] == format!("v{}", MAX_SUBSCRIPTION_SEEN_VIDEOS + 1)));
+
+        // At the cap, outside settings, and malformed values
+        // are left byte-for-byte alone.
+        let untouched = serde_json::json!({
+            "_id": "subscriptionSeenPosts",
+            "value": "[{\"postId\":\"p\",\"seenAt\":1}]",
+        });
+        let mut doc = untouched.clone();
+        cap_seen_marks_doc("settings", &mut doc);
+        assert_eq!(doc, untouched);
+        let mut doc = untouched.clone();
+        cap_seen_marks_doc("history", &mut doc);
+        assert_eq!(doc, untouched);
+        let mut doc = serde_json::json!({
+            "_id": "subscriptionSeenVideos",
+            "value": "not json",
+        });
+        cap_seen_marks_doc("settings", &mut doc);
+        assert_eq!(doc["value"], "not json");
     }
 
     #[test]
