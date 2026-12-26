@@ -1450,7 +1450,12 @@ fn update_enabled(app: &tauri::AppHandle) {
         }
     }
     if let Some(tray) = app.tray_by_id(TRAY_ID) {
-        let _ = tray.set_visible(enabled);
+        // No error channel here, but a silent failure would
+        // leave the icon opposite the preference (windows
+        // hidden to a tray that never showed); leave a trace.
+        if let Err(error) = tray.set_visible(enabled) {
+            eprintln!("OpenTubeX: tray set_visible({enabled}) failed: {error}");
+        }
     }
     refresh(app);
 }
@@ -1716,11 +1721,18 @@ fn hide_window(app: &tauri::AppHandle, window: &WebviewWindow) {
         if maximized {
             inner.maximized.insert(label.clone());
         }
-        inner.hidden.insert(label);
+        inner.hidden.insert(label.clone());
         true
     });
     if marked {
-        let _ = window.hide();
+        if window.hide().is_err() {
+            // The window is still on screen; a stale hidden
+            // mark would make the menu offer Show for it and
+            // Hide All skip it.
+            with_inner(app, (), |inner| {
+                inner.hidden.remove(&label);
+            });
+        }
         refresh(app);
     }
 }
@@ -1736,7 +1748,19 @@ fn show_window(app: &tauri::AppHandle, window: &WebviewWindow) {
         inner.maximized.remove(label)
     });
     let _ = window.unminimize();
-    let _ = window.show();
+    if window.show().is_err() {
+        // Still hidden: restore the marks cleared above, or
+        // the menu calls it shown and the maximized state
+        // the hide recorded is lost.
+        with_inner(app, (), |inner| {
+            inner.hidden.insert(label.to_string());
+            if maximized {
+                inner.maximized.insert(label.to_string());
+            }
+        });
+        refresh(app);
+        return;
+    }
     if maximized {
         let _ = window.maximize();
     }

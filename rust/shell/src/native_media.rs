@@ -424,6 +424,47 @@ fn is_redirect(status: u16) -> bool {
     matches!(status, 301 | 302 | 303 | 307 | 308)
 }
 
+/// The codings one `Content-Encoding` / `Transfer-Encoding`
+/// value names, lowercased. A coding may carry parameters
+/// (`gzip;q=0` in a request); the name before `;` decides.
+fn encoding_codings(value: &str) -> impl Iterator<Item = String> + '_ {
+    value.split(',').map(|coding| {
+        coding
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase()
+    })
+}
+
+/// Whether the transfer coding is really chunked framing, as
+/// a whole token: a substring check would dechunk a body
+/// coded `xchunked` and corrupt it.
+fn transfer_encoding_chunked(value: &str) -> bool {
+    encoding_codings(value).any(|coding| coding == "chunked")
+}
+
+/// The first body coding neither client decodes, if the
+/// response carries one. Identity encoding was requested;
+/// a server that coded the body anyway (gzip and friends,
+/// in either header) would leave coded bytes saved or
+/// relayed as the media itself. Chunked is framing the
+/// plain client already removed, not a body coding.
+fn unsupported_body_encoding(response: &HttpResponse) -> Option<String> {
+    for header in ["content-encoding", "transfer-encoding"] {
+        if let Some(value) = response.header(header) {
+            let framing = header == "transfer-encoding";
+            if encoding_codings(value).any(|coding| {
+                !coding.is_empty() && coding != "identity" && !(framing && coding == "chunked")
+            }) {
+                return Some(format!("{header}: {value}"));
+            }
+        }
+    }
+    None
+}
+
 fn write_download(
     response: HttpResponse,
     dir: &Path,
@@ -431,11 +472,14 @@ fn write_download(
     cancel: &AtomicBool,
     progress: &mut dyn FnMut(u64, Option<u64>),
 ) -> Result<Downloaded, String> {
+    if let Some(encoding) = unsupported_body_encoding(&response) {
+        return Err(format!("download arrived with unsupported {encoding}"));
+    }
     // Chunked framing wins over a stray Content-Length, which
     // then describes nothing and must not fake a truncation.
     let chunked = response
         .header("transfer-encoding")
-        .is_some_and(|value| value.to_ascii_lowercase().contains("chunked"));
+        .is_some_and(transfer_encoding_chunked);
     let total = if chunked {
         None
     } else {
@@ -460,6 +504,14 @@ fn write_download(
             return Err(error);
         }
     };
+    // A cancel that landed after the last chunk (while the
+    // file synced) was already reported to the caller as
+    // accepted; honor it instead of linking the file into
+    // place and reporting done.
+    if cancel.load(Ordering::Relaxed) {
+        let _ = std::fs::remove_file(&part_path);
+        return Err("cancelled".to_string());
+    }
     // Link into place: hard_link fails if the name was taken while we
     // downloaded, where rename would silently overwrite it.
     let mut candidate = final_name;
@@ -645,6 +697,25 @@ fn http_request_deadline(
             return Err("device response is too large".to_string());
         }
         out.extend_from_slice(&buffer[..read]);
+    }
+    // A body that ends before its Content-Length is a
+    // truncated description or SOAP reply, not a short
+    // success: the caller would parse (or, for SOAP, trust
+    // the status of) half an answer. Chunked framing errors
+    // on truncation itself, and HEAD / no-body statuses
+    // carry a length describing a body that is not sent.
+    let chunked = response
+        .header("transfer-encoding")
+        .is_some_and(transfer_encoding_chunked);
+    if !chunked && method != "HEAD" && !matches!(response.status, 204 | 304) {
+        if let Some(length) = response.content_length() {
+            if out.len() as u64 != length {
+                return Err(format!(
+                    "device response truncated: got {} of {length} bytes",
+                    out.len()
+                ));
+            }
+        }
     }
     Ok((response.status, out))
 }
@@ -2263,7 +2334,8 @@ fn start_muxed_media_proxy(
         let clients = Arc::clone(&clients);
         let handlers = Arc::new(AtomicUsize::new(0));
         let processes = Arc::new(AtomicUsize::new(0));
-        std::thread::spawn(move || {
+        let builder = std::thread::Builder::new();
+        match builder.spawn(move || {
             while !stop.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((stream, peer)) => {
@@ -2291,7 +2363,14 @@ fn start_muxed_media_proxy(
                         let handlers = Arc::clone(&handlers);
                         let processes = Arc::clone(&processes);
                         let config = Arc::clone(&config);
-                        std::thread::spawn(move || {
+                        // A failed spawn drops this connection
+                        // and frees its slot; panicking here
+                        // would kill the accept thread and
+                        // strand the cast on a dead proxy.
+                        let cleanup_done = Arc::clone(&done);
+                        let cleanup_handlers = Arc::clone(&handlers);
+                        let builder = std::thread::Builder::new();
+                        let spawned = builder.spawn(move || {
                             let closer = stream.try_clone().ok();
                             handle_mux_client(
                                 stream,
@@ -2307,6 +2386,10 @@ fn start_muxed_media_proxy(
                             done.store(true, Ordering::Relaxed);
                             handlers.fetch_sub(1, Ordering::Relaxed);
                         });
+                        if spawned.is_err() {
+                            cleanup_done.store(true, Ordering::Relaxed);
+                            cleanup_handlers.fetch_sub(1, Ordering::Relaxed);
+                        }
                     }
                     Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                         std::thread::sleep(Duration::from_millis(25));
@@ -2314,7 +2397,10 @@ fn start_muxed_media_proxy(
                     Err(_) => break,
                 }
             }
-        })
+        }) {
+            Ok(thread) => thread,
+            Err(error) => return Err(format!("cannot start the local media proxy: {error}")),
+        }
     };
     Ok(MuxedMediaProxy {
         url,
@@ -2416,7 +2502,7 @@ fn handle_mux_client(
     // (and the stall clock only runs while output can flow,
     // because the handler is then blocked writing, not waiting).
     let (sender, receiver) = sync_channel::<Vec<u8>>(8);
-    std::thread::spawn(move || {
+    let reader = std::thread::Builder::new().spawn(move || {
         let mut buffer = vec![0u8; 64 * 1024];
         loop {
             match stdout.read(&mut buffer) {
@@ -2429,6 +2515,13 @@ fn handle_mux_client(
             }
         }
     });
+    if reader.is_err() {
+        failed.store(true, Ordering::Relaxed);
+        let _ = child.kill();
+        let _ = child.wait();
+        write_status(&mut stream, 502);
+        return;
+    }
 
     let mut head_sent = false;
     // The fragmented MP4 header is held back until complete so
@@ -2814,7 +2907,8 @@ fn start_media_proxy_on(
         // time, before it can hold a handler slot with a slow
         // or silent request head and starve the real device.
         let handlers = Arc::new(AtomicUsize::new(0));
-        std::thread::spawn(move || {
+        let builder = std::thread::Builder::new();
+        match builder.spawn(move || {
             while !stop.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((stream, peer)) => {
@@ -2839,7 +2933,13 @@ fn start_media_proxy_on(
                         let handlers = Arc::clone(&handlers);
                         let path = path.clone();
                         let media_url = media_url.clone();
-                        std::thread::spawn(move || {
+                        // As in the muxed proxy: a failed
+                        // spawn drops the connection and frees
+                        // its slot instead of killing accept.
+                        let cleanup_done = Arc::clone(&done);
+                        let cleanup_handlers = Arc::clone(&handlers);
+                        let builder = std::thread::Builder::new();
+                        let spawned = builder.spawn(move || {
                             // The remembered clone in `clients`
                             // would otherwise keep the socket open
                             // past the handler, breaking the
@@ -2860,6 +2960,10 @@ fn start_media_proxy_on(
                             done.store(true, Ordering::Relaxed);
                             handlers.fetch_sub(1, Ordering::Relaxed);
                         });
+                        if spawned.is_err() {
+                            cleanup_done.store(true, Ordering::Relaxed);
+                            cleanup_handlers.fetch_sub(1, Ordering::Relaxed);
+                        }
                     }
                     Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                         std::thread::sleep(Duration::from_millis(25));
@@ -2867,7 +2971,10 @@ fn start_media_proxy_on(
                     Err(_) => break,
                 }
             }
-        })
+        }) {
+            Ok(thread) => thread,
+            Err(error) => return Err(format!("cannot start the local media proxy: {error}")),
+        }
     };
     Ok(MediaProxy {
         url,
@@ -2934,6 +3041,13 @@ fn handle_proxy_client(
     ) {
         Ok(mut upstream) => {
             if stop.load(Ordering::Relaxed) {
+                return;
+            }
+            // Coded bytes relayed as the media would play as
+            // corruption on the receiver; refuse like any
+            // other upstream failure.
+            if unsupported_body_encoding(&upstream).is_some() {
+                write_status(&mut stream, 502);
                 return;
             }
             let head = proxy_response_head(upstream.status, &upstream.headers, &method);
@@ -3263,7 +3377,7 @@ fn proxy_response_head(status: u16, headers: &HashMap<String, String>, method: &
     );
     let chunked = headers
         .get("transfer-encoding")
-        .is_some_and(|value| value.to_ascii_lowercase().contains("chunked"));
+        .is_some_and(transfer_encoding_chunked);
     if let Some(value) = headers.get("content-length") {
         if value.trim().parse::<u64>().is_ok() && !(chunked && method != "HEAD") {
             push("Content-Length", value.trim());
@@ -3455,7 +3569,7 @@ fn open_http_deadline(
     let (status, response_headers) = read_headers(&mut reader, head_deadline)?;
     let chunked = response_headers
         .get("transfer-encoding")
-        .is_some_and(|value| value.to_ascii_lowercase().contains("chunked"));
+        .is_some_and(transfer_encoding_chunked);
     let body: Box<dyn Read + Send> = if chunked {
         Box::new(ChunkedReader::new(reader))
     } else if let Some(length) = response_headers
@@ -3589,27 +3703,37 @@ fn read_headers(
         }
         Ok(read)
     };
-    if read_line(reader, &mut line, &mut total)? == 0 {
-        return Err("server closed the connection without responding".to_string());
-    }
-    let status: u16 = line
-        .split_whitespace()
-        .nth(1)
-        .and_then(|code| code.parse().ok())
-        .filter(|code| (100..600).contains(code))
-        .ok_or_else(|| format!("invalid HTTP response: {}", line.trim()))?;
-    let mut headers = HashMap::new();
+    // Interim 1xx heads (100 Continue, 103 Early Hints) precede
+    // the real response; treating one as final would fail a
+    // download or relay an empty head to the receiver. 101 is
+    // a protocol switch this client never asked for, so it
+    // stays final and the caller rejects it. Every head
+    // counts against the same byte cap and deadline.
     loop {
-        if read_line(reader, &mut line, &mut total)? == 0 || line == "\r\n" || line == "\n" {
-            break;
+        if read_line(reader, &mut line, &mut total)? == 0 {
+            return Err("server closed the connection without responding".to_string());
         }
-        if let Some((name, value)) = line.split_once(':') {
-            headers
-                .entry(name.trim().to_ascii_lowercase())
-                .or_insert_with(|| value.trim().to_string());
+        let status: u16 = line
+            .split_whitespace()
+            .nth(1)
+            .and_then(|code| code.parse().ok())
+            .filter(|code| (100..600).contains(code))
+            .ok_or_else(|| format!("invalid HTTP response: {}", line.trim()))?;
+        let mut headers = HashMap::new();
+        loop {
+            if read_line(reader, &mut line, &mut total)? == 0 || line == "\r\n" || line == "\n" {
+                break;
+            }
+            if let Some((name, value)) = line.split_once(':') {
+                headers
+                    .entry(name.trim().to_ascii_lowercase())
+                    .or_insert_with(|| value.trim().to_string());
+            }
+        }
+        if !(100..200).contains(&status) || status == 101 {
+            return Ok((status, headers));
         }
     }
-    Ok((status, headers))
 }
 
 /// Decodes `Transfer-Encoding: chunked`, including trailers, and
@@ -6004,6 +6128,14 @@ impl PresentationHost {
             self.devices.insert((kind, device.id.clone()), device);
         }
         Value::Array(list)
+    }
+
+    /// Clears the starting marks after the host lock was
+    /// poisoned by a panic mid-start: no start can still be
+    /// running once that lock is free again, so a mark left
+    /// set would report the protocol busy forever.
+    pub fn clear_starting(&mut self) {
+        self.starting = [false, false];
     }
 
     /// Whether any active session would hold the power-save
@@ -8834,6 +8966,66 @@ mod tests {
         assert!(!dir.join("c.txt").exists());
         assert!(!dir.join(".c.txt.part").exists());
 
+        // An interim 103 head precedes the real response and
+        // is not the download's status.
+        let interim = b"HTTP/1.1 103 Early Hints\r\nLink: </a.css>; rel=preload\r\n\r\n\
+                        HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello"
+            .to_vec();
+        let base = serve(vec![interim]);
+        let done = download_http(
+            &format!("{base}/interim"),
+            &dir,
+            "interim.txt",
+            &cancel,
+            &mut |_, _| {},
+        )
+        .unwrap();
+        assert_eq!(std::fs::read(&done.path).unwrap(), b"hello");
+
+        // A coded body despite identity being requested is
+        // refused, not saved as the media; an unknown transfer
+        // coding is not chunked framing either.
+        for (name, head) in [
+            ("gzip.txt", "Content-Encoding: gzip\r\nContent-Length: 5"),
+            (
+                "xchunked.txt",
+                "Transfer-Encoding: xchunked\r\nContent-Length: 5",
+            ),
+        ] {
+            let coded = format!("HTTP/1.1 200 OK\r\n{head}\r\n\r\nhello").into_bytes();
+            let base = serve(vec![coded]);
+            let error = download_http(
+                &format!("{base}/coded"),
+                &dir,
+                name,
+                &cancel,
+                &mut |_, _| {},
+            )
+            .unwrap_err();
+            assert!(error.contains("unsupported"), "{error}");
+            assert!(!dir.join(name).exists());
+        }
+
+        // A cancel landing after the last chunk is honored
+        // instead of linking the file and reporting done.
+        let base = serve(vec![ok_response(b"hello")]);
+        let late_cancel = AtomicBool::new(false);
+        let error = download_http(
+            &format!("{base}/late"),
+            &dir,
+            "late.txt",
+            &late_cancel,
+            &mut |bytes, _| {
+                if bytes == 5 {
+                    late_cancel.store(true, Ordering::Relaxed);
+                }
+            },
+        )
+        .unwrap_err();
+        assert_eq!(error, "cancelled");
+        assert!(!dir.join("late.txt").exists());
+        assert!(!dir.join(".late.txt.part").exists());
+
         // Cancelled before it starts. An https URL reaches the same
         // cancel check instead of a scheme rejection; the cancelled
         // flag keeps the test off the real network.
@@ -8960,6 +9152,14 @@ mod tests {
         assert_eq!(body, b"0123456789");
         let base = serve(vec![ok_response(b"0123456789")]);
         assert!(http_request("GET", &format!("{base}/d"), &[], None, 4).is_err());
+
+        // A body ending before its Content-Length is an
+        // error, not a short success a SOAP caller trusts.
+        let base = serve(vec![
+            b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nshort".to_vec()
+        ]);
+        let error = http_request("GET", &format!("{base}/d"), &[], None, 64).unwrap_err();
+        assert!(error.contains("truncated"), "{error}");
 
         // A body trickled past its total budget is a timeout,
         // not a slow success.

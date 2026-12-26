@@ -1085,7 +1085,7 @@ impl<T: PairingTransport> PairingClient<T> {
         // the request back. A busy status without the
         // delay, and every other answer, is final.
         let mut retries = 0;
-        let response = loop {
+        let mut response = loop {
             let mut request = PairingHttpRequest {
                 method,
                 url: format!("{}{path}", self.origin),
@@ -1104,19 +1104,33 @@ impl<T: PairingTransport> PairingClient<T> {
             if let Some(body) = &mut request.body {
                 wipe_string(body);
             }
-            let response = match sent {
+            let mut response = match sent {
                 Ok(response) => response,
-                Err(PairingExchangeError::Http(status)) if (400..600).contains(&status) => {
-                    return Err(PairingExchangeError::Http(status));
+                Err(error) => {
+                    // The originals carry the same tokens and
+                    // sealed payload as the wiped clone; an
+                    // early return must not drop them unwiped.
+                    for (_, value) in &mut headers {
+                        wipe_string(value);
+                    }
+                    if let Some(body) = &mut body {
+                        wipe_string(body);
+                    }
+                    return Err(match error {
+                        PairingExchangeError::Http(status) if (400..600).contains(&status) => {
+                            PairingExchangeError::Http(status)
+                        }
+                        PairingExchangeError::InvalidResponse => {
+                            PairingExchangeError::InvalidResponse
+                        }
+                        // A transport reporting a success,
+                        // redirect, or unknown status as an
+                        // error, or inventing a flow-level
+                        // refusal (unsupported, verification),
+                        // is a broken hop, not a server answer.
+                        _ => PairingExchangeError::Transport,
+                    });
                 }
-                Err(PairingExchangeError::InvalidResponse) => {
-                    return Err(PairingExchangeError::InvalidResponse);
-                }
-                // A transport reporting a success, redirect, or
-                // unknown status as an error, or inventing a
-                // flow-level refusal (unsupported, verification),
-                // is a broken hop, not a server answer.
-                Err(_) => return Err(PairingExchangeError::Transport),
             };
             if retries >= SERVER_BUSY_RETRIES || !matches!(response.status, 429 | 503) {
                 break response;
@@ -1124,6 +1138,7 @@ impl<T: PairingTransport> PairingClient<T> {
             let Some(delay_secs) = response.retry_after_secs else {
                 break response;
             };
+            wipe_string(&mut response.body);
             retries += 1;
             std::thread::sleep(std::time::Duration::from_secs(
                 delay_secs.min(SERVER_BUSY_MAX_DELAY_SECS),
@@ -1135,14 +1150,19 @@ impl<T: PairingTransport> PairingClient<T> {
         if let Some(body) = &mut body {
             wipe_string(body);
         }
-        match response.status {
-            200..300 => {}
-            300..400 => return Err(PairingExchangeError::Transport),
-            400..600 => return Err(PairingExchangeError::Http(response.status)),
-            _ => return Err(PairingExchangeError::InvalidResponse),
-        }
-        if response.body.len() > max_response_bytes {
-            return Err(PairingExchangeError::InvalidResponse);
+        // The body can carry a sealed payload or a fresh
+        // token; every path below wipes this copy instead
+        // of dropping it (the parsed value's own strings
+        // are the caller's to wipe, as the claim does).
+        let refusal = match response.status {
+            200..300 if response.body.len() <= max_response_bytes => None,
+            300..400 => Some(PairingExchangeError::Transport),
+            400..600 => Some(PairingExchangeError::Http(response.status)),
+            _ => Some(PairingExchangeError::InvalidResponse),
+        };
+        if let Some(error) = refusal {
+            wipe_string(&mut response.body);
+            return Err(error);
         }
         if response.body.is_empty() {
             return Ok(serde_json::Value::Null);
@@ -1151,8 +1171,10 @@ impl<T: PairingTransport> PairingClient<T> {
         // (a plain "OK" health answer), which the capability
         // gate then reads as no capabilities; record parsers
         // reject it as not an object.
-        Ok(serde_json::from_str(&response.body)
-            .unwrap_or_else(|_| serde_json::Value::String(response.body)))
+        let value = serde_json::from_str(&response.body)
+            .unwrap_or_else(|_| serde_json::Value::String(std::mem::take(&mut response.body)));
+        wipe_string(&mut response.body);
+        Ok(value)
     }
 
     /// The source's capability gate before receiving:
@@ -1410,7 +1432,18 @@ impl<T: PairingTransport> PairingClient<T> {
         {
             return Err(PairingExchangeError::InvalidInput);
         }
-        let manifest = self.send("GET", "/v1/encrypted_sync", None, None)?;
+        // The source reads the manifest with the encrypted
+        // sync timeout (`getEncryptedSyncManifest`), not
+        // the pairing record's: a slow manifest must not
+        // fail verification the collection read would pass.
+        let manifest = self.send_capped(
+            "GET",
+            "/v1/encrypted_sync",
+            None,
+            None,
+            MAX_ENCRYPTED_SYNC_RESPONSE_BYTES,
+            ENCRYPTED_SYNC_TIMEOUT_SECS,
+        )?;
         // A deviant manifest is refused as one, not read
         // as an empty account: a missing or non-array
         // `collections`, an entry that is not an object
@@ -1586,6 +1619,7 @@ struct ApproverFlow {
 
 impl Drop for ApproverFlow {
     fn drop(&mut self) {
+        wipe_string(&mut self.bound.request.pairing_secret);
         wipe_string(&mut self.verification_code);
         wipe_string(&mut self.token);
         wipe_string(&mut self.username);
@@ -1646,12 +1680,20 @@ struct ReceiverConfirmFlow {
 
 impl Drop for ReceiverConfirmFlow {
     fn drop(&mut self) {
-        wipe_string(&mut self.transfer.username);
-        wipe_string(&mut self.transfer.verification_code);
-        wipe_string(&mut self.transfer.token);
-        wipe_string(&mut self.transfer.key);
-        wipe_string(&mut self.transfer.salt);
+        wipe_transfer(&mut self.transfer);
     }
+}
+
+/// Wipes a transfer's secret fields; the type has no
+/// wiping drop of its own, so every path that drops one
+/// (a held confirm flow, a paired reply's source, a
+/// failed verification) goes through here.
+fn wipe_transfer(transfer: &mut PairingPrivacyTransfer) {
+    wipe_string(&mut transfer.username);
+    wipe_string(&mut transfer.verification_code);
+    wipe_string(&mut transfer.token);
+    wipe_string(&mut transfer.key);
+    wipe_string(&mut transfer.salt);
 }
 
 /// The paired reply both recipient completions return:
@@ -2820,7 +2862,7 @@ fn pairing_status_at<T: PairingTransport>(
             changed = true;
             return Err("The pairing request changed on the sync server.".to_owned());
         }
-        let bound = match bound_account.and_then(|account_id| {
+        let mut bound = match bound_account.and_then(|account_id| {
             bind_pairing_request_to_account(flow.request.clone(), account_id)
         }) {
             Some(bound) => bound,
@@ -2868,17 +2910,23 @@ fn pairing_status_at<T: PairingTransport>(
         if session.approving_device_id.as_deref()
             != Some(consumed_transfer.approving_device_id.as_str())
         {
+            wipe_string(&mut bound.request.pairing_secret);
             return Err("The pairing request changed on the sync server.".to_owned());
         }
         let mut hpke = ShellHpke;
-        let transfer = decrypt_pairing_key(
+        let decrypted = decrypt_pairing_key(
             &mut hpke,
             &bound,
             &consumed_transfer.approving_device_id,
             &flow.recipient.recipient_key,
             &consumed_transfer.encrypted_payload,
-        )
-        .map_err(|_| "The pairing response could not be verified.".to_owned())?;
+        );
+        // This bound copy of the pairing secret has done
+        // its work either way; the flow's own copy wipes
+        // with the flow.
+        wipe_string(&mut bound.request.pairing_secret);
+        let mut transfer =
+            decrypted.map_err(|_| "The pairing response could not be verified.".to_owned())?;
         // An invite recipient already showed the
         // comparison code, so the code inside the
         // transfer must be that code; a mismatch means
@@ -2890,6 +2938,7 @@ fn pairing_status_at<T: PairingTransport>(
         // against the approving device at the verify
         // stage instead.
         if !flow.receiver_qr && transfer.verification_code != flow.comparison_code {
+            wipe_transfer(&mut transfer);
             return Err("The pairing request changed on the sync server.".to_owned());
         }
         // The source's `verifyPrivacyKey`, before anything
@@ -2897,15 +2946,21 @@ fn pairing_status_at<T: PairingTransport>(
         // open the account's encrypted sync data. The
         // session is already consumed, so a failure here
         // is terminal for this pairing, as in the source.
-        let mut verification = PairingClient::with_transport(
+        let verification = PairingClient::with_transport(
             &flow.origin,
             Some(&transfer.token),
             make_transport(&flow.origin),
-        )
-        .ok_or_else(|| INVALID_PAIRING_CODE_MESSAGE.to_owned())?;
-        verification
-            .verify_privacy_key(&transfer.key)
-            .map_err(exchange_error)?;
+        );
+        let verified = match verification {
+            Some(mut verification) => verification
+                .verify_privacy_key(&transfer.key)
+                .map_err(exchange_error),
+            None => Err(INVALID_PAIRING_CODE_MESSAGE.to_owned()),
+        };
+        if let Err(error) = verified {
+            wipe_transfer(&mut transfer);
+            return Err(error);
+        }
         Ok(Some((transfer, session.expires_at_ms)))
     })();
     match outcome {
@@ -2934,13 +2989,17 @@ fn pairing_status_at<T: PairingTransport>(
                 "comparisonCode": comparison_code,
             }))
         }
-        Ok(Some((transfer, _))) => {
+        Ok(Some((mut transfer, _))) => {
             let value = paired_reply(
                 &origin,
                 &flow.recipient.recipient_device_id,
                 &flow.recipient.recipient_device_name,
                 &transfer,
             );
+            // The reply carries its own copies for the
+            // renderer to store; this one wipes, as the
+            // receiver-confirm flow's does on drop.
+            wipe_transfer(&mut transfer);
             state.finish(None);
             Ok(value)
         }
@@ -2995,7 +3054,7 @@ fn pairing_status_at<T: PairingTransport>(
 /// or a changed session cancels best-effort and clears.
 fn inviter_poll<T: PairingTransport>(
     state: &PairingFlowState,
-    invite: PairingInvite,
+    mut invite: PairingInvite,
     expires_at_ms: i64,
     now: i64,
     make_transport: &mut impl FnMut(&str) -> T,
@@ -3023,6 +3082,10 @@ fn inviter_poll<T: PairingTransport>(
         Err(PairingExchangeError::Http(404)) => {
             // Nobody registered before the invite expired.
             let _ = client.cancel_session(&invite.session_id, &invite.recipient_token);
+            // The invite has no wiping drop of its own, as
+            // `cancel_replaced` already handles elsewhere.
+            wipe_string(&mut invite.pairing_secret);
+            wipe_string(&mut invite.recipient_token);
             state.finish(None);
             return Err("The pairing request changed on the sync server.".to_owned());
         }
@@ -3055,6 +3118,8 @@ fn inviter_poll<T: PairingTransport>(
             // invite's session: delete it so it cannot be
             // approved later, as `releaseInvite` does.
             let _ = client.cancel_session(&invite.session_id, &invite.recipient_token);
+            wipe_string(&mut invite.pairing_secret);
+            wipe_string(&mut invite.recipient_token);
             state.finish(None);
             Err("The pairing request changed on the sync server.".to_owned())
         }
@@ -3088,7 +3153,7 @@ pub async fn pairing_action(
     state: tauri::State<'_, PairingFlowState>,
     action: String,
     device_name: String,
-    code: Option<String>,
+    mut code: Option<String>,
     origin: Option<String>,
     invite: Option<bool>,
     account_id: Option<String>,
@@ -3099,7 +3164,10 @@ pub async fn pairing_action(
     mut username: Option<String>,
 ) -> Result<serde_json::Value, String> {
     if !crate::cast_discovery::renderer_window(window.label()) {
+        // The pasted code carries the pairing secret, so
+        // it wipes with the approver inputs.
         for secret in [
+            &mut code,
             &mut account_token,
             &mut privacy_key,
             &mut privacy_salt,
@@ -3144,7 +3212,10 @@ pub async fn pairing_action(
                 |_| UreqPairingTransport::with_session_proxy(session_proxy.clone()),
             )
         });
+        // The pasted code carries the pairing secret, so
+        // it wipes with the approver inputs.
         for secret in [
+            &mut code,
             &mut account_token,
             &mut privacy_key,
             &mut privacy_salt,
@@ -5219,9 +5290,14 @@ mod tests {
             format!("{ORIGIN}/v1/encrypted_sync/subscriptions?since=0")
         );
         // The transfer token authenticates; no pairing
-        // token rides along, and the collection download
-        // gets the encrypted-sync cap and timeout, not
-        // the pairing record's.
+        // token rides along, and the manifest and the
+        // collection download get the encrypted-sync cap
+        // and timeout, not the pairing record's.
+        assert_eq!(
+            requests[0].max_response_bytes,
+            MAX_ENCRYPTED_SYNC_RESPONSE_BYTES
+        );
+        assert_eq!(requests[0].timeout_secs, ENCRYPTED_SYNC_TIMEOUT_SECS);
         assert!(requests[1]
             .headers
             .contains(&("Authorization".to_owned(), transfer().token)));

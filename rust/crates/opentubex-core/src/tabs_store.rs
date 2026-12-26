@@ -63,7 +63,7 @@ pub fn history_options(history_length: usize, history_index: usize) -> Vec<Histo
     }
     let end = if history_index < HALF_NAV_HISTORY_DISPLAY_LIMIT {
         (history_length - 1).min(NAV_HISTORY_DISPLAY_LIMIT - 1)
-    } else if history_length - history_index < HALF_NAV_HISTORY_DISPLAY_LIMIT + 1 {
+    } else if history_length.saturating_sub(history_index) < HALF_NAV_HISTORY_DISPLAY_LIMIT + 1 {
         history_length - 1
     } else {
         history_index + HALF_NAV_HISTORY_DISPLAY_LIMIT
@@ -295,6 +295,18 @@ mod tests {
         assert_eq!(history_options(40, 2)[0].index, 14);
         assert_eq!(history_options(40, 39)[0].index, 39);
         assert!(history_options(0, 0).is_empty());
+        // An index at/past the end (JS: negative remainder) shows the
+        // last window with no active entry, without underflowing.
+        let options = history_options(40, 40);
+        assert_eq!(options.len(), NAV_HISTORY_DISPLAY_LIMIT);
+        assert_eq!(options[0].index, 39);
+        assert_eq!(options[0].value, -1);
+        assert!(options.iter().all(|option| !option.active));
+        let options = history_options(5, 10);
+        assert_eq!(options.len(), 5);
+        assert_eq!(options[0].index, 4);
+        assert_eq!(options[0].value, -6);
+        assert!(options.iter().all(|option| !option.active));
         assert!(can_go_back(1) && !can_go_back(0));
         assert!(can_go_forward(0, 2) && !can_go_forward(1, 2));
         assert_eq!(clamped_history_index(99, 3), 2);

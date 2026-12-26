@@ -96,11 +96,11 @@ fn is_http_url(url: &str) -> bool {
         // `https://example.com:` parses; the empty port is dropped.
         None | Some("") => true,
         Some(port) => {
+            // `URL.parse` keeps port 0 (`:0000` parses as `:0`), so an
+            // all-zeros port is valid, not an empty parse failure.
+            let trimmed = port.trim_start_matches('0');
             port.bytes().all(|b| b.is_ascii_digit())
-                && port
-                    .trim_start_matches('0')
-                    .parse::<u32>()
-                    .is_ok_and(|port| port <= 65_535)
+                && (trimmed.is_empty() || trimmed.parse::<u32>().is_ok_and(|port| port <= 65_535))
         }
     }
 }
@@ -225,6 +225,7 @@ mod tests {
             Some("https:"),
             Some("https://exa mple.com"),
             Some("https://example.com:99999"),
+            Some("https://example.com:00065536"),
             Some("https://example.com:abc"),
             // The prefix strip is case-sensitive, like the source regex.
             Some("OpenTubeX://https://example.com"),
@@ -243,6 +244,9 @@ mod tests {
             "http://[::1]:8080/x",
             "https://example.com:",
             "https://example.com:65535",
+            "https://example.com:0",
+            "https://example.com:0000",
+            "https://example.com:00065535",
         ] {
             assert_eq!(
                 get_normalized_link_arg(Some(arg)),

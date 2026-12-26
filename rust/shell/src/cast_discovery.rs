@@ -123,6 +123,22 @@ fn host() -> &'static Mutex<PresentationHost> {
     HOST.get_or_init(|| Mutex::new(PresentationHost::default()))
 }
 
+/// Locks the host, recovering a poisoned lock like the DLNA
+/// slot in `lib.rs`: honoring the poison would refuse every
+/// later discovery and session call for the app's lifetime,
+/// and a starting mark the panicking start left set is
+/// stale once the lock is free (see `clear_starting`).
+fn lock_host() -> std::sync::MutexGuard<'static, PresentationHost> {
+    match host().lock() {
+        Ok(host) => host,
+        Err(poisoned) => {
+            let mut host = poisoned.into_inner();
+            host.clear_starting();
+            host
+        }
+    }
+}
+
 /// Shell windows a renderer command may come from, mirroring
 /// `renderer_window` in `attestation_command.rs`; the
 /// `po-token` mint window is not one. The numbered form must
@@ -223,10 +239,7 @@ fn sanitize(kind: CastKind, devices: Vec<CastDevice>) -> Vec<CastDevice> {
 /// Remembers one cleaned round, replacing this protocol's
 /// previous receivers, and returns the picker list.
 fn remember(kind: CastKind, devices: Vec<CastDevice>) -> Result<Value, String> {
-    let mut host = host()
-        .lock()
-        .map_err(|_| "cast discovery is unavailable".to_string())?;
-    Ok(host.register_devices(kind, sanitize(kind, devices)))
+    Ok(lock_host().register_devices(kind, sanitize(kind, devices)))
 }
 
 /// One discovery round: browse, then remember what answered.
@@ -276,10 +289,14 @@ fn browse_before_deadline(
     browse: impl FnOnce(CastKind) -> Result<Vec<CastDevice>, String> + Send + 'static,
 ) -> Result<Vec<CastDevice>, String> {
     let (sender, receiver) = mpsc::channel();
-    std::thread::spawn(move || {
-        let _slot = slot;
-        let _ = sender.send(browse(kind));
-    });
+    // A failed spawn is a failed browse, not a panic in the
+    // blocking thread; the slot frees with the closure.
+    std::thread::Builder::new()
+        .spawn(move || {
+            let _slot = slot;
+            let _ = sender.send(browse(kind));
+        })
+        .map_err(|_| "cast discovery failed".to_string())?;
     receiver
         .recv_timeout(deadline)
         .map_err(|_| "cast discovery timed out".to_string())?
@@ -648,9 +665,11 @@ fn sync_cast_power_save(app: &tauri::AppHandle) {
     let _ = app;
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {
-        let Ok(mut hold) = cast_hold().lock() else {
-            return;
-        };
+        // One bool: recover a poisoned lock instead of
+        // never syncing the hold again.
+        let mut hold = cast_hold()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let wanted = with_host(|host| host.power_save_wanted()).unwrap_or(false);
         let Some(wanted) = hold.plan(wanted) else {
             return;
@@ -694,10 +713,7 @@ async fn run_session_call(
 /// held for the call, so session calls serialize instead of
 /// racing the host's per-protocol slot.
 fn with_host<T>(call: impl FnOnce(&mut PresentationHost) -> T) -> Result<T, String> {
-    let mut host = host()
-        .lock()
-        .map_err(|_| "cast session is unavailable".to_string())?;
-    Ok(call(&mut host))
+    Ok(call(&mut lock_host()))
 }
 
 /// Window labels already carrying the destroy hook below, so
@@ -712,9 +728,11 @@ fn watched() -> &'static Mutex<Vec<String>> {
 /// Claims the destroy hook for `label`: true only for the
 /// first claim until [`release_watch`] runs.
 fn claim_watch(label: &str) -> bool {
-    let Ok(mut watched) = watched().lock() else {
-        return false;
-    };
+    // Plain labels: recover a poisoned lock instead of
+    // never watching another window's destroy again.
+    let mut watched = watched()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     if watched.iter().any(|known| known == label) {
         return false;
     }
@@ -723,9 +741,10 @@ fn claim_watch(label: &str) -> bool {
 }
 
 fn release_watch(label: &str) {
-    if let Ok(mut watched) = watched().lock() {
-        watched.retain(|known| known != label);
-    }
+    watched()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .retain(|known| known != label);
 }
 
 /// Stops `owner`'s sessions when its window is destroyed, as
@@ -746,13 +765,19 @@ fn watch_window(window: &tauri::WebviewWindow, owner: u64) {
         if matches!(event, tauri::WindowEvent::Destroyed) {
             release_watch(&label);
             let app = app.clone();
-            std::thread::spawn(move || {
+            // A failed spawn leaves the session for the
+            // receiver to close; panicking in the window
+            // event handler would take the app with it.
+            let spawned = std::thread::Builder::new().spawn(move || {
                 let _ = with_host(|host| host.stop_owner(owner));
                 // The destroyed window's sessions are stopped;
                 // release the hold unless another window's
                 // session still wants it.
                 sync_cast_power_save(&app);
             });
+            if let Err(error) = spawned {
+                eprintln!("OpenTubeX: cannot stop cast of destroyed window: {error}");
+            }
         }
     });
 }

@@ -1847,8 +1847,19 @@ async fn cast_start(
     if let Some(audio_url) = &audio_url {
         native_media::parse_http_url(audio_url)?;
     }
-    if title.chars().count() > 500 {
+    if title.chars().count() > 500 || title.chars().any(char::is_control) {
         return Err("title is too long".to_string());
+    }
+    // The MIME strings are split and lowercased by the mux
+    // planner; a real type with codecs fits far under this.
+    if media_mime
+        .as_deref()
+        .is_some_and(|mime| mime.chars().count() > 256)
+        || audio_mime
+            .as_deref()
+            .is_some_and(|mime| mime.chars().count() > 256)
+    {
+        return Err("cast media type is too long".to_string());
     }
     let device_id = device_id.trim().to_string();
     let device_id = if device_id.is_empty() {
@@ -2538,23 +2549,51 @@ fn claim_single_instance_at(
             // which two racing launches already could.
             let on_second_instance = Arc::new(on_second_instance);
             let active = Arc::new(AtomicUsize::new(0));
-            std::thread::spawn(move || {
+            struct ConnectionGuard(Arc<AtomicUsize>);
+            impl Drop for ConnectionGuard {
+                fn drop(&mut self) {
+                    self.0.fetch_sub(1, Ordering::SeqCst);
+                }
+            }
+            // Builder::spawn reports an OS spawn failure
+            // instead of panicking like thread::spawn: a
+            // failed listener thread means running unlocked,
+            // as with a squatted port, not crashing at
+            // startup, and a failed connection thread must
+            // not kill the listener (freeing the port for a
+            // duplicate) either.
+            let spawned = std::thread::Builder::new().spawn(move || {
                 for stream in listener.incoming() {
-                    let Ok(mut stream) = stream else { continue };
+                    let mut stream = match stream {
+                        Ok(stream) => stream,
+                        Err(_) => {
+                            // A persistent accept failure (file
+                            // descriptors exhausted) must not
+                            // spin this thread at full CPU.
+                            std::thread::sleep(Duration::from_millis(100));
+                            continue;
+                        }
+                    };
                     if active.fetch_add(1, Ordering::SeqCst) >= MAX_SECOND_INSTANCE_CONNECTIONS {
                         active.fetch_sub(1, Ordering::SeqCst);
+                        // Answer OK without reading the line,
+                        // as the queued-handoff cap does: a
+                        // sender dropped unanswered would take
+                        // this instance for absent, fail to
+                        // bind, and run as a duplicate.
+                        let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+                        let _ =
+                            stream.write_all(format!("{SINGLE_INSTANCE_MAGIC} OK\n").as_bytes());
                         continue;
                     }
-                    let active = Arc::clone(&active);
+                    let guard = ConnectionGuard(Arc::clone(&active));
                     let on_second_instance = Arc::clone(&on_second_instance);
-                    std::thread::spawn(move || {
-                        struct ConnectionGuard(Arc<AtomicUsize>);
-                        impl Drop for ConnectionGuard {
-                            fn drop(&mut self) {
-                                self.0.fetch_sub(1, Ordering::SeqCst);
-                            }
-                        }
-                        let _guard = ConnectionGuard(active);
+                    // Kept so a spawn failure can still answer
+                    // OK on the same socket; the closure owns
+                    // the original stream either way.
+                    let fallback = stream.try_clone().ok();
+                    let spawned = std::thread::Builder::new().spawn(move || {
+                        let _guard = guard;
                         let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
                         let deadline = Instant::now() + SECOND_INSTANCE_READ_DEADLINE;
                         let Some(line) = read_capped_line(&mut stream, deadline) else {
@@ -2566,8 +2605,16 @@ fn claim_single_instance_at(
                             on_second_instance(args);
                         }
                     });
+                    if spawned.is_err() {
+                        if let Some(mut fallback) = fallback {
+                            let _ = fallback.set_write_timeout(Some(Duration::from_secs(2)));
+                            let _ = fallback
+                                .write_all(format!("{SINGLE_INSTANCE_MAGIC} OK\n").as_bytes());
+                        }
+                    }
                 }
             });
+            let _ = spawned;
             true
         }
         // Lost a startup race: the winner may be listening by now.
@@ -5126,6 +5173,29 @@ mod tests {
                 .expect("handoff behind slow peer"),
             args
         );
+        drop(slow);
+    }
+
+    #[test]
+    fn excess_second_instance_connections_still_answer_ok() {
+        let addr = TcpListener::bind("127.0.0.1:0")
+            .expect("bind")
+            .local_addr()
+            .expect("addr");
+        assert!(claim_single_instance_at(addr, &[], |_| {}));
+        // Pin every connection slot with peers that never
+        // finish their line. A launch arriving now must
+        // still be told the first instance exists; dropped
+        // unanswered, it would run as a duplicate.
+        let mut slow = Vec::new();
+        for _ in 0..MAX_SECOND_INSTANCE_CONNECTIONS {
+            let mut stream = TcpStream::connect(addr).expect("connect");
+            stream.write_all(b"OPENTUBEX/1 [\"--new").expect("write");
+            slow.push(stream);
+        }
+        std::thread::sleep(Duration::from_millis(200));
+        let args = vec!["--new-window".to_string()];
+        assert!(!claim_single_instance_at(addr, &args, |_| {}));
         drop(slow);
     }
 
