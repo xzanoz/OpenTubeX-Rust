@@ -2118,7 +2118,10 @@ fn parse_date_ms(text: &str) -> Option<i64> {
     };
     // `+hh:mm` or `+hhmm`, within a day, as `Date.parse` accepts.
     let offset = match offset.as_bytes() {
-        [_, _, b':', _, _] | [_, _, _, _] => offset.replace(':', ""),
+        [a, b, b':', c, d] if [a, b, c, d].iter().all(|byte| byte.is_ascii_digit()) => {
+            offset.replace(':', "")
+        }
+        [a, b, c, d] if [a, b, c, d].iter().all(|byte| byte.is_ascii_digit()) => offset.to_owned(),
         _ => return None,
     };
     if !offset.bytes().all(|byte| byte.is_ascii_digit()) {
@@ -2615,12 +2618,15 @@ fn parse_opml_feeds(content: &str) -> Vec<(String, Option<String>, Vec<String>)>
                 _ => None,
             });
         }
-        // Closing tags between here and the next outline.
-        while let Some(close) = lower[position..].find("</outline") {
+        // Closing tags between here and the next outline. Bound
+        // the close search by the next open so a file of
+        // self-closing outlines stays linear.
+        loop {
             let next_open = lower[position..].find("<outline");
-            if next_open.is_some_and(|open| open < close) {
+            let window_end = next_open.unwrap_or(lower.len() - position);
+            let Some(close) = lower[position..position + window_end].find("</outline") else {
                 break;
-            }
+            };
             let close_start = position + close;
             let Some(close_end) = markup[close_start..].find('>') else {
                 break;

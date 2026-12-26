@@ -2277,7 +2277,7 @@ article:has(> .ft-list-video) .card-meta { margin-top: 3px; color: var(--text-mu
 .platform-menu-button, .nav-more-button { min-height: 44px; }
 
 /* Flyout escapes the rail scroll box; header height is exact. */
-:root { --header-h: 67px; }
+:root { --header-h: calc(67px + env(safe-area-inset-top)); }
 @media (min-width: 1025px), (min-width: 721px) and (pointer: fine) {
   .platform-menu-list {
     position: fixed;
@@ -2338,4 +2338,9 @@ input:focus, select:focus, textarea:focus {
 }
 @media (max-width: 720px) {
   .side-nav { background: var(--bg-raised); backdrop-filter: none; }
+}
+
+.top-header { padding-top: calc(10px + env(safe-area-inset-top)); }
+@media (max-width: 720px) {
+  .top-header { padding-top: calc(8px + env(safe-area-inset-top)); }
 }
