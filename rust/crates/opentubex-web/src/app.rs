@@ -11580,7 +11580,47 @@ fn render_destination(
                     }
                 }
             }
-            Route::Post { .. } => view! { <Post status=PostStatus::Loading/> }.into_any(),
+            Route::Post { id } => {
+                // The route used to render Loading forever without
+                // ever fetching. `route_api_urls` already builds
+                // `post/{id}`; the doc is `{comments: [post]}` raw
+                // or the post itself, and an id-less answer is the
+                // deleted/nonexistent post.
+                let route = Route::Post { id: id.clone() };
+                match route_fetch(fetch_cache, &route, &snapshot) {
+                    FetchState::Loading => {
+                        view! { <Post status=PostStatus::Loading/> }.into_any()
+                    }
+                    FetchState::Error(_) => view! {
+                        <Post
+                            status=PostStatus::Failed
+                            on_retry=Callback::new(move |()| fetch_cache.set(None))
+                        />
+                    }
+                    .into_any(),
+                    FetchState::Ready(page) => {
+                        let post_doc = page
+                            .doc
+                            .get("comments")
+                            .and_then(Value::as_array)
+                            .and_then(|posts| posts.first())
+                            .cloned()
+                            .unwrap_or(page.doc);
+                        let post = PostInfo::from_value(&post_doc);
+                        if post.post_id.is_empty() {
+                            view! { <Post status=PostStatus::NotFound/> }.into_any()
+                        } else {
+                            view! {
+                                <Post
+                                    post=post
+                                    hide_comments=snapshot.setting_bool("hideComments", false)
+                                />
+                            }
+                            .into_any()
+                        }
+                    }
+                }
+            }
             Route::External(target) => external_view(target, fetch_cache, go, data),
         },
     }

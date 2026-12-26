@@ -5912,38 +5912,180 @@ pub struct PostInfo {
     pub published_text: String,
     pub like_count: Option<i64>,
     pub comment_count: Option<i64>,
-    /// `image`, `multiImage`, `video`, `poll`, or empty.
+    /// `image`, `multiImage`, `video`, `poll`, `quiz`, `playlist`,
+    /// `sharedPost`, `error`, or empty.
     pub attachment_kind: String,
     pub image_urls: Vec<String>,
     pub video: Option<VideoItem>,
+    /// Comment metadata the card badges; posts leave these false.
+    pub is_pinned: bool,
+    pub is_edited: bool,
+    pub is_owner: bool,
+    pub is_hearted: bool,
+    pub is_verified: bool,
+    /// `replies.continuation`: the token `comment_replies_url`
+    /// needs, kept instead of dropped so the shell can wire the
+    /// replies fetch. `comment_count` carries the reply count.
+    pub reply_token: Option<String>,
+    /// Poll/quiz choices, a playlist title, an attachment error,
+    /// or a shared post's text: attachments with no image/video
+    /// still say something instead of rendering empty.
+    pub attachment_lines: Vec<String>,
+    pub total_votes: Option<i64>,
+}
+
+/// Counts come from an untrusted instance: negative or absurd
+/// values drop instead of rendering (`-5 likes`, `9e18 comments`).
+fn clean_count(count: Option<i64>) -> Option<i64> {
+    count.filter(|count| (0..=1_000_000_000_000).contains(count))
+}
+
+/// Image URLs from an untrusted instance: only http(s) loads,
+/// protocol-relative upgrades to https, anything else
+/// (`javascript:`, `data:`, relative paths resolving against the
+/// app origin) drops. Whitespace/control bytes reject outright,
+/// they only appear in scheme-smuggling attempts.
+fn safe_image_url(raw: &str) -> Option<String> {
+    let url = raw.trim();
+    if url.is_empty()
+        || url.len() > 2048
+        || url
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || c == '\\')
+    {
+        return None;
+    }
+    if let Some(rest) = url.strip_prefix("//") {
+        return (!rest.is_empty()).then(|| format!("https://{rest}"));
+    }
+    let lower = url.to_ascii_lowercase();
+    (lower.starts_with("https://") || lower.starts_with("http://")).then(|| url.to_owned())
 }
 
 /// Post bodies arrive as HTML (`postText` after
 /// `parseInvidiousCommunityData`, raw `contentHtml` before it); the
 /// card renders plain text, so tags drop and line breaks survive.
 pub fn strip_post_html(html: &str) -> String {
-    let mut out = String::new();
-    let mut rest = html;
-    while let Some(open) = rest.find('<') {
-        out.push_str(&rest[..open]);
-        let Some(close) = rest[open..].find('>') else {
-            rest = "";
-            break;
+    fn decode_entity(entity: &str) -> Option<String> {
+        let named = match entity {
+            "amp" => "&",
+            "lt" => "<",
+            "gt" => ">",
+            "quot" => "\"",
+            "apos" => "'",
+            "nbsp" => " ",
+            _ => "",
         };
-        let tag = rest[open + 1..open + close].trim_start_matches('/').trim();
-        if tag.starts_with("br") || tag.starts_with("p") {
+        if !named.is_empty() {
+            return Some(named.to_owned());
+        }
+        let digits = entity.strip_prefix('#')?;
+        let (radix, digits) = match digits.strip_prefix(['x', 'X']) {
+            Some(hex) => (16, hex),
+            None => (10, digits),
+        };
+        if digits.is_empty() || digits.len() > 8 {
+            return None;
+        }
+        let code = u32::from_str_radix(digits, radix).ok()?;
+        // NUL, controls, surrogates and out-of-range points are
+        // not text; the replacement char keeps the spot visible.
+        Some(
+            char::from_u32(code)
+                .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
+                .unwrap_or('\u{fffd}')
+                .to_string(),
+        )
+    }
+    // One pass: entities decode exactly once (`&amp;lt;` stays
+    // `&lt;`), script/style bodies and comments drop whole, and
+    // a `>` inside a quoted attribute cannot leak the rest of
+    // the attribute as text.
+    let mut out = String::with_capacity(html.len());
+    let mut rest = html;
+    while !rest.is_empty() {
+        match rest.find(['<', '&']) {
+            None => {
+                out.push_str(rest);
+                break;
+            }
+            Some(at) => {
+                out.push_str(&rest[..at]);
+                rest = &rest[at..];
+            }
+        }
+        if let Some(entity) = rest.strip_prefix('&') {
+            let decoded = entity
+                .find(';')
+                .filter(|end| *end <= 10)
+                .and_then(|end| decode_entity(&entity[..end]).map(|text| (text, end)));
+            match decoded {
+                Some((text, end)) => {
+                    out.push_str(&text);
+                    rest = &entity[end + 1..];
+                }
+                None => {
+                    out.push('&');
+                    rest = entity;
+                }
+            }
+            continue;
+        }
+        // rest starts with '<'. A tag needs a letter, '/' or '!'
+        // next; `a < b` and `<3` stay text.
+        let after = &rest[1..];
+        if !after.starts_with(|c: char| c.is_ascii_alphabetic() || c == '/' || c == '!') {
+            out.push('<');
+            rest = after;
+            continue;
+        }
+        if let Some(comment) = after.strip_prefix("!--") {
+            rest = match comment.find("-->") {
+                Some(end) => &comment[end + 3..],
+                None => "",
+            };
+            continue;
+        }
+        // Tag end, respecting quoted attribute values.
+        let mut quote = None;
+        let mut end = None;
+        for (index, c) in after.char_indices() {
+            match quote {
+                Some(open) if c == open => quote = None,
+                Some(_) => {}
+                None if c == '"' || c == '\'' => quote = Some(c),
+                None if c == '>' => {
+                    end = Some(index);
+                    break;
+                }
+                None => {}
+            }
+        }
+        let Some(end) = end else { break };
+        let tag = after[..end].trim();
+        let closing = tag.starts_with('/');
+        let name: String = tag
+            .trim_start_matches('/')
+            .chars()
+            .take_while(char::is_ascii_alphanumeric)
+            .collect::<String>()
+            .to_ascii_lowercase();
+        rest = &after[end + 1..];
+        if !closing && matches!(name.as_str(), "script" | "style") {
+            // Drop the body up to the matching close tag.
+            let lower = rest.to_ascii_lowercase();
+            let close = format!("</{name}");
+            rest = match lower.find(&close) {
+                Some(at) => match rest[at..].find('>') {
+                    Some(gt) => &rest[at + gt + 1..],
+                    None => "",
+                },
+                None => "",
+            };
+        } else if matches!(name.as_str(), "br" | "p" | "div" | "li") {
             out.push('\n');
         }
-        rest = &rest[open + close + 1..];
     }
-    out.push_str(rest);
-    let out = out
-        .replace("&amp;", "&")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&#39;", "'")
-        .replace("&nbsp;", " ");
     out.lines()
         .map(str::trim)
         .filter(|line| !line.is_empty())
@@ -5977,7 +6119,7 @@ impl PostInfo {
         .unwrap_or_default();
         let mut image_urls: Vec<String> = array(doc, "imageUrls")
             .iter()
-            .filter_map(|v| v.as_str().map(str::to_owned))
+            .filter_map(|v| v.as_str().and_then(safe_image_url))
             .collect();
         // Flat `[{url}]` (image) and nested `[[{url}]]` (multiImage)
         // both occur, parsed and raw; one image per nested group.
@@ -5986,33 +6128,76 @@ impl PostInfo {
                 match item.as_array() {
                     Some(group) => image_urls.extend(
                         group
-                            .first()
-                            .map(|image| text(image, "url"))
-                            .filter(|url| !url.is_empty()),
+                            .iter()
+                            .find_map(|image| safe_image_url(&text(image, "url"))),
                     ),
-                    None => {
-                        let url = text(item, "url");
-                        if !url.is_empty() {
-                            image_urls.push(url);
-                        }
-                    }
+                    None => image_urls.extend(safe_image_url(&text(item, "url"))),
                 }
             }
         }
         if let Some(images) = inner.as_array() {
             push_images(&mut image_urls, images);
-        } else if inner.is_object() && !text(inner, "url").is_empty() {
-            image_urls.push(text(inner, "url"));
+        } else if inner.is_object() {
+            image_urls.extend(safe_image_url(&text(inner, "url")));
         }
         push_images(&mut image_urls, array(attachment, "imageThumbnails"));
         push_images(&mut image_urls, array(attachment, "images"));
+        // One card, bounded: duplicates collapse, a hostile doc
+        // cannot queue hundreds of image loads.
+        let mut seen_images = HashSet::new();
+        image_urls.retain(|url| seen_images.insert(url.clone()));
+        image_urls.truncate(20);
         let video = [inner, attachment]
             .into_iter()
             .find(|item| item.is_object() && !text(item, "videoId").is_empty())
             .map(VideoItem::from_value);
         let post_id = text(doc, "postId");
         let kind = text(content, "type");
+        let kind = if kind.is_empty() {
+            text(attachment, "type")
+        } else {
+            kind
+        };
         let published = text(doc, "publishedTime");
+        // Poll/quiz choices (parsed `postContent.content`, raw
+        // `attachment.choices`), playlist title, attachment
+        // error, shared-post text. Quiz correctness is not
+        // marked: the original hides it until answered.
+        let choices: &[Value] = match inner.as_array() {
+            Some(items) if matches!(kind.as_str(), "poll" | "quiz") => items,
+            _ => array(attachment, "choices"),
+        };
+        let mut attachment_lines: Vec<String> = choices
+            .iter()
+            .map(|choice| strip_post_html(&text(choice, "text")))
+            .filter(|line| !line.is_empty())
+            .take(20)
+            .collect();
+        if attachment_lines.is_empty() {
+            let line = match kind.as_str() {
+                "playlist" => [text(inner, "title"), text(attachment, "title")]
+                    .into_iter()
+                    .find(|title| !title.is_empty())
+                    .unwrap_or_default(),
+                "error" => [text(content, "message"), text(attachment, "error")]
+                    .into_iter()
+                    .find(|message| !message.is_empty())
+                    .unwrap_or_default(),
+                "sharedPost" => [
+                    text(inner, "text"),
+                    strip_post_html(&text(inner, "postText")),
+                    strip_post_html(&text(inner, "contentHtml")),
+                ]
+                .into_iter()
+                .find(|text| !text.is_empty())
+                .unwrap_or_default(),
+                _ => String::new(),
+            };
+            if !line.is_empty() {
+                attachment_lines.push(line);
+            }
+        }
+        let replies = doc.get("replies").unwrap_or(&Value::Null);
         Self {
             post_id: if post_id.is_empty() {
                 text(doc, "commentId")
@@ -6022,8 +6207,10 @@ impl PostInfo {
             author: text(doc, "author"),
             author_id: text(doc, "authorId"),
             author_thumbnail: array(doc, "authorThumbnails")
-                .first()
-                .map(|thumb| text(thumb, "url"))
+                .iter()
+                .find_map(|thumb| safe_image_url(&text(thumb, "url")))
+                .or_else(|| safe_image_url(&text(doc, "authorThumb")))
+                .or_else(|| safe_image_url(&text(doc, "authorThumbnailUrl")))
                 .unwrap_or_default(),
             text: body_text,
             published_text: if published.is_empty() {
@@ -6031,15 +6218,36 @@ impl PostInfo {
             } else {
                 published
             },
-            like_count: number(doc, "likeCount").or_else(|| number(doc, "voteCount")),
-            comment_count: number(doc, "commentCount").or_else(|| number(doc, "replyCount")),
-            attachment_kind: if kind.is_empty() {
-                text(attachment, "type")
-            } else {
-                kind
-            },
+            like_count: clean_count(
+                number(doc, "likeCount")
+                    .or_else(|| number(doc, "voteCount"))
+                    .or_else(|| number(doc, "likes")),
+            ),
+            comment_count: clean_count(
+                number(doc, "commentCount")
+                    .or_else(|| number(doc, "replyCount"))
+                    .or_else(|| number(replies, "replyCount"))
+                    .or_else(|| number(doc, "numReplies")),
+            ),
+            attachment_kind: kind,
             image_urls,
             video,
+            is_pinned: flag(doc, "isPinned"),
+            is_edited: flag(doc, "isEdited"),
+            is_owner: flag(doc, "authorIsChannelOwner") || flag(doc, "isOwner"),
+            is_hearted: flag(doc, "isHearted")
+                || doc
+                    .get("creatorHeart")
+                    .is_some_and(|heart| !heart.is_null()),
+            is_verified: flag(doc, "verified") || flag(doc, "authorVerified"),
+            reply_token: [text(replies, "continuation"), text(doc, "replyToken")]
+                .into_iter()
+                .map(|token| token.trim().to_owned())
+                .find(|token| !token.is_empty() && token.len() <= 4096),
+            attachment_lines,
+            total_votes: clean_count(
+                number(content, "totalVotes").or_else(|| number(attachment, "totalVotes")),
+            ),
         }
     }
 }
@@ -6133,6 +6341,47 @@ pub fn Post(
             .flatten()
             .collect::<Vec<_>>()
             .join(" • ");
+            // Comment badges the parser used to drop. Plain text,
+            // no icon font dependency in this card.
+            let badges = [
+                post.is_pinned.then(|| tr("Comments.Pinned by", "Pinned")),
+                post.is_owner
+                    .then(|| tr("Comments.From creator", "From creator")),
+                post.is_verified.then(|| tr("Channel.Verified", "Verified")),
+                post.is_hearted.then(|| tr("Comments.Hearted", "Hearted")),
+                post.is_edited.then(|| tr("Comments.Edited", "(edited)")),
+            ]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join(" • ");
+            let attachment_lines = post.attachment_lines.clone();
+            // A known attachment with no readable lines still
+            // names itself instead of vanishing from the card.
+            let attachment_fallback = attachment_lines.is_empty().then(|| match post
+                .attachment_kind
+                .as_str()
+            {
+                "poll" => Some(tr("Channel.Posts.Poll", "Poll")),
+                "quiz" => Some(tr("Channel.Posts.Quiz", "Quiz")),
+                "playlist" => Some(tr("Playlists.Playlist", "Playlist")),
+                "sharedPost" => Some(tr(
+                    "Channel.Posts.Original post unavailable",
+                    "Original post unavailable",
+                )),
+                _ => None,
+            }).flatten();
+            // The locale template names {votes}, tr_count fills
+            // {count}; substitute both so neither leaks raw.
+            let votes = post.total_votes.map(|votes| {
+                tr_count(
+                    "Channel.Posts.votes",
+                    "{count} votes",
+                    votes,
+                    &format_count(votes),
+                )
+                .replace("{votes}", &format_count(votes))
+            });
             view! {
                 <article class="postCard">
                     <header>
@@ -6146,6 +6395,9 @@ pub fn Post(
                             }
                         })}
                         <span class="postAuthor">{post.author}</span>
+                        {(!badges.is_empty()).then(|| {
+                            view! { <span class="postBadges">{badges}</span> }
+                        })}
                         {(!post.published_text.is_empty()).then(|| {
                             view! { <span class="publishedText">{post.published_text.clone()}</span> }
                         })}
@@ -6159,6 +6411,20 @@ pub fn Post(
                     {post.video.map(|video| {
                         view! { <VideoList videos=vec![video]/> }
                     })}
+                    {(!attachment_lines.is_empty()).then(|| {
+                        view! {
+                            <ul class="postAttachment">
+                                {attachment_lines
+                                    .into_iter()
+                                    .map(|line| view! { <li>{line}</li> })
+                                    .collect_view()}
+                            </ul>
+                        }
+                    })}
+                    {attachment_fallback.map(|label| {
+                        view! { <p class="postAttachment">{label}</p> }
+                    })}
+                    {votes.map(|votes| view! { <p class="postCounts">{votes}</p> })}
                     {(!counts.is_empty()).then(|| view! { <p class="postCounts">{counts}</p> })}
                 </article>
             }
@@ -10425,7 +10691,21 @@ mod tests {
         assert_eq!(parsed.posts[0].text, "Parsed");
         assert_eq!(parsed.posts[0].like_count, Some(7));
         assert!(community_page_from_value(&json!(null)).posts.is_empty());
-        assert_eq!(strip_post_html("a<script>x</script>"), "ax");
+        assert_eq!(strip_post_html("a<script>x</script>"), "a");
+        // Single-pass decode, numeric entities, script/style
+        // bodies and quoted-attribute `>` never leak as text.
+        assert_eq!(strip_post_html("&amp;lt;b&amp;gt;"), "&lt;b&gt;");
+        assert_eq!(strip_post_html("&#65;&#x42;&#x1F600;"), "AB\u{1F600}");
+        assert_eq!(
+            strip_post_html("a<style>.x{}</style>b<script>var x=1;</script>c"),
+            "abc"
+        );
+        assert_eq!(
+            strip_post_html("<a title=\"2 > 1\">link</a> &unknown; a < b"),
+            "link &unknown; a < b"
+        );
+        assert_eq!(strip_post_html("x<!-- hidden -->y"), "xy");
+        assert_eq!(strip_post_html("&#0;&#xD800;"), "\u{fffd}\u{fffd}");
     }
 
     #[test]
@@ -10441,6 +10721,67 @@ mod tests {
         );
         assert_eq!(filter_community_posts(&page.posts, "").len(), 2);
         assert!(filter_community_posts(&page.posts, "zzz").is_empty());
+    }
+
+    #[test]
+    fn post_drops_untrusted_counts_images_and_keeps_metadata() {
+        let comment = PostInfo::from_value(&json!({
+            "commentId": "k1", "author": "Chan", "contentHtml": "hi",
+            "authorThumbnails": [{"url": "javascript:alert(1)"},
+                                 {"url": "//yt3.example/a.jpg"}],
+            "likeCount": -5, "isPinned": true, "isEdited": true,
+            "authorIsChannelOwner": true, "verified": true,
+            "creatorHeart": {"creatorThumbnail": "https://img/h.jpg"},
+            "replies": {"replyCount": 4, "continuation": "tok-1"},
+            "imageUrls": ["data:image/svg+xml,x", "https://img/1.jpg",
+                          "https://img/1.jpg", "/relative.jpg"]
+        }));
+        assert_eq!(comment.like_count, None);
+        assert_eq!(comment.comment_count, Some(4));
+        assert_eq!(comment.reply_token.as_deref(), Some("tok-1"));
+        assert!(comment.is_pinned && comment.is_edited && comment.is_owner);
+        assert!(comment.is_hearted && comment.is_verified);
+        assert_eq!(comment.author_thumbnail, "https://yt3.example/a.jpg");
+        assert_eq!(comment.image_urls, ["https://img/1.jpg"]);
+
+        let huge = PostInfo::from_value(&json!({
+            "postId": "p9", "likeCount": 9_000_000_000_000_000_i64,
+            "commentCount": "12"
+        }));
+        assert_eq!(huge.like_count, None);
+        assert_eq!(huge.comment_count, Some(12));
+    }
+
+    #[test]
+    fn post_attachment_lines_cover_poll_quiz_playlist_error() {
+        let poll = PostInfo::from_value(&json!({
+            "commentId": "p1", "contentHtml": "vote",
+            "attachment": {"type": "poll", "totalVotes": 30, "choices": [
+                {"text": "Cats"}, {"text": "Dogs &amp; co"}]}
+        }));
+        assert_eq!(poll.attachment_kind, "poll");
+        assert_eq!(poll.attachment_lines, ["Cats", "Dogs & co"]);
+        assert_eq!(poll.total_votes, Some(30));
+
+        let quiz = PostInfo::from_value(&json!({
+            "postId": "p2",
+            "postContent": {"type": "quiz", "totalVotes": -1, "content": [
+                {"text": "2+2?", "isCorrect": true}]}
+        }));
+        assert_eq!(quiz.attachment_lines, ["2+2?"]);
+        assert_eq!(quiz.total_votes, None);
+
+        let playlist = PostInfo::from_value(&json!({
+            "commentId": "p3",
+            "attachment": {"type": "playlist", "title": "Mix", "playlistId": "PL1"}
+        }));
+        assert_eq!(playlist.attachment_lines, ["Mix"]);
+
+        let error = PostInfo::from_value(&json!({
+            "postId": "p4",
+            "postContent": {"type": "error", "message": "Private video"}
+        }));
+        assert_eq!(error.attachment_lines, ["Private video"]);
     }
 
     #[test]

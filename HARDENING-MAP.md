@@ -54,7 +54,7 @@ Status: `belum` belum disentuh, `jalan` sedang dikerjakan,
 | Bridge JS player | selesai | 26 Des 2026 | shakaUrl pin lokal `997b8cdf`, sandbox iframe, PiP/fullscreen event. Antre: trim shakaUrl, embed same-origin, redaksi URL error |
 | Playback/caption/quality/live | antre | 26 Des 2026 | cleanup keluar watch + Stop bridge, caption SABR/Invidious/direct hidup, live HLS dulu + mime_type, quality dimensi/fps/HDR, manifest unsupported fallback, mount gagal Error, seek clamp DVR, PiP/fullscreen bridge. Antre: verifikasi browser sungguhan, tombol UI PiP/fullscreen, menu caption live 387 |
 | Download web/queue/history | selesai | 26 Des 2026 | move via shell, retry guard, renumber `3c722b44`. Antre: resume carrier, nama file cap |
-| Comments/community/post | antre | 26 Des 2026 | Route Post selalu Loading, gambar/count tak tepercaya, strip_post_html double-decode |
+| Comments/community/post | antre | 26 Des 2026 | Route Post fetch+Retry+NotFound+hideComments, strip_post_html satu pass anti double-decode/script, count/gambar skema difilter, metadata badge + reply_token dipertahankan, attachment poll/quiz/playlist tampil. Antre: wiring replies UI, sort Top, hideComments di Watch |
 | Platform eksternal web | antre | 26 Des 2026 | Sudah: tanggal delegate, reward image, client_id `6cbed676` |
 | Settings/sync/pairing web UI | antre | 26 Des 2026 | settingsPassword sembunyi + sponsorBlockUserId mask `fbf48380`. Antre: cap impor 4MiB+dedupe, cancel pairing Created, panel sync server |
 | Settings export/sanitizer kredensial | selesai | 26 Des 2026 | protocol-relative, satu sanitizer `945c69b5`, panel kredensial `2be3a754`, generic rows `11241b90` |
