@@ -1448,6 +1448,67 @@ fn custom_theme_palette(
     Some((light, properties))
 }
 
+/// Inline palette for a built-in theme. Every palette names
+/// the same tokens: a token left out keeps the `styles.css`
+/// value, which follows the OS scheme, so a black theme on a
+/// light OS painted near-black text (`--text: #1a1a1a`) on a
+/// black background.
+#[cfg(any(target_arch = "wasm32", test))]
+fn builtin_palette(light: bool, black: bool) -> &'static [(&'static str, &'static str)] {
+    if light {
+        &[
+            ("color-scheme", "light"),
+            ("--bg", "#f6f5f4"),
+            ("--bg-raised", "#fff"),
+            ("--bg-hover", "#ebe8e6"),
+            ("--bg-input", "#ebe8e6"),
+            ("--text", "#1a1a1a"),
+            ("--text-muted", "#4f4f4f"),
+            ("--border", "rgba(26, 26, 26, 0.12)"),
+            ("--accent", "#f34132"),
+            ("--accent-hover", "#d9362a"),
+            ("--accent-soft", "rgba(243, 65, 50, 0.12)"),
+            ("--error", "#d9362a"),
+            ("--shadow", "0 8px 24px rgba(0, 0, 0, 0.14)"),
+            ("--shadow-card", "0 1px 3px rgba(26, 26, 26, 0.08)"),
+        ]
+    } else if black {
+        &[
+            ("color-scheme", "dark"),
+            ("--bg", "#000"),
+            ("--bg-raised", "#0a0a0a"),
+            ("--bg-hover", "#1a1a1a"),
+            ("--bg-input", "#000"),
+            ("--text", "#f2f2f2"),
+            ("--text-muted", "#a3a3a3"),
+            ("--border", "rgba(255, 255, 255, 0.12)"),
+            ("--accent", "#e62117"),
+            ("--accent-hover", "#c81e15"),
+            ("--accent-soft", "rgba(230, 33, 23, 0.16)"),
+            ("--error", "#ff6b61"),
+            ("--shadow", "0 8px 24px rgba(0, 0, 0, 0.45)"),
+            ("--shadow-card", "0 1px 3px rgba(0, 0, 0, 0.4)"),
+        ]
+    } else {
+        &[
+            ("color-scheme", "dark"),
+            ("--bg", "#111"),
+            ("--bg-raised", "#1a1a1a"),
+            ("--bg-hover", "#262626"),
+            ("--bg-input", "#1e1e1e"),
+            ("--text", "#f2f2f2"),
+            ("--text-muted", "#a3a3a3"),
+            ("--border", "rgba(255, 255, 255, 0.12)"),
+            ("--accent", "#f34132"),
+            ("--accent-hover", "#d9362a"),
+            ("--accent-soft", "rgba(243, 65, 50, 0.18)"),
+            ("--error", "#ff6b61"),
+            ("--shadow", "0 8px 24px rgba(0, 0, 0, 0.45)"),
+            ("--shadow-card", "0 1px 3px rgba(0, 0, 0, 0.4)"),
+        ]
+    }
+}
+
 /// Applies the resolved theme to the document root: the
 /// `data-theme` / `data-main-color` / `data-sec-color`
 /// attributes and the light, dark, or black palette from
@@ -1527,50 +1588,7 @@ fn apply_theme(data: &AppData) {
         let custom = custom_theme_palette(data.setting("customThemes"), &theme);
         let light = custom.as_ref().map_or(light, |(light, _)| *light);
         let black = matches!(theme.as_str(), "black" | "materialBlack");
-        let palette: &[(&str, &str)] = if light {
-            &[
-                ("color-scheme", "light"),
-                ("--bg", "#f6f5f4"),
-                ("--bg-raised", "#fff"),
-                ("--bg-hover", "#ebe8e6"),
-                ("--bg-input", "#ebe8e6"),
-                ("--text", "#1a1a1a"),
-                ("--text-muted", "#4f4f4f"),
-                ("--border", "rgba(26, 26, 26, 0.12)"),
-                ("--accent", "#f34132"),
-                ("--accent-hover", "#d9362a"),
-                ("--accent-soft", "rgba(243, 65, 50, 0.12)"),
-                ("--error", "#d9362a"),
-                ("--shadow", "0 8px 24px rgba(0, 0, 0, 0.14)"),
-            ]
-        } else if black {
-            &[
-                ("color-scheme", "dark"),
-                ("--bg", "#000"),
-                ("--bg-raised", "#0a0a0a"),
-                ("--bg-hover", "#1a1a1a"),
-                ("--bg-input", "#000"),
-                ("--accent", "#e62117"),
-                ("--accent-hover", "#c81e15"),
-                ("--accent-soft", "rgba(230, 33, 23, 0.16)"),
-            ]
-        } else {
-            &[
-                ("color-scheme", "dark"),
-                ("--bg", "#111"),
-                ("--bg-raised", "#1a1a1a"),
-                ("--bg-hover", "#262626"),
-                ("--bg-input", "#1e1e1e"),
-                ("--text", "#f2f2f2"),
-                ("--text-muted", "#a3a3a3"),
-                ("--border", "rgba(255, 255, 255, 0.12)"),
-                ("--accent", "#f34132"),
-                ("--accent-hover", "#d9362a"),
-                ("--accent-soft", "rgba(243, 65, 50, 0.18)"),
-                ("--error", "#ff6b61"),
-                ("--shadow", "0 8px 24px rgba(0, 0, 0, 0.45)"),
-            ]
-        };
+        let palette = builtin_palette(light, black);
         for (name, value) in palette {
             let _ = promise::call(
                 &style,
@@ -1590,6 +1608,45 @@ fn apply_theme(data: &AppData) {
     }
     #[cfg(not(target_arch = "wasm32"))]
     let _ = data;
+}
+
+/// Points the document at the active locale: `lang` on the
+/// root (screen readers and hyphenation follow it) and `dir`
+/// on root and body, like the `watch(locale)` in
+/// `src/renderer/App.vue`. Called with the code of the locale
+/// actually applied, so a failed fetch that fell back to
+/// English also resets direction instead of leaving RTL
+/// chrome around English labels.
+fn apply_locale_document(code: &str) {
+    #[cfg(target_arch = "wasm32")]
+    {
+        use wasm_bindgen::JsValue;
+        let Some(window) = leptos::web_sys::window().map(JsValue::from) else {
+            return;
+        };
+        let Some(document) = promise::get(&window, "document") else {
+            return;
+        };
+        let direction = crate::i18n::locale_direction(code);
+        if let Some(root) = promise::get(&document, "documentElement") {
+            for (name, value) in [("lang", code), ("dir", direction)] {
+                let _ = promise::call(
+                    &root,
+                    "setAttribute",
+                    &[JsValue::from_str(name), JsValue::from_str(value)],
+                );
+            }
+        }
+        if let Some(body) = promise::get(&document, "body") {
+            let _ = promise::call(
+                &body,
+                "setAttribute",
+                &[JsValue::from_str("dir"), JsValue::from_str(direction)],
+            );
+        }
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    let _ = code;
 }
 
 /// The pairing outcome the plain web can honestly report:
@@ -9615,6 +9672,7 @@ fn load_locale_yaml(code: String, requested: RwSignal<Option<String>>) {
                     base.as_deref(),
                     chosen.as_deref(),
                 );
+                apply_locale_document(&locale.code);
                 match &owner {
                     Some(owner) => owner.with(|| crate::i18n::set_locale(locale)),
                     None => crate::i18n::set_locale(locale),
@@ -11304,7 +11362,7 @@ fn nav_label_text(label: &str) -> String {
 /// One side-navigation button: active on its screen, current
 /// page announced, navigating on click.
 fn nav_button(
-    label: &str,
+    label: &'static str,
     target: Destination,
     destination: RwSignal<Destination>,
     navigate: Callback<Destination>,
@@ -11317,12 +11375,14 @@ fn nav_button(
     let icon = nav_icon(label);
     // Phone bar names YouTube itself on the Home button, so the
     // front section is explicit beside "Platform lain".
-    let short = match label {
-        "Home" => Some(YOUTUBE_SECTION_LABEL.to_owned()),
-        "Subscriptions" => Some(crate::i18n::tr("Subscriptions.Short", "Subs")),
-        _ => None,
-    };
-    let label = nav_label_text(label);
+    // Labels are closures, not strings read once here: the
+    // shell chrome is built once, so a string would keep the
+    // startup locale (built-in English for most codes) after
+    // the YAML arrives or Settings changes the locale.
+    let short = matches!(label, "Home" | "Subscriptions").then_some(move || match label {
+        "Home" => YOUTUBE_SECTION_LABEL.to_owned(),
+        _ => crate::i18n::tr("Subscriptions.Short", "Subs"),
+    });
     view! {
         <button
             type="button"
@@ -11334,7 +11394,7 @@ fn nav_button(
             on:click=move |_| navigate.run(target.clone())
         >
             {icon}
-            <span class="nav-label nav-label-full">{label}</span>
+            <span class="nav-label nav-label-full">{move || nav_label_text(label)}</span>
             {short.map(|short| view! { <span class="nav-label nav-label-short">{short}</span> })}
         </button>
     }
@@ -11365,10 +11425,10 @@ fn platform_menu(
             >
                 {nav_icon("Platforms")}
                 <span class="nav-label nav-label-full">
-                    {crate::i18n::tr("Platforms.Other Platforms", PLATFORM_MENU_LABEL)}
+                    {move || crate::i18n::tr("Platforms.Other Platforms", PLATFORM_MENU_LABEL)}
                 </span>
                 <span class="nav-label nav-label-short">
-                    {crate::i18n::tr("Platforms.Short", "Platforms")}
+                    {move || crate::i18n::tr("Platforms.Short", "Platforms")}
                 </span>
                 <span aria-hidden="true" class="platform-menu-caret">
                     {move || if open.get() { "▾" } else { "▸" }}
@@ -11435,7 +11495,7 @@ fn nav_more_menu(
                 on:click=move |_| open_menu.update(|m| *m = if *m == Some("more") { None } else { Some("more") })
             >
                 {nav_icon("More")}
-                <span class="nav-label">{crate::i18n::tr("Global.More", "More")}</span>
+                <span class="nav-label">{move || crate::i18n::tr("Global.More", "More")}</span>
             </button>
             {move || {
                 let items = items.clone();
@@ -11458,7 +11518,7 @@ fn nav_more_menu(
                                                 navigate.run(target.clone());
                                             }
                                         >
-                                            {nav_label_text(label)}
+                                            {move || nav_label_text(label)}
                                         </button>
                                     }
                                 })
@@ -11516,12 +11576,12 @@ fn top_header(navigate: Callback<Destination>) -> impl IntoView {
             >
                 <input
                     type="search"
-                    placeholder="Search / Go to URL"
-                    aria-label="Search / Go to URL"
+                    placeholder=move || crate::i18n::tr("Search / Go to URL", "Search / Go to URL")
+                    aria-label=move || crate::i18n::tr("Search / Go to URL", "Search / Go to URL")
                     prop:value=move || query.get()
                     on:input=move |event| query.set(event_target_value(&event))
                 />
-                <button type="submit" aria-label="Search">
+                <button type="submit" aria-label=move || crate::i18n::tr("Search", "Search")>
                     <svg
                         aria-hidden="true"
                         focusable="false"
@@ -11610,6 +11670,7 @@ pub fn AppShell(#[prop(optional)] data: Option<AppData>) -> impl IntoView {
         let resolved = locale_yaml_urls(&code).0;
         if crate::i18n::locale_load::locale_reload_needed(previous.as_deref(), &resolved) {
             let locale = builtin_locale(&resolved);
+            apply_locale_document(&locale.code);
             match &owner {
                 Some(owner) => owner.with(|| crate::i18n::set_locale(locale)),
                 None => crate::i18n::set_locale(locale),
@@ -12141,14 +12202,14 @@ pub fn AppShell(#[prop(optional)] data: Option<AppData>) -> impl IntoView {
                 {NAV_ITEMS[..=PLATFORM_MENU_AFTER]
                     .iter()
                     .map(|(label, target)| {
-                        nav_button(label, target.clone(), destination, navigate)
+                        nav_button(*label, target.clone(), destination, navigate)
                     })
                     .collect_view()}
                 {platform_menu(destination, navigate, open_menu)}
                 {NAV_ITEMS[PLATFORM_MENU_AFTER + 1..]
                     .iter()
                     .map(|(label, target)| {
-                        nav_button(label, target.clone(), destination, navigate)
+                        nav_button(*label, target.clone(), destination, navigate)
                     })
                     .collect_view()}
                 {nav_more_menu(destination, navigate, open_menu)}
@@ -15855,6 +15916,20 @@ mod tests {
         );
         assert_eq!(channel_search_api_url(instance, "c1", "  ", 1), None);
         assert_eq!(channel_search_api_url(instance, "c1", "x", 0), None);
+    }
+
+    #[test]
+    fn builtin_palettes_name_the_same_tokens() {
+        // A token missing from one palette falls back to the
+        // OS-scheme value in styles.css, whatever theme the
+        // user picked (black on a light OS was unreadable).
+        fn keys(palette: &'static [(&'static str, &'static str)]) -> Vec<&'static str> {
+            palette.iter().map(|(name, _)| *name).collect()
+        }
+        let light = keys(builtin_palette(true, false));
+        assert_eq!(keys(builtin_palette(false, true)), light);
+        assert_eq!(keys(builtin_palette(false, false)), light);
+        assert!(builtin_palette(false, true).contains(&("--text", "#f2f2f2")));
     }
 
     #[test]

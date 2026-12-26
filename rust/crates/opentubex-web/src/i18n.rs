@@ -284,6 +284,15 @@ pub fn fallback_code(code: &str) -> Option<&str> {
     }
 }
 
+/// Text direction for a locale code, mirroring
+/// `isLocaleRightToLeft` in `src/renderer/App.vue`.
+pub fn locale_direction(code: &str) -> &'static str {
+    match language_of(code).to_ascii_lowercase().as_str() {
+        "ar" | "fa" | "he" | "ur" | "yi" | "ku" => "rtl",
+        _ => "ltr",
+    }
+}
+
 /// Codes listed in `activeLocales.json` text (a JSON array of strings).
 pub fn parse_active_locales(json: &str) -> Vec<String> {
     let mut codes = Vec::new();
@@ -854,6 +863,37 @@ Wrapped: 'first part
         assert_eq!(tr("History.History", "History"), "Riwayat");
         assert!(set_locale(Locale::builtin("id").expect("builtin id")));
         assert_eq!(tr("Search", "Search"), "Cari");
+        owner.unset();
+    }
+
+    #[test]
+    fn direction_follows_rtl_languages() {
+        for code in ["ar", "fa", "he", "ur", "yi", "ku", "ar-EG", "fa_IR"] {
+            assert_eq!(locale_direction(code), "rtl", "{code}");
+        }
+        for code in ["en-US", "id", "id-ID", ""] {
+            assert_eq!(locale_direction(code), "ltr", "{code}");
+        }
+        // Every RTL code we ship must flip; no other active code may.
+        for code in ACTIVE_LOCALES {
+            let rtl = matches!(*code, "ar" | "fa" | "he" | "ur");
+            assert_eq!(locale_direction(code) == "rtl", rtl, "{code}");
+        }
+    }
+
+    #[test]
+    fn tr_closure_reruns_on_locale_change() {
+        use leptos::prelude::{GetUntracked, Memo};
+        let owner = leptos::prelude::Owner::new();
+        owner.set();
+        provide_locale(Locale::builtin(DEFAULT_LOCALE).expect("builtin en"));
+        // The shape chrome labels must use: a closure reading
+        // `tr`, re-run when the locale signal changes. A bare
+        // `tr(...)` string keeps the startup locale forever.
+        let seen = Memo::new(move |_| tr("Search", "Search"));
+        assert_eq!(seen.get_untracked(), "Search");
+        assert!(set_locale(Locale::builtin("id").expect("builtin id")));
+        assert_eq!(seen.get_untracked(), "Cari");
         owner.unset();
     }
 
