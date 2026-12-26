@@ -626,16 +626,28 @@ struct TabState {
 /// before any document loads.
 fn tab_title(destination: &Destination) -> String {
     if let Some((label, _)) = NAV_ITEMS.iter().find(|(_, target)| target == destination) {
-        return (*label).to_owned();
+        return nav_label_text(label);
     }
     match destination {
-        Destination::Route(Route::Search { query }) => format!("Search: {query}"),
-        Destination::Route(Route::Watch { id }) => format!("Watch {id}"),
-        Destination::Route(Route::Channel { id, .. }) => format!("Channel {id}"),
-        Destination::Route(Route::Playlist { id }) => format!("Playlist {id}"),
+        Destination::Route(Route::Search { query }) => {
+            crate::i18n::tr_format("Global.Tab Search", "Search: {query}", &[("query", query)])
+        }
+        Destination::Route(Route::Watch { id }) => {
+            crate::i18n::tr_format("Global.Tab Watch", "Watch {id}", &[("id", id)])
+        }
+        Destination::Route(Route::Channel { id, .. }) => {
+            crate::i18n::tr_format("Global.Tab Channel", "Channel {id}", &[("id", id)])
+        }
+        Destination::Route(Route::Playlist { id }) => {
+            crate::i18n::tr_format("Global.Tab Playlist", "Playlist {id}", &[("id", id)])
+        }
         Destination::Route(Route::Hashtag { tag }) => format!("#{tag}"),
-        Destination::Route(Route::Post { id }) => format!("Post {id}"),
-        Destination::Route(Route::RemovedVideos) => "Removed videos".to_owned(),
+        Destination::Route(Route::Post { id }) => {
+            crate::i18n::tr_format("Global.Tab Post", "Post {id}", &[("id", id)])
+        }
+        Destination::Route(Route::RemovedVideos) => {
+            crate::i18n::tr("Global.Removed videos", "Removed videos")
+        }
         Destination::Route(Route::Default) => "Home".to_owned(),
         Destination::Route(_) => "OpenTubeX".to_owned(),
         Destination::About => "About".to_owned(),
@@ -9595,6 +9607,28 @@ fn tauri_invidious_all(
     fetch_all(paths, fetch_one, done);
 }
 
+/// Move keyboard focus to the main region (skip link target).
+fn focus_main_content() {
+    #[cfg(target_arch = "wasm32")]
+    {
+        use wasm_bindgen::JsValue;
+        if let Some(element) = leptos::web_sys::window()
+            .map(JsValue::from)
+            .and_then(|window| promise::get(&window, "document"))
+            .and_then(|document| {
+                promise::call(
+                    &document,
+                    "getElementById",
+                    &[JsValue::from_str("main-content")],
+                )
+                .ok()
+            })
+        {
+            let _ = promise::call(&element, "focus", &[]);
+        }
+    }
+}
+
 /// Resolved locale code plus the YAML URLs to fetch for it:
 /// `en-US.yaml` first, then the base-language file when the
 /// fallback chain has an active one (`es` for `es-AR`), then the
@@ -9602,13 +9636,52 @@ fn tauri_invidious_all(
 /// against the active-locale codes baked into
 /// [`crate::i18n::ACTIVE_LOCALES`], so `id-ID` loads `id.yaml`
 /// and unknown/`system` codes load plain English.
+/// Browser/OS preferred languages (`navigator.languages`), most
+/// preferred first; empty off wasm.
+fn system_locale_candidates() -> Vec<String> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        use leptos::web_sys::js_sys::Reflect;
+        use wasm_bindgen::JsValue;
+        let Some(window) = leptos::web_sys::window() else {
+            return Vec::new();
+        };
+        let Ok(languages) = Reflect::get(&window, &JsValue::from_str("navigator"))
+            .and_then(|nav| Reflect::get(&nav, &JsValue::from_str("languages")))
+        else {
+            return Vec::new();
+        };
+        let length = Reflect::get(&languages, &JsValue::from_str("length"))
+            .ok()
+            .and_then(|n| n.as_f64())
+            .unwrap_or(0.0) as usize;
+        (0..length.min(8))
+            .filter_map(|i| {
+                Reflect::get(&languages, &JsValue::from_f64(i as f64))
+                    .ok()
+                    .and_then(|v| v.as_string())
+            })
+            .collect()
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    Vec::new()
+}
+
 fn locale_yaml_urls(code: &str) -> (String, Vec<String>) {
-    use crate::i18n::locale_load::{fallback_chain, locale_file_name, resolve_locale_code};
+    use crate::i18n::locale_load::{
+        fallback_chain, locale_file_name, resolve_locale_code, resolve_system_locale,
+    };
     let available: Vec<String> = crate::i18n::ACTIVE_LOCALES
         .iter()
         .map(|code| (*code).to_owned())
         .collect();
-    let resolved = resolve_locale_code(code, &available);
+    // The default setting is `system`: follow the OS/browser
+    // languages instead of always landing on English.
+    let resolved = if code.trim().is_empty() || code.trim().eq_ignore_ascii_case("system") {
+        resolve_system_locale(&system_locale_candidates(), &available)
+    } else {
+        resolve_locale_code(code, &available)
+    };
     let mut urls = vec![format!(
         "static/locales/{}",
         locale_file_name(crate::i18n::DEFAULT_LOCALE)
@@ -11602,7 +11675,7 @@ fn top_header(navigate: Callback<Destination>) -> impl IntoView {
             <button
                 type="button"
                 class="header-profile"
-                aria-label="Profile"
+                aria-label=move || crate::i18n::tr("Profile.Profile Settings", "Profile")
                 on:click=move |_| navigate.run(Destination::Route(Route::RedirectRoot))
             >
                 <svg
@@ -11660,7 +11733,9 @@ pub fn AppShell(#[prop(optional)] data: Option<AppData>) -> impl IntoView {
     // table in at once and the YAML in when it arrives. Deduping
     // on the resolved code keeps unrelated data updates and
     // same-locale edits (`id` to `id-ID`) from refetching.
-    crate::i18n::provide_locale(builtin_locale(&current_locale_code(&data.get_untracked())));
+    crate::i18n::provide_locale(builtin_locale(
+        &locale_yaml_urls(&current_locale_code(&data.get_untracked())).0,
+    ));
     let requested_locale = RwSignal::new(None::<String>);
     // The effect runs under its own owner; capture this one so
     // `set_locale` finds the locale context provided above.
@@ -11732,6 +11807,33 @@ pub fn AppShell(#[prop(optional)] data: Option<AppData>) -> impl IntoView {
     Effect::new(move |_| {
         data.with(apply_theme);
     });
+    // `baseTheme=system` must repaint when the OS flips dark/light
+    // while the app is open; apply_theme decides, so this is a
+    // cheap no-op repaint for fixed themes.
+    #[cfg(target_arch = "wasm32")]
+    {
+        use wasm_bindgen::{JsCast, JsValue};
+        if let Some(window) = leptos::web_sys::window().map(JsValue::from) {
+            if let Ok(query) = promise::call(
+                &window,
+                "matchMedia",
+                &[JsValue::from_str("(prefers-color-scheme: dark)")],
+            ) {
+                let on_change = wasm_bindgen::closure::Closure::<dyn FnMut()>::new(move || {
+                    data.with_untracked(apply_theme);
+                });
+                let _ = promise::call(
+                    &query,
+                    "addEventListener",
+                    &[
+                        JsValue::from_str("change"),
+                        on_change.as_ref().unchecked_ref::<JsValue>().clone(),
+                    ],
+                );
+                on_change.forget();
+            }
+        }
+    }
 
     // Clicking updates the hash in the browser (the hashchange
     // listener then sets the signal) and the signal directly on
@@ -12196,8 +12298,25 @@ pub fn AppShell(#[prop(optional)] data: Option<AppData>) -> impl IntoView {
 
     view! {
         <div class="app">
+            <a
+                class="skip-link"
+                href="#main-content"
+                on:click=move |event: leptos::ev::MouseEvent| {
+                    // The hash router would eat #main-content as a
+                    // destination; focus the main region instead.
+                    event.prevent_default();
+                    focus_main_content();
+                }
+            >
+                {move || {
+                    crate::i18n::tr("Global.Skip to main content", "Skip to main content")
+                }}
+            </a>
             {top_header(navigate)}
-            <nav class="side-nav" aria-label="Main">
+            <nav
+                class="side-nav"
+                aria-label=move || crate::i18n::tr("Global.Main navigation", "Main")
+            >
                 <div class="nav-section" aria-hidden="true">{YOUTUBE_SECTION_LABEL}</div>
                 {NAV_ITEMS[..=PLATFORM_MENU_AFTER]
                     .iter()
@@ -12214,12 +12333,12 @@ pub fn AppShell(#[prop(optional)] data: Option<AppData>) -> impl IntoView {
                     .collect_view()}
                 {nav_more_menu(destination, navigate, open_menu)}
             </nav>
-            <main>
+            <main id="main-content" tabindex="-1">
                 <div
                     class="tab-bar"
                     class:single-tab=move || tabs.get().len() <= 1
                     role="tablist"
-                    aria-label="Tabs"
+                    aria-label=move || crate::i18n::tr("CommandPalette.Groups.Tabs", "Tabs")
                     style="display:flex;gap:4px;align-items:center;overflow-x:auto;margin-bottom:12px"
                 >
                     {move || {
@@ -12227,11 +12346,19 @@ pub fn AppShell(#[prop(optional)] data: Option<AppData>) -> impl IntoView {
                             .into_iter()
                             .map(|tab| {
                                 let title = if tab.incognito {
-                                    format!("{} (incognito)", tab_title(&tab.destination))
+                                    format!(
+                                        "{} ({})",
+                                        tab_title(&tab.destination),
+                                        crate::i18n::tr("Incognito Tab", "incognito")
+                                    )
                                 } else {
                                     tab_title(&tab.destination)
                                 };
-                                let close_label = format!("Close tab {title}");
+                                let close_label = crate::i18n::tr_format(
+                                    "Global.Close Tab",
+                                    "Close tab {title}",
+                                    &[("title", &title)],
+                                );
                                 let id = tab.id.clone();
                                 let selected_id = tab.id.clone();
                                 let style_id = tab.id.clone();
@@ -12269,7 +12396,7 @@ pub fn AppShell(#[prop(optional)] data: Option<AppData>) -> impl IntoView {
                     }}
                     <button
                         type="button"
-                        aria-label="New tab"
+                        aria-label=move || crate::i18n::tr("New Tab", "New tab")
                         on:click=move |_| open_new_tab.run(Destination::Route(Route::Home))
                     >
                         "+"

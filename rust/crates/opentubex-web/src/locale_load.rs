@@ -63,6 +63,56 @@ pub fn resolve_locale_code(code: &str, available: &[String]) -> String {
     }
 }
 
+/// App locale for the `system` setting from OS/browser candidates
+/// in preference order, mirroring `resolveSystemLocale` in
+/// `src/systemLocale.js` for the shipped catalog set: `no`/`nb`
+/// mean Bokmal, Traditional-Chinese regions/scripts mean `zh-TW`,
+/// other `zh` means `zh-CN`, a bare language with only a regional
+/// catalog (`fr` -> `fr-FR`) takes that catalog. `en-US` when no
+/// candidate matches.
+pub fn resolve_system_locale(candidates: &[String], available: &[String]) -> String {
+    for candidate in candidates.iter().take(8) {
+        let cleaned = candidate
+            .split(['.', '@'])
+            .next()
+            .unwrap_or_default()
+            .trim()
+            .replace('_', "-");
+        let language = cleaned
+            .split('-')
+            .next()
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let mapped = match language.as_str() {
+            "no" | "nb" => Some("nb-NO"),
+            "fr" => Some("fr-FR"),
+            "zh" => Some(
+                if ["hant", "tw", "hk", "mo"].iter().any(|tag| {
+                    cleaned
+                        .to_ascii_lowercase()
+                        .split('-')
+                        .any(|part| part == *tag)
+                }) {
+                    "zh-TW"
+                } else {
+                    "zh-CN"
+                },
+            ),
+            _ => None,
+        };
+        if let Some(code) = mapped {
+            if available.iter().any(|known| known == code) {
+                return code.to_owned();
+            }
+        }
+        let resolved = resolve_locale_code(&cleaned, available);
+        if resolved != DEFAULT_LOCALE || language == "en" {
+            return resolved;
+        }
+    }
+    DEFAULT_LOCALE.to_owned()
+}
+
 /// Fallback chain after `code`, mirroring `fallbackLocale` in
 /// `src/renderer/i18n/index.js` plus the base catalog composition:
 /// `es-AR` -> `es` -> `en-US`, `pt-BR` -> `pt` -> `en-US`, anything
@@ -250,6 +300,30 @@ History:
         assert_eq!(resolve_locale_code("id_ID", &codes), "id");
         assert_eq!(resolve_locale_code("es-AR", &codes), "es-AR");
         assert_eq!(resolve_locale_code("es-MX", &codes), "es");
+    }
+
+    #[test]
+    fn system_locale_follows_os_candidates() {
+        let codes: Vec<String> = ["en-US", "id", "de-DE", "fr-FR", "nb-NO", "zh-CN", "zh-TW"]
+            .iter()
+            .map(|code| code.to_string())
+            .collect();
+        let resolve = |candidates: &[&str]| {
+            resolve_system_locale(
+                &candidates
+                    .iter()
+                    .map(|candidate| candidate.to_string())
+                    .collect::<Vec<_>>(),
+                &codes,
+            )
+        };
+        assert_eq!(resolve(&["id-ID"]), "id");
+        assert_eq!(resolve(&["zh-HK"]), "zh-TW");
+        assert_eq!(resolve(&["zh"]), "zh-CN");
+        assert_eq!(resolve(&["no"]), "nb-NO");
+        assert_eq!(resolve(&["fr-CA"]), "fr-FR");
+        assert_eq!(resolve(&["xx", "de-DE"]), "de-DE");
+        assert_eq!(resolve(&[]), "en-US");
     }
 
     #[test]
