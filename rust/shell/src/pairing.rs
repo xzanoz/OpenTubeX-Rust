@@ -1405,7 +1405,7 @@ impl<T: PairingTransport> PairingClient<T> {
     /// key itself is never sent or echoed.
     pub fn verify_privacy_key(&mut self, privacy_key: &str) -> Result<(), PairingExchangeError> {
         if self.account_token.is_none()
-            || privacy_key.len() != (AES_256_KEY_BYTES + 2) / 3 * 4
+            || privacy_key.len() != AES_256_KEY_BYTES.div_ceil(3) * 4
             || canonical_base64_to_bytes(privacy_key, Some(AES_256_KEY_BYTES)).is_err()
         {
             return Err(PairingExchangeError::InvalidInput);
@@ -2474,11 +2474,11 @@ fn pairing_action_with<T: PairingTransport>(
                 .map(str::trim)
                 .filter(|token| is_valid_token(token));
             let privacy_key = approver.privacy_key.map(str::trim).filter(|key| {
-                key.len() == (AES_256_KEY_BYTES + 2) / 3 * 4
+                key.len() == AES_256_KEY_BYTES.div_ceil(3) * 4
                     && standard_base64_to_base64_url(key, Some(AES_256_KEY_BYTES)).is_ok()
             });
             let privacy_salt = approver.privacy_salt.map(str::trim).filter(|salt| {
-                salt.len() == (PRIVACY_SALT_BYTES + 2) / 3 * 4
+                salt.len() == PRIVACY_SALT_BYTES.div_ceil(3) * 4
                     && standard_base64_to_base64_url(salt, Some(PRIVACY_SALT_BYTES)).is_ok()
             });
             let username = approver
@@ -5662,11 +5662,8 @@ mod tests {
         ]);
         let refused = flow_status(&state, &fake).expect_err("invite approved unclaimed");
         assert!(refused.contains("changed on the sync server"), "{refused}");
-        let methods: Vec<&str> = fake
-            .requests()
-            .iter()
-            .map(|(method, _)| method.as_str())
-            .collect();
+        let requests = fake.requests();
+        let methods: Vec<&str> = requests.iter().map(|(method, _)| method.as_str()).collect();
         assert_eq!(methods, ["GET", "POST", "GET", "DELETE"]);
         assert!(flow_status(&state, &fake)
             .expect_err("flow cleared")
