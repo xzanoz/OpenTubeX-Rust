@@ -1657,9 +1657,9 @@ pub struct QueuePlace {
 /// ([`partition_downloads`]). A row that is not waiting (downloading,
 /// a started pause, finished) or an index past the end has no place
 /// and cannot move. Moving swaps the effective queue position
-/// (`queuePosition`, else id) with the neighboring waiting row, so a
-/// neighbor with the same effective position cannot be swapped past
-/// and that direction stays disabled instead of offering a dead move.
+/// (`queuePosition`, else id) with the neighboring waiting row;
+/// duplicate positions are renumbered by the move itself, so a
+/// tied neighbor can still be swapped past.
 pub fn queue_place(queued: &[Download], index: usize) -> QueuePlace {
     let none = QueuePlace {
         position: 0,
@@ -1672,7 +1672,6 @@ pub fn queue_place(queued: &[Download], index: usize) -> QueuePlace {
     if !download.is_queue_pending() {
         return none;
     }
-    let effective = |row: &Download| row.queue_position.unwrap_or(row.id);
     let earlier = queued[..index]
         .iter()
         .rev()
@@ -1685,8 +1684,8 @@ pub fn queue_place(queued: &[Download], index: usize) -> QueuePlace {
             .iter()
             .filter(|row| row.is_queue_pending())
             .count() as i64,
-        can_move_earlier: earlier.is_some_and(|row| effective(row) != effective(download)),
-        can_move_later: later.is_some_and(|row| effective(row) != effective(download)),
+        can_move_earlier: earlier.is_some(),
+        can_move_later: later.is_some(),
     }
 }
 
@@ -9275,9 +9274,9 @@ mod tests {
             [1, 2, 5],
             "ties order by id, as compareQueuedDownloads does"
         );
-        assert!(!queue_place(&tied, 0).can_move_later);
-        assert!(!queue_place(&tied, 1).can_move_earlier);
-        assert!(!queue_place(&tied, 2).can_move_earlier);
+        assert!(queue_place(&tied, 0).can_move_later);
+        assert!(queue_place(&tied, 1).can_move_earlier);
+        assert!(queue_place(&tied, 2).can_move_earlier);
         // Rows that are not waiting have no place and cannot move,
         // and they do not count toward a waiting row's position.
         let mut started_pause = download(3, "paused");

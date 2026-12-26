@@ -3043,26 +3043,54 @@ fn download_bulk_targets(downloads: &[Download], action: &str) -> Vec<i64> {
 
 /// Restarts one download row through the shell and points the
 /// carrier row at the new job when the shell confirms it started.
+/// Download ids with a retry invoke in flight, so a double
+/// click (or a second retry-all from a stale snapshot) cannot
+/// start the same row twice and orphan the second job.
+static DOWNLOAD_RETRIES_IN_FLIGHT: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashSet<i64>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+
+fn claim_download_retry(id: i64) -> bool {
+    DOWNLOAD_RETRIES_IN_FLIGHT
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(id)
+}
+
+fn release_download_retry(id: i64) {
+    DOWNLOAD_RETRIES_IN_FLIGHT
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .remove(&id);
+}
+
 fn start_download_retry(data: RwSignal<AppData>, notice: RwSignal<String>, id: i64) {
     let Some(args) = data.with_untracked(|data| download_retry_args(data, id)) else {
         notice.set("This download has nothing to retry.".to_owned());
         return;
     };
+    if !claim_download_retry(id) {
+        notice.set("That download is already retrying.".to_owned());
+        return;
+    }
     notice.set("Asking the shell…".to_owned());
     invoke_shell(
         "ytdlp_download_start",
         args,
-        Box::new(move |reply| match reply {
-            Ok(reply) => match reply.get("id").and_then(Value::as_i64).filter(|id| *id > 0) {
-                Some(new_id) => {
-                    data.update(|data| {
-                        apply_download_retry_started(data, id, new_id);
-                    });
-                    notice.set("Retry started.".to_owned());
-                }
-                None => notice.set("The shell did not start the retry.".to_owned()),
-            },
-            Err(message) => notice.set(message),
+        Box::new(move |reply| {
+            release_download_retry(id);
+            match reply {
+                Ok(reply) => match reply.get("id").and_then(Value::as_i64).filter(|id| *id > 0) {
+                    Some(new_id) => {
+                        data.update(|data| {
+                            apply_download_retry_started(data, id, new_id);
+                        });
+                        notice.set("Retry started.".to_owned());
+                    }
+                    None => notice.set("The shell did not start the retry.".to_owned()),
+                },
+                Err(message) => notice.set(message),
+            }
         }),
     );
 }
@@ -3371,10 +3399,21 @@ fn move_download_in_carrier(carrier: &mut Value, id: i64, delta: isize) -> bool 
             .and_then(Value::as_i64)
             .unwrap_or_else(|| row_id(*fallback, row))
     };
-    let (mine, theirs) = (position(peers[at], &rows), position(other, &rows));
-    if mine == theirs {
-        return false;
+    // Duplicate positions (restored/hand-edited carrier) would
+    // make every swap a no-op forever; renumber peers in their
+    // current order first, like the shell's move does.
+    let mut positions: Vec<i64> = peers.iter().map(|&index| position(index, &rows)).collect();
+    positions.sort_unstable();
+    if positions.windows(2).any(|pair| pair[0] == pair[1]) {
+        let base = positions[0].min(i64::MAX - peers.len() as i64);
+        for (rank, &index) in peers.iter().enumerate() {
+            if let Value::Object(row) = &mut *rows[index].1 {
+                row.insert("queuePosition".to_owned(), json!(base + rank as i64));
+            }
+        }
     }
+    let (mine, theirs) = (position(peers[at], &rows), position(other, &rows));
+    debug_assert_ne!(mine, theirs);
     for (index, value) in [(peers[at], theirs), (other, mine)] {
         if let Value::Object(row) = &mut *rows[index].1 {
             row.insert("queuePosition".to_owned(), json!(value));
@@ -9862,15 +9901,49 @@ fn render_destination(
                         });
                     }
                     "move-earlier" | "move-later" => {
-                        let mut changed = false;
-                        data.update(|data| {
-                            changed = apply_download_list_action(data, id, &action);
-                        });
-                        notice.set(if changed {
-                            "Queue order updated.".to_owned()
+                        if !in_tauri_shell() {
+                            let mut changed = false;
+                            data.update(|data| {
+                                changed = apply_download_list_action(data, id, &action);
+                            });
+                            notice.set(if changed {
+                                "Queue order updated.".to_owned()
+                            } else {
+                                "That download cannot move further.".to_owned()
+                            });
+                        } else if let Some((command, args)) =
+                            download_shell_command(&action, id)
+                        {
+                            let action = action.clone();
+                            notice.set("Asking the shell…".to_owned());
+                            invoke_shell(
+                                command,
+                                args,
+                                Box::new(move |reply| match reply {
+                                    Ok(Value::Bool(true)) => {
+                                        let mut changed = false;
+                                        data.update(|data| {
+                                            changed =
+                                                apply_download_list_action(data, id, &action);
+                                        });
+                                        notice.set(if changed {
+                                            "Queue order updated.".to_owned()
+                                        } else {
+                                            "Queue order updated in the shell.".to_owned()
+                                        });
+                                    }
+                                    Ok(Value::Bool(false)) => notice.set(
+                                        "That download cannot move further in the shell queue."
+                                            .to_owned(),
+                                    ),
+                                    Ok(_) => notice
+                                        .set("The shell did not confirm the move.".to_owned()),
+                                    Err(message) => notice.set(message),
+                                }),
+                            );
                         } else {
-                            "That download cannot move further.".to_owned()
-                        });
+                            notice.set("That download cannot move further.".to_owned());
+                        }
                     }
                     "retry" => start_download_retry(data, notice, id),
                     _ => match download_shell_command(&action, id) {
