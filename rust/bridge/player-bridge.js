@@ -5150,6 +5150,28 @@ function isLocalBgutilsUrl(key, url) {
   }
 }
 
+// Same app-local rule for the one library URL that crosses the
+// JSON command channel (send mountExternal): a command must never
+// name remote or inline code for the page to import. The direct
+// JS API stays host-trusted; only the JSON boundary is pinned.
+function isLocalShakaUrl(url) {
+  if (['shaka-player.js', './shaka-player.js', '/shaka-player.js',
+    'tauri://localhost/shaka-player.js',
+    'asset://localhost/shaka-player.js',
+    'http://tauri.localhost/shaka-player.js'].includes(url)) return true
+  try {
+    const parsed = new URL(url)
+    if (parsed.protocol !== 'file:' || parsed.host ||
+        parsed.search || parsed.hash) return false
+    const segments = parsed.pathname.split('/')
+      .map(segment => decodeURIComponent(segment))
+    return segments[segments.length - 1] === 'shaka-player.js' &&
+      segments.every(segment => !/[/\\\u0000-\u001f\u007f]/.test(segment))
+  } catch {
+    return false
+  }
+}
+
 /**
  * Runs BotGuard and mints a content-bound PO token for videoId.
  * @param {object} options
@@ -6903,6 +6925,10 @@ export async function send(json) {
       if (command[name] != null) {
         requireNonEmptyString(command[name], name, 'bridge/invalid-argument')
       }
+    }
+    if (command.shakaUrl != null && !isLocalShakaUrl(command.shakaUrl.trim())) {
+      throw bridgeInvalid(
+        'shakaUrl must be the app-local shaka-player.js asset')
     }
     if (command.startTime != null) requireFinite(command.startTime, 'startTime')
     const containerId = command.containerId ?? 'external-media-bridge'

@@ -5652,10 +5652,20 @@ test('mountExternalMedia: embed iframes honestly, replace and send() mount', asy
     assert.equal(container.children.length, 0)
     // The Rust JSON path: mountExternal into #external-media-bridge,
     // then a direct remount replaces the embed (and vice versa).
+    globalThis.OpenTubeXShakaUrl = SHAKA_URL
     assert.deepEqual(await send(JSON.stringify({
       type: 'mountExternal', url: 'https://cdn.example.invalid/live.m3u8',
-      shakaUrl: SHAKA_URL, autoplay: true
+      autoplay: true
     })), { kind: 'direct', mimeType: 'application/x-mpegurl', autoplayBlocked: false })
+    // A JSON command may not name remote/inline code to import.
+    for (const shakaUrl of ['https://evil.example/x.js',
+      'data:text/javascript,export default 1', '//evil.example/x.js']) {
+      await rejectsWithCode(send(JSON.stringify({
+        type: 'mountExternal', url: 'https://cdn.example.invalid/live.m3u8',
+        shakaUrl
+      })), 'bridge/invalid-argument')
+    }
+    delete globalThis.OpenTubeXShakaUrl
     assert.equal(container.children[0].tagName, 'VIDEO')
     await mountExternalMedia({
       container, url: 'https://player.example.invalid/embed/2', kind: 'embed'
