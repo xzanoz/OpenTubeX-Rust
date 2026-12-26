@@ -7977,11 +7977,13 @@ mod tests {
             "count": 1,
         });
         wipe_json_value(&mut value);
-        assert_eq!(value["ciphertext"], "\0\0\0\0\0\0");
-        assert_eq!(value["nested"][0], "\0\0\0");
-        // Keys are wiped and dropped with their values.
-        assert!(value["nested"][1].as_object().expect("object").is_empty());
-        assert_eq!(value["count"], 1);
+        // Keys are wiped and dropped with their values, so
+        // the whole object is empty afterwards.
+        assert!(value.as_object().expect("object").is_empty());
+        let mut list = serde_json::json!(["secret", 1]);
+        wipe_json_value(&mut list);
+        assert_eq!(list[0], "\0\0\0\0\0\0");
+        assert_eq!(list[1], 1);
     }
 
     #[test]
