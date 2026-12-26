@@ -281,6 +281,15 @@ input[type="checkbox"], input[type="radio"] {
 
 .feed-error, .downloadError { color: var(--error); }
 
+/* Save-outcome banner at the top of main (quota/conflict). */
+.persist-banner {
+  margin: 0 0 12px;
+  padding: 10px 14px;
+  border: 1px solid var(--error);
+  border-radius: 8px;
+  color: var(--error);
+}
+
 .feed-loading::after {
   content: "";
   display: block;

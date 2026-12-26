@@ -12439,6 +12439,11 @@ pub fn AppShell(#[prop(optional)] data: Option<AppData>) -> impl IntoView {
         }
         encoded
     });
+    // Last save outcome that did not fully persist, shown as a
+    // banner in `main` instead of losing state silently. The
+    // outcome (not a message) is stored, so the banner text
+    // re-renders through `tr` when the locale changes.
+    let persist_status = RwSignal::new(None::<crate::persist::SaveOutcome>);
     if persist_enabled {
         // Save on change, skipping rewrites of the same
         // document; the first run also migrates a legacy
@@ -12458,7 +12463,19 @@ pub fn AppShell(#[prop(optional)] data: Option<AppData>) -> impl IntoView {
             }
             let encoded = data.with(crate::persist::encode);
             if previous.as_deref() != Some(encoded.as_str()) {
-                data.with_untracked(|data| crate::persist::save_encoded(&encoded, data));
+                use crate::persist::SaveOutcome;
+                let outcome =
+                    data.with_untracked(|data| crate::persist::save_encoded(&encoded, data));
+                persist_status.set(match outcome {
+                    SaveOutcome::Saved => None,
+                    other => Some(other),
+                });
+                if outcome == SaveOutcome::Failed {
+                    // Do not record the document as saved: the
+                    // next change retries it instead of the
+                    // failure being forgotten until reload.
+                    return String::new();
+                }
             }
             encoded
         });
@@ -12502,6 +12519,36 @@ pub fn AppShell(#[prop(optional)] data: Option<AppData>) -> impl IntoView {
                 {nav_more_menu(destination, navigate, open_menu)}
             </nav>
             <main id="main-content" tabindex="-1">
+                {move || {
+                    use crate::persist::SaveOutcome;
+                    persist_status.get().map(|outcome| {
+                        // Keys follow the skip-link pattern: the
+                        // English fallback renders until the
+                        // locale files carry these strings.
+                        let message = match outcome {
+                            SaveOutcome::SavedTrimmed => crate::i18n::tr(
+                                "Global.Storage Full Trimmed",
+                                "Storage is full: older history was trimmed to save your settings.",
+                            ),
+                            SaveOutcome::SavedMinimal => crate::i18n::tr(
+                                "Global.Storage Full Minimal",
+                                "Storage is full: history and feed cache were dropped to save your settings.",
+                            ),
+                            SaveOutcome::Conflict => crate::i18n::tr(
+                                "Global.Storage Changed In Another Tab",
+                                "This app changed in another tab. Reload to keep that state; changes here are not being saved.",
+                            ),
+                            SaveOutcome::Failed => crate::i18n::tr(
+                                "Global.Storage Save Failed",
+                                "Your changes could not be saved (storage full or blocked).",
+                            ),
+                            SaveOutcome::Saved => String::new(),
+                        };
+                        view! {
+                            <p class="persist-banner" role="alert">{message}</p>
+                        }
+                    })
+                }}
                 <div
                     class="tab-bar"
                     class:single-tab=move || tabs.get().len() <= 1

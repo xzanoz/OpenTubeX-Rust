@@ -33,9 +33,16 @@
 //! Safety rules, in order: a document from a newer schema is left
 //! untouched and saving is disabled for the session, so an old build
 //! never clobbers newer data; a corrupt document is copied to
-//! [`CORRUPT_KEY`] before defaults replace it; a quota failure on
-//! save retries once with history trimmed to the newest
-//! [`HISTORY_QUOTA_KEEP`] entries, then gives up silently. Storage
+//! [`CORRUPT_KEY`] before defaults replace it, and that copy is
+//! cleared once a good document loads again (or dropped to
+//! free quota for a save that fits no other way); a quota failure on
+//! save retries with history trimmed to the newest
+//! [`HISTORY_QUOTA_KEEP`] entries, then with a minimal document
+//! (no history, feed cache, or playlist items), and the outcome
+//! is reported to the caller instead of failing silently. A save
+//! also refuses to overwrite a document another tab wrote since
+//! this tab last loaded or saved (compare-and-swap on the raw
+//! text), so a stale tab cannot erase a newer tab's state. Storage
 //! access itself can throw (blocked cookies, private mode), so every
 //! call goes through `Reflect` and treats errors as "no storage",
 //! like the rest of the shell, because the `web-sys` `Storage`
@@ -69,6 +76,20 @@ pub const MAX_FEED_CACHE: usize = 5_000;
 /// 500 (`MAX_SEEN_HISTORY_PER_FEED` in `rssFeeds.js`), more
 /// while a feed itself holds more seen items.
 pub const MAX_FEED_SEEN: usize = 1_000;
+/// History entries kept on decode, matching the cap the watch
+/// screen applies when recording (`HISTORY_CAP` in `app.rs`).
+/// Without it an imported or runaway document loads unbounded
+/// and every later save re-encodes (and quota-fails on) all of it.
+pub const MAX_HISTORY: usize = 1_000;
+/// Playlist items kept per playlist on decode; items past the
+/// cap are dropped (and the summary count follows) instead of
+/// riding along forever.
+pub const MAX_PLAYLIST_VIDEOS: usize = 5_000;
+/// Serialized size cap for one unmodeled history/playlist
+/// field kept verbatim. A description is text, not a blob;
+/// anything larger is dropped rather than quota-blocking
+/// every save.
+pub const MAX_EXTRA_BYTES: usize = 4_096;
 
 /// One tab in the persisted session: its route (`url`, a hash route
 /// like `#/watch/…` in this shell), title, and pinned flag.
@@ -220,7 +241,11 @@ fn sanitize_validator(value: Option<String>) -> Option<String> {
 }
 
 fn sanitize_feed_cache(entries: Vec<FeedCacheEntry>) -> Vec<FeedCacheEntry> {
+    // Hash sets, not linear scans: this runs over the whole
+    // cache on every single-feed refresh, so a quadratic dedupe
+    // is paid per feed, not once.
     let mut kept: Vec<FeedCacheEntry> = Vec::new();
+    let mut kept_ids: std::collections::HashSet<String> = Default::default();
     for mut entry in entries {
         if kept.len() >= MAX_FEED_CACHE {
             break;
@@ -230,15 +255,16 @@ fn sanitize_feed_cache(entries: Vec<FeedCacheEntry>) -> Vec<FeedCacheEntry> {
             .any(|prefix| entry.id.starts_with(prefix) && entry.id.len() > prefix.len())
             && entry.id.len() <= 4096
             && !entry.id.chars().any(char::is_control);
-        if !valid_id || kept.iter().any(|seen| seen.id == entry.id) {
+        if !valid_id || !kept_ids.insert(entry.id.clone()) {
             continue;
         }
         let mut seen: Vec<String> = Vec::new();
+        let mut seen_ids: std::collections::HashSet<String> = Default::default();
         for id in entry.seen.drain(..) {
             if seen.len() >= MAX_FEED_SEEN {
                 break;
             }
-            if !id.is_empty() && id.len() <= 512 && !seen.contains(&id) {
+            if !id.is_empty() && id.len() <= 512 && seen_ids.insert(id.clone()) {
                 seen.push(id);
             }
         }
@@ -292,18 +318,36 @@ pub enum LoadOutcome {
     Future(u64),
 }
 
+/// How much refetchable/rebuildable bulk a save drops to fit
+/// the storage quota. Settings, profiles/subscriptions, and
+/// playlist summaries survive every level: they are the state
+/// the user cannot rebuild by watching again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Trim {
+    Full,
+    /// History to the newest [`HISTORY_QUOTA_KEEP`], feed-cache
+    /// items dropped (seen IDs and validators kept).
+    Quota,
+    /// No history, no feed cache, no playlist items. The last
+    /// resort before giving up: a settings change must still
+    /// persist even when the bulk around it cannot.
+    Minimal,
+}
+
 /// Serializes the persisted slice of `data` as a current-version
 /// document.
 pub fn encode(data: &AppData) -> String {
-    document(data, None)
+    document(data, Trim::Full)
 }
 
-/// Like [`encode`], with history trimmed to the newest
-/// [`HISTORY_QUOTA_KEEP`] entries, for the quota retry. Settings
-/// and subscriptions are never trimmed: they are the state the
-/// user cannot rebuild by watching again.
+/// Like [`encode`], trimmed for the first quota retry.
 pub fn encode_trimmed(data: &AppData) -> String {
-    document(data, Some(HISTORY_QUOTA_KEEP))
+    document(data, Trim::Quota)
+}
+
+/// Like [`encode`], trimmed to the last-resort document.
+pub fn encode_minimal(data: &AppData) -> String {
+    document(data, Trim::Minimal)
 }
 
 /// History extras by video ID: the loaded `timeWatched` and
@@ -330,20 +374,22 @@ thread_local! {
         std::cell::RefCell::new(std::collections::HashMap::new());
 }
 
-/// The fields of `doc` outside `modeled`, verbatim.
+/// The fields of `doc` outside `modeled`, verbatim, minus any
+/// single field over [`MAX_EXTRA_BYTES`] serialized.
 fn extras_of(doc: &Value, modeled: &[&str]) -> serde_json::Map<String, Value> {
     doc.as_object()
         .map(|object| {
             object
                 .iter()
                 .filter(|(key, _)| !modeled.contains(&key.as_str()))
+                .filter(|(_, value)| value.to_string().len() <= MAX_EXTRA_BYTES)
                 .map(|(key, value)| (key.clone(), value.clone()))
                 .collect()
         })
         .unwrap_or_default()
 }
 
-fn playlist_values(data: &AppData) -> Vec<Value> {
+fn playlist_values(data: &AppData, keep_videos: bool) -> Vec<Value> {
     PLAYLIST_VIDEOS.with(|stash| {
         let stash = stash.borrow();
         let extras = PLAYLIST_EXTRAS.with(|extras| extras.borrow().clone());
@@ -370,9 +416,11 @@ fn playlist_values(data: &AppData) -> Vec<Value> {
                 // `PlaylistSummary::from_value` reads the count
                 // from `videos` when present, so an empty or stale
                 // array would erase it on the next load.
-                if let Some(videos) = stash.get(&playlist.id) {
-                    if videos.len() == playlist.video_count {
-                        doc["videos"] = Value::Array(videos.clone());
+                if keep_videos {
+                    if let Some(videos) = stash.get(&playlist.id) {
+                        if videos.len() == playlist.video_count {
+                            doc["videos"] = Value::Array(videos.clone());
+                        }
                     }
                 }
                 doc
@@ -405,8 +453,13 @@ fn history_values(history: &[&crate::screens::library::HistoryEntry]) -> Vec<Val
     })
 }
 
-fn document(data: &AppData, history_keep: Option<usize>) -> String {
+fn document(data: &AppData, trim: Trim) -> String {
     let mut history: Vec<&crate::screens::library::HistoryEntry> = data.history.iter().collect();
+    let history_keep = match trim {
+        Trim::Full => None,
+        Trim::Quota => Some(HISTORY_QUOTA_KEEP),
+        Trim::Minimal => Some(0),
+    };
     if let Some(keep) = history_keep {
         if history.len() > keep {
             history.sort_by_key(|entry| std::cmp::Reverse(entry.time_watched_ms));
@@ -419,8 +472,12 @@ fn document(data: &AppData, history_keep: Option<usize>) -> String {
         "profiles": data.profiles_to_values(),
         "settings": Value::Object(data.settings.clone()),
         "history": history_values(&history),
-        "playlists": playlist_values(data),
-        "feedCache": feed_cache_values(history_keep.is_some()),
+        "playlists": playlist_values(data, trim != Trim::Minimal),
+        "feedCache": if trim == Trim::Minimal {
+            Vec::new()
+        } else {
+            feed_cache_values(trim == Trim::Quota)
+        },
         // Written even when empty, so "all tabs closed" is a
         // recorded state, not a legacy document missing the field.
         // Never trimmed on quota retry, like settings.
@@ -460,7 +517,7 @@ pub fn decode(raw: &str) -> LoadOutcome {
         Some(Value::Array(items)) => Some(items.clone()),
         Some(_) => None,
     };
-    let (Some(profiles), Some(history), Some(playlists), Some(feed_cache_docs)) = (
+    let (Some(profiles), Some(mut history), Some(mut playlists), Some(feed_cache_docs)) = (
         array("profiles"),
         array("history"),
         array("playlists"),
@@ -468,6 +525,31 @@ pub fn decode(raw: &str) -> LoadOutcome {
     ) else {
         return LoadOutcome::Corrupt;
     };
+    // Cap history at decode, newest first, so an imported or
+    // runaway document cannot make every later encode/save
+    // carry (and quota-fail on) an unbounded list. The extras
+    // stash below is built from the capped list too.
+    if history.len() > MAX_HISTORY {
+        history.sort_by_key(|entry| {
+            std::cmp::Reverse(
+                entry
+                    .get("timeWatched")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0),
+            )
+        });
+        history.truncate(MAX_HISTORY);
+    }
+    // Cap playlist items in the document itself, before the
+    // summaries and the items stash read them: truncating only
+    // the stash would leave its length disagreeing with the
+    // summary count, and `playlist_values` would then drop
+    // every item instead of just the ones past the cap.
+    for playlist in &mut playlists {
+        if let Some(videos) = playlist.get_mut("videos").and_then(Value::as_array_mut) {
+            videos.truncate(MAX_PLAYLIST_VIDEOS);
+        }
+    }
     let settings = match doc.get("settings") {
         None => Value::Null,
         Some(settings @ Value::Object(_)) => settings.clone(),
@@ -657,8 +739,18 @@ pub fn load() -> (Option<AppData>, bool) {
     let Some(raw) = storage_get(STORAGE_KEY) else {
         return (None, true);
     };
+    // Even a corrupt document counts as "seen": replacing it
+    // with defaults is this tab's job, not a conflict. A
+    // future-schema document disables saving anyway.
+    LAST_SAVED.with(|slot| *slot.borrow_mut() = Some(raw.clone()));
     match decode(&raw) {
-        LoadOutcome::Loaded(data) => (Some(*data), true),
+        LoadOutcome::Loaded(data) => {
+            // The main document is good again, so a preserved
+            // corrupt copy from an earlier episode is obsolete:
+            // clear it instead of letting it eat quota forever.
+            storage_remove(CORRUPT_KEY);
+            (Some(*data), true)
+        }
         LoadOutcome::Corrupt => {
             // Preserve the first corrupt copy only; later ones are
             // most likely this session's own defaults gone wrong.
@@ -677,25 +769,131 @@ pub fn load() -> (Option<AppData>, bool) {
     (None, true)
 }
 
-/// Saves `encoded` (from [`encode`]), retrying once with trimmed
-/// history when the write fails, quota being the usual cause.
-/// Returns whether anything was stored; failure never panics and
-/// the in-memory state keeps working for the session.
-#[cfg(target_arch = "wasm32")]
-pub fn save_encoded(encoded: &str, data: &AppData) -> bool {
-    if storage_set(STORAGE_KEY, encoded) {
-        return true;
-    }
-    // Trimmed also drops feed-cache items, so retry whenever it
-    // is actually smaller, not only for long histories.
-    let trimmed = encode_trimmed(data);
-    trimmed.len() < encoded.len() && storage_set(STORAGE_KEY, &trimmed)
+/// What a save did, so the caller can tell the user instead
+/// of losing state silently.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SaveOutcome {
+    Saved,
+    /// Stored, but history/feed-cache items were trimmed to fit.
+    SavedTrimmed,
+    /// Stored, but history, feed cache, and playlist items
+    /// were dropped to fit; settings/subscriptions survived.
+    SavedMinimal,
+    /// Another tab wrote since this tab last loaded/saved;
+    /// nothing was overwritten. Reloading adopts that state.
+    Conflict,
+    /// Nothing stored (quota at every level, or no storage).
+    Failed,
 }
 
-/// Host stub: nothing to save to.
+thread_local! {
+    /// Raw document this tab last loaded or successfully saved,
+    /// for the two-tab compare-and-swap in [`save_encoded`].
+    static LAST_SAVED: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
+    /// Trim level of the last successful save. Sticky, so once
+    /// quota forced a trimmed/minimal document, later saves do
+    /// not re-attempt (and re-fail) the full write on every
+    /// change; see [`start_trim`] for when full is retried.
+    static TRIM_LEVEL: std::cell::Cell<Trim> = const { std::cell::Cell::new(Trim::Full) };
+}
+
+/// Trim level a save starts at: the sticky level from the last
+/// successful save, unless the full document has shrunk to at
+/// most the size that last fit, in which case full is worth
+/// one attempt again (the user deleted enough bulk).
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+fn start_trim(sticky: Trim, encoded_len: usize, last_saved_len: Option<usize>) -> Trim {
+    match last_saved_len {
+        Some(saved) if encoded_len <= saved => Trim::Full,
+        _ => sticky,
+    }
+}
+
+/// Whether writing `encoded` is safe: the stored document is
+/// still the one this tab last saw, is already `encoded`, or
+/// does not exist yet when this tab also saw none. Anything
+/// else is another tab's newer state.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+fn can_write(last_saved: Option<&str>, existing: Option<&str>, encoded: &str) -> bool {
+    existing == last_saved || existing == Some(encoded)
+}
+
+/// Saves `encoded` (from [`encode`]). Refuses to overwrite a
+/// document another tab wrote in the meantime; on a write
+/// failure (quota being the usual cause) retries trimmed,
+/// then minimal, each only when actually smaller than the
+/// full document. The level that last fit is sticky (see
+/// [`start_trim`]), so a quota-bound session does not pay a
+/// doomed full write plus two re-encodes per change. As a
+/// last resort the preserved corrupt copy is dropped to free
+/// quota for the current state. Failure never panics and the
+/// in-memory state keeps working.
+#[cfg(target_arch = "wasm32")]
+pub fn save_encoded(encoded: &str, data: &AppData) -> SaveOutcome {
+    let existing = storage_get(STORAGE_KEY);
+    let last_saved = LAST_SAVED.with(|slot| slot.borrow().clone());
+    if !can_write(last_saved.as_deref(), existing.as_deref(), encoded) {
+        return SaveOutcome::Conflict;
+    }
+    let start = start_trim(
+        TRIM_LEVEL.with(std::cell::Cell::get),
+        encoded.len(),
+        last_saved.as_deref().map(str::len),
+    );
+    let mut minimal: Option<String> = None;
+    for level in [Trim::Full, Trim::Quota, Trim::Minimal] {
+        if (level as u8) < (start as u8) {
+            continue;
+        }
+        let text = match level {
+            Trim::Full => encoded.to_owned(),
+            Trim::Quota => encode_trimmed(data),
+            Trim::Minimal => encode_minimal(data),
+        };
+        // A trimmed document no smaller than the full one
+        // cannot fit where the full one did not; skip its
+        // write. (When starting sticky at that level the full
+        // write was skipped instead, and this text is the
+        // smallest known candidate, so still attempt it.)
+        if level != Trim::Full && level != start && text.len() >= encoded.len() {
+            if level == Trim::Minimal {
+                minimal = Some(text);
+            }
+            continue;
+        }
+        if storage_set(STORAGE_KEY, &text) {
+            TRIM_LEVEL.with(|slot| slot.set(level));
+            LAST_SAVED.with(|slot| *slot.borrow_mut() = Some(text));
+            return match level {
+                Trim::Full => SaveOutcome::Saved,
+                Trim::Quota => SaveOutcome::SavedTrimmed,
+                Trim::Minimal => SaveOutcome::SavedMinimal,
+            };
+        }
+        if level == Trim::Minimal {
+            minimal = Some(text);
+        }
+    }
+    // Nothing fit. A preserved corrupt document can hold as
+    // much quota as the state itself; current settings matter
+    // more than the diagnostic copy, so drop it and retry the
+    // minimal document once.
+    if let Some(minimal) = minimal {
+        storage_remove(CORRUPT_KEY);
+        if storage_set(STORAGE_KEY, &minimal) {
+            TRIM_LEVEL.with(|slot| slot.set(Trim::Minimal));
+            LAST_SAVED.with(|slot| *slot.borrow_mut() = Some(minimal));
+            return SaveOutcome::SavedMinimal;
+        }
+    }
+    SaveOutcome::Failed
+}
+
+/// Host stub: nothing to save to, and no banner to raise.
 #[cfg(not(target_arch = "wasm32"))]
-pub fn save_encoded(_encoded: &str, _data: &AppData) -> bool {
-    false
+pub fn save_encoded(_encoded: &str, _data: &AppData) -> SaveOutcome {
+    SaveOutcome::Saved
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -738,6 +936,20 @@ fn storage_set(key: &str, value: &str) -> bool {
     set_item
         .call2(&storage, &JsValue::from_str(key), &JsValue::from_str(value))
         .is_ok()
+}
+
+#[cfg(target_arch = "wasm32")]
+fn storage_remove(key: &str) {
+    use leptos::web_sys::js_sys::{Function, Reflect};
+    use wasm_bindgen::{JsCast, JsValue};
+    let Some(storage) = storage() else {
+        return;
+    };
+    if let Ok(remove_item) = Reflect::get(&storage, &JsValue::from_str("removeItem"))
+        .and_then(|function| function.dyn_into::<Function>().map_err(|_| JsValue::NULL))
+    {
+        let _ = remove_item.call1(&storage, &JsValue::from_str(key));
+    }
 }
 
 #[cfg(test)]
@@ -1158,5 +1370,125 @@ mod tests {
         }]);
         assert_eq!(decode("not json"), LoadOutcome::Corrupt);
         assert!(feed_cache().is_empty());
+    }
+
+    #[test]
+    fn minimal_save_keeps_settings_and_subscriptions_only() {
+        set_feed_cache(vec![FeedCacheEntry {
+            id: "rss:https://example.com/f".into(),
+            items: vec![json!({"id": "a"})],
+            seen: vec!["a".into()],
+            ..Default::default()
+        }]);
+        let raw = json!({
+            "version": SCHEMA_VERSION,
+            "playlists": [{
+                "_id": "p1", "playlistName": "Favorites", "protected": false,
+                "videos": [{"videoId": "v1"}],
+            }],
+        })
+        .to_string();
+        let LoadOutcome::Loaded(_) = decode(&raw) else {
+            panic!("own document must decode");
+        };
+        set_feed_cache(vec![FeedCacheEntry {
+            id: "rss:https://example.com/f".into(),
+            items: vec![json!({"id": "a"})],
+            seen: vec!["a".into()],
+            ..Default::default()
+        }]);
+        let minimal: Value = serde_json::from_str(&encode_minimal(&sample())).unwrap();
+        assert_eq!(minimal["history"], json!([]));
+        assert_eq!(minimal["feedCache"], json!([]));
+        assert_eq!(minimal["settings"]["volume"], json!(80));
+        assert_eq!(
+            minimal["profiles"][0]["subscriptions"][0]["id"],
+            json!("UC1")
+        );
+        assert_eq!(minimal["playlists"][0]["playlistName"], json!("Favorites"));
+        assert!(minimal["playlists"][0].get("videos").is_none());
+        assert!(encode_minimal(&sample()).len() < encode_trimmed(&sample()).len());
+    }
+
+    #[test]
+    fn decode_caps_history_newest_first_and_drops_huge_extras() {
+        let history: Vec<Value> = (0..MAX_HISTORY + 50)
+            .map(|index| {
+                json!({
+                    "videoId": format!("v{index}"), "title": "T",
+                    "author": "Chan", "authorId": "UC1",
+                    "timeWatched": index as i64, "isWatched": false,
+                    "description": "x".repeat(MAX_EXTRA_BYTES + 1),
+                })
+            })
+            .collect();
+        let raw = json!({"version": SCHEMA_VERSION, "history": history}).to_string();
+        let LoadOutcome::Loaded(loaded) = decode(&raw) else {
+            panic!("own document must decode");
+        };
+        assert_eq!(loaded.history.len(), MAX_HISTORY);
+        assert_eq!(loaded.history[0].video_id, format!("v{}", MAX_HISTORY + 49));
+        // The oversized unmodeled field does not ride along.
+        let saved: Value = serde_json::from_str(&encode(&loaded)).unwrap();
+        assert!(saved["history"][0].get("description").is_none());
+    }
+
+    #[test]
+    fn two_tab_write_guard() {
+        // Same document this tab last saw: write.
+        assert!(can_write(Some("a"), Some("a"), "b"));
+        // No document then, none now: write.
+        assert!(can_write(None, None, "b"));
+        // Already the target document: write (idempotent).
+        assert!(can_write(Some("a"), Some("b"), "b"));
+        // Another tab wrote "c" since: refuse, do not clobber.
+        assert!(!can_write(Some("a"), Some("c"), "b"));
+        // Another tab created the document first: refuse.
+        assert!(!can_write(None, Some("c"), "b"));
+        // Document deleted under us: refuse rather than
+        // resurrecting stale state over the deletion.
+        assert!(!can_write(Some("a"), None, "b"));
+    }
+
+    #[test]
+    fn decode_caps_playlist_videos_and_count_follows() {
+        let videos: Vec<Value> = (0..MAX_PLAYLIST_VIDEOS + 10)
+            .map(|index| json!({"videoId": format!("v{index}")}))
+            .collect();
+        let raw = json!({
+            "version": SCHEMA_VERSION,
+            "playlists": [{
+                "_id": "p1", "playlistName": "Big", "protected": false,
+                "videos": videos,
+            }],
+        })
+        .to_string();
+        let LoadOutcome::Loaded(loaded) = decode(&raw) else {
+            panic!("own document must decode");
+        };
+        assert_eq!(loaded.playlists[0].video_count, MAX_PLAYLIST_VIDEOS);
+        // The capped items are written back, not dropped whole
+        // for disagreeing with the summary count.
+        let saved: Value = serde_json::from_str(&encode(&loaded)).unwrap();
+        assert_eq!(
+            saved["playlists"][0]["videos"].as_array().map(Vec::len),
+            Some(MAX_PLAYLIST_VIDEOS)
+        );
+    }
+
+    #[test]
+    fn trim_level_is_sticky_until_full_shrinks_to_fit() {
+        // Quota forced minimal last time and the full document
+        // is still bigger than what fit: start minimal, do not
+        // re-attempt the doomed full write every change.
+        assert_eq!(start_trim(Trim::Minimal, 900, Some(500)), Trim::Minimal);
+        assert_eq!(start_trim(Trim::Quota, 900, Some(500)), Trim::Quota);
+        // Bulk deleted: full is now no bigger than the last
+        // document that fit, so try full again.
+        assert_eq!(start_trim(Trim::Minimal, 500, Some(500)), Trim::Full);
+        assert_eq!(start_trim(Trim::Minimal, 400, Some(500)), Trim::Full);
+        // Nothing saved yet: keep the sticky level (Full at
+        // startup).
+        assert_eq!(start_trim(Trim::Full, 900, None), Trim::Full);
     }
 }
