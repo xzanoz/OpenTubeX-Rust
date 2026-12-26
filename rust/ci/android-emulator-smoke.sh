@@ -386,17 +386,18 @@ wait_session "/watch/$video_id" 15
 sleep 5
 shot "$watch_shot"
 colors=$SHOT_COLORS nonbg=$SHOT_NONBG black=$SHOT_BLACK
-# Floor is lower than the route gate above: by now the
-# player area may hold error text or a thumbnail instead
-# of pure black (16% black at route render, 4% five
-# seconds later in the 25 Dec 2026 run). Route proof is
-# the diff plus session file; this only checks the frame
-# did not go blank or lose the player area entirely.
-awk -v n="$nonbg" -v b="$black" \
-  'BEGIN { exit !(n >= 0.01 && b >= 0.03) }' || {
-  echo "watch route vanished before bridge check (black=$black)" >&2
+# No black floor here: the fake video id errors, and the
+# watch error state deliberately renders no dead black
+# player area, so black falls to zero within seconds
+# (26 Dec 2026 runs) while the route is still shown.
+# Route proof is the diff above plus the session file
+# still holding the watch route after the wait; this
+# only checks the frame did not go blank.
+awk -v n="$nonbg" 'BEGIN { exit !(n >= 0.01) }' || {
+  echo "watch frame blank before bridge check (nonbg=$nonbg black=$black)" >&2
   exit 1
 }
+wait_session "/watch/$video_id" 5
 dump="$evidence/ui-after-deep-link.xml"
 if adb_t 30 shell uiautomator dump /sdcard/window_dump.xml >/dev/null 2>&1 \
     && adb_t 30 exec-out cat /sdcard/window_dump.xml > "$dump" \
