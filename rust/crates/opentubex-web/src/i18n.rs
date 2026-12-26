@@ -195,7 +195,7 @@ impl Locale {
             .get_with_code(key)
             .unwrap_or((DEFAULT_LOCALE, fallback));
         interpolate(
-            select_plural_form(code, template, count),
+            select_plural_form_for_key(key, code, template, count),
             &[("count", display)],
         )
     }
@@ -291,7 +291,8 @@ pub fn nav_label(code: &str, key: &str) -> Option<&'static str> {
 
 /// Next code to try when `code` has no file: `id-ID` -> `id` -> `en-US`.
 pub fn fallback_code(code: &str) -> Option<&str> {
-    if code == DEFAULT_LOCALE {
+    let code = code.trim();
+    if code.eq_ignore_ascii_case(DEFAULT_LOCALE) {
         None
     } else if let Some((language, _)) = code.rsplit_once('-').filter(|(lang, _)| !lang.is_empty()) {
         Some(language)
@@ -307,19 +308,33 @@ pub fn fallback_code(code: &str) -> Option<&str> {
 /// flips correctly without another edit here.
 pub fn locale_direction(code: &str) -> &'static str {
     let code = code.trim().replace('_', "-").to_ascii_lowercase();
-    let mut parts = code.split('-');
-    let language = parts.next().unwrap_or_default();
-    for part in parts {
-        match part {
-            "latn" => return "ltr",
-            "arab" | "hebr" | "thaa" | "nkoo" | "syrc" => return "rtl",
-            _ => {}
+    let parts: Vec<&str> = code.split('-').collect();
+    let language = parts.first().copied().unwrap_or_default();
+    // Only a script subtag (right after the language, or after an
+    // extlang) decides direction: `ar-u-nu-latn` is still RTL and
+    // `en-u-nu-arab` is still LTR, whatever numbering system the
+    // extension names. An explicit script overrides the language
+    // default (`ur-Deva` and `fa-Cyrl` read left to right).
+    let script = match parts.get(1) {
+        Some(part) if part.len() == 4 && part.chars().all(|c| c.is_ascii_alphabetic()) => {
+            Some(*part)
         }
+        Some(part) if part.len() == 3 && part.chars().all(|c| c.is_ascii_alphabetic()) => parts
+            .get(2)
+            .copied()
+            .filter(|part| part.len() == 4 && part.chars().all(|c| c.is_ascii_alphabetic())),
+        _ => None,
+    };
+    if let Some(script) = script {
+        return match script {
+            "adlm" | "arab" | "hatr" | "hebr" | "mand" | "merc" | "mero" | "nbat" | "nkoo"
+            | "palm" | "phlp" | "rohg" | "samr" | "sarb" | "syrc" | "thaa" => "rtl",
+            _ => "ltr",
+        };
     }
     match language {
-        "ar" | "ckb" | "dv" | "fa" | "he" | "ku" | "nqo" | "ps" | "sd" | "ug" | "ur" | "yi" => {
-            "rtl"
-        }
+        "ar" | "azb" | "ckb" | "dv" | "fa" | "he" | "iw" | "ji" | "ku" | "nqo" | "prs" | "ps"
+        | "sd" | "ug" | "ur" | "yi" => "rtl",
         _ => "ltr",
     }
 }
@@ -328,12 +343,23 @@ pub fn locale_direction(code: &str) -> &'static str {
 /// script titlecase, region uppercase, `_` becomes `-`, surrounding
 /// whitespace dropped. `zh-hant-tw` becomes `zh-Hant-TW`.
 pub fn normalize_locale_code(code: &str) -> String {
+    // A singleton subtag (`u`, `t`, private-use `x`, grandfathered
+    // `i`) opens an extension: everything after it is lowercase,
+    // so `en-US-u-ca-buddhist` keeps `ca`, not a region-like `CA`.
+    let mut extension = false;
     code.trim()
         .replace('_', "-")
         .split('-')
+        .filter(|part| !part.is_empty())
         .enumerate()
         .map(|(index, part)| {
             if index == 0 {
+                extension = part.len() == 1;
+                part.to_ascii_lowercase()
+            } else if extension {
+                part.to_ascii_lowercase()
+            } else if part.len() == 1 {
+                extension = true;
                 part.to_ascii_lowercase()
             } else if part.len() == 4 && part.chars().all(|c| c.is_ascii_alphabetic()) {
                 let lower = part.to_ascii_lowercase();
@@ -396,6 +422,59 @@ pub fn select_plural_form<'a>(code: &str, template: &'a str, count: i64) -> &'a 
         }
         _ => forms[if count == 1 { 0 } else { forms.len() - 1 }],
     }
+}
+
+/// Messages only shown for counts of at least two, mirroring
+/// `MULTIPLE_ONLY_PLURAL_PATHS` in `plurals.js`: their translations
+/// may omit the categories that cannot occur in that range (an
+/// Arabic close-tabs message carries two/few/many/other, four
+/// forms for six categories).
+const MULTIPLE_ONLY_PLURAL_KEYS: &[&str] = &[
+    "Close Window Confirmation.Message",
+    "Close Multiple Tabs Confirmation.Message",
+    "Close Multiple Tabs Confirmation.Close Tabs",
+    "Load Multiple Tabs Confirmation.Message",
+    "Load Multiple Tabs Confirmation.Load Tabs",
+    "Unload Multiple Tabs Confirmation.Message",
+    "Unload Multiple Tabs Confirmation.Unload Tabs",
+    "Context Menu.Close Multiple Tabs",
+    "Context Menu.Duplicate Multiple Tabs",
+    "Twitch Chat.Notices.Subscription Months",
+];
+
+/// Categories reachable at counts of at least two, in translation
+/// order. Languages whose `one` also covers 21, 101, and the like
+/// keep every category, so their messages are never abbreviated.
+fn multiple_only_categories(code: &str) -> &'static [&'static str] {
+    match language_of(code).to_ascii_lowercase().as_str() {
+        "ar" | "cy" => &["two", "few", "many", "other"],
+        "pl" => &["few", "many"],
+        "cs" | "ro" | "sk" => &["few", "other"],
+        "he" => &["two", "other"],
+        "ca" | "es" | "fr" | "it" | "pt" => &["many", "other"],
+        "be" | "br" | "hr" | "is" | "lt" | "ru" | "sl" | "sr" | "uk" => plural_categories(code),
+        _ => &["other"],
+    }
+}
+
+/// [`select_plural_form`], expanding an abbreviated multiple-only
+/// message (see [`MULTIPLE_ONLY_PLURAL_KEYS`]) the way
+/// `expandMultipleOnlyPluralMessages` does: a count whose category
+/// was omitted takes the first form.
+fn select_plural_form_for_key<'a>(key: &str, code: &str, template: &'a str, count: i64) -> &'a str {
+    if MULTIPLE_ONLY_PLURAL_KEYS.contains(&key) {
+        let forms: Vec<&str> = template.split(" | ").collect();
+        let multiple = multiple_only_categories(code);
+        if forms.len() == multiple.len() && multiple.len() != plural_categories(code).len() {
+            let category = plural_category(code, count.unsigned_abs());
+            return multiple
+                .iter()
+                .position(|known| *known == category)
+                .map(|index| forms[index])
+                .unwrap_or(forms[0]);
+        }
+    }
+    select_plural_form(code, template, count)
 }
 
 /// CLDR plural categories used by integer counts in `code`, in the
@@ -514,7 +593,20 @@ fn plural_category(code: &str, n: u64) -> &'static str {
                 "other"
             }
         }
-        "fr" | "pt" if n <= 1 => "one",
+        // Persian and French/Portuguese count 0 as `one`, except
+        // European Portuguese, where 0 is `other`.
+        "fa" if n <= 1 => "one",
+        "is" if mod10 == 1 && mod100 != 11 => "one",
+        "fr" | "pt"
+            if n <= 1
+                && !(language == "pt"
+                    && code
+                        .split(['-', '_'])
+                        .nth(1)
+                        .is_some_and(|region| region.eq_ignore_ascii_case("pt"))) =>
+        {
+            "one"
+        }
         "ca" | "es" | "fr" | "it" | "pt" if millions => "many",
         "id" | "ja" | "ko" | "vi" | "zh" => "other",
         _ if n == 1 => "one",
@@ -779,6 +871,32 @@ fn read_quoted(text: &str, quote: char) -> Option<(String, &str)> {
                 Some((_, 'n')) => value.push('\n'),
                 Some((_, 't')) => value.push('\t'),
                 Some((_, 'r')) => value.push('\r'),
+                Some((_, '0')) => value.push('\0'),
+                Some((_, 'a')) => value.push('\u{7}'),
+                Some((_, 'b')) => value.push('\u{8}'),
+                Some((_, 'v')) => value.push('\u{b}'),
+                Some((_, 'f')) => value.push('\u{c}'),
+                Some((_, 'e')) => value.push('\u{1b}'),
+                Some((_, 'N')) => value.push('\u{85}'),
+                Some((_, '_')) => value.push('\u{a0}'),
+                Some((_, 'L')) => value.push('\u{2028}'),
+                Some((_, 'P')) => value.push('\u{2029}'),
+                // Hex escapes (`\xXX`, `\uXXXX`, `\UXXXXXXXX`);
+                // a malformed one invalidates the scalar instead
+                // of rendering as literal `uXXXX` text.
+                Some((_, kind @ ('x' | 'u' | 'U'))) => {
+                    let digits = match kind {
+                        'x' => 2,
+                        'u' => 4,
+                        _ => 8,
+                    };
+                    let mut code = 0u32;
+                    for _ in 0..digits {
+                        let digit = chars.next()?.1.to_digit(16)?;
+                        code = code * 16 + digit;
+                    }
+                    value.push(char::from_u32(code)?);
+                }
                 Some((_, other)) => value.push(other),
                 None => return None,
             },
@@ -818,6 +936,11 @@ fn unquote(value: &str) -> String {
             truncate_value(&mut parsed);
             return parsed;
         }
+    }
+    // `Key: # comment` is a null value with a comment, not the
+    // comment text as a label.
+    if value.starts_with('#') {
+        return String::new();
     }
     let plain = match value.find(" #") {
         Some(at) => value[..at].trim_end(),
@@ -1060,6 +1183,44 @@ Wrapped: 'first part
         // rules even under a Polish locale.
         let pl_en = Locale::from_yaml("pl", "Other: x\n").with_fallback(en);
         assert_eq!(pl_en.count_or("Soon", "x", 0, "0"), "now");
+        // Persian counts 0 as one; Icelandic one also covers 21
+        // and 101 but not 11; European Portuguese 0 is other
+        // while generic Portuguese 0 is one (Intl.PluralRules).
+        let fa = Locale::from_yaml("fa", "Views: '{count} one | {count} other'\n");
+        assert_eq!(fa.count_or("Views", "x", 0, "0"), "0 one");
+        let is = Locale::from_yaml("is", "Views: '{count} one | {count} other'\n");
+        assert_eq!(is.count_or("Views", "x", 21, "21"), "21 one");
+        assert_eq!(is.count_or("Views", "x", 11, "11"), "11 other");
+        let pt_pt = Locale::from_yaml(
+            "pt-PT",
+            "Views: '{count} one | {count} many | {count} other'\n",
+        );
+        assert_eq!(pt_pt.count_or("Views", "x", 0, "0"), "0 other");
+        assert_eq!(pt_pt.count_or("Views", "x", 1, "1"), "1 one");
+        let pt = Locale::from_yaml(
+            "pt",
+            "Views: '{count} one | {count} many | {count} other'\n",
+        );
+        assert_eq!(pt.count_or("Views", "x", 0, "0"), "0 one");
+        // Multiple-only messages omit unreachable categories:
+        // Arabic four forms are two | few | many | other, and a
+        // Hebrew two-form message is two | other, not the
+        // singular | plural default.
+        let ar = Locale::from_yaml(
+            "ar",
+            "Close Multiple Tabs Confirmation:\n  Message: 'two {count} | few {count} | many {count} | other {count}'\n",
+        );
+        let key = "Close Multiple Tabs Confirmation.Message";
+        assert_eq!(ar.count_or(key, "x", 2, "2"), "two 2");
+        assert_eq!(ar.count_or(key, "x", 5, "5"), "few 5");
+        assert_eq!(ar.count_or(key, "x", 20, "20"), "many 20");
+        assert_eq!(ar.count_or(key, "x", 100, "100"), "other 100");
+        let he = Locale::from_yaml(
+            "he",
+            "Close Multiple Tabs Confirmation:\n  Message: 'two {count} | other {count}'\n",
+        );
+        assert_eq!(he.count_or(key, "x", 2, "2"), "two 2");
+        assert_eq!(he.count_or(key, "x", 3, "3"), "other 3");
     }
 
     #[test]
@@ -1096,6 +1257,22 @@ Wrapped: 'first part
         assert_eq!(locale_direction("ku-Latn"), "ltr");
         assert_eq!(locale_direction("dv"), "rtl");
         assert_eq!(locale_direction(" ps-AF "), "rtl");
+        // Extension subtags are lowercase, never region-like, and
+        // empty subtags drop out.
+        assert_eq!(
+            normalize_locale_code("en-US-u-ca-buddhist"),
+            "en-US-u-ca-buddhist"
+        );
+        assert_eq!(normalize_locale_code("x-Private"), "x-private");
+        assert_eq!(normalize_locale_code("en--US"), "en-US");
+        assert_eq!(fallback_code("EN-us"), None);
+        // A numbering-system extension is not a script: Arabic
+        // with Latin digits stays RTL, and an explicit script
+        // overrides the language default.
+        assert_eq!(locale_direction("ar-u-nu-latn"), "rtl");
+        assert_eq!(locale_direction("en-u-nu-arab"), "ltr");
+        assert_eq!(locale_direction("ur-Deva"), "ltr");
+        assert_eq!(locale_direction("iw-IL"), "rtl");
     }
 
     #[test]
@@ -1112,6 +1289,16 @@ Wrapped: 'first part
         assert_eq!(locale.t("Missing"), "Here");
         assert_eq!(locale.t("Off"), "On");
         assert_eq!(locale.t("Cut"), "Done");
+        // A comment-only value is missing, and double-quoted hex
+        // escapes decode instead of rendering as literal text.
+        let locale = Locale::from_yaml(
+            "id",
+            "Note: # just a comment\nMark: \"A\\uFEFFB\\x43\"\nBad: \"\\uZZZZ\"\n",
+        )
+        .with_fallback(Locale::from_yaml("en-US", "Note: Here\nMark: M\nBad: B\n"));
+        assert_eq!(locale.t("Note"), "Here");
+        assert_eq!(locale.t("Mark"), "A\u{feff}BC");
+        assert_eq!(locale.t("Bad"), "B");
         // Oversized input is no catalog at all, not a partial one.
         let huge = "A: a\n".repeat(MAX_LOCALE_YAML_BYTES / 5 + 1);
         assert!(parse_yaml_messages(&huge).is_empty());

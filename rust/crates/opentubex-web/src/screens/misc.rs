@@ -1157,17 +1157,23 @@ fn custom_themes_list(value: &Value) -> Vec<Value> {
 /// Custom themes from a `customThemes` value: `[{id, name}]`, or
 /// its JSON spelling. Returns `(custom:<id>, name)` options.
 pub fn custom_theme_options(value: &Value) -> Vec<(String, String)> {
+    // Duplicate ids would repeat one select value, and a
+    // whitespace-only name is a nameless option; first entry
+    // wins, matching the editor seed lookup.
+    let mut seen: Vec<String> = Vec::new();
     custom_themes_list(value)
         .iter()
         .filter_map(|item| {
             let id = text(item, "id");
-            if id.is_empty() {
+            if id.trim().is_empty() || seen.contains(&id) {
                 return None;
             }
+            seen.push(id.clone());
             let name = text(item, "name");
+            let name = name.trim();
             Some((
                 format!("custom:{id}"),
-                if name.is_empty() { id } else { name },
+                if name.is_empty() { id } else { name.to_owned() },
             ))
         })
         .collect()
@@ -1305,6 +1311,11 @@ pub fn upsert_custom_theme(
 /// `customThemes` JSON text, or `None` when no theme has
 /// that id, so a stale delete saves nothing.
 pub fn delete_custom_theme(value: &Value, id: &str) -> Option<String> {
+    // An empty id would otherwise match (and delete) every
+    // stored entry that lacks an id of its own.
+    if id.trim().is_empty() {
+        return None;
+    }
     let mut themes = custom_themes_list(value);
     let before = themes.len();
     themes.retain(|theme| text(theme, "id") != id);
@@ -2885,14 +2896,17 @@ impl PairingState {
                 Some(format!("Creating a pairing code for {device_name}…"))
             }
             Self::Created { .. } => Some("Enter this pairing code on the other device.".to_owned()),
-            Self::Using { origin } => Some(format!("Pairing with {origin}…")),
+            Self::Using { origin } => {
+                Some(format!("Pairing with {}…", display_origin(origin)))
+            }
             Self::Confirm {
                 comparison_code,
                 recipient_device_name,
                 origin,
                 ..
             } => Some(format!(
-                "{recipient_device_name} is asking to pair with this device via {origin}. Comparison code {comparison_code}. Check it matches the other device, then approve."
+                "{recipient_device_name} is asking to pair with this device via {}. Comparison code {comparison_code}. Check it matches the other device, then approve.",
+                display_origin(origin)
             )),
             Self::Approved { .. } => {
                 Some("Approved. The other device can finish pairing.".to_owned())
@@ -2902,10 +2916,22 @@ impl PairingState {
             } => Some(format!(
                 "Compare pairing codes: {comparison_code}. Confirm only if it matches the code on your existing device."
             )),
-            Self::Paired { origin } => Some(format!("Paired with {origin}.")),
+            Self::Paired { origin } => {
+                Some(format!("Paired with {}.", display_origin(origin)))
+            }
             Self::Error(message) => Some(message.clone()),
         }
     }
+}
+
+/// Origin as the status line may show it: through the same
+/// normalizer as the sync status, so userinfo a stored
+/// server URL carried (`user:password@host`, reachable here
+/// through a cancel of a created code) never renders, and a
+/// non-URL origin reads generically instead of echoing
+/// whatever the shell sent.
+fn display_origin(origin: &str) -> String {
+    normalize_invidious_instance(origin).unwrap_or_else(|| "the sync server".to_owned())
 }
 
 /// Origin the Cancel button in the `Error` state sends, or
@@ -2956,7 +2982,7 @@ fn pairing_reply_token(reply: &Value, key: &str, max: usize) -> Result<String, S
                 && value.len() <= max
                 && !value
                     .chars()
-                    .any(|ch| ch.is_whitespace() || ch.is_control())
+                    .any(|ch| ch.is_whitespace() || ch.is_control() || is_bidi_control(ch))
         })
         .ok_or_else(|| "Invalid pairing reply.".to_owned())?;
     Ok(value.to_owned())
@@ -3029,7 +3055,11 @@ pub fn pairing_state_from_reply(reply: &Value) -> Result<PairingState, String> {
                 .get("recipientDeviceName")
                 .and_then(Value::as_str)
                 .filter(|name| {
-                    !name.is_empty() && name.len() <= 240 && !name.chars().any(char::is_control)
+                    !name.is_empty()
+                        && name.len() <= 240
+                        && !name
+                            .chars()
+                            .any(|ch| ch.is_control() || is_bidi_control(ch))
                 })
                 .map(str::to_owned)
                 .ok_or_else(|| "Invalid pairing reply.".to_owned())?,
@@ -3046,6 +3076,16 @@ pub fn pairing_state_from_reply(reply: &Value) -> Result<PairingState, String> {
     }
 }
 
+/// Bidi override/isolate and invisible direction marks:
+/// never legitimate in a device name, origin, or code, and
+/// able to spoof what the panel shows.
+fn is_bidi_control(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{200e}' | '\u{200f}' | '\u{feff}'
+    )
+}
+
 /// One display string from stored/shell text: control and
 /// bidi-override characters removed, trimmed, capped by
 /// characters. `None` when nothing printable remains, so a
@@ -3053,17 +3093,7 @@ pub fn pairing_state_from_reply(reply: &Value) -> Result<PairingState, String> {
 fn clean_display_text(raw: &str, max_chars: usize) -> Option<String> {
     let cleaned: String = raw
         .chars()
-        .filter(|c| {
-            !c.is_control()
-                && !matches!(
-                    c,
-                    '\u{202a}'..='\u{202e}'
-                        | '\u{2066}'..='\u{2069}'
-                        | '\u{200e}'
-                        | '\u{200f}'
-                        | '\u{feff}'
-                )
-        })
+        .filter(|c| !c.is_control() && !is_bidi_control(*c))
         .take(max_chars)
         .collect();
     let cleaned = cleaned.trim().to_owned();
@@ -3987,10 +4017,12 @@ pub fn Settings(
     // Editing the pasted code clears it, so a confirmation
     // can never approve a different code than the one shown.
     let (pairing_confirm, set_pairing_confirm) = signal(None::<(String, PairingCode)>);
-    // Origin of the approving request this panel last fired,
-    // so an approver `Error` (which carries no origin) can
-    // still offer Cancel for the claim the shell may hold.
-    // Cleared when another flow is fired instead.
+    // Origin of the last request that may leave a claim held
+    // in the shell (approve, confirm, or cancel itself), so
+    // an `Error` (which carries no origin) can still offer
+    // Cancel for that claim, including retrying a cancel
+    // that just failed. Cleared when a fresh create, receive,
+    // or invite-join flow is fired instead.
     let (pairing_approver_origin, set_pairing_approver_origin) = signal(None::<String>);
     // Origin of the create/receive request this panel last
     // fired, so cancelling a `Created` code can name the
@@ -5073,12 +5105,33 @@ pub fn Settings(
                                             prompt.display_collection(),
                                         );
                                         let items = prompt.items.clone();
+                                        let expected = StoredValue::new(prompt.clone());
                                         let choose = move |choice: SyncDeletionChoice| {
-                                            // Clear first: a second
-                                            // click cannot report a
-                                            // second, different
-                                            // choice for one prompt.
-                                            if sync_deletion.get_untracked().is_none() {
+                                            // Answer only the prompt
+                                            // these buttons were
+                                            // rendered for: a second
+                                            // click, or a click after
+                                            // the shell replaced the
+                                            // prompt, must not report
+                                            // a choice for a review
+                                            // the user never saw.
+                                            if sync_deletion.get_untracked().as_ref()
+                                                != Some(&expected.get_value())
+                                            {
+                                                return;
+                                            }
+                                            // Without a callback the
+                                            // choice would be dropped
+                                            // while the prompt
+                                            // vanished; keep the
+                                            // review up and say so.
+                                            if on_sync_deletion.is_none()
+                                                && on_action.is_none()
+                                            {
+                                                set_pairing_status.set(
+                                                    "Sync deletion review is not wired in this build."
+                                                        .to_owned(),
+                                                );
                                                 return;
                                             }
                                             sync_deletion.set(None);
@@ -5636,12 +5689,21 @@ pub fn Settings(
                                                                     .set(PairingState::Idle);
                                                                 return;
                                                             }
+                                                            let origin = pairing_created_origin
+                                                                .get_untracked()
+                                                                .unwrap_or_default();
+                                                            // Remember it for
+                                                            // the error state:
+                                                            // a failed cancel
+                                                            // must stay
+                                                            // retryable, not
+                                                            // strand the
+                                                            // session.
+                                                            set_pairing_approver_origin
+                                                                .set(Some(origin.clone()));
                                                             let request =
                                                                 PairingAction::CancelReceiver {
-                                                                    origin:
-                                                                        pairing_created_origin
-                                                                            .get_untracked()
-                                                                            .unwrap_or_default(),
+                                                                    origin,
                                                                 };
                                                             set_pairing_created_origin.set(None);
                                                             pairing_state.set(
@@ -5710,6 +5772,14 @@ pub fn Settings(
                                                         );
                                                         return;
                                                     }
+                                                    // A failed confirm
+                                                    // leaves the verified
+                                                    // transfer held in
+                                                    // the shell; keep
+                                                    // Cancel reachable
+                                                    // from its error.
+                                                    set_pairing_approver_origin
+                                                        .set(Some(confirm_origin.clone()));
                                                     let request =
                                                         PairingAction::ConfirmReceiver {
                                                             origin: confirm_origin.clone(),
@@ -5741,6 +5811,13 @@ pub fn Settings(
                                                         pairing_state.set(PairingState::Idle);
                                                         return;
                                                     }
+                                                    // Keep the origin
+                                                    // for the error
+                                                    // state so a failed
+                                                    // cancel can be
+                                                    // retried.
+                                                    set_pairing_approver_origin
+                                                        .set(Some(origin.clone()));
                                                     let request =
                                                         PairingAction::CancelReceiver {
                                                             origin: origin.clone(),
@@ -5781,7 +5858,16 @@ pub fn Settings(
                                                     if pairing_state.get_untracked().is_pending() {
                                                         return;
                                                     }
-                                                    set_pairing_approver_origin.set(None);
+                                                    // Remember the origin
+                                                    // before any local
+                                                    // failure below: the
+                                                    // invite session is
+                                                    // still held in the
+                                                    // shell, and its
+                                                    // error state must
+                                                    // offer Cancel.
+                                                    set_pairing_approver_origin
+                                                        .set(Some(approve_origin.clone()));
                                                     let Ok(parsed) = parse_pairing_code(&code)
                                                     else {
                                                         pairing_state.set(PairingState::Error(
@@ -5806,8 +5892,6 @@ pub fn Settings(
                                                         );
                                                         return;
                                                     }
-                                                    set_pairing_approver_origin
-                                                        .set(Some(approve_origin.clone()));
                                                     let current = defs.get_untracked();
                                                     let request = pairing_use_action(
                                                         code.clone(),
@@ -5864,6 +5948,13 @@ pub fn Settings(
                                                         );
                                                         return;
                                                     }
+                                                    // Keep the origin
+                                                    // for the error
+                                                    // state so a failed
+                                                    // cancel can be
+                                                    // retried.
+                                                    set_pairing_approver_origin
+                                                        .set(Some(origin.clone()));
                                                     let request =
                                                         PairingAction::CancelReceiver {
                                                             origin: origin.clone(),
@@ -5905,16 +5996,28 @@ pub fn Settings(
                                                     if pairing_state.get_untracked().is_pending() {
                                                         return;
                                                     }
-                                                    set_pairing_approver_origin.set(None);
                                                     if on_pairing.is_none()
                                                         && on_action.is_none()
                                                     {
+                                                        set_pairing_approver_origin.set(None);
                                                         pairing_state.set(PairingState::Idle);
                                                         set_pairing_status.set(
                                                             "Pairing approval cancelled.".to_owned(),
                                                         );
                                                         return;
                                                     }
+                                                    // The remembered
+                                                    // origin stays: if
+                                                    // this cancel fails,
+                                                    // its error must
+                                                    // offer Cancel
+                                                    // again instead of
+                                                    // stranding the
+                                                    // held claim. A
+                                                    // fresh flow clears
+                                                    // or replaces it.
+                                                    set_pairing_approver_origin
+                                                        .set(Some(origin.clone()));
                                                     let request =
                                                         PairingAction::CancelReceiver {
                                                             origin: origin.clone(),
@@ -9811,6 +9914,23 @@ mod tests {
             assert!(!state.is_pending(), "{state:?}");
             assert_eq!(state.status_text().as_deref(), Some(text));
         }
+        // An origin carrying userinfo (a stored server URL
+        // reaching a cancel) never renders its password, and
+        // a non-URL origin reads generically.
+        let using = PairingState::Using {
+            origin: "https://user:pass@sync.example.com".to_owned(),
+        };
+        assert_eq!(
+            using.status_text().as_deref(),
+            Some("Pairing with https://sync.example.com…")
+        );
+        let paired = PairingState::Paired {
+            origin: "not a url".to_owned(),
+        };
+        assert_eq!(
+            paired.status_text().as_deref(),
+            Some("Paired with the sync server.")
+        );
     }
 
     #[test]
@@ -10006,7 +10126,8 @@ mod tests {
         assert!(!format!("{confirm:?}").contains("secretcode"));
         assert!(confirm.status_text().expect("text").contains("042731"));
         // A confirm without a comparison code is never
-        // approved blind, and a control-bearing name fails.
+        // approved blind, and a control- or bidi-bearing name
+        // or origin fails instead of spoofing the panel.
         for reply in [
             json!({
                 "state": "confirm",
@@ -10020,6 +10141,17 @@ mod tests {
                 "comparisonCode": "042731",
                 "recipientDeviceName": "Ph\u{7}one",
                 "origin": "https://sync.example.com",
+            }),
+            json!({
+                "state": "confirm",
+                "code": "opentubex-pairing:abc",
+                "comparisonCode": "042731",
+                "recipientDeviceName": "Phone\u{202e}",
+                "origin": "https://sync.example.com",
+            }),
+            json!({
+                "state": "paired",
+                "origin": "https://sync.example.com\u{202e}",
             }),
         ] {
             assert_eq!(
@@ -10174,8 +10306,27 @@ mod tests {
             delete_custom_theme(&json!(json_text), "other").expect("delete last"),
             "[]"
         );
-        // A stale id deletes nothing.
+        // A stale id deletes nothing, and an empty id must not
+        // delete entries that lack an id of their own.
         assert_eq!(delete_custom_theme(&themes, "gone"), None);
+        assert_eq!(
+            delete_custom_theme(&json!([{"name": "No Id"}, {"id": "mine"}]), ""),
+            None
+        );
+        // Duplicate ids and whitespace-only names do not become
+        // repeated or nameless select options.
+        assert_eq!(
+            custom_theme_options(&json!([
+                {"id": "mine", "name": "  "},
+                {"id": "mine", "name": "Duplicate"},
+                {"id": " ", "name": "Blank"},
+                {"id": "other", "name": " Other "}
+            ])),
+            vec![
+                ("custom:mine".to_owned(), "mine".to_owned()),
+                ("custom:other".to_owned(), "Other".to_owned())
+            ]
+        );
         assert_eq!(delete_custom_theme(&Value::Null, "mine"), None);
 
         // Selects naming the deleted theme fall back like

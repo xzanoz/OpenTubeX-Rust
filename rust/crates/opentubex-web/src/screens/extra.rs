@@ -6712,10 +6712,42 @@ fn safe_image_url(raw: &str) -> Option<String> {
     }
     // The authority must name a host and carry no userinfo:
     // `https://`, `https:///path` and `https://user:pass@host`
-    // are not image URLs an instance should be handing out.
+    // are not image URLs an instance should be handing out. A
+    // non-numeric port or percent-encoded host never loads
+    // either, and accepting one as an author thumbnail would
+    // shadow the valid spelling behind it.
     let authority_ok = |rest: &str| {
         let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
-        !authority.is_empty() && !authority.contains('@')
+        if authority.is_empty() || authority.contains('@') {
+            return false;
+        }
+        let port_ok =
+            |port: &str| port.is_empty() || port.bytes().all(|byte| byte.is_ascii_digit());
+        if let Some(bracketed) = authority.strip_prefix('[') {
+            return match bracketed.split_once(']') {
+                Some((host, "")) => !host.is_empty(),
+                Some((host, port)) => {
+                    !host.is_empty()
+                        && port
+                            .strip_prefix(':')
+                            .is_some_and(|port| !port.is_empty() && port_ok(port))
+                }
+                None => false,
+            };
+        }
+        let host = match authority.rsplit_once(':') {
+            Some((host, port)) => {
+                if !port_ok(port) {
+                    return false;
+                }
+                host
+            }
+            None => authority,
+        };
+        !host.is_empty()
+            && !host.contains([':', '%'])
+            && !host.starts_with('.')
+            && !host.contains("..")
     };
     if let Some(rest) = url.strip_prefix("//") {
         return authority_ok(rest).then(|| format!("https://{rest}"));
@@ -6895,6 +6927,20 @@ pub fn strip_post_html(html: &str) -> String {
     )
 }
 
+/// An id an instance hands out, trimmed: whitespace-only is
+/// no id (it would shadow the valid spelling behind it and
+/// collapse distinct rows in the community dedupe), embedded
+/// whitespace/control is not an id either, and an over-long
+/// id drops instead of truncating into another post's
+/// identity.
+fn bounded_post_id(value: &str) -> Option<String> {
+    let value = value.trim();
+    (!value.is_empty()
+        && value.len() <= 512
+        && !value.chars().any(|c| c.is_control() || c.is_whitespace()))
+    .then(|| value.to_owned())
+}
+
 impl PostInfo {
     /// Reads a community post doc: `{postId, author, authorId,
     /// authorThumbnails: [{url}], postContent: {type, content},
@@ -6908,19 +6954,20 @@ impl PostInfo {
         let inner = content.get("content").unwrap_or(&Value::Null);
         let attachment = doc.get("attachment").unwrap_or(&Value::Null);
         // Lazy: stripping a hostile `contentHtml` that a plain
-        // `text` already shadowed is wasted work per card.
-        let nonempty = |value: String| (!value.is_empty()).then_some(value);
-        let body_text = clean_post_text(
-            &nonempty(text(doc, "text"))
-                .or_else(|| nonempty(text(content, "text")))
-                .or_else(|| nonempty(text(doc, "contentText")))
-                .or_else(|| nonempty(strip_post_html(&text(doc, "postText"))))
-                .or_else(|| nonempty(strip_post_html(&text(doc, "contentHtml"))))
-                .or_else(|| nonempty(text(doc, "content")))
-                .or_else(|| inner.as_str().map(str::to_owned))
-                .unwrap_or_default(),
-            32_768,
-        );
+        // `text` already shadowed is wasted work per card. A
+        // whitespace-only spelling is empty here, so it cannot
+        // shadow the real body behind it, and the cap applies
+        // after trimming so leading bulk cannot eat the text.
+        let nonempty = |value: String| (!value.trim().is_empty()).then_some(value);
+        let body = nonempty(text(doc, "text"))
+            .or_else(|| nonempty(text(content, "text")))
+            .or_else(|| nonempty(text(doc, "contentText")))
+            .or_else(|| nonempty(strip_post_html(&text(doc, "postText"))))
+            .or_else(|| nonempty(strip_post_html(&text(doc, "contentHtml"))))
+            .or_else(|| nonempty(text(doc, "content")))
+            .or_else(|| inner.as_str().and_then(|value| nonempty(value.to_owned())))
+            .unwrap_or_default();
+        let body_text = clean_post_text(body.trim(), 32_768);
         let mut image_urls: Vec<String> = array(doc, "imageUrls")
             .iter()
             .take(100)
@@ -6959,19 +7006,18 @@ impl PostInfo {
         image_urls.truncate(20);
         let video = [inner, attachment]
             .into_iter()
-            .find(|item| item.is_object() && !text(item, "videoId").is_empty())
+            .find(|item| item.is_object() && !text(item, "videoId").trim().is_empty())
             .map(VideoItem::from_value);
-        // An over-long id is not an id: dropping it beats
-        // truncating it into a different post's identity.
-        let bounded_id = |value: String| (value.len() <= 512).then_some(value).unwrap_or_default();
-        let post_id = bounded_id(text(doc, "postId"));
-        let kind = clean_post_text(
-            &nonempty(text(content, "type"))
-                .or_else(|| nonempty(text(attachment, "type")))
-                .unwrap_or_default(),
-            64,
-        );
-        let published = text(doc, "publishedTime");
+        let post_id = bounded_post_id(&text(doc, "postId"))
+            .or_else(|| bounded_post_id(&text(doc, "commentId")))
+            .unwrap_or_default();
+        let kind = nonempty(text(content, "type"))
+            .or_else(|| nonempty(text(attachment, "type")))
+            .unwrap_or_default();
+        let kind = clean_post_text(kind.trim(), 64);
+        let published = nonempty(text(doc, "publishedTime"))
+            .or_else(|| nonempty(text(doc, "publishedText")))
+            .unwrap_or_default();
         // Poll/quiz choices (parsed `postContent.content`, raw
         // `attachment.choices`), playlist title, attachment
         // error, shared-post text. Quiz correctness is not
@@ -6991,11 +7037,11 @@ impl PostInfo {
             let line = match kind.as_str() {
                 "playlist" => [text(inner, "title"), text(attachment, "title")]
                     .into_iter()
-                    .find(|title| !title.is_empty())
+                    .find(|title| !title.trim().is_empty())
                     .unwrap_or_default(),
                 "error" => [text(content, "message"), text(attachment, "error")]
                     .into_iter()
-                    .find(|message| !message.is_empty())
+                    .find(|message| !message.trim().is_empty())
                     .unwrap_or_default(),
                 "sharedPost" => nonempty(text(inner, "text"))
                     .or_else(|| nonempty(strip_post_html(&text(inner, "postText"))))
@@ -7003,20 +7049,16 @@ impl PostInfo {
                     .unwrap_or_default(),
                 _ => String::new(),
             };
-            let line = clean_post_text(&line, 4096);
+            let line = clean_post_text(line.trim(), 4096);
             if !line.is_empty() {
                 attachment_lines.push(line);
             }
         }
         let replies = doc.get("replies").unwrap_or(&Value::Null);
         Self {
-            post_id: if post_id.is_empty() {
-                bounded_id(text(doc, "commentId"))
-            } else {
-                post_id
-            },
-            author: clean_post_text(&text(doc, "author"), 255),
-            author_id: bounded_id(text(doc, "authorId")),
+            post_id,
+            author: clean_post_text(text(doc, "author").trim(), 255),
+            author_id: bounded_post_id(&text(doc, "authorId")).unwrap_or_default(),
             author_thumbnail: array(doc, "authorThumbnails")
                 .iter()
                 .take(20)
@@ -7025,12 +7067,7 @@ impl PostInfo {
                 .or_else(|| safe_image_url(&text(doc, "authorThumbnailUrl")))
                 .unwrap_or_default(),
             text: body_text,
-            published_text: clean_post_text(
-                &nonempty(published)
-                    .or_else(|| nonempty(text(doc, "publishedText")))
-                    .unwrap_or_default(),
-                128,
-            ),
+            published_text: clean_post_text(published.trim(), 128),
             like_count: clean_count([
                 number(doc, "likeCount"),
                 number(doc, "voteCount"),
@@ -7048,10 +7085,13 @@ impl PostInfo {
             is_pinned: flag(doc, "isPinned"),
             is_edited: flag(doc, "isEdited"),
             is_owner: flag(doc, "authorIsChannelOwner") || flag(doc, "isOwner"),
+            // `creatorHeart: false` (or an empty object) is no
+            // heart, not a hearted badge.
             is_hearted: flag(doc, "isHearted")
-                || doc
-                    .get("creatorHeart")
-                    .is_some_and(|heart| !heart.is_null()),
+                || doc.get("creatorHeart").is_some_and(|heart| {
+                    heart.as_bool() == Some(true)
+                        || heart.as_object().is_some_and(|heart| !heart.is_empty())
+                }),
             is_verified: flag(doc, "verified") || flag(doc, "authorVerified"),
             reply_token: [text(replies, "continuation"), text(doc, "replyToken")]
                 .into_iter()
@@ -7274,27 +7314,37 @@ pub struct CommunityPage {
 /// doc's `tabItems`. Posts without an id drop and duplicate ids
 /// collapse to the first, feed order kept.
 pub fn community_page_from_value(doc: &Value) -> CommunityPage {
+    // The first spelling that yields a usable row wins: a
+    // `comments` array of id-less error rows must not shadow
+    // the real `posts` behind it. The scan caps like the feed
+    // merge, so a hostile page cannot make either pass walk
+    // an unbounded array of duplicates.
+    let usable = |items: &[Value]| {
+        items.iter().take(10_000).any(|item| {
+            bounded_post_id(&text(item, "postId")).is_some()
+                || bounded_post_id(&text(item, "commentId")).is_some()
+        })
+    };
     let items = match doc.as_array() {
         Some(items) => items.as_slice(),
         None => ["comments", "posts", "tabItems", "results"]
             .iter()
             .map(|key| array(doc, key))
-            .find(|items| !items.is_empty())
+            .find(|items| usable(items))
             .unwrap_or(&[]),
     };
-    // Dedupe on the raw id before parsing: a duplicate or
+    // Dedupe on the trimmed id before parsing: a duplicate or
     // id-less row never pays the strip/clean cost, and the
     // list caps so a hostile page cannot mount unbounded cards
     // (merged load-more pages stay far below this).
     let mut seen = HashSet::new();
     let mut posts = Vec::new();
-    for item in items {
+    for item in items.iter().take(10_000) {
         if posts.len() >= 2000 {
             break;
         }
-        let id = [text(item, "postId"), text(item, "commentId")]
-            .into_iter()
-            .find(|id| !id.is_empty() && id.len() <= 512);
+        let id = bounded_post_id(&text(item, "postId"))
+            .or_else(|| bounded_post_id(&text(item, "commentId")));
         if id.is_some_and(|id| seen.insert(id)) {
             posts.push(PostInfo::from_value(item));
         }
@@ -12224,6 +12274,50 @@ mod tests {
             community_page_from_value(&Value::Array(many)).posts.len(),
             2000
         );
+    }
+
+    #[test]
+    fn post_whitespace_spellings_do_not_shadow_fallbacks() {
+        let post = PostInfo::from_value(&json!({
+            "postId": " ", "commentId": " k1 ", "author": "  Chan  ",
+            "authorId": " c1 ", "text": "   ",
+            "contentHtml": "real body", "publishedTime": " ",
+            "publishedText": "2 days ago", "creatorHeart": false,
+            "authorThumbnails": [{"url": "https://img.example:bad/a.jpg"},
+                                 {"url": "https://img.example/a.jpg"}],
+            "postContent": {"type": " poll "},
+            "attachment": {"choices": [{"text": "Cats"}]}
+        }));
+        assert_eq!(post.post_id, "k1");
+        assert_eq!(post.author, "Chan");
+        assert_eq!(post.author_id, "c1");
+        assert_eq!(post.text, "real body");
+        assert_eq!(post.published_text, "2 days ago");
+        assert!(!post.is_hearted);
+        assert_eq!(post.author_thumbnail, "https://img.example/a.jpg");
+        assert_eq!(post.attachment_kind, "poll");
+        assert_eq!(post.attachment_lines, ["Cats"]);
+
+        // Leading bulk cannot eat the body cap, and a blank
+        // inner video id cannot shadow the attachment video.
+        let padded = PostInfo::from_value(&json!({
+            "postId": "p1", "text": format!("{}real", " ".repeat(40_000)),
+            "postContent": {"type": "video", "content": {"videoId": " "}},
+            "attachment": {"type": "video", "videoId": "v9", "title": "Clip"}
+        }));
+        assert_eq!(padded.text, "real");
+        assert_eq!(padded.video.unwrap().video_id, "v9");
+
+        // Id-less `comments` rows do not shadow `posts`, and
+        // dedupe compares trimmed ids.
+        let page = community_page_from_value(&json!({
+            "comments": [{"commentId": " "}, {"commentId": "a b"}],
+            "posts": [{"postId": " p1 ", "text": "hi"},
+                      {"postId": "p1", "text": "duplicate"}]
+        }));
+        assert_eq!(page.posts.len(), 1);
+        assert_eq!(page.posts[0].post_id, "p1");
+        assert_eq!(page.posts[0].text, "hi");
     }
 
     #[test]

@@ -5,7 +5,7 @@
 //! plus `en-US.yaml`, and hands both texts to [`load_locale`]. Nothing
 //! here fetches, reads files, or knows where the YAML came from.
 
-use super::{fallback_code, Locale, DEFAULT_LOCALE};
+use super::{fallback_code, normalize_locale_code, Locale, DEFAULT_LOCALE};
 
 /// A code safe to turn into a file name / URL segment: ASCII
 /// letters, digits, and interior hyphens only (`en-US`, `zh-Hant`).
@@ -77,6 +77,29 @@ pub fn resolve_locale_code(code: &str, available: &[String]) -> String {
         format!("nb{}", &normalized[2..])
     } else {
         normalized
+    };
+    // Legacy/alias language subtags `Intl.Locale` canonicalizes
+    // (`nob` is Bokmal, `in`/`iw`/`ji` are the old ISO codes for
+    // Indonesian/Hebrew/Yiddish) match their catalogs instead of
+    // dropping to English.
+    let normalized = {
+        let (language, rest) = match normalized.split_once('-') {
+            Some((language, rest)) => (language, Some(rest)),
+            None => (normalized.as_str(), None),
+        };
+        let alias = match language.to_ascii_lowercase().as_str() {
+            "nob" => Some("nb"),
+            "nno" => Some("nn"),
+            "in" => Some("id"),
+            "iw" => Some("he"),
+            "ji" => Some("yi"),
+            _ => None,
+        };
+        match (alias, rest) {
+            (Some(alias), Some(rest)) => format!("{alias}-{rest}"),
+            (Some(alias), None) => alias.to_owned(),
+            _ => normalized,
+        }
     };
     let lower = normalized.to_ascii_lowercase();
     if lower == "zh" || lower.starts_with("zh-") {
@@ -158,7 +181,15 @@ pub fn resolve_system_locale(candidates: &[String], available: &[String]) -> Str
             "no" | "nb" => Some("nb-NO"),
             "fr" => Some("fr-FR"),
             "zh" => Some(
-                if ["hant", "tw", "hk", "mo"].iter().any(|tag| {
+                // An explicit Simplified script wins over the
+                // region, as in `resolve_locale_code`.
+                if cleaned
+                    .to_ascii_lowercase()
+                    .split('-')
+                    .any(|part| part == "hans")
+                {
+                    "zh-CN"
+                } else if ["hant", "tw", "hk", "mo"].iter().any(|tag| {
                     cleaned
                         .to_ascii_lowercase()
                         .split('-')
@@ -192,8 +223,11 @@ pub fn fallback_chain(code: &str) -> Vec<String> {
     let mut chain = Vec::new();
     let mut current = code.trim().replace('_', "-");
     while let Some(next) = fallback_code(&current) {
-        chain.push(next.to_owned());
-        current = next.to_owned();
+        // Canonical case, so `ID-ID` chains to the `id` catalog
+        // the shell can actually fetch, not a spelling it lacks.
+        let next = normalize_locale_code(next);
+        chain.push(next.clone());
+        current = next;
     }
     chain
 }
@@ -453,6 +487,15 @@ History:
         assert_eq!(resolve_locale_code("id_ID", &codes), "id");
         assert_eq!(resolve_locale_code("es-AR", &codes), "es-AR");
         assert_eq!(resolve_locale_code("es-MX", &codes), "es");
+        // Legacy language aliases canonicalize like Intl.Locale.
+        assert_eq!(resolve_locale_code("in-ID", &codes), "id");
+        let codes: Vec<String> = ["en-US", "he", "nb-NO", "nn"]
+            .iter()
+            .map(|code| code.to_string())
+            .collect();
+        assert_eq!(resolve_locale_code("iw-IL", &codes), "he");
+        assert_eq!(resolve_locale_code("nob", &codes), "nb-NO");
+        assert_eq!(resolve_locale_code("nno-NO", &codes), "nn");
     }
 
     #[test]
@@ -477,6 +520,10 @@ History:
         assert_eq!(resolve(&["fr-CA"]), "fr-FR");
         assert_eq!(resolve(&["xx", "de-DE"]), "de-DE");
         assert_eq!(resolve(&[]), "en-US");
+        // An explicit Simplified script wins over a Traditional
+        // region through the system path too.
+        assert_eq!(resolve(&["zh-Hans-TW"]), "zh-CN");
+        assert_eq!(resolve(&["zh-Hant-CN"]), "zh-TW");
     }
 
     #[test]
@@ -556,6 +603,8 @@ History:
         assert_eq!(fallback_chain("pt-BR"), ["pt", "en-US"]);
         assert_eq!(fallback_chain("id"), ["en-US"]);
         assert!(fallback_chain("en-US").is_empty());
+        assert!(fallback_chain("EN-us").is_empty());
+        assert_eq!(fallback_chain("ID-ID"), ["id", "en-US"]);
         let locale = load_locale_with_base(
             "es-AR",
             EN,
