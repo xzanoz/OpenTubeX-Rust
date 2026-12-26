@@ -414,7 +414,13 @@ pub fn parse_bilibili_home(
         .and_then(Value::as_array)
         .map(Vec::as_slice)
         .unwrap_or_default();
-    let results = entries.iter().filter_map(home_item).collect();
+    // Popular asks for PAGE_SIZE entries and pages past them;
+    // the ranking is one list, capped like Rumble's cards.
+    let limit = match feed {
+        BilibiliHomeFeed::Popular => bili::PAGE_SIZE as usize,
+        BilibiliHomeFeed::Ranking => 500,
+    };
+    let results = entries.iter().take(limit).filter_map(home_item).collect();
     let continuation = match feed {
         BilibiliHomeFeed::Popular
             if !entries.is_empty()
@@ -499,7 +505,11 @@ pub fn parse_bilibili_search(
                 .and_then(Value::as_array)
                 .map(Vec::as_slice)
                 .unwrap_or_default();
-            let results = entries.iter().filter_map(search_video).collect();
+            let results = entries
+                .iter()
+                .take(bili::PAGE_SIZE as usize)
+                .filter_map(search_video)
+                .collect();
             Ok(page(
                 results,
                 can_continue(page_number)
@@ -513,7 +523,11 @@ pub fn parse_bilibili_search(
                 .and_then(Value::as_array)
                 .map(Vec::as_slice)
                 .unwrap_or_default();
-            let results = entries.iter().filter_map(search_channel).collect();
+            let results = entries
+                .iter()
+                .take(bili::PAGE_SIZE as usize)
+                .filter_map(search_channel)
+                .collect();
             Ok(page(
                 results,
                 can_continue(page_number)

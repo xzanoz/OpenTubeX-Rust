@@ -103,24 +103,27 @@ impl HistoryEntry {
 }
 
 /// Parses history documents, dropping records without a video ID:
-/// they can neither open nor be removed.
+/// they can neither open nor be removed. IDs compare trimmed,
+/// matching `watch_href`: a whitespace-only ID is no ID, and
+/// `" v1"` duplicates `"v1"`.
 pub fn history_from_values(docs: &[Value]) -> Vec<HistoryEntry> {
     // Duplicates collapse to the newest record, whichever sort
     // the view later applies.
     let mut entries: Vec<HistoryEntry> = Vec::new();
     let mut positions: std::collections::HashMap<String, usize> = Default::default();
     for entry in docs.iter().map(HistoryEntry::from_value) {
-        if entry.video_id.is_empty() {
+        let id = entry.video_id.trim().to_owned();
+        if id.is_empty() {
             continue;
         }
-        match positions.get(&entry.video_id) {
+        match positions.get(&id) {
             Some(&at) => {
                 if entry.time_watched_ms > entries[at].time_watched_ms {
                     entries[at] = entry;
                 }
             }
             None => {
-                positions.insert(entry.video_id.clone(), entries.len());
+                positions.insert(id, entries.len());
                 entries.push(entry);
             }
         }
@@ -191,7 +194,10 @@ pub fn group_history_by_day_sorted(
     // oldest-first order without keeping the stale copy instead.
     entries.sort_by(|a, b| b.time_watched_ms.cmp(&a.time_watched_ms));
     let mut seen = std::collections::HashSet::new();
-    entries.retain(|entry| seen.insert(entry.video_id.clone()));
+    entries.retain(|entry| {
+        let id = entry.video_id.trim();
+        !id.is_empty() && seen.insert(id.to_owned())
+    });
     if oldest_first {
         entries.reverse();
     }
@@ -1260,6 +1266,15 @@ mod tests {
         assert!(entries[0].is_watched);
         assert_eq!(entries[1].time_watched_ms, 42);
         assert!(!entries[1].is_watched);
+        // A whitespace-only ID is no ID, and a padded ID duplicates
+        // its trimmed form, newest record winning.
+        let padded = history_from_values(&[
+            json!({ "videoId": "  ", "timeWatched": 9 }),
+            json!({ "videoId": "v1", "title": "old", "timeWatched": 1 }),
+            json!({ "videoId": " v1 ", "title": "new", "timeWatched": 2 }),
+        ]);
+        assert_eq!(padded.len(), 1);
+        assert_eq!(padded[0].title, "new");
     }
 
     #[test]
@@ -1302,6 +1317,22 @@ mod tests {
             .flat_map(|day| day.entries.iter().map(|entry| entry.video_id.as_str()))
             .collect();
         assert_eq!(ids, ["other", "dup"]);
+        // Grouping itself drops ID-less rows and collapses padded
+        // duplicates, for entries that never went through parsing.
+        let days = group_history_by_day(
+            vec![
+                entry("  ", now),
+                entry(" dup ", now),
+                entry("dup", now - DAY_MS),
+            ],
+            now,
+            0,
+        );
+        let ids: Vec<&str> = days
+            .iter()
+            .flat_map(|day| day.entries.iter().map(|entry| entry.video_id.as_str()))
+            .collect();
+        assert_eq!(ids, [" dup "]);
     }
 
     #[test]

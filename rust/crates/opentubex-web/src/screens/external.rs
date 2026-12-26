@@ -1191,6 +1191,9 @@ fn unlockable_emotes(variants: Option<&Value>) -> Vec<TwitchUnlockableEmote> {
     let mut emotes: Vec<TwitchUnlockableEmote> = Vec::new();
     let mut seen = std::collections::HashSet::new();
     for variant in variants.and_then(Value::as_array).into_iter().flatten() {
+        if emotes.len() >= 500 {
+            break;
+        }
         if variant.get("isUnlockable").and_then(Value::as_bool) != Some(true) {
             continue;
         }
@@ -1205,6 +1208,7 @@ fn unlockable_emotes(variants: Option<&Value>) -> Vec<TwitchUnlockableEmote> {
             .and_then(Value::as_array)
             .into_iter()
             .flatten()
+            .take(100)
             .filter_map(|modification| {
                 let (id, name) = emote_choice(modification.get("emote"))?;
                 let modifier = modification
@@ -1263,6 +1267,9 @@ pub fn twitch_channel_rewards_from_value(doc: &Value) -> Option<TwitchChannelRew
     let emotes = unlockable_emotes(settings.get("emoteVariants"));
     let flag = |reward: &Value, key: &str| reward.get(key).and_then(Value::as_bool) == Some(true);
     let mut rewards = Vec::new();
+    // A repeated id (or automatic type) would render two buttons
+    // spending on the same reward; first wins, as with emotes.
+    let mut seen_rewards = std::collections::HashSet::new();
     for reward in settings
         .get("customRewards")
         .and_then(Value::as_array)
@@ -1278,8 +1285,10 @@ pub fn twitch_channel_rewards_from_value(doc: &Value) -> Option<TwitchChannelRew
         ) else {
             continue;
         };
-        if !flag(reward, "isEnabled")
+        if rewards.len() >= 500
+            || !flag(reward, "isEnabled")
             || reward.get("pricingType").and_then(Value::as_str) != Some("POINTS")
+            || !seen_rewards.insert(format!("custom\u{1}{id}"))
         {
             continue;
         }
@@ -1319,7 +1328,8 @@ pub fn twitch_channel_rewards_from_value(doc: &Value) -> Option<TwitchChannelRew
         let Some(kind) = reward.get("type").and_then(Value::as_str) else {
             continue;
         };
-        if !flag(reward, "isEnabled")
+        if rewards.len() >= 500
+            || !flag(reward, "isEnabled")
             || !AUTOMATIC_REWARD_MUTATIONS
                 .iter()
                 .any(|(automatic, _)| *automatic == kind)
@@ -1334,6 +1344,9 @@ pub fn twitch_channel_rewards_from_value(doc: &Value) -> Option<TwitchChannelRew
         if kind == "CHOSEN_MODIFIED_SUB_EMOTE_UNLOCK"
             && !emotes.iter().any(|emote| !emote.modifications.is_empty())
         {
+            continue;
+        }
+        if !seen_rewards.insert(kind.to_owned()) {
             continue;
         }
         rewards.push(TwitchReward {
@@ -1401,12 +1414,46 @@ pub fn twitch_redeem_plan(
     emote_id: &str,
     transaction_id: &str,
 ) -> Result<TwitchRedeemPlan, &'static str> {
+    // The plan spends points: a malformed channel, cost, or
+    // transaction id (the retry guard) must not reach the
+    // mutation, whatever document the reward came from.
+    if !opentubex_core::twitch_urls::is_twitch_id(channel_id)
+        || reward.cost <= 0
+        || transaction_id.is_empty()
+        || transaction_id.len() > 128
+        || !transaction_id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+    {
+        return Err("Unknown reward");
+    }
     let text_input = if reward.needs_text { text.trim() } else { "" };
     if reward.needs_text && text_input.is_empty() {
         return Err("The reward needs a message");
     }
+    if text_input.chars().count() > 500 {
+        return Err("The reward message is too long");
+    }
     if reward.needs_emote && emote_id.is_empty() {
         return Err("The reward needs an emote");
+    }
+    if reward.needs_emote
+        && !((1..=80).contains(&emote_id.len())
+            && emote_id
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-')))
+    {
+        return Err("The reward needs an emote");
+    }
+    if reward.kind == "custom"
+        && (reward.id.is_empty()
+            || reward.id.len() > 128
+            || reward
+                .id
+                .chars()
+                .any(|c| c.is_whitespace() || c.is_control()))
+    {
+        return Err("Unknown reward");
     }
     if reward.kind == "custom" {
         return Ok(TwitchRedeemPlan {
@@ -1585,6 +1632,9 @@ pub fn bilibili_shell_document(answer: &Value) -> Result<Value, String> {
         .get("body")
         .and_then(Value::as_str)
         .ok_or_else(|| "Bilibili shell answer carried no body".to_owned())?;
+    if body.len() > MAX_EXTERNAL_FETCH_BYTES {
+        return Err(format!("response over {MAX_EXTERNAL_FETCH_BYTES} bytes"));
+    }
     bilibili_body_document(status, body)
 }
 
@@ -1642,11 +1692,14 @@ pub fn rumble_shell_document(answer: &Value) -> Result<Value, String> {
     if !(200..300).contains(&status) {
         return Err(format!("Rumble returned HTTP {status}"));
     }
-    answer
+    let text = answer
         .get("text")
         .and_then(Value::as_str)
-        .map(|t| Value::String(t.to_owned()))
-        .ok_or_else(|| "Rumble shell answer carried no text".to_owned())
+        .ok_or_else(|| "Rumble shell answer carried no text".to_owned())?;
+    if text.len() > MAX_EXTERNAL_FETCH_BYTES {
+        return Err(format!("response over {MAX_EXTERNAL_FETCH_BYTES} bytes"));
+    }
+    Ok(Value::String(text.to_owned()))
 }
 
 /// What one Rumble shell answer asks for next. A first challenge
@@ -1776,15 +1829,22 @@ mod shell_fetch {
             on_err(JsValue::from_str("request did not return a promise"));
             return;
         };
+        // Shared so a `then` that throws synchronously (firing
+        // neither branch) still answers the caller once instead
+        // of leaving it waiting forever.
+        let on_err = share(on_err);
+        let err_done = on_err.clone();
         let ok = wasm_bindgen::closure::Closure::once_into_js(move |value: JsValue| {
             on_ok(value);
             JsValue::UNDEFINED
         });
         let err = wasm_bindgen::closure::Closure::once_into_js(move |value: JsValue| {
-            on_err(value);
+            finish(&err_done, value);
             JsValue::UNDEFINED
         });
-        let _ = then.call2(promise, &ok, &err);
+        if let Err(error) = then.call2(promise, &ok, &err) {
+            finish(&on_err, error);
+        }
     }
 
     fn to_json(value: &JsValue) -> Result<Value, String> {
@@ -2096,7 +2156,8 @@ pub fn rumble_session_label(status: &FeedStatus) -> String {
 pub fn external_load_error_text(platform: &str, message: &str) -> String {
     let message = message.trim();
     if !message.is_empty() {
-        return message.to_owned();
+        // A server or shell error body is not a screenful.
+        return message.chars().take(500).collect();
     }
     let platform = platform.trim();
     if platform.is_empty() {
@@ -2941,13 +3002,28 @@ pub fn rumble_embed_url_from_page(html: &str) -> Option<String> {
     let mut rest = html;
     while let Some(at) = rest.find("embedUrl") {
         rest = &rest[at + "embedUrl".len()..];
-        let Some(colon) = rest.find(':') else { break };
+        // The colon and the quoted address sit right after the
+        // key in structured data; searching the whole rest for
+        // each mention is quadratic on a crafted page.
+        let mut window = rest.len().min(32);
+        while !rest.is_char_boundary(window) {
+            window -= 1;
+        }
+        let Some(colon) = rest[..window].find(':') else {
+            continue;
+        };
         let value = rest[colon + 1..].trim_start();
         let Some(quoted) = value.strip_prefix('"').or_else(|| value.strip_prefix('\'')) else {
             continue;
         };
         let quote = value.chars().next().unwrap_or('"');
-        let Some(end) = quoted.find(quote) else { break };
+        let mut window = quoted.len().min(200);
+        while !quoted.is_char_boundary(window) {
+            window -= 1;
+        }
+        let Some(end) = quoted[..window].find(quote) else {
+            continue;
+        };
         let url = quoted[..end].replace("\\/", "/");
         for host in ["https://rumble.com/embed/", "https://www.rumble.com/embed/"] {
             if let Some(id) = url.strip_prefix(host) {
@@ -3139,8 +3215,27 @@ pub fn bilibili_live_hls_url(doc: &Value) -> Result<String, String> {
                 // the stream host is a public name: an IP literal,
                 // `localhost`, or a single label would point the
                 // player at the local network, not a CDN.
+                // Strict DNS labels: a trailing dot, a percent
+                // escape, or a non-ASCII dot would let the URL
+                // parser read `127.0.0.1.` / `%31%32%37.0.0.1`
+                // as loopback past the checks below, and a
+                // numeric last label is an IP form, not a CDN.
                 let public_host = site_page(&url, false, |_| true).is_some_and(|page| {
-                    page.host.contains('.')
+                    let labels: Vec<&str> = page.host.split('.').collect();
+                    labels.len() >= 2
+                        && labels.iter().all(|label| {
+                            !label.is_empty()
+                                && label.len() <= 63
+                                && !label.starts_with('-')
+                                && !label.ends_with('-')
+                                && label
+                                    .bytes()
+                                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                        })
+                        && !labels
+                            .last()
+                            .is_some_and(|last| last.bytes().all(|b| b.is_ascii_digit()))
+                        && page.host != "localhost"
                         && !page.host.ends_with(".local")
                         && !page.host.ends_with(".localhost")
                         && page.host.parse::<std::net::IpAddr>().is_err()
@@ -3942,8 +4037,11 @@ pub fn TwitchScreen(
     let (tab, set_tab) = signal("live".to_owned());
     let (query, set_query) = signal(String::new());
     let submit_search = move |_| {
-        if let Some(search) = on_search {
-            search.run(query.get());
+        // Same rule as the external home box: a blank submit
+        // starts no search, and the query is capped.
+        let query: String = query.get().trim().chars().take(200).collect();
+        if let (Some(search), false) = (on_search, query.is_empty()) {
+            search.run(query);
         }
     };
     let busy = (status == FeedStatus::Loading).to_string();
@@ -4126,7 +4224,7 @@ impl TwitchActionState {
                 &[("action", action)],
             )
         } else {
-            message.to_owned()
+            message.chars().take(500).collect()
         });
     }
 }
@@ -4703,6 +4801,9 @@ mod twitch_chat_socket {
         /// Consecutive failed connections since the last landed
         /// join; drives the reconnect backoff.
         attempts: Cell<u32>,
+        /// Whether this socket's join was acknowledged; the
+        /// connect timer closes a socket that never joins.
+        joined: Cell<bool>,
     }
 
     pub fn connect(
@@ -4720,6 +4821,7 @@ mod twitch_chat_socket {
             alive: Cell::new(true),
             generation: Cell::new(0),
             attempts: Cell::new(0),
+            joined: Cell::new(false),
         });
         session.open();
         session
@@ -4746,6 +4848,7 @@ mod twitch_chat_socket {
         fn open(self: &Rc<Self>) {
             let generation = self.generation.get() + 1;
             self.generation.set(generation);
+            self.joined.set(false);
             let Some(window) = leptos::web_sys::window() else {
                 self.set_status.set(TwitchChatStatus::Unavailable(
                     "Live chat is unavailable: no browser window.".to_owned(),
@@ -4855,8 +4958,15 @@ mod twitch_chat_socket {
                         }
                     }
                     if joined {
+                        session.joined.set(true);
                         session.attempts.set(0);
                         session.set_status.set(TwitchChatStatus::Live);
+                        if let (Some(window), Some(timer)) =
+                            (leptos::web_sys::window(), session.timer.take())
+                        {
+                            let window: JsValue = window.into();
+                            let _ = call(&window, "clearTimeout", &[JsValue::from_f64(timer)]);
+                        }
                     }
                     if !changes.is_empty() {
                         session.messages.update(|messages| {
@@ -4909,20 +5019,49 @@ mod twitch_chat_socket {
                     }
                 }) as Box<dyn FnMut(JsValue)>)
             };
+            let mut handlers_set = true;
             for (name, handler) in [
                 ("onopen", on_open),
                 ("onmessage", on_message),
                 ("onclose", on_close),
             ] {
-                let _ = leptos::web_sys::js_sys::Reflect::set(
+                // A handler that does not stick leaves a socket
+                // that can never join, message, or reconnect.
+                handlers_set &= leptos::web_sys::js_sys::Reflect::set(
                     &socket,
                     &JsValue::from_str(name),
                     handler.as_ref(),
-                );
+                )
+                .is_ok();
                 handlers.push(handler);
             }
             *self.handlers.borrow_mut() = handlers;
-            *self.socket.borrow_mut() = Some(socket);
+            *self.socket.borrow_mut() = Some(socket.clone());
+            if !handlers_set {
+                self.alive.set(false);
+                self.set_status.set(TwitchChatStatus::Unavailable(
+                    "Live chat is unavailable in this build.".to_owned(),
+                ));
+                let _ = call(&socket, "close", &[]);
+                return;
+            }
+            // A socket that opens but never acknowledges the
+            // join (or never opens) would sit on Connecting
+            // forever; closing it lets onclose reconnect with
+            // backoff, and a landed join clears this timer.
+            let retry = self.clone();
+            let callback = Closure::once_into_js(move || {
+                if retry.current(generation) && !retry.joined.get() {
+                    let _ = call(&socket, "close", &[]);
+                }
+            });
+            if let Ok(timer) = call(
+                &window,
+                "setTimeout",
+                &[callback, JsValue::from_f64(30_000.0)],
+            ) {
+                self.timer.set(timer.as_f64());
+            }
         }
     }
 }
@@ -5221,11 +5360,13 @@ pub fn TwitchAccountPanel(
                                     ],
                                 )}
                             </p>
-                            <p>
-                                <a href=pending.sign_in_url.clone() target="_blank" rel="noreferrer">
-                                    {pending.sign_in_url.clone()}
-                                </a>
-                            </p>
+                            {(!https_url(&pending.sign_in_url).is_empty()).then(|| view! {
+                                <p>
+                                    <a href=https_url(&pending.sign_in_url) target="_blank" rel="noreferrer">
+                                        {pending.sign_in_url.clone()}
+                                    </a>
+                                </p>
+                            })}
                             <p class="twitchAccountWaiting" role="status">
                                 {tr(
                                     "Twitch Account.Waiting For Approval",
@@ -6147,6 +6288,13 @@ mod tests {
             twitch_redeem_plan("7", unlock, "", "", "tx3"),
             Err("The reward needs an emote")
         );
+        // A spend plan refuses a malformed channel, transaction
+        // id, emote, or message instead of sending it.
+        assert!(twitch_redeem_plan("", song, "a song", "", "tx1").is_err());
+        assert!(twitch_redeem_plan("7", song, "a song", "", "").is_err());
+        assert!(twitch_redeem_plan("7", song, "a song", "", "tx 1").is_err());
+        assert!(twitch_redeem_plan("7", unlock, "", "../x", "tx3").is_err());
+        assert!(twitch_redeem_plan("7", song, &"x".repeat(501), "", "tx1").is_err());
     }
 
     #[test]
@@ -6307,6 +6455,11 @@ mod tests {
             bilibili_shell_document(&json!({ "status": 500, "body": "<html>" })),
             Err("Bilibili returned HTTP 500".to_owned())
         );
+        assert!(bilibili_shell_document(&json!({
+            "status": 200,
+            "body": "x".repeat(MAX_EXTERNAL_FETCH_BYTES + 1),
+        }))
+        .is_err());
         assert!(bilibili_shell_document(&json!({ "body": "{}" })).is_err());
         assert!(bilibili_shell_document(&json!({ "status": 200 })).is_err());
         assert!(bilibili_shell_document(&json!(null)).is_err());
@@ -6470,6 +6623,10 @@ mod tests {
             external_load_error_text("soundcloud", "  HTTP 503  "),
             "HTTP 503"
         );
+        assert_eq!(
+            external_load_error_text("soundcloud", &"x".repeat(600)).len(),
+            500
+        );
         // A blank message names the platform; a blank platform
         // (the card list default) names none instead of trailing
         // off after "from".
@@ -6525,6 +6682,12 @@ mod tests {
             Err("Rumble returned HTTP 500".to_owned())
         );
         assert!(rumble_shell_document(&json!({ "status": 200, "challenge": false })).is_err());
+        assert!(rumble_shell_document(&json!({
+            "status": 200,
+            "text": "x".repeat(MAX_EXTERNAL_FETCH_BYTES + 1),
+            "challenge": false,
+        }))
+        .is_err());
         // A malformed answer names itself, never HTTP 0, and a
         // challenge flag that is not a boolean is not a pass.
         for answer in [
@@ -6789,6 +6952,29 @@ mod tests {
                     }]},
                 ]}],
             }}}}),
+            // Trailing-dot and percent-encoded loopback read as
+            // loopback to the URL parser, not as public names.
+            json!({ "code": 0, "data": { "live_status": 1, "playurl_info": { "playurl": {
+                "stream": [{ "format_name": "ts", "codec": [{
+                    "codec_name": "avc", "current_qn": 10000,
+                    "base_url": "/live/index.m3u8",
+                    "url_info": [{ "host": "https://127.0.0.1.", "extra": "" }],
+                }] }],
+            }}} }),
+            json!({ "code": 0, "data": { "live_status": 1, "playurl_info": { "playurl": {
+                "stream": [{ "format_name": "ts", "codec": [{
+                    "codec_name": "avc", "current_qn": 10000,
+                    "base_url": "/live/index.m3u8",
+                    "url_info": [{ "host": "https://%31%32%37.0.0.1", "extra": "" }],
+                }] }],
+            }}} }),
+            json!({ "code": 0, "data": { "live_status": 1, "playurl_info": { "playurl": {
+                "stream": [{ "format_name": "ts", "codec": [{
+                    "codec_name": "avc", "current_qn": 10000,
+                    "base_url": "/live/index.m3u8",
+                    "url_info": [{ "host": "https://printer.local.", "extra": "" }],
+                }] }],
+            }}} }),
             json!({ "data": {} }),
         ] {
             assert!(bilibili_live_load(&item, &doc, 0.0).is_err(), "{doc}");

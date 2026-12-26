@@ -1772,8 +1772,10 @@ pub fn downloaded_file_mime_type(download: &Download, file: &DownloadFile) -> Op
 }
 
 /// Downloads from an array or the store's `{id: download}` map,
-/// newest id first either way. A map record without its own id takes
-/// the key, as the store keys are the ids.
+/// newest id first either way. The store keys are the ids, so a
+/// positive key wins over a missing, null or mismatched inner id;
+/// duplicate positive ids collapse to the first row, since two
+/// rows sharing an id would both drive the same shell job.
 pub fn downloads_from_value(doc: &Value) -> Vec<Download> {
     let mut downloads: Vec<Download> = match doc.as_array() {
         Some(items) => items.iter().map(Download::from_value).collect(),
@@ -1783,8 +1785,10 @@ pub fn downloads_from_value(doc: &Value) -> Vec<Download> {
                 map.iter()
                     .map(|(key, value)| {
                         let mut download = Download::from_value(value);
-                        if value.get("id").is_none() {
-                            download.id = key.parse().unwrap_or(0);
+                        if let Ok(key_id) = key.parse::<i64>() {
+                            if key_id > 0 {
+                                download.id = key_id;
+                            }
                         }
                         download
                     })
@@ -1793,6 +1797,8 @@ pub fn downloads_from_value(doc: &Value) -> Vec<Download> {
             .unwrap_or_default(),
     };
     downloads.sort_by_key(|download| std::cmp::Reverse(download.id));
+    let mut seen = HashSet::new();
+    downloads.retain(|download| download.id <= 0 || seen.insert(download.id));
     downloads
 }
 
@@ -2231,19 +2237,42 @@ pub fn download_action_icon_path(action_id: &str) -> Option<&'static str> {
 
 /// The shell command for a row's file action, with the same
 /// `{"id": …}` argument the pause/resume/cancel commands take.
-/// `None` for every other action, and for a row without a real id:
-/// those never reach the shell.
+/// `open` is Show in Folder, so it asks the shell for the folder;
+/// without `folder` the shell opens the file itself. `None` for
+/// every other action, and for a row without a real id: those
+/// never reach the shell.
 pub fn download_file_command(action_id: &str, id: i64) -> Option<(&'static str, Value)> {
     if id <= 0 {
         return None;
     }
-    let command = match action_id {
-        "log" => "ytdlp_download_log",
-        "open" => "ytdlp_download_open",
-        "remove-file" => "ytdlp_download_remove_file",
+    let (command, args) = match action_id {
+        "log" => ("ytdlp_download_log", serde_json::json!({ "id": id })),
+        "open" => (
+            "ytdlp_download_open",
+            serde_json::json!({ "id": id, "folder": true }),
+        ),
+        "remove-file" => (
+            "ytdlp_download_remove_file",
+            serde_json::json!({ "id": id }),
+        ),
         _ => return None,
     };
-    Some((command, serde_json::json!({ "id": id })))
+    Some((command, args))
+}
+
+/// A shell reply carrying an `error` message, capped like the
+/// invoke error line. Such a reply is a failure however the rest
+/// of it is shaped; reading it as success would claim a resume,
+/// folder open or file removal that never happened.
+pub fn download_reply_error(reply: &Value) -> Option<String> {
+    let error = reply.get("error")?.as_str()?.trim();
+    (!error.is_empty()).then(|| {
+        if error.chars().count() > 300 {
+            format!("{}…", error.chars().take(300).collect::<String>())
+        } else {
+            error.to_owned()
+        }
+    })
 }
 
 /// The shell command resuming one paused or interrupted download,
@@ -2259,6 +2288,9 @@ pub fn download_resume_command(id: i64) -> Option<(&'static str, Value)> {
 /// `Err` is the message for the row's error line (with its Retry
 /// button): no such download, or still paused/interrupted.
 pub fn download_resume_reply_text(reply: &Value) -> Result<String, String> {
+    if let Some(error) = download_reply_error(reply) {
+        return Err(error);
+    }
     match reply {
         Value::Bool(false) | Value::Null => Err(tr(
             "Downloads.No Such Download",
@@ -2321,12 +2353,14 @@ pub fn download_log_text(reply: &Value) -> Option<String> {
         Value::Object(fields) => fields
             .get("lines")
             .and_then(Value::as_array)
-            .map(|lines| {
+            .and_then(|lines| {
+                // A lines array holding non-strings is a reply this
+                // row never understood, not an empty log.
                 lines
                     .iter()
-                    .filter_map(Value::as_str)
-                    .collect::<Vec<_>>()
-                    .join("\n")
+                    .map(Value::as_str)
+                    .collect::<Option<Vec<_>>>()
+                    .map(|lines| lines.join("\n"))
             })
             .or_else(|| {
                 ["log", "text", "output"]
@@ -3089,31 +3123,34 @@ fn download_row(
                             "The shell has no download with that id.",
                         ),
                     ))),
-                    Ok(reply) => match action_id {
-                        "log" => match download_log_text(&reply) {
-                            Some(text) => log_text.set(Some(
-                                Some(text)
-                                    .filter(|text| !text.trim().is_empty())
-                                    .unwrap_or_else(|| {
-                                        tr("Downloads.Log.Empty", "No log was recorded.")
-                                    }),
+                    Ok(reply) => match download_reply_error(&reply) {
+                        Some(error) => failure.set(Some((action_id, error))),
+                        None => match action_id {
+                            "log" => match download_log_text(&reply) {
+                                Some(text) => log_text.set(Some(
+                                    Some(text)
+                                        .filter(|text| !text.trim().is_empty())
+                                        .unwrap_or_else(|| {
+                                            tr("Downloads.Log.Empty", "No log was recorded.")
+                                        }),
+                                )),
+                                None => failure.set(Some((
+                                    action_id,
+                                    tr(
+                                        "Downloads.Log.Unreadable",
+                                        "The shell reply could not be read.",
+                                    ),
+                                ))),
+                            },
+                            "open" => file_status.set(tr(
+                                "Downloads.Opened In Folder",
+                                "Opened in the file manager.",
                             )),
-                            None => failure.set(Some((
-                                action_id,
-                                tr(
-                                    "Downloads.Log.Unreadable",
-                                    "The shell reply could not be read.",
-                                ),
-                            ))),
+                            _ => {
+                                removed.set(true);
+                                file_status.set(tr("Downloads.File Removed", "File removed."));
+                            }
                         },
-                        "open" => file_status.set(tr(
-                            "Downloads.Opened In Folder",
-                            "Opened in the file manager.",
-                        )),
-                        _ => {
-                            removed.set(true);
-                            file_status.set(tr("Downloads.File Removed", "File removed."));
-                        }
                     },
                 }
             }),
@@ -3287,6 +3324,14 @@ fn download_row(
                                     } else {
                                         !action.enabled
                                             || on_action.is_none()
+                                            // No real id, no caller action:
+                                            // id 0 would drive whichever
+                                            // row the caller finds first.
+                                            || id <= 0
+                                            // A removed file cannot play
+                                            // or queue any more.
+                                            || (removed.get()
+                                                && matches!(action.id, "play" | "queue"))
                                             // A resumed row no longer waits
                                             // in the queue, so it cannot move.
                                             || (resumed.get()
@@ -10282,6 +10327,21 @@ mod tests {
         );
         assert_eq!(sections.finished.len(), 1);
         assert_eq!(sections.canceled.len(), 1);
+        // The store key is the id: a null or mismatched inner id
+        // takes the key instead of becoming a dead or duplicate row.
+        let keyed = downloads_from_value(&json!({
+            "7": {"id": null, "status": "queued"},
+            "8": {"id": 7, "status": "queued"},
+            "9": {"status": "queued"}
+        }));
+        assert_eq!(keyed.iter().map(|d| d.id).collect::<Vec<_>>(), [9, 8, 7]);
+        // Duplicate positive ids in an array collapse to one row.
+        let dupes = downloads_from_value(&json!([
+            {"id": 3, "status": "queued"},
+            {"id": 3, "status": "downloading"},
+            {"id": 0, "status": "failed"}
+        ]));
+        assert_eq!(dupes.iter().map(|d| d.id).collect::<Vec<_>>(), [3, 0]);
     }
 
     #[test]
@@ -10292,9 +10352,10 @@ mod tests {
             download_file_command("log", 7),
             Some(("ytdlp_download_log", json!({ "id": 7 })))
         );
+        // Show in Folder asks for the folder, not the file itself.
         assert_eq!(
             download_file_command("open", 7),
-            Some(("ytdlp_download_open", json!({ "id": 7 })))
+            Some(("ytdlp_download_open", json!({ "id": 7, "folder": true })))
         );
         assert_eq!(
             download_file_command("remove-file", 7),
@@ -10364,6 +10425,18 @@ mod tests {
         assert_eq!(
             download_log_text(&json!({ "lines": [] })),
             Some(String::new())
+        );
+        // Non-string log lines are an unreadable reply, not an
+        // empty log; an error reply is a failure, not a success.
+        assert_eq!(download_log_text(&json!({ "lines": [42, null] })), None);
+        assert_eq!(
+            download_reply_error(&json!({ "error": "download-not-found" })).as_deref(),
+            Some("download-not-found")
+        );
+        assert_eq!(download_reply_error(&json!({ "error": "  " })), None);
+        assert_eq!(
+            download_resume_reply_text(&json!({ "error": "invalid-download" })),
+            Err("invalid-download".to_owned())
         );
         assert_eq!(download_log_text(&json!(false)), None);
         assert_eq!(download_log_text(&Value::Null), None);

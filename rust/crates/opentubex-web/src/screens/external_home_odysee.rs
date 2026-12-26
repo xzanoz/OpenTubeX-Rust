@@ -124,6 +124,18 @@ pub fn odysee_search_followup_request(
     if ids.is_empty() || !od::SEARCH_TYPES.contains(&search_type) {
         return None;
     }
+    // The follow-up body carries the IDs: keep it to one valid,
+    // deduplicated lighthouse page whoever handed them over.
+    let mut seen = std::collections::HashSet::new();
+    let ids: Vec<&str> = ids
+        .iter()
+        .map(String::as_str)
+        .filter(|id| od::is_claim_id(id) && seen.insert(*id))
+        .take(od::PAGE_SIZE as usize)
+        .collect();
+    if ids.is_empty() {
+        return None;
+    }
     Some(rpc_request(
         "claim_search",
         serde_json::json!({
@@ -175,17 +187,14 @@ fn nested_https(claim: &Value, keys: &[&str]) -> String {
     platform_normalize::https_url(current.as_str())
 }
 
-fn tags(claim: &Value) -> Vec<String> {
+fn tags(claim: &Value) -> Vec<&str> {
+    // Borrowed, not cloned: a claim can carry a page-sized tag
+    // list, and only membership is ever read.
     claim
         .get("value")
         .and_then(|value| value.get("tags"))
         .and_then(Value::as_array)
-        .map(|tags| {
-            tags.iter()
-                .filter_map(Value::as_str)
-                .map(str::to_owned)
-                .collect()
-        })
+        .map(|tags| tags.iter().filter_map(Value::as_str).collect())
         .unwrap_or_default()
 }
 
@@ -231,8 +240,7 @@ fn item(claim: &Value, now_ms: i64) -> Option<ExternalItem> {
         claim
     };
     let value = content.get("value")?;
-    let claim_tags = tags(content);
-    let tag_refs: Vec<&str> = claim_tags.iter().map(String::as_str).collect();
+    let tag_refs = tags(content);
     let released = seconds(value.get("release_time")).or_else(|| seconds(content.get("timestamp")));
     // `Number(value.fee?.amount) > 0`: a missing amount is NaN.
     let fee_amount = value
@@ -380,8 +388,11 @@ pub fn odysee_home_page(
         .and_then(|pages| platform_normalize::count(Some(pages)))
         .unwrap_or(0.0)
         .ceil() as u32;
+    // One planned page asks for PAGE_SIZE claims; more in one
+    // answer belong to the next page (see PeerTube's page).
     let results = claims(doc)?
         .into_iter()
+        .take(od::PAGE_SIZE as usize)
         .filter_map(|claim| item(claim, now_ms))
         .map(ExternalResult::Item)
         .collect();
@@ -417,12 +428,15 @@ pub fn odysee_search_page(
     } else {
         claims(claims_doc)?
     };
-    let ordered = ids.iter().filter_map(|id| {
-        claims
-            .iter()
-            .find(|claim| claim.get("claim_id").and_then(Value::as_str) == Some(id.as_str()))
-            .copied()
-    });
+    // First claim of each ID wins, indexed once: finding each
+    // ID by scanning the answer is quadratic in its size.
+    let mut by_id: std::collections::HashMap<&str, &Value> = std::collections::HashMap::new();
+    for claim in &claims {
+        if let Some(id) = claim.get("claim_id").and_then(Value::as_str) {
+            by_id.entry(id).or_insert(claim);
+        }
+    }
+    let ordered = ids.iter().filter_map(|id| by_id.get(id.as_str()).copied());
     let results: Vec<ExternalResult> = if search_type == "channels" {
         ordered
             .filter_map(channel)
@@ -679,6 +693,22 @@ mod tests {
         assert_eq!(request.body["params"]["page_size"], 2);
         assert_eq!(request.body["params"]["no_totals"], true);
         assert_eq!(odysee_search_followup_request(&[], "videos"), None);
+        // Invalid and repeated IDs never reach the follow-up body.
+        let messy = vec![
+            "not-a-claim".to_owned(),
+            VIDEO_ID.to_owned(),
+            VIDEO_ID.to_owned(),
+        ];
+        let ExternalRequest::Post(request) =
+            odysee_search_followup_request(&messy, "videos").unwrap()
+        else {
+            panic!("follow-up plans a POST");
+        };
+        assert_eq!(request.body["params"]["claim_ids"], json!([VIDEO_ID]));
+        assert_eq!(
+            odysee_search_followup_request(&["not-a-claim".to_owned()], "videos"),
+            None
+        );
         assert_eq!(odysee_search_followup_request(&ids, "playlists"), None);
 
         // claim_search answers out of hit order; the page does not.

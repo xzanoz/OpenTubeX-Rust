@@ -560,14 +560,16 @@ pub fn destination_from_deep_link(url: &str) -> Option<Destination> {
         Some(index) => (&rest[..index], &rest[index..]),
         None => (rest, ""),
     };
+    // One trailing dot is the same host (`www.youtube.com.`
+    // is a valid spelling a shared link can carry).
     let host = authority
         .rsplit('@')
         .next()
         .unwrap_or_default()
         .split(':')
         .next()
-        .unwrap_or_default()
-        .to_ascii_lowercase();
+        .unwrap_or_default();
+    let host = host.strip_suffix('.').unwrap_or(host).to_ascii_lowercase();
     let short_host = matches!(host.as_str(), "youtu.be" | "www.youtu.be");
     if !short_host
         && !matches!(
@@ -616,8 +618,19 @@ pub fn destination_from_deep_link(url: &str) -> Option<Destination> {
         ["playlist"] => deep_link_query(query, "list")
             .and_then(|id| deep_link_id(&id))
             .map(|id| Destination::Route(Route::Playlist { id })),
+        // Byte caps, not character caps: the hash route
+        // percent-encodes every non-ASCII byte, so a
+        // 512-character multibyte query would pass here and
+        // then have its tab silently dropped by the session
+        // sanitizer's url cap. Control characters never
+        // belong in a query or tag either; they only spoof
+        // the tab label.
         ["results"] => deep_link_query(query, "search_query")
-            .filter(|query| !query.trim().is_empty() && query.chars().count() <= 512)
+            .filter(|query| {
+                !query.trim().is_empty()
+                    && query.len() <= 512
+                    && !query.chars().any(char::is_control)
+            })
             .map(|query| Destination::Route(Route::Search { query })),
         ["channel", id, rest @ ..] => deep_link_id(id).map(|id| {
             Destination::Route(Route::Channel {
@@ -638,7 +651,7 @@ pub fn destination_from_deep_link(url: &str) -> Option<Destination> {
         }
         ["hashtag", tag, ..] => {
             let tag = deep_link_decode(tag);
-            (!tag.trim().is_empty() && tag.chars().count() <= 128)
+            (!tag.trim().is_empty() && tag.len() <= 128 && !tag.chars().any(char::is_control))
                 .then_some(Destination::Route(Route::Hashtag { tag }))
         }
         ["post", id, ..] => deep_link_id(id).map(|id| Destination::Route(Route::Post { id })),
@@ -827,15 +840,46 @@ fn cycle_tab<'a>(tabs: &'a [TabState], active: &str, forward: bool) -> Option<&'
 /// one). Answers whether a tab matched; the caller saves
 /// through the usual session effect. An incognito tab
 /// toggles in memory only, since it never persists.
-fn toggle_tab_pinned(tabs: &mut Vec<TabState>, id: &str) -> bool {
-    let Some(index) = tabs.iter().position(|tab| tab.id == id) else {
+fn toggle_tab_pinned(tabs: &mut [TabState], id: &str) -> bool {
+    let Some(tab) = tabs.iter_mut().find(|tab| tab.id == id) else {
         return false;
     };
-    let mut tab = tabs.remove(index);
     tab.pinned = !tab.pinned;
-    let edge = tabs.iter().filter(|other| other.pinned).count();
-    tabs.insert(edge, tab);
+    // Stable partition, not just moving this tab to the
+    // edge: a restored or merged strip can hold pinned tabs
+    // scattered among unpinned ones, and the edge insert
+    // alone would leave the block broken.
+    tabs.sort_by_key(|tab| !tab.pinned);
     true
+}
+
+/// Reopens the most recently closed tab, keeping its pinned
+/// flag and stored title, and returns its fresh id for the
+/// caller to activate. `None` at [`MAX_SESSION_TABS`] with
+/// the closed stack untouched, so the tab is still there to
+/// reopen after another closes instead of being popped and
+/// lost. Incognito and unknown-hash entries never reopen
+/// (closing and restoring already keep them out; this is
+/// the last gate) and drop so the next entry can.
+fn reopen_tab(tabs: &mut Vec<TabState>, closed: &mut Vec<TabState>) -> Option<String> {
+    if tabs.len() >= MAX_SESSION_TABS {
+        return None;
+    }
+    while let Some(mut tab) = closed.pop() {
+        if tab.incognito || matches!(tab.destination, Destination::Unknown(_)) {
+            continue;
+        }
+        tab.id = fresh_tab_id(tabs, closed);
+        let id = tab.id.clone();
+        if tab.pinned {
+            let edge = tabs.iter().filter(|other| other.pinned).count();
+            tabs.insert(edge, tab);
+        } else {
+            tabs.push(tab);
+        }
+        return Some(id);
+    }
+    None
 }
 
 /// One sanitized tab as the shell session stores it.
@@ -1078,6 +1122,10 @@ fn merge_open_tabs(
         .first()
         .map(|tab| tab.id.clone())
         .unwrap_or_else(|| "main".to_owned());
+    // Only the first open tab naming the active id claims
+    // it; a duplicate id later in the list is a different
+    // tab and must not steal the shown one.
+    let mut active_claimed = false;
     for tab in open {
         // The startup hash often names a tab the session already
         // restored (reloading #/trending): reuse that tab instead
@@ -1089,21 +1137,31 @@ fn merge_open_tabs(
                 .find(|held| held.destination == tab.destination && held.incognito == tab.incognito)
         });
         if let Some(Some(held)) = held {
-            if tab.id == open_active {
+            if tab.id == open_active && !active_claimed {
                 active = held.id.clone();
+                active_claimed = true;
             }
             continue;
         }
-        let id = if tabs.iter().any(|held| held.id == tab.id) {
+        // A closed tab holding the same id counts as a
+        // collision too: reopening it later must not
+        // duplicate this tab's id in the strip.
+        let id = if tabs.iter().chain(closed).any(|held| held.id == tab.id) {
             fresh_tab_id(&tabs, closed)
         } else {
             tab.id.clone()
         };
-        if tab.id == open_active {
+        if tab.id == open_active && !active_claimed {
             active = id.clone();
+            active_claimed = true;
         }
         tabs.push(TabState { id, ..tab });
     }
+    // Appending can scatter pinned tabs (the already-open
+    // pinned ones land after restored unpinned ones); the
+    // pinned block goes first again, relative order kept,
+    // before the cap trim so pinned tabs survive it.
+    tabs.sort_by_key(|tab| !tab.pinned);
     // Restored plus already-open can pass the cap even though
     // each side respected it: drop from the tail, never the
     // active tab.
@@ -15312,15 +15370,22 @@ pub fn AppShell(#[prop(optional)] data: Option<AppData>) -> impl IntoView {
         }
     });
 
-    // Reopens the most recently closed tab as a new active
-    // tab. With an empty local stack (fresh start) the saved
-    // session's closed stack is asked first, and a session
-    // with no closed tabs restores whole instead.
+    // Reopens the most recently closed tab as the active
+    // tab, pin and title kept. With an empty local stack
+    // (fresh start) the saved session's closed stack is
+    // asked first, and a session with no closed tabs merges
+    // in instead of replacing the strip.
     let reopen_closed_tab = Callback::new(move |()| {
+        let mut open = tabs.get_untracked();
         let mut closed = closed_tabs.get_untracked();
-        if let Some(tab) = closed.pop() {
-            closed_tabs.set(closed);
-            open_new_tab.run(tab.destination);
+        if !closed.is_empty() {
+            // At the cap reopen_tab leaves the stack alone,
+            // so nothing is popped and lost.
+            if let Some(id) = reopen_tab(&mut open, &mut closed) {
+                tabs.set(open);
+                closed_tabs.set(closed);
+                activate_tab.run(id);
+            }
             return;
         }
         if !in_tauri_shell() {
@@ -15330,21 +15395,37 @@ pub fn AppShell(#[prop(optional)] data: Option<AppData>) -> impl IntoView {
             "tab_session_load",
             json!({}),
             Box::new(move |reply| {
-                let Some((saved, active, mut saved_closed)) =
+                let Some((saved, _active, mut saved_closed)) =
                     reply.ok().and_then(|session| tabs_from_session(&session))
                 else {
                     return;
                 };
-                match saved_closed.pop() {
-                    Some(tab) => {
-                        closed_tabs.set(saved_closed);
-                        open_new_tab.run(tab.destination);
-                    }
-                    None => {
-                        tabs.set(saved);
-                        closed_tabs.set(saved_closed);
-                        activate_tab.run(active);
-                    }
+                if saved_closed.is_empty() {
+                    // Nothing closed to reopen: merge the saved
+                    // session in like RestoreSession instead of
+                    // replacing the strip, which would drop
+                    // every open tab (incognito included).
+                    let (merged, merged_active) = merge_open_tabs(
+                        saved,
+                        &saved_closed,
+                        tabs.get_untracked(),
+                        &active_tab.get_untracked(),
+                        false,
+                    );
+                    tabs.set(merged);
+                    closed_tabs.set(saved_closed);
+                    activate_tab.run(merged_active);
+                    return;
+                }
+                let mut open = tabs.get_untracked();
+                let reopened = reopen_tab(&mut open, &mut saved_closed);
+                // Adopt the saved stack either way (the local
+                // one was empty): at the cap the entry stays
+                // on it for a later reopen.
+                closed_tabs.set(saved_closed);
+                if let Some(id) = reopened {
+                    tabs.set(open);
+                    activate_tab.run(id);
                 }
             }),
         );
@@ -17346,6 +17427,8 @@ mod tests {
                     query: "rust lang tutorial".into(),
                 })),
             ),
+            // A trailing-dot host is the same host.
+            ("https://www.youtube.com./watch?v=abc", watch("abc")),
             (
                 "https://www.youtube.com/feed/subscriptions",
                 Some(Destination::Route(Route::Subscriptions)),
@@ -17394,6 +17477,17 @@ mod tests {
             ),
             format!("https://www.youtube.com/hashtag/{}", "a".repeat(129)),
             format!("https://www.youtube.com/watch?v={}", "a".repeat(5000)),
+            // Multibyte payloads count by bytes: percent-
+            // encoding would push the hash route past the
+            // session url cap and the tab would drop on save.
+            format!(
+                "https://www.youtube.com/results?search_query={}",
+                "%C3%A9".repeat(300)
+            ),
+            format!("https://www.youtube.com/hashtag/{}", "%C3%A9".repeat(100)),
+            // Control characters spoof the tab label.
+            "https://www.youtube.com/results?search_query=a%0Ab".to_owned(),
+            "https://www.youtube.com/hashtag/a%1Bb".to_owned(),
         ] {
             assert_eq!(destination_from_deep_link(&url), None);
         }
@@ -18304,6 +18398,63 @@ mod tests {
             false,
         );
         assert_eq!(merged.len(), 3);
+
+        // Reopening keeps the pinned flag and stored title
+        // and lands at the pinned block's edge; an incognito
+        // entry on the stack drops instead of reopening as a
+        // normal tab.
+        let mut strip = vec![
+            TabState::new("main".into(), home.clone(), false),
+            TabState::new("b".into(), search.clone(), false),
+        ];
+        strip[0].pinned = true;
+        let mut pinned_closed = TabState::new("gone".into(), watch.clone(), false);
+        pinned_closed.pinned = true;
+        pinned_closed.title = "Kept title".into();
+        let mut stack = vec![
+            pinned_closed,
+            TabState::new("secret".into(), watch.clone(), true),
+        ];
+        let reopened = reopen_tab(&mut strip, &mut stack).expect("reopens");
+        assert!(stack.is_empty());
+        assert_eq!(strip[1].id, reopened);
+        assert!(strip[1].pinned);
+        assert_eq!(strip[1].title, "Kept title");
+        assert_eq!(strip[1].destination, watch);
+        assert_eq!(reopen_tab(&mut strip, &mut stack), None);
+
+        // Toggling pin on a scattered strip restores the
+        // pinned block instead of only moving the one tab.
+        let mut scattered = vec![
+            TabState::new("a".into(), home.clone(), false),
+            TabState::new("b".into(), search.clone(), false),
+            TabState::new("c".into(), watch.clone(), false),
+        ];
+        scattered[2].pinned = true;
+        assert!(toggle_tab_pinned(&mut scattered, "a"));
+        assert_eq!(
+            scattered
+                .iter()
+                .map(|tab| tab.id.as_str())
+                .collect::<Vec<_>>(),
+            ["a", "c", "b"]
+        );
+
+        // A merge puts pinned tabs first again, and an open
+        // tab whose id a closed tab holds gets a fresh id.
+        let mut pinned_open = TabState::new("main".into(), watch.clone(), false);
+        pinned_open.pinned = true;
+        let (merged, merged_active) = merge_open_tabs(
+            vec![TabState::new("saved".into(), home.clone(), false)],
+            &[TabState::new("main".into(), search.clone(), false)],
+            vec![pinned_open],
+            "main",
+            false,
+        );
+        assert_eq!(merged.len(), 2);
+        assert!(merged[0].pinned);
+        assert_ne!(merged[0].id, "main");
+        assert_eq!(merged_active, merged[0].id);
     }
 
     #[test]
@@ -18320,6 +18471,11 @@ mod tests {
             .collect();
         assert_eq!(open_tab(&mut tabs, &[], watch.clone(), false), None);
         assert_eq!(tabs.len(), MAX_SESSION_TABS);
+        // Reopening at the cap leaves the closed stack
+        // untouched instead of popping and losing the tab.
+        let mut stack = vec![tab("gone".into(), watch.clone(), false)];
+        assert_eq!(reopen_tab(&mut tabs, &mut stack), None);
+        assert_eq!(stack.len(), 1);
         // Saving caps at the same bound and keeps the active
         // tab even when it sits past the tail cut.
         let last = format!("t{}", MAX_SESSION_TABS - 1);

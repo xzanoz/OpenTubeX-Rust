@@ -268,7 +268,9 @@ pub fn soundcloud_search_plan(
     let pathname = sc::search_path(search_type)
         .ok_or_else(|| format!("SoundCloud can't search for {search_type}"))?;
     let query = query.trim();
-    if query.is_empty() {
+    // The search box caps at 200 characters; a longer query only
+    // bloats the planned URL, so it plans nothing here too.
+    if query.is_empty() || query.chars().count() > 200 {
         return Ok(None);
     }
     let first = format!(
@@ -545,6 +547,10 @@ mod tests {
             assert_eq!(plan.pathname, path);
         }
         assert_eq!(soundcloud_search_plan("  ", "tracks", None), Ok(None));
+        assert_eq!(
+            soundcloud_search_plan(&"x".repeat(201), "tracks", None),
+            Ok(None)
+        );
         assert_eq!(
             soundcloud_search_plan("lofi", "albums", None),
             Err("SoundCloud can't search for albums".to_owned())

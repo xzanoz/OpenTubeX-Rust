@@ -119,7 +119,9 @@ pub fn peertube_search_url(
 ) -> Option<String> {
     let endpoint = core::search_endpoint(search_type)?;
     let terms = query.trim();
-    if terms.is_empty() {
+    // The search box caps at 200 characters; a longer query only
+    // bloats the planned URL, so it plans nothing here too.
+    if terms.is_empty() || terms.chars().count() > 200 {
         return None;
     }
     Some(format!(
@@ -403,10 +405,14 @@ fn page(
     continuation: Option<&str>,
     mut to_card: impl FnMut(&Value) -> Option<ExternalCard>,
 ) -> PeerTubePage {
+    // One planned page asks for PAGE_SIZE entries and the next
+    // offset advances by that much: entries past it in one
+    // answer belong to the next page, and showing them now
+    // would duplicate them there (and render without bound).
     let entries: Vec<&Value> = doc
         .get("data")
         .and_then(Value::as_array)
-        .map(|entries| entries.iter().collect())
+        .map(|entries| entries.iter().take(core::PAGE_SIZE as usize).collect())
         .unwrap_or_default();
     let total = count(doc, "total");
     PeerTubePage {
@@ -658,6 +664,10 @@ mod tests {
         assert!(peertube_search_url(None, "cats", "playlists", None)
             .is_some_and(|url| url.contains("/search/video-playlists?")));
         assert_eq!(peertube_search_url(None, "   ", "videos", None), None);
+        assert_eq!(
+            peertube_search_url(None, &"x".repeat(201), "videos", None),
+            None
+        );
         assert_eq!(peertube_search_url(None, "cats", "users", None), None);
     }
 
@@ -835,8 +845,10 @@ mod tests {
         // A full first page of a longer list continues at 20,
         // and the planner plans exactly that offset.
         let mut full = json!({ "total": 45 });
-        full["data"] = Value::Array(vec![video(); 20]);
+        // Entries past one page belong to the next offset.
+        full["data"] = Value::Array(vec![video(); 30]);
         let page = peertube_search_page(&full, "videos", None);
+        assert_eq!(page.cards.len(), 20);
         assert_eq!(page.continuation.as_deref(), Some("20"));
         assert_eq!(page.total, Some(45));
         assert!(

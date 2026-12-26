@@ -110,7 +110,9 @@ pub fn rumble_search_plan(
         return None;
     }
     let terms = query.trim();
-    if terms.is_empty() {
+    // The search box caps at 200 characters; a longer query only
+    // bloats the planned URL, so it plans nothing here too.
+    if terms.is_empty() || terms.chars().count() > 200 {
         return None;
     }
     let page = rum::page_number(continuation)?;
@@ -615,6 +617,9 @@ fn parse_video_results(html: &str) -> Vec<RumbleCard> {
 /// serves both shapes shows each video once.
 fn parse_home_results(html: &str) -> Vec<RumbleCard> {
     let mut cards = parse_grid_results(html);
+    if cards.len() >= 500 {
+        return cards;
+    }
     for card in parse_video_results(html) {
         let seen = cards.iter().any(|seen| match (seen, &card) {
             (RumbleCard::Item(seen), RumbleCard::Item(item)) => seen.id == item.id,
@@ -633,6 +638,9 @@ fn parse_home_results(html: &str) -> Vec<RumbleCard> {
 fn parse_grid_results(html: &str) -> Vec<RumbleCard> {
     let mut cards: Vec<RumbleCard> = Vec::new();
     for (start, tag) in opening_tags(html, "rum-videos-grid") {
+        if cards.len() >= 500 {
+            break;
+        }
         let after = html[start + tag.len()..].trim_start();
         let Some((script_at, script_tag)) = opening_tags(after, "script").into_iter().next() else {
             continue;
@@ -652,6 +660,9 @@ fn parse_grid_results(html: &str) -> Vec<RumbleCard> {
             continue;
         };
         for video in videos {
+            if cards.len() >= 500 {
+                break;
+            }
             let Some(item) = parse_listed_video(video) else {
                 continue;
             };
@@ -833,9 +844,13 @@ fn parse_channel_results(html: &str) -> Vec<RumbleCard> {
         if let Some(url) = url {
             // A later rule for the same class replaces the
             // earlier one, as the source's map and the CSS
-            // cascade both read it.
-            let url = image_url(Some(url));
-            avatars.insert(key.to_owned(), url);
+            // cascade both read it. New classes past the cap
+            // (twice the card cap) drop: a crafted page can
+            // name a rule per byte, and only shown cards read it.
+            if avatars.len() < 1000 || avatars.contains_key(key) {
+                let url = image_url(Some(url));
+                avatars.insert(key.to_owned(), url);
+            }
         }
         from = key_end.max(from + found + 1);
     }
@@ -966,6 +981,10 @@ Second line</p></a></article>
             "https://rumble.com/search/channel?q=a%26b%7Ec&page=3"
         );
         assert_eq!(rumble_search_plan("  ", RumbleListKind::Videos, None), None);
+        assert_eq!(
+            rumble_search_plan(&"x".repeat(201), RumbleListKind::Videos, None),
+            None
+        );
         assert_eq!(
             rumble_search_plan("example", RumbleListKind::Home, None),
             None

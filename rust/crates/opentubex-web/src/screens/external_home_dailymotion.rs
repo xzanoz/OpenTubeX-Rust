@@ -82,7 +82,9 @@ pub fn dailymotion_video_cards(
         .unwrap_or_default();
     let mut cards: Vec<ExternalCard> = Vec::new();
     let mut seen = std::collections::HashSet::new();
-    for entry in entries {
+    // One planned page asks for PAGE_SIZE entries; more in one
+    // answer belong to the next page (see PeerTube's page).
+    for entry in entries.iter().take(dm::PAGE_SIZE as usize) {
         let Some(item) = video_item(entry, now_ms) else {
             continue;
         };

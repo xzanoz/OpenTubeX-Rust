@@ -125,8 +125,11 @@ pub fn ccc_talk_search_cards(
     page: i64,
 ) -> (Vec<ExternalCard>, Option<String>) {
     let planned = (1..=999_999).contains(&page);
+    // One planned page asks for SEARCH_PAGE_SIZE talks; more in
+    // one answer belong to the next page (see PeerTube's page),
+    // and cloning every row's fields to drop them is waste.
     let (cards, continuation) = cards_from_page(mediaccc::talk_search_page(
-        &event_inputs(doc),
+        &event_inputs(doc, Some(mediaccc::SEARCH_PAGE_SIZE as usize)),
         total_header,
         per_page_header,
         if planned { page } else { 1 },
@@ -143,7 +146,7 @@ pub fn ccc_talk_search_cards(
 /// a conference, and `getLatestItems`' order. Undated talks
 /// sort last, as the channel page sorts them.
 pub fn ccc_recent_talk_cards(doc: &Value, limit: usize) -> Vec<ExternalCard> {
-    let mut items: Vec<Item> = event_inputs(doc)
+    let mut items: Vec<Item> = event_inputs(doc, None)
         .iter()
         .filter_map(|event| mediaccc::parse_event(event.as_ref(), None))
         .collect();
@@ -210,11 +213,12 @@ fn conference_inputs(doc: &Value) -> Vec<Option<ConferenceInput>> {
 }
 
 /// The `events` list as core inputs, same row rule as above.
-fn event_inputs(doc: &Value) -> Vec<Option<EventInput>> {
+fn event_inputs(doc: &Value, limit: Option<usize>) -> Vec<Option<EventInput>> {
     doc.get("events")
         .and_then(Value::as_array)
         .map(|rows| {
             rows.iter()
+                .take(limit.unwrap_or(usize::MAX))
                 .map(|row| {
                     row.is_object().then(|| EventInput {
                         guid: text_field(row, "guid"),
