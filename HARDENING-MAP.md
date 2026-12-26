@@ -16,9 +16,10 @@ sama yang dulu pernah dibuat.
 5. Peninjau mengalihkan pekerja yang mengulang wilayah lama tanpa
    alasan baru (regresi, kode berubah sejak audit terakhir, atau
    temuan peninjau yang belum ditutup).
-6. Tepat 3 pekerja wilayah + 1 peninjau berjalan paralel, wilayah
-   tidak tumpang tindih. Peninjau hanya membaca commit/diff/test
-   terbaru dan wilayah yang tidak sedang dikerjakan.
+6. Tepat 3 pekerja wilayah berjalan paralel, wilayah tidak tumpang
+   tindih. Peninjau dihentikan 26 Des 2026 09.25 MYT atas perintah
+   Zan dan dipindahkan ke pengerasan yt asli; Rust tanpa peninjau
+   sampai Zan menyuruh lain.
 7. Tiap penemuan dilaporkan koordinator ke Zan lewat agen utama,
    tidak menunggu semua pekerja selesai.
 
@@ -70,7 +71,7 @@ Status: `belum` belum disentuh, `jalan` sedang dikerjakan,
 | 8 | `3c722b44..997b8cdf` | hold autoplay bool, trim shakaUrl, label chrome |
 | 9 | `11241b90`, `cbd42107` | offset Takeout kolon ganda, OPML kuadratik, safe-area atas (diperbaiki `89473ed3`) |
 | 10 | titik `cbd42107` | perintah Tauri tanpa gerbang jendela mint, injeksi renderer ke non-renderer |
-| 11 | sesudah `89473ed3` | jalan |
+| 11 | sesudah `89473ed3` | dihentikan 26 Des 2026 09.25 MYT, peninjau pindah ke yt asli |
 
 ## Cara memperbarui
 
