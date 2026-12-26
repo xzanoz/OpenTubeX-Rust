@@ -47,7 +47,17 @@
 //! this tab last loaded or saved (compare-and-swap on the raw
 //! text, re-checked before every write attempt and verified
 //! after it, since `localStorage` has no atomic CAS), so a stale
-//! tab cannot erase a newer tab's state. Saves are queued
+//! tab cannot erase a newer tab's state. The debounced save
+//! runs that check-write-verify inside a Web Lock
+//! (`navigator.locks`, exclusive, named for [`STORAGE_KEY`])
+//! when the browser offers one, so two tabs' normal saves
+//! cannot interleave at all; the page-hide flush deliberately
+//! bypasses the lock, because a lock grant is asynchronous and
+//! the page may be gone before the callback runs, while the
+//! synchronous write in the handler is what survives closing.
+//! That flush, and browsers without Web Locks (insecure
+//! context, older engines), keep the re-check + verify guard.
+//! Saves are queued
 //! through [`queue_save`], which coalesces a burst of changes
 //! into one encode and write and flushes on page-hide, instead
 //! of encoding the whole document on every change. Decode caps
@@ -1075,19 +1085,34 @@ fn can_write(last_saved: Option<&str>, existing: Option<&str>, encoded: &str) ->
     existing == last_saved || existing == Some(encoded)
 }
 
+/// Verdict on the read-back after a write that reported
+/// success. Only the exact text counts as stored: another
+/// document (or none, deleted under us) is a Conflict, and a
+/// blocked read-back is Failed, never a silent Saved — the
+/// write may have landed, but unverified is not saved.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+fn verify_write(stored: Result<Option<&str>, ()>, text: &str) -> Result<bool, SaveOutcome> {
+    match stored {
+        Ok(Some(stored)) if stored == text => Ok(true),
+        Ok(_) => Err(SaveOutcome::Conflict),
+        Err(()) => Err(SaveOutcome::Failed),
+    }
+}
+
 /// One write attempt with the two-tab guard re-checked
 /// immediately before the write and verified after it.
 /// `localStorage` has no atomic compare-and-swap, so the
-/// guard cannot be perfect: another tab can still write
-/// between the re-check and the write. Re-checking before
-/// every attempt (instead of once before the quota retries,
-/// whose re-encodes widen the window to milliseconds) and
-/// verifying after shrink the window to the gap between two
-/// adjacent calls and, when a write does land over ours,
-/// report Conflict instead of a silent Saved. A blocked
-/// read is Failed, not Conflict: private mode must not tell
-/// the user another tab changed their state.
-/// `Ok(true)` stored (or already stored verbatim),
+/// guard cannot be perfect on the paths that bypass the Web
+/// Lock (page-hide, no `navigator.locks`): another tab can
+/// still write between the re-check and the write.
+/// Re-checking before every attempt (instead of once before
+/// the quota retries, whose re-encodes widen the window to
+/// milliseconds) and verifying after shrink the window to
+/// the gap between two adjacent calls and, when a write does
+/// land over ours, report Conflict instead of a silent
+/// Saved. A blocked read is Failed, not Conflict: private
+/// mode must not tell the user another tab changed their
+/// state. `Ok(true)` stored (or already stored verbatim),
 /// `Ok(false)` the write itself failed (quota), `Err` the
 /// outcome to report without trying further trim levels.
 #[cfg(target_arch = "wasm32")]
@@ -1102,10 +1127,23 @@ fn try_write(text: &str, last_saved: Option<&str>) -> Result<bool, SaveOutcome> 
     if !storage_set(STORAGE_KEY, text) {
         return Ok(false);
     }
-    match storage_read(STORAGE_KEY) {
-        Ok(Some(stored)) if stored != text => Err(SaveOutcome::Conflict),
-        _ => Ok(true),
+    let stored = storage_read(STORAGE_KEY);
+    let verdict = verify_write(
+        stored
+            .as_ref()
+            .map(|value| value.as_deref())
+            .map_err(|()| ()),
+        text,
+    );
+    if verdict == Err(SaveOutcome::Failed) {
+        // The write itself succeeded; only the read-back was
+        // blocked. Adopt the written text as the CAS baseline
+        // so the next save does not meet our own document as
+        // a stranger and report a spurious Conflict, while
+        // this save still reports Failed (unverified).
+        LAST_SAVED.with(|slot| *slot.borrow_mut() = Some(text.to_owned()));
     }
+    verdict
 }
 
 /// Saves `encoded` (from [`encode`]). Refuses to overwrite a
@@ -1186,8 +1224,15 @@ pub fn save_encoded(encoded: &str, data: &AppData) -> SaveOutcome {
     // minimal document once. The guard is checked before the
     // drop too, so a conflict does not cost the copy.
     if let Some(minimal) = minimal {
-        if let Ok(existing) = storage_read(STORAGE_KEY) {
-            if can_write(last_saved.as_deref(), existing.as_deref(), &minimal) {
+        match storage_read(STORAGE_KEY) {
+            // Another tab wrote during the retries: that is a
+            // Conflict to report, not a quota Failed, and the
+            // corrupt copy stays (the guard is checked before
+            // the drop, so a conflict does not cost it).
+            Ok(existing) if !can_write(last_saved.as_deref(), existing.as_deref(), &minimal) => {
+                return SaveOutcome::Conflict;
+            }
+            Ok(_) => {
                 storage_remove(CORRUPT_KEY);
                 match try_write(&minimal, last_saved.as_deref()) {
                     Ok(true) => {
@@ -1199,6 +1244,7 @@ pub fn save_encoded(encoded: &str, data: &AppData) -> SaveOutcome {
                     Err(outcome) => return outcome,
                 }
             }
+            Err(()) => {}
         }
     }
     SaveOutcome::Failed
@@ -1232,6 +1278,13 @@ thread_local! {
     static SAVE_TIMER_SCHEDULED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Whether the page-hide flush hooks are installed.
     static FLUSH_HOOKS_INSTALLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Bumped by every [`queue_save`] and every flush that
+    /// takes a pending save. A Web Lock callback captures the
+    /// generation it was requested for; if it changed while
+    /// the lock was queued, a newer save is already queued or
+    /// already flushed synchronously (page-hide), so the
+    /// stale callback must not save or report over it.
+    static SAVE_GENERATION: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// Queues a save of the state `read` returns when the
@@ -1245,6 +1298,7 @@ pub fn queue_save(
     read: impl FnOnce() -> AppData + 'static,
     on_outcome: impl FnOnce(SaveOutcome) + 'static,
 ) {
+    SAVE_GENERATION.with(|slot| slot.set(slot.get().wrapping_add(1)));
     PENDING_SAVE.with(|slot| *slot.borrow_mut() = Some((Box::new(read), Box::new(on_outcome))));
     #[cfg(target_arch = "wasm32")]
     {
@@ -1253,17 +1307,84 @@ pub fn queue_save(
     }
 }
 
-/// Saves the queued state now, if any. Called by the
-/// debounce timer and by the page-hide hooks, so closing or
-/// backgrounding the tab inside the debounce window does
-/// not lose the burst. Safe to call with nothing queued.
+/// Saves the queued state now, if any, synchronously.
+/// Called by the page-hide hooks, so closing or
+/// backgrounding the tab inside the debounce window (or
+/// while a Web Lock grant is still queued) does not lose
+/// the burst, and from inside the lock by
+/// `flush_pending_save_locked`. Safe to call with nothing
+/// queued.
 pub fn flush_pending_save() {
     SAVE_TIMER_SCHEDULED.with(|slot| slot.set(false));
     let pending = PENDING_SAVE.with(|slot| slot.borrow_mut().take());
     if let Some((read, on_outcome)) = pending {
+        SAVE_GENERATION.with(|slot| slot.set(slot.get().wrapping_add(1)));
         let data = read();
         let outcome = save_encoded(&encode(&data), &data);
         on_outcome(outcome);
+    }
+}
+
+/// The debounce timer's flush: the same synchronous save,
+/// but inside an exclusive Web Lock named for
+/// [`STORAGE_KEY`], so the CAS check, write, and verify
+/// cannot interleave with another tab's debounced save.
+/// The pending save stays queued until the lock is granted,
+/// so a page-hide in the meantime still flushes it
+/// synchronously (and bumps the generation, making this
+/// callback a no-op). Without `navigator.locks` (insecure
+/// context, older engine), or if requesting the lock
+/// throws or rejects, falls back to the synchronous flush
+/// with its re-check + verify guard instead of stranding
+/// the save.
+#[cfg(target_arch = "wasm32")]
+fn flush_pending_save_locked() {
+    use leptos::web_sys::js_sys::{Function, Reflect};
+    use wasm_bindgen::{JsCast, JsValue};
+    SAVE_TIMER_SCHEDULED.with(|slot| slot.set(false));
+    if PENDING_SAVE.with(|slot| slot.borrow().is_none()) {
+        return;
+    }
+    let generation = SAVE_GENERATION.with(std::cell::Cell::get);
+    let requested = (|| {
+        let window = leptos::web_sys::window().map(JsValue::from)?;
+        let navigator = Reflect::get(&window, &JsValue::from_str("navigator")).ok()?;
+        let locks = Reflect::get(&navigator, &JsValue::from_str("locks")).ok()?;
+        if locks.is_null() || locks.is_undefined() {
+            return None;
+        }
+        let request = Reflect::get(&locks, &JsValue::from_str("request"))
+            .ok()?
+            .dyn_into::<Function>()
+            .ok()?;
+        let callback = wasm_bindgen::closure::Closure::once_into_js(move || {
+            if SAVE_GENERATION.with(std::cell::Cell::get) == generation {
+                flush_pending_save();
+            }
+            JsValue::UNDEFINED
+        });
+        request
+            .call2(&locks, &JsValue::from_str(STORAGE_KEY), &callback)
+            .ok()
+    })();
+    let Some(promise) = requested else {
+        flush_pending_save();
+        return;
+    };
+    // A rejection before the grant (or a throwing callback)
+    // must not strand the queued save: flush it the
+    // synchronous way, unless a newer save superseded it or
+    // the callback already took it.
+    if let Ok(catch) = Reflect::get(&promise, &JsValue::from_str("catch"))
+        .and_then(|function| function.dyn_into::<Function>().map_err(|_| JsValue::NULL))
+    {
+        let fallback = wasm_bindgen::closure::Closure::once_into_js(move || {
+            if SAVE_GENERATION.with(std::cell::Cell::get) == generation {
+                flush_pending_save();
+            }
+            JsValue::UNDEFINED
+        });
+        let _ = catch.call1(&promise, &fallback);
     }
 }
 
@@ -1285,7 +1406,7 @@ fn schedule_save_timer() {
             .dyn_into::<Function>()
             .ok()?;
         let callback = wasm_bindgen::closure::Closure::once_into_js(|| {
-            flush_pending_save();
+            flush_pending_save_locked();
             JsValue::UNDEFINED
         });
         set_timeout
@@ -1313,23 +1434,29 @@ fn install_flush_hooks() {
     if FLUSH_HOOKS_INSTALLED.with(std::cell::Cell::get) {
         return;
     }
-    FLUSH_HOOKS_INSTALLED.with(|slot| slot.set(true));
     let Some(window) = leptos::web_sys::window().map(JsValue::from) else {
         return;
     };
     let add_listener = |target: &JsValue, event: &str, callback: JsValue| {
-        if let Ok(add) = Reflect::get(target, &JsValue::from_str("addEventListener"))
+        Reflect::get(target, &JsValue::from_str("addEventListener"))
             .and_then(|function| function.dyn_into::<Function>().map_err(|_| JsValue::NULL))
-        {
-            let _ = add.call2(target, &JsValue::from_str(event), &callback);
-        }
+            .is_ok_and(|add| {
+                add.call2(target, &JsValue::from_str(event), &callback)
+                    .is_ok()
+            })
     };
     let on_page_hide = wasm_bindgen::closure::Closure::<dyn FnMut()>::new(flush_pending_save);
-    add_listener(
+    if !add_listener(
         &window,
         "pagehide",
         on_page_hide.as_ref().unchecked_ref::<JsValue>().clone(),
-    );
+    ) {
+        // Not installed: leave the flag clear so the next
+        // queued save retries, instead of silently never
+        // flushing on page-hide for the whole session.
+        return;
+    }
+    FLUSH_HOOKS_INSTALLED.with(|slot| slot.set(true));
     // The listeners live as long as the app.
     on_page_hide.forget();
     if let Ok(document) = Reflect::get(&window, &JsValue::from_str("document")) {
@@ -1345,7 +1472,7 @@ fn install_flush_hooks() {
                     flush_pending_save();
                 }
             });
-            add_listener(
+            let _ = add_listener(
                 &document,
                 "visibilitychange",
                 on_visibility.as_ref().unchecked_ref::<JsValue>().clone(),
@@ -2015,6 +2142,18 @@ mod tests {
         // Document deleted under us: refuse rather than
         // resurrecting stale state over the deletion.
         assert!(!can_write(Some("a"), None, "b"));
+    }
+
+    #[test]
+    fn write_verification_never_reports_unverified_as_saved() {
+        // Read-back is exactly what was written: stored.
+        assert_eq!(verify_write(Ok(Some("b")), "b"), Ok(true));
+        // Another tab's document landed over ours, or ours was
+        // deleted under us: Conflict, not a silent Saved.
+        assert_eq!(verify_write(Ok(Some("c")), "b"), Err(SaveOutcome::Conflict));
+        assert_eq!(verify_write(Ok(None), "b"), Err(SaveOutcome::Conflict));
+        // Blocked read-back: Failed, not a silent Saved.
+        assert_eq!(verify_write(Err(()), "b"), Err(SaveOutcome::Failed));
     }
 
     #[test]

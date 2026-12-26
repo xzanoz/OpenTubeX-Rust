@@ -241,10 +241,11 @@ use crate::screens::extra::{
 use crate::screens::home::{FeedStatus, Home, HomeRecommendations, Subscriptions};
 use crate::screens::library::{History, HistoryEntry, SubscribedChannels, UserPlaylists};
 use crate::screens::misc::{
-    invidious_manifest_src, pairing_state_from_reply, playlist_from_value, resolve_manifest_src,
-    search_results_from_value, ChannelHeader, ChannelInfo, InvidiousInstancesState, PairingAction,
-    PairingState, PlaylistHeader, PlaylistList, SearchKind, SearchResults, SettingDef, Settings,
-    ThemeChange, VideoRow, WatchInfo, WatchShell,
+    invidious_manifest_src, landing_page_route, pairing_state_from_reply, playlist_from_value,
+    resolve_manifest_src, search_results_from_value, sync_deletion_prompt_from_value,
+    ChannelHeader, ChannelInfo, InvidiousInstancesState, PairingAction, PairingState,
+    PlaylistHeader, PlaylistList, SearchKind, SearchResults, SettingDef, Settings,
+    SyncDeletionChoice, SyncDeletionPrompt, ThemeChange, VideoRow, WatchInfo, WatchShell,
 };
 #[cfg(target_arch = "wasm32")]
 use crate::screens::misc::{INVIDIOUS_INSTANCES_STATIC_PATH, INVIDIOUS_INSTANCES_URL};
@@ -630,6 +631,46 @@ struct TabState {
     /// tab session, never reopened from the closed stack,
     /// and watching in one records no history.
     incognito: bool,
+    /// Pinned flag as the session stores it (`isPinned`): the
+    /// renderer has no pin toggle yet, but a restored pinned
+    /// tab must not silently unpin on the next save.
+    pinned: bool,
+    /// Title as the session stores it; empty means derive it
+    /// from the destination ([`tab_title`]). Navigating the
+    /// tab clears it, so a stored title never labels a page
+    /// it no longer shows.
+    title: String,
+}
+
+impl TabState {
+    fn new(id: String, destination: Destination, incognito: bool) -> Self {
+        Self {
+            id,
+            destination,
+            incognito,
+            pinned: false,
+            title: String::new(),
+        }
+    }
+
+    /// The label the tab bar and the session carry: the
+    /// stored title when there is one, else the destination's.
+    fn display_title(&self) -> String {
+        if self.title.is_empty() {
+            tab_title(&self.destination)
+        } else {
+            self.title.clone()
+        }
+    }
+
+    /// Points the tab at a new destination, dropping the
+    /// stored title that belonged to the old one.
+    fn navigate_to(&mut self, destination: Destination) {
+        if self.destination != destination {
+            self.title.clear();
+        }
+        self.destination = destination;
+    }
 }
 
 /// Tab bar label for a destination: the nav label where one
@@ -706,11 +747,7 @@ fn open_tab(
         return None;
     }
     let id = fresh_tab_id(tabs, closed);
-    tabs.push(TabState {
-        id: id.clone(),
-        destination,
-        incognito,
-    });
+    tabs.push(TabState::new(id.clone(), destination, incognito));
     Some(id)
 }
 
@@ -768,8 +805,8 @@ fn tab_session_entry(tab: &TabState) -> Value {
     json!({
         "id": tab.id,
         "url": hash_for_destination(&tab.destination),
-        "title": tab_title(&tab.destination),
-        "isPinned": false,
+        "title": tab.display_title(),
+        "isPinned": tab.pinned,
     })
 }
 
@@ -856,10 +893,34 @@ fn tabs_from_session_list(list: Option<&Value>, limit: usize) -> Vec<TabState> {
         | destination @ Destination::Downloads
         | destination @ Destination::Platform(_) = destination_from_hash(url)
         {
+            // Same title rules as the persist sanitizer:
+            // control characters never reach the tab bar,
+            // and the label truncates instead of growing
+            // the session without bound. A title that is
+            // just the derived label drops, so the bar
+            // re-derives it in the current locale.
+            let title: String = tab
+                .get("title")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(500)
+                .collect();
+            let title = if title == tab_title(&destination) {
+                String::new()
+            } else {
+                title
+            };
             tabs.push(TabState {
                 id: id.to_owned(),
                 destination,
                 incognito: false,
+                pinned: tab
+                    .get("isPinned")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                title,
             });
         }
     }
@@ -883,23 +944,40 @@ fn tabs_from_session(session: &Value) -> Option<(Vec<TabState>, String, Vec<TabS
     Some((tabs, active, closed))
 }
 
+/// One tab as the persisted web session stores it, pin and
+/// title included, matching `tab_session_entry`; incognito
+/// tabs carry their flag so the persist sanitizer drops them
+/// before storage.
+fn persisted_tab(tab: &TabState) -> crate::persist::PersistedTab {
+    crate::persist::PersistedTab {
+        id: tab.id.clone(),
+        url: hash_for_destination(&tab.destination),
+        title: tab.display_title(),
+        is_pinned: tab.pinned,
+        is_incognito: tab.incognito,
+    }
+}
+
+/// The closed stack as the persisted web session stores it:
+/// unknown-hash tabs drop out like open ones, and the persist
+/// sanitizer caps the stack at the newest entries and drops
+/// incognito ones before anything reaches storage.
+fn persisted_closed_tabs(closed: &[TabState]) -> Vec<crate::persist::PersistedTab> {
+    closed
+        .iter()
+        .filter(|tab| !matches!(tab.destination, Destination::Unknown(_)))
+        .map(persisted_tab)
+        .collect()
+}
+
 /// Open tabs as the persisted web session: unknown-hash tabs
 /// drop out like in [`tabs_session_value`], and a dropped or
-/// stale active id falls back to the first saved tab. The
-/// renderer holds no pinned flag, so that saves as `false`,
-/// matching `tab_session_entry`; incognito tabs carry their
-/// flag so the persist sanitizer drops them before storage.
+/// stale active id falls back to the first saved tab.
 fn persisted_tab_state(tabs: &[TabState], active: &str) -> crate::persist::PersistedTabState {
     let mut tabs: Vec<crate::persist::PersistedTab> = tabs
         .iter()
         .filter(|tab| !matches!(tab.destination, Destination::Unknown(_)))
-        .map(|tab| crate::persist::PersistedTab {
-            id: tab.id.clone(),
-            url: hash_for_destination(&tab.destination),
-            title: tab_title(&tab.destination),
-            is_pinned: false,
-            is_incognito: tab.incognito,
-        })
+        .map(persisted_tab)
         .collect();
     // Cap here, keeping the active tab: the persist sanitizer
     // truncates the tail, which would drop an active tab past
@@ -922,22 +1000,52 @@ fn persisted_tab_state(tabs: &[TabState], active: &str) -> crate::persist::Persi
     }
 }
 
+/// Persisted tabs as one session list, pin and title
+/// included, so open and closed tabs restore through the
+/// same sanitizer as the shell session.
+fn persisted_session_list(tabs: &[crate::persist::PersistedTab]) -> Value {
+    Value::Array(
+        tabs.iter()
+            .map(|tab| {
+                json!({
+                    "id": tab.id,
+                    "url": tab.url,
+                    "title": tab.title,
+                    "isPinned": tab.is_pinned,
+                    "isIncognito": tab.is_incognito,
+                })
+            })
+            .collect(),
+    )
+}
+
 /// The persisted web session as renderer state, through the
 /// same sanitizer as the shell session: incognito tabs and
 /// urls no route matches never restore. `None` when no tab
-/// restores; the closed stack is not persisted on the web.
+/// restores.
 fn tabs_from_persisted(
     state: &crate::persist::PersistedTabState,
 ) -> Option<(Vec<TabState>, String)> {
     let session = json!({
-        "tabs": state.tabs.iter().map(|tab| json!({
-            "id": tab.id,
-            "url": tab.url,
-            "isIncognito": tab.is_incognito,
-        })).collect::<Vec<_>>(),
+        "tabs": persisted_session_list(&state.tabs),
         "activeTabId": state.active_tab_id,
     });
     tabs_from_session(&session).map(|(tabs, active, _closed)| (tabs, active))
+}
+
+/// The persisted closed stack as renderer state, through the
+/// same sanitizer: incognito and unroutable entries never
+/// restore, the stack caps at the newest entries, and an
+/// entry whose id is open again drops instead of reopening
+/// as a duplicate of the open tab.
+fn closed_tabs_from_persisted(
+    closed: &[crate::persist::PersistedTab],
+    open: &[TabState],
+) -> Vec<TabState> {
+    tabs_from_session_list(Some(&persisted_session_list(closed)), MAX_CLOSED_TABS)
+        .into_iter()
+        .filter(|tab| !open.iter().any(|held| held.id == tab.id))
+        .collect()
 }
 
 /// Session tabs plus the tabs already open when the restore
@@ -980,11 +1088,7 @@ fn merge_open_tabs(
         if tab.id == open_active {
             active = id.clone();
         }
-        tabs.push(TabState {
-            id,
-            destination: tab.destination,
-            incognito: tab.incognito,
-        });
+        tabs.push(TabState { id, ..tab });
     }
     // Restored plus already-open can pass the cap even though
     // each side respected it: drop from the tail, never the
@@ -998,25 +1102,35 @@ fn merge_open_tabs(
     (tabs, active)
 }
 
+/// The destination the `landingPage` setting opens at
+/// startup, through the setting's own allowlist
+/// ([`landing_page_route`]): a stale or hostile value (a
+/// watch path, a traversal) falls back to Home instead of
+/// becoming the startup destination.
+fn landing_destination(setting: Option<&str>) -> Destination {
+    Destination::Route(setting.and_then(landing_page_route).unwrap_or(Route::Home))
+}
+
 /// `loadLandingPage` startup: the saved tabs stay (unloaded in
-/// the original; here destinations only), with a Home tab shown
-/// instead of the saved active one. Replacing the strip with a
-/// lone Home tab would let the next session save overwrite the
-/// saved session and lose every restored tab.
+/// the original; here destinations only), with the landing
+/// page shown instead of the saved active one. Replacing the
+/// strip with a lone landing tab would let the next session
+/// save overwrite the saved session and lose every restored
+/// tab.
 fn landing_tabs(
     mut tabs: Vec<TabState>,
     closed: &[TabState],
     saved_active: &str,
+    landing: Destination,
 ) -> (Vec<TabState>, String) {
-    let home = Destination::Route(Route::Home);
     if let Some(held_id) = tabs
         .iter()
-        .find(|tab| tab.destination == home && !tab.incognito)
+        .find(|tab| tab.destination == landing && !tab.incognito)
         .map(|tab| tab.id.clone())
     {
         return (tabs, held_id);
     }
-    match open_tab(&mut tabs, closed, home, false) {
+    match open_tab(&mut tabs, closed, landing, false) {
         Some(id) => (tabs, id),
         // Full strip: show the saved active tab rather than
         // dropping a restored tab to make room.
@@ -1064,6 +1178,31 @@ fn startup_tab_action(behavior: Option<&str>) -> StartupTabAction {
 /// hash the window was explicitly opened with.
 fn restore_replaces(initial: &Destination) -> bool {
     matches!(initial, Destination::Route(Route::Default))
+}
+
+/// Whether a shell-raised deletion review may replace the
+/// one already pending: never while the user is deciding,
+/// so the items under review cannot swap mid-choice. The
+/// shell may raise it again after a dismiss.
+fn accept_sync_deletion(
+    current: &Option<SyncDeletionPrompt>,
+    next: SyncDeletionPrompt,
+) -> Option<SyncDeletionPrompt> {
+    if current.is_some() {
+        None
+    } else {
+        Some(next)
+    }
+}
+
+/// The choice spelling the shell's `sync_deletion_resolve`
+/// command takes, matching the legacy `on_action` payload.
+fn sync_deletion_choice_name(choice: SyncDeletionChoice) -> &'static str {
+    match choice {
+        SyncDeletionChoice::Keep => "keep",
+        SyncDeletionChoice::Delete => "delete",
+        SyncDeletionChoice::Dismiss => "dismiss",
+    }
 }
 
 /// A renderer action for one `app-menu` event id from the shell.
@@ -10388,6 +10527,7 @@ fn render_destination(
     invidious_instances: RwSignal<InvidiousInstancesState>,
     applied_theme: RwSignal<Option<ThemeChange>>,
     pairing_state: RwSignal<PairingState>,
+    sync_deletion: RwSignal<Option<SyncDeletionPrompt>>,
     trending_tab: RwSignal<String>,
     incognito: bool,
 ) -> AnyView {
@@ -10769,6 +10909,20 @@ fn render_destination(
                         start_pairing(action, data, pairing_state);
                     })
                     pairing_state=pairing_state
+                    sync_deletion=sync_deletion
+                    on_sync_deletion=Callback::new(move |choice: SyncDeletionChoice| {
+                        // The merge stays with the shell, which
+                        // records the decision; on the plain web
+                        // no prompt is ever raised, so this only
+                        // fires in the shell that raised it.
+                        if in_tauri_shell() {
+                            invoke_shell(
+                                "sync_deletion_resolve",
+                                json!({ "choice": sync_deletion_choice_name(choice) }),
+                                Box::new(|_| {}),
+                            );
+                        }
+                    })
                 />
             }
             .into_any(),
@@ -12269,11 +12423,7 @@ pub fn AppShell(#[prop(optional)] data: Option<AppData>) -> impl IntoView {
     // Open tabs, the active one, and the closed stack. The
     // active tab mirrors `destination`; switching tabs swaps
     // both, and navigating rewrites the active tab in place.
-    let tabs = RwSignal::new(vec![TabState {
-        id: "main".to_owned(),
-        destination: initial,
-        incognito: false,
-    }]);
+    let tabs = RwSignal::new(vec![TabState::new("main".to_owned(), initial, false)]);
     let active_tab = RwSignal::new("main".to_owned());
     let closed_tabs = RwSignal::new(Vec::<TabState>::new());
     let fetch_cache: RouteFetchCache = RwSignal::new(None);
@@ -12302,6 +12452,10 @@ pub fn AppShell(#[prop(optional)] data: Option<AppData>) -> impl IntoView {
     // Settings screen remounting.
     let applied_theme = RwSignal::new(None::<ThemeChange>);
     let pairing_state = RwSignal::new(PairingState::Idle);
+    // A pending sync deletion review the shell raised, owned
+    // here so it survives the Settings screen remounting;
+    // Settings renders it and reports the choice back.
+    let sync_deletion = RwSignal::new(None::<SyncDeletionPrompt>);
     // The selected Trending category, shell-owned so it survives
     // the screen remounting on navigation and tab switches.
     let trending_tab = RwSignal::new("gaming".to_owned());
@@ -12354,7 +12508,7 @@ pub fn AppShell(#[prop(optional)] data: Option<AppData>) -> impl IntoView {
                 .iter_mut()
                 .find(|tab| tab.id == active_tab.get_untracked())
             {
-                tab.destination = target.clone();
+                tab.navigate_to(target.clone());
             }
         });
         #[cfg(target_arch = "wasm32")]
@@ -12484,6 +12638,14 @@ pub fn AppShell(#[prop(optional)] data: Option<AppData>) -> impl IntoView {
     // startup hash appends after the restored tabs and stays
     // active, like the shell restore.
     let web_tabs = persist_enabled && !in_tauri_shell();
+    // The `landingPage` destination for this start, read once
+    // from the loaded settings (shell and web alike).
+    let landing = landing_destination(
+        data.get_untracked()
+            .settings
+            .get("landingPage")
+            .and_then(Value::as_str),
+    );
     if web_tabs {
         let behavior = data
             .get_untracked()
@@ -12494,39 +12656,64 @@ pub fn AppShell(#[prop(optional)] data: Option<AppData>) -> impl IntoView {
         match startup_tab_action(behavior.as_deref()) {
             StartupTabAction::Clear => {
                 crate::persist::set_tab_state(crate::persist::PersistedTabState::default());
+                crate::persist::set_closed_tab_state(Vec::new());
+                if restore_replaces(&destination.get_untracked()) {
+                    navigate.run(landing.clone());
+                }
             }
             StartupTabAction::Landing => {
-                // Keep the saved tabs, show Home: replacing the
-                // strip here would let the save effect overwrite
-                // the persisted session with a lone Home tab.
-                if let Some((saved, active)) = tabs_from_persisted(&crate::persist::tab_state()) {
+                // Keep the saved tabs, show the landing page:
+                // replacing the strip here would let the save
+                // effect overwrite the persisted session with
+                // a lone landing tab. The closed stack restores
+                // either way, so reopen works after a reload.
+                let saved = tabs_from_persisted(&crate::persist::tab_state());
+                let open = saved
+                    .as_ref()
+                    .map(|(saved, _)| saved.clone())
+                    .unwrap_or_else(|| tabs.get_untracked());
+                let closed = closed_tabs_from_persisted(&crate::persist::closed_tab_state(), &open);
+                closed_tabs.set(closed.clone());
+                if let Some((saved, active)) = saved {
                     let (saved, active) = if restore_replaces(&destination.get_untracked()) {
                         (saved, active)
                     } else {
                         merge_open_tabs(
                             saved,
-                            &[],
+                            &closed,
                             tabs.get_untracked(),
                             &active_tab.get_untracked(),
                             true,
                         )
                     };
-                    let (landed, landed_active) = landing_tabs(saved, &[], &active);
+                    let (landed, landed_active) =
+                        landing_tabs(saved, &closed, &active, landing.clone());
                     tabs.set(landed);
                     activate_tab.run(landed_active);
+                } else if restore_replaces(&destination.get_untracked()) {
+                    navigate.run(landing.clone());
                 } else {
                     activate_tab.run("main".to_owned());
                 }
             }
             StartupTabAction::Restore => {
-                if let Some((saved, active)) = tabs_from_persisted(&crate::persist::tab_state()) {
+                let saved = tabs_from_persisted(&crate::persist::tab_state());
+                let open = saved
+                    .as_ref()
+                    .map(|(saved, _)| saved.clone())
+                    .unwrap_or_else(|| tabs.get_untracked());
+                closed_tabs.set(closed_tabs_from_persisted(
+                    &crate::persist::closed_tab_state(),
+                    &open,
+                ));
+                if let Some((saved, active)) = saved {
                     if restore_replaces(&destination.get_untracked()) {
                         tabs.set(saved);
                         activate_tab.run(active);
                     } else {
                         let (merged, merged_active) = merge_open_tabs(
                             saved,
-                            &[],
+                            &closed_tabs.get_untracked(),
                             tabs.get_untracked(),
                             &active_tab.get_untracked(),
                             true,
@@ -12534,9 +12721,19 @@ pub fn AppShell(#[prop(optional)] data: Option<AppData>) -> impl IntoView {
                         tabs.set(merged);
                         activate_tab.run(merged_active);
                     }
+                } else if restore_replaces(&destination.get_untracked()) {
+                    // No saved session: the empty-hash landing
+                    // placeholder opens the landing page, like
+                    // the original's `/` route.
+                    navigate.run(landing.clone());
                 }
             }
         }
+    } else if !in_tauri_shell() && restore_replaces(&destination.get_untracked()) {
+        // No persisted session to restore (shell-supplied data
+        // or a newer-schema document): the landing placeholder
+        // still opens the landing page.
+        navigate.run(landing.clone());
     }
 
     #[cfg(target_arch = "wasm32")]
@@ -12560,7 +12757,7 @@ pub fn AppShell(#[prop(optional)] data: Option<AppData>) -> impl IntoView {
                     Some(id) if current_hash() != "#/" && !current_hash().is_empty() => {
                         tabs.update(|tabs| {
                             if let Some(tab) = tabs.iter_mut().find(|tab| tab.id == id) {
-                                tab.destination = target;
+                                tab.navigate_to(target);
                             }
                         });
                         show_tab.run((id, false));
@@ -12575,7 +12772,7 @@ pub fn AppShell(#[prop(optional)] data: Option<AppData>) -> impl IntoView {
                     .iter_mut()
                     .find(|tab| tab.id == active_tab.get_untracked())
                 {
-                    tab.destination = target.clone();
+                    tab.navigate_to(target.clone());
                 }
             });
             destination.set(target);
@@ -12616,12 +12813,16 @@ pub fn AppShell(#[prop(optional)] data: Option<AppData>) -> impl IntoView {
                 Box::new(move |_| {
                     closed_tabs.set(Vec::new());
                     session_ready.set(true);
+                    if restore_replaces(&destination.get_untracked()) {
+                        navigate.run(landing.clone());
+                    }
                 }),
             ),
             StartupTabAction::Landing => {
                 // Like the web path: restore the saved tabs and
-                // show Home, so the save effect cannot overwrite
-                // the shell session with a lone Home tab.
+                // show the landing page, so the save effect
+                // cannot overwrite the shell session with a
+                // lone landing tab.
                 let initial = destination.get_untracked();
                 invoke_shell(
                     "tab_session_load",
@@ -12646,12 +12847,18 @@ pub fn AppShell(#[prop(optional)] data: Option<AppData>) -> impl IntoView {
                                     )
                                 };
                                 let (landed, landed_active) =
-                                    landing_tabs(saved, &saved_closed, &active);
+                                    landing_tabs(saved, &saved_closed, &active, landing.clone());
                                 tabs.set(landed);
                                 closed_tabs.set(saved_closed);
                                 activate_tab.run(landed_active);
                             }
-                            None => activate_tab.run(active_tab.get_untracked()),
+                            None => {
+                                if restore_replaces(&destination.get_untracked()) {
+                                    navigate.run(landing.clone());
+                                } else {
+                                    activate_tab.run(active_tab.get_untracked());
+                                }
+                            }
                         }
                     }),
                 );
@@ -12693,11 +12900,27 @@ pub fn AppShell(#[prop(optional)] data: Option<AppData>) -> impl IntoView {
                             }
                         } else {
                             session_ready.set(true);
+                            if restore_replaces(&destination.get_untracked())
+                                && destination.get_untracked() == initial
+                            {
+                                navigate.run(landing.clone());
+                            }
                         }
                     }),
                 );
             }
         }
+        // Sync deletion reviews the shell raises when a merge
+        // hits the data-loss guard: parse through the same
+        // capped sanitizer Settings renders, and never swap
+        // the prompt while the user is deciding.
+        listen_shell_event("sync-deletion", move |payload| {
+            if let Some(prompt) = sync_deletion_prompt_from_value(&payload) {
+                if let Some(prompt) = accept_sync_deletion(&sync_deletion.get_untracked(), prompt) {
+                    sync_deletion.set(Some(prompt));
+                }
+            }
+        });
         listen_app_menu(move |id| match menu_action(&id) {
             Some(MenuAction::Navigate(target)) => navigate.run(target),
             Some(MenuAction::NewTab) => open_new_tab.run(Destination::Route(Route::Home)),
@@ -12870,6 +13093,10 @@ pub fn AppShell(#[prop(optional)] data: Option<AppData>) -> impl IntoView {
             let _ = fetch_cache.get();
             if web_tabs {
                 crate::persist::set_tab_state(persisted_tab_state(&tabs.get(), &active_tab.get()));
+                // Track the closed stack too: closing or
+                // reopening a tab saves the new stack, so
+                // reopen survives a reload on the plain web.
+                crate::persist::set_closed_tab_state(persisted_closed_tabs(&closed_tabs.get()));
             }
             // Track data changes without cloning/encoding per
             // change; queue_save debounces bursts into one
@@ -12969,11 +13196,11 @@ pub fn AppShell(#[prop(optional)] data: Option<AppData>) -> impl IntoView {
                                 let title = if tab.incognito {
                                     format!(
                                         "{} ({})",
-                                        tab_title(&tab.destination),
+                                        tab.display_title(),
                                         crate::i18n::tr("Incognito Tab", "incognito")
                                     )
                                 } else {
-                                    tab_title(&tab.destination)
+                                    tab.display_title()
                                 };
                                 let close_label = crate::i18n::tr_format(
                                     "Global.Close Tab",
@@ -13066,6 +13293,7 @@ pub fn AppShell(#[prop(optional)] data: Option<AppData>) -> impl IntoView {
                         invidious_instances,
                         applied_theme,
                         pairing_state,
+                        sync_deletion,
                         trending_tab,
                         tabs.get()
                             .iter()
@@ -15039,11 +15267,11 @@ mod tests {
 
     #[test]
     fn tab_session_round_trips_and_rejects_unrestorable_tabs() {
-        let watch_tab = TabState {
-            id: "main".into(),
-            destination: Destination::Route(Route::Watch { id: "abc".into() }),
-            incognito: false,
-        };
+        let watch_tab = TabState::new(
+            "main".into(),
+            Destination::Route(Route::Watch { id: "abc".into() }),
+            false,
+        );
         let session =
             tabs_session_value(std::slice::from_ref(&watch_tab), "main", &[]).expect("session");
         assert_eq!(session["activeTabId"], "main");
@@ -15053,11 +15281,7 @@ mod tests {
             Some(Destination::Route(Route::Watch { id: "abc".into() }))
         );
         // Nav destinations carry their label as the tab title.
-        let downloads_tab = TabState {
-            id: "main".into(),
-            destination: Destination::Downloads,
-            incognito: false,
-        };
+        let downloads_tab = TabState::new("main".into(), Destination::Downloads, false);
         let session = tabs_session_value(&[downloads_tab], "main", &[]).expect("session");
         assert_eq!(session["tabs"][0]["title"], "Downloads");
         assert_eq!(
@@ -15065,11 +15289,8 @@ mod tests {
             Some(Destination::Downloads)
         );
         // An unknown hash is never saved.
-        let unknown_tab = TabState {
-            id: "main".into(),
-            destination: Destination::Unknown("#/nope".into()),
-            incognito: false,
-        };
+        let unknown_tab =
+            TabState::new("main".into(), Destination::Unknown("#/nope".into()), false);
         assert_eq!(tabs_session_value(&[unknown_tab], "main", &[]), None);
         // Bare route paths restore; a stale active id falls back
         // to the first restorable tab, skipping incognito and
@@ -15114,21 +15335,13 @@ mod tests {
     #[test]
     fn web_persisted_tabs_round_trip_through_renderer_state() {
         let tabs = vec![
-            TabState {
-                id: "main".into(),
-                destination: Destination::Route(Route::Home),
-                incognito: false,
-            },
-            TabState {
-                id: "tab-2".into(),
-                destination: Destination::Route(Route::Watch { id: "abc".into() }),
-                incognito: false,
-            },
-            TabState {
-                id: "tab-3".into(),
-                destination: Destination::Unknown("#/nope".into()),
-                incognito: false,
-            },
+            TabState::new("main".into(), Destination::Route(Route::Home), false),
+            TabState::new(
+                "tab-2".into(),
+                Destination::Route(Route::Watch { id: "abc".into() }),
+                false,
+            ),
+            TabState::new("tab-3".into(), Destination::Unknown("#/nope".into()), false),
         ];
         // Unknown-hash tabs never persist; the active tab and
         // each route survive the round trip.
@@ -15178,11 +15391,7 @@ mod tests {
             query: "lofi".into(),
         });
         let watch = Destination::Route(Route::Watch { id: "abc".into() });
-        let mut tabs = vec![TabState {
-            id: "main".into(),
-            destination: home.clone(),
-            incognito: false,
-        }];
+        let mut tabs = vec![TabState::new("main".into(), home.clone(), false)];
         let mut closed = Vec::new();
         let search_id = open_tab(&mut tabs, &closed, search.clone(), false).expect("tab opens");
         let watch_id = open_tab(&mut tabs, &closed, watch.clone(), false).expect("tab opens");
@@ -15229,17 +15438,9 @@ mod tests {
         // An explicit startup tab appends after restored tabs
         // and stays active, even on an id collision.
         let (merged, merged_active) = merge_open_tabs(
-            vec![TabState {
-                id: "main".into(),
-                destination: home.clone(),
-                incognito: false,
-            }],
+            vec![TabState::new("main".into(), home.clone(), false)],
             &[],
-            vec![TabState {
-                id: "main".into(),
-                destination: watch.clone(),
-                incognito: false,
-            }],
+            vec![TabState::new("main".into(), watch.clone(), false)],
             "main",
             true,
         );
@@ -15251,17 +15452,9 @@ mod tests {
         // A startup tab naming a restored destination reuses it
         // instead of duplicating the tab.
         let (merged, merged_active) = merge_open_tabs(
-            vec![TabState {
-                id: "saved".into(),
-                destination: watch.clone(),
-                incognito: false,
-            }],
+            vec![TabState::new("saved".into(), watch.clone(), false)],
             &[],
-            vec![TabState {
-                id: "main".into(),
-                destination: watch.clone(),
-                incognito: false,
-            }],
+            vec![TabState::new("main".into(), watch.clone(), false)],
             "main",
             true,
         );
@@ -15271,23 +15464,11 @@ mod tests {
         // A session restore (no reuse) keeps duplicate open
         // tabs instead of collapsing them into the restored one.
         let (merged, _) = merge_open_tabs(
-            vec![TabState {
-                id: "saved".into(),
-                destination: watch.clone(),
-                incognito: false,
-            }],
+            vec![TabState::new("saved".into(), watch.clone(), false)],
             &[],
             vec![
-                TabState {
-                    id: "a".into(),
-                    destination: watch.clone(),
-                    incognito: false,
-                },
-                TabState {
-                    id: "b".into(),
-                    destination: watch.clone(),
-                    incognito: false,
-                },
+                TabState::new("a".into(), watch.clone(), false),
+                TabState::new("b".into(), watch.clone(), false),
             ],
             "a",
             false,
@@ -15299,10 +15480,8 @@ mod tests {
     fn tab_caps_landing_and_history_return() {
         let home = Destination::Route(Route::Home);
         let watch = Destination::Route(Route::Watch { id: "abc".into() });
-        let tab = |id: String, destination: Destination, incognito: bool| TabState {
-            id,
-            destination,
-            incognito,
+        let tab = |id: String, destination: Destination, incognito: bool| {
+            TabState::new(id, destination, incognito)
         };
         // Opening stops at the cap instead of growing past what
         // the session can save.
@@ -15356,7 +15535,12 @@ mod tests {
         assert_eq!(active, "ok");
         // Landing keeps the saved tabs and shows Home, reusing
         // an existing Home tab; a full strip keeps its active.
-        let (landed, active) = landing_tabs(vec![tab("a".into(), watch.clone(), false)], &[], "a");
+        let (landed, active) = landing_tabs(
+            vec![tab("a".into(), watch.clone(), false)],
+            &[],
+            "a",
+            home.clone(),
+        );
         assert_eq!(landed.len(), 2);
         assert_eq!(landed[1].destination, home);
         assert_eq!(active, landed[1].id);
@@ -15367,13 +15551,14 @@ mod tests {
             ],
             &[],
             "a",
+            home.clone(),
         );
         assert_eq!(landed.len(), 2);
         assert_eq!(active, "b");
         let full: Vec<TabState> = (0..MAX_OPEN_TABS)
             .map(|n| tab(format!("t{n}"), watch.clone(), false))
             .collect();
-        let (landed, active) = landing_tabs(full, &[], &last);
+        let (landed, active) = landing_tabs(full, &[], &last, home.clone());
         assert_eq!(landed.len(), MAX_OPEN_TABS);
         assert_eq!(active, last);
         // History out of incognito lands on the matching normal
@@ -15592,11 +15777,11 @@ mod tests {
 
     #[test]
     fn incognito_tabs_never_reach_sessions_or_the_closed_stack() {
-        let mut tabs = vec![TabState {
-            id: "main".into(),
-            destination: Destination::Route(Route::Home),
-            incognito: false,
-        }];
+        let mut tabs = vec![TabState::new(
+            "main".into(),
+            Destination::Route(Route::Home),
+            false,
+        )];
         let mut closed = Vec::new();
         let secret_id = open_tab(
             &mut tabs,
@@ -15623,6 +15808,121 @@ mod tests {
         assert!(closed.is_empty());
         tabs[0].incognito = true;
         assert_eq!(tabs_session_value(&tabs, "main", &closed), None);
+    }
+
+    #[test]
+    fn closed_tabs_and_pin_title_survive_the_web_session() {
+        let mut pinned = TabState::new(
+            "tab-2".into(),
+            Destination::Route(Route::Watch { id: "abc".into() }),
+            false,
+        );
+        pinned.pinned = true;
+        pinned.title = "Real video title".into();
+        let open = vec![TabState::new(
+            "main".into(),
+            Destination::Route(Route::Home),
+            false,
+        )];
+        // Pin and stored title round-trip through both the
+        // shell session and the persisted web session.
+        let session = tabs_session_value(&[pinned.clone()], "tab-2", &[]).expect("session");
+        assert_eq!(session["tabs"][0]["isPinned"], true);
+        assert_eq!(session["tabs"][0]["title"], "Real video title");
+        let (restored, _, _) = tabs_from_session(&session).expect("restored");
+        assert_eq!(restored, vec![pinned.clone()]);
+        let persisted = persisted_tab_state(std::slice::from_ref(&pinned), "tab-2");
+        assert!(persisted.tabs[0].is_pinned);
+        let (restored, _) = tabs_from_persisted(&persisted).expect("restored");
+        assert_eq!(restored, vec![pinned.clone()]);
+        // Navigating drops the stored title, not the pin.
+        let mut moved = pinned.clone();
+        moved.navigate_to(Destination::Route(Route::Trending));
+        assert!(moved.title.is_empty());
+        assert!(moved.pinned);
+        assert_eq!(moved.display_title(), tab_title(&moved.destination));
+
+        // The closed stack persists and restores for reopen,
+        // minus incognito, unknown, and already-open entries.
+        let closed = vec![
+            pinned.clone(),
+            TabState::new("secret".into(), Destination::Route(Route::History), true),
+            TabState::new("junk".into(), Destination::Unknown("#/nope".into()), false),
+            TabState::new("main".into(), Destination::Route(Route::Popular), false),
+        ];
+        let persisted_closed = persisted_closed_tabs(&closed);
+        assert_eq!(persisted_closed.len(), 3);
+        let restored_closed = closed_tabs_from_persisted(&persisted_closed, &open);
+        assert_eq!(restored_closed, vec![pinned]);
+    }
+
+    #[test]
+    fn landing_page_setting_and_sync_deletion_prompt_wiring() {
+        // The landing setting opens its page; anything outside
+        // the allowlist falls back to Home.
+        assert_eq!(
+            landing_destination(Some("subscriptions")),
+            Destination::Route(Route::Subscriptions)
+        );
+        assert_eq!(
+            landing_destination(Some("notes")),
+            Destination::Route(Route::Notes)
+        );
+        for bad in [Some("watch/abc"), Some("../../etc"), Some(""), None] {
+            assert_eq!(
+                landing_destination(bad),
+                Destination::Route(Route::Home),
+                "{bad:?}"
+            );
+        }
+        // loadLandingPage shows the landing page, reusing its
+        // tab when one is already open.
+        let watch = Destination::Route(Route::Watch { id: "abc".into() });
+        let subs = Destination::Route(Route::Subscriptions);
+        let (landed, active) = landing_tabs(
+            vec![TabState::new("a".into(), watch.clone(), false)],
+            &[],
+            "a",
+            subs.clone(),
+        );
+        assert_eq!(landed.len(), 2);
+        assert_eq!(landed[1].destination, subs);
+        assert_eq!(active, landed[1].id);
+        let (landed, active) = landing_tabs(
+            vec![
+                TabState::new("a".into(), watch, false),
+                TabState::new("b".into(), subs.clone(), false),
+            ],
+            &[],
+            "a",
+            subs,
+        );
+        assert_eq!(landed.len(), 2);
+        assert_eq!(active, "b");
+
+        // A pending deletion review is never swapped while
+        // the user decides; choices keep the shell spelling.
+        let prompt = sync_deletion_prompt_from_value(&json!({
+            "collection": "history",
+            "deleted": 3,
+            "previous": 10,
+            "items": [{ "id": "v1", "name": "Video" }],
+        }))
+        .expect("prompt");
+        assert_eq!(
+            accept_sync_deletion(&None, prompt.clone()),
+            Some(prompt.clone())
+        );
+        assert_eq!(accept_sync_deletion(&Some(prompt.clone()), prompt), None);
+        assert_eq!(sync_deletion_choice_name(SyncDeletionChoice::Keep), "keep");
+        assert_eq!(
+            sync_deletion_choice_name(SyncDeletionChoice::Delete),
+            "delete"
+        );
+        assert_eq!(
+            sync_deletion_choice_name(SyncDeletionChoice::Dismiss),
+            "dismiss"
+        );
     }
 
     #[test]

@@ -635,12 +635,19 @@ pub fn route_api_urls(instance: &str, route: &Route) -> Vec<String> {
 
 /// One fetched document's `error` field as an error, like
 /// `invidiousAPICall` deciding on the body even for error statuses.
+/// A `null` or `false` error is the no-error spelling some
+/// answers carry beside their rows, never the message "null";
+/// an empty message still fails, with words instead of a blank
+/// error state. The message is capped: it is shown to the user,
+/// and an instance's error body is not.
 fn document_error(doc: &Value) -> Option<String> {
-    match doc.get("error") {
-        Some(Value::String(message)) => Some(message.clone()),
-        Some(other) => Some(other.to_string()),
-        None => None,
-    }
+    let message = match doc.get("error") {
+        Some(Value::String(message)) if !message.trim().is_empty() => message.clone(),
+        Some(Value::String(_)) => "the instance returned an empty error".to_owned(),
+        Some(Value::Null | Value::Bool(false)) | None => return None,
+        Some(other) => other.to_string(),
+    };
+    Some(message.chars().take(1024).collect())
 }
 
 /// An image URL a row may carry into an `<img>` and, for a
@@ -937,7 +944,12 @@ const MAX_MERGED_ROWS: usize = 10_000;
 const MAX_THUMBNAILS: usize = 16;
 
 fn valid_continuation(token: &str) -> bool {
-    !token.is_empty() && token.len() <= MAX_CONTINUATION_TOKEN_LEN
+    // A whitespace-only or control-bearing token is not one an
+    // instance minted; sending it only earns a failed page the
+    // caller then retries from the same marker.
+    !token.trim().is_empty()
+        && token.len() <= MAX_CONTINUATION_TOKEN_LEN
+        && !token.chars().any(char::is_control)
 }
 
 /// The continuation token of a fetched page document, mirroring
@@ -1023,14 +1035,15 @@ pub fn channel_search_url(
 
 /// The next comments page for a video, mirroring
 /// `invidiousGetComments`: `sort_by=new` or `top` must match the
-/// order the token was issued for. `None` for an empty token.
+/// order the token was issued for. `None` for an empty token or
+/// video ID, which would fetch a page for no video at all.
 pub fn comments_next_page_url(
     instance: &str,
     video_id: &str,
     continuation: &str,
     sort_newest: bool,
 ) -> Option<String> {
-    if !valid_continuation(continuation) {
+    if video_id.trim().is_empty() || !valid_continuation(continuation) {
         return None;
     }
     Some(format!(
@@ -1044,9 +1057,9 @@ pub fn comments_next_page_url(
 /// A comment's replies page, mirroring `invidiousGetCommentReplies`:
 /// the reply token from the comment's `replies.continuation`
 /// goes to the same comments endpoint, without a sort order.
-/// `None` for an empty token.
+/// `None` for an empty token or video ID.
 pub fn comment_replies_url(instance: &str, video_id: &str, reply_token: &str) -> Option<String> {
-    if !valid_continuation(reply_token) {
+    if video_id.trim().is_empty() || !valid_continuation(reply_token) {
         return None;
     }
     Some(format!(
@@ -1054,6 +1067,17 @@ pub fn comment_replies_url(instance: &str, video_id: &str, reply_token: &str) ->
         percent_encode(video_id),
         percent_encode(reply_token)
     ))
+}
+
+/// The token a comments (or replies) page hands on, given the
+/// token that fetched it (`None` for the first page): the
+/// document's capped continuation, unless it repeats the
+/// previous one. A repeated token pages the same rows forever,
+/// so it ends the list instead, like the shell's route paging;
+/// the replies fetch, which has no route page of its own, pages
+/// through this.
+pub fn comments_next_continuation(previous: Option<&str>, doc: &Value) -> Option<String> {
+    continuation_from_document(doc).filter(|token| Some(token.as_str()) != previous)
 }
 
 /// The URL of one page of a page-numbered route, mirroring
@@ -9728,6 +9752,41 @@ mod tests {
             continuation_from_document(&json!({"continuation": ""})),
             None
         );
+        // Whitespace-only and control-bearing tokens fetch no page.
+        assert_eq!(
+            continuation_from_document(&json!({"continuation": "  "})),
+            None
+        );
+        assert_eq!(
+            continuation_from_document(&json!({"continuation": "tok\n1"})),
+            None
+        );
+        // The next token must move: a repeat ends the list
+        // instead of paging the same comments forever.
+        let page = json!({"comments": [], "continuation": "tok2"});
+        assert_eq!(
+            comments_next_continuation(Some("tok1"), &page).as_deref(),
+            Some("tok2")
+        );
+        assert_eq!(comments_next_continuation(Some("tok2"), &page), None);
+        assert_eq!(
+            comments_next_continuation(None, &page).as_deref(),
+            Some("tok2")
+        );
+        assert_eq!(comments_next_continuation(Some("tok1"), &comments), None);
+        // A comments answer carrying the no-error spellings is
+        // its rows, not Err("null") or a blank error; an empty
+        // error message still fails, with words.
+        let watch = Route::Watch { id: "v1".into() };
+        for doc in [
+            json!({"error": null, "comments": [{"commentId": "c1"}]}),
+            json!({"error": false, "comments": [{"commentId": "c1"}]}),
+        ] {
+            let merged = merge_route_documents(&watch, vec![doc]).unwrap();
+            assert_eq!(merged["comments"][0]["commentId"], json!("c1"));
+        }
+        let error = merge_route_documents(&watch, vec![json!({"error": ""})]).unwrap_err();
+        assert!(!error.is_empty());
         // Search answers a bare array with no token at all.
         assert_eq!(
             continuation_from_document(&json!([{"videoId": "v1"}])),
@@ -9813,11 +9872,13 @@ mod tests {
             Some("https://inv.example/api/v1/comments/v1?continuation=t&sort_by=top")
         );
         assert_eq!(comments_next_page_url(instance, "v1", "", true), None);
+        assert_eq!(comments_next_page_url(instance, "", "t", true), None);
         assert_eq!(
             comment_replies_url(instance, "v1", "reply-tok").as_deref(),
             Some("https://inv.example/api/v1/comments/v1?continuation=reply-tok")
         );
         assert_eq!(comment_replies_url(instance, "v1", ""), None);
+        assert_eq!(comment_replies_url(instance, "", "reply-tok"), None);
     }
 
     #[test]
@@ -10045,6 +10106,18 @@ mod tests {
             comments_next_page_url("https://inv.example", "v1", &huge, true),
             None
         );
+        assert_eq!(
+            comment_replies_url("https://inv.example", "v1", &huge),
+            None
+        );
+        assert_eq!(
+            comments_next_continuation(None, &json!({ "continuation": huge })),
+            None
+        );
+        // A token exactly at the cap still pages.
+        let at_cap = "t".repeat(MAX_CONTINUATION_TOKEN_LEN);
+        assert!(comments_next_page_url("https://inv.example", "v1", &at_cap, true).is_some());
+        assert!(comment_replies_url("https://inv.example", "v1", &at_cap).is_some());
 
         // Merging stops at the cap instead of growing per page.
         let mut rows: Vec<Value> = (0..MAX_MERGED_ROWS)
