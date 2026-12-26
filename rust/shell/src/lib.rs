@@ -11,6 +11,8 @@ use std::net::UdpSocket;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -2034,6 +2036,25 @@ const SINGLE_INSTANCE_ADDR: &str = "127.0.0.1:47821";
 const SINGLE_INSTANCE_MAGIC: &str = "OPENTUBEX/1";
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 const MAX_SECOND_INSTANCE_LINE: usize = 16_384;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+const MAX_SECOND_INSTANCE_ARGS: usize = 64;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+const MAX_SECOND_INSTANCE_ARG_LEN: usize = 4096;
+/// Bounds on local-process abuse of the listener: at most this
+/// many handoff connections are read at once, and at most this
+/// many handoffs wait for setup to finish. Excess connections
+/// are dropped and excess queued handoffs are discarded; the
+/// sender still gets its OK, since spawning a duplicate app
+/// would be worse than dropping a launch argument.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+const MAX_SECOND_INSTANCE_CONNECTIONS: usize = 16;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+const MAX_QUEUED_SECOND_INSTANCE: usize = 16;
+/// Total budget for reading one handoff line, not per read: a
+/// peer trickling one byte at a time must not hold a connection
+/// (or, before thread-per-connection, the whole listener) open.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+const SECOND_INSTANCE_READ_DEADLINE: Duration = Duration::from_secs(2);
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn encode_second_instance(args: &[String]) -> String {
@@ -2041,6 +2062,30 @@ fn encode_second_instance(args: &[String]) -> String {
         "{SINGLE_INSTANCE_MAGIC} {}\n",
         serde_json::to_string(args).unwrap_or_else(|_| "[]".to_string())
     )
+}
+
+/// Launch arguments in the shape the handoff protocol accepts.
+/// `args_os` plus lossy conversion: `std::env::args` panics on a
+/// non-UTF-8 argument, which a file manager or shell can pass.
+/// An overlong argument is dropped rather than truncated, so a
+/// mangled link never opens; the count and encoded-line caps
+/// keep a launch this process accepts from being one the first
+/// instance would reject (which would run a duplicate app).
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn capped_launch_args(args: impl IntoIterator<Item = std::ffi::OsString>) -> Vec<String> {
+    let mut capped = Vec::new();
+    for arg in args.into_iter().take(MAX_SECOND_INSTANCE_ARGS) {
+        let arg = arg.to_string_lossy().into_owned();
+        if arg.len() > MAX_SECOND_INSTANCE_ARG_LEN {
+            continue;
+        }
+        capped.push(arg);
+        if encode_second_instance(&capped).len() > MAX_SECOND_INSTANCE_LINE {
+            capped.pop();
+            break;
+        }
+    }
+    capped
 }
 
 /// Parses one handoff line. Anything without the magic, or with
@@ -2051,28 +2096,42 @@ fn encode_second_instance(args: &[String]) -> String {
 fn decode_second_instance(line: &str) -> Option<Vec<String>> {
     let rest = line.trim_end().strip_prefix(SINGLE_INSTANCE_MAGIC)?;
     let args: Vec<String> = serde_json::from_str(rest.trim()).ok()?;
-    if args.len() > 64 || args.iter().any(|arg| arg.len() > 4096) {
+    if args.len() > MAX_SECOND_INSTANCE_ARGS
+        || args
+            .iter()
+            .any(|arg| arg.len() > MAX_SECOND_INSTANCE_ARG_LEN)
+    {
         return None;
     }
     Some(args)
 }
 
+/// Reads one line of at most `MAX_SECOND_INSTANCE_LINE` bytes
+/// within a total deadline. The per-read timeout is reset to
+/// the time left, so a trickling peer cannot stretch the read
+/// past `deadline` one byte at a time.
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
-fn read_capped_line(stream: &mut TcpStream) -> Option<String> {
+fn read_capped_line(stream: &mut TcpStream, deadline: Instant) -> Option<String> {
     let mut buffer = Vec::new();
     let mut chunk = [0u8; 1024];
     loop {
-        if buffer.len() > MAX_SECOND_INSTANCE_LINE {
+        let remaining = deadline.checked_duration_since(Instant::now())?;
+        if remaining.is_zero() {
             return None;
         }
+        stream.set_read_timeout(Some(remaining)).ok()?;
         match stream.read(&mut chunk) {
             Ok(0) => break,
             Ok(read) => {
                 buffer.extend_from_slice(&chunk[..read]);
+                if buffer.len() > MAX_SECOND_INSTANCE_LINE {
+                    return None;
+                }
                 if buffer.contains(&b'\n') {
                     break;
                 }
             }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(_) => return None,
         }
     }
@@ -2087,7 +2146,6 @@ fn notify_existing_instance(addr: SocketAddr, args: &[String]) -> bool {
     let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(300)) else {
         return false;
     };
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
     if stream
         .write_all(encode_second_instance(args).as_bytes())
@@ -2095,8 +2153,43 @@ fn notify_existing_instance(addr: SocketAddr, args: &[String]) -> bool {
     {
         return false;
     }
-    read_capped_line(&mut stream)
+    read_capped_line(&mut stream, Instant::now() + SECOND_INSTANCE_READ_DEADLINE)
         .is_some_and(|reply| reply.trim_end() == format!("{SINGLE_INSTANCE_MAGIC} OK"))
+}
+
+/// Routes one handoff: handled now when setup has published a
+/// handle, queued (bounded, in arrival order) until then. The
+/// check and the queue push share one lock with
+/// `mark_second_instance_ready`, so a handoff cannot slip
+/// between setup publishing the handle and draining the queue
+/// and be lost after its sender was told OK.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn route_second_instance<H: Clone>(
+    slot: &Mutex<(Option<H>, Vec<Vec<String>>)>,
+    args: Vec<String>,
+) -> Option<(H, Vec<String>)> {
+    let mut slot = slot.lock().unwrap_or_else(|error| error.into_inner());
+    match &slot.0 {
+        Some(handle) => Some((handle.clone(), args)),
+        None => {
+            if slot.1.len() < MAX_QUEUED_SECOND_INSTANCE {
+                slot.1.push(args);
+            }
+            None
+        }
+    }
+}
+
+/// Publishes the handle setup finished with and takes the
+/// handoffs queued before it, oldest first.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn mark_second_instance_ready<H>(
+    slot: &Mutex<(Option<H>, Vec<Vec<String>>)>,
+    handle: H,
+) -> Vec<Vec<String>> {
+    let mut slot = slot.lock().unwrap_or_else(|error| error.into_inner());
+    slot.0 = Some(handle);
+    std::mem::take(&mut slot.1)
 }
 
 /// Claims the single-instance slot, serving later launches on a
@@ -2109,25 +2202,49 @@ fn notify_existing_instance(addr: SocketAddr, args: &[String]) -> bool {
 fn claim_single_instance_at(
     addr: SocketAddr,
     args: &[String],
-    on_second_instance: impl Fn(Vec<String>) + Send + 'static,
+    on_second_instance: impl Fn(Vec<String>) + Send + Sync + 'static,
 ) -> bool {
     if notify_existing_instance(addr, args) {
         return false;
     }
     match TcpListener::bind(addr) {
         Ok(listener) => {
+            // One thread per connection: a slow or stuck peer
+            // must not delay later handoffs, and a panicking
+            // callback must not kill the listener. The count
+            // bounds how many such threads local processes can
+            // pin at once; handoffs may then run out of order,
+            // which two racing launches already could.
+            let on_second_instance = Arc::new(on_second_instance);
+            let active = Arc::new(AtomicUsize::new(0));
             std::thread::spawn(move || {
                 for stream in listener.incoming() {
                     let Ok(mut stream) = stream else { continue };
-                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-                    let Some(line) = read_capped_line(&mut stream) else {
+                    if active.fetch_add(1, Ordering::SeqCst) >= MAX_SECOND_INSTANCE_CONNECTIONS {
+                        active.fetch_sub(1, Ordering::SeqCst);
                         continue;
-                    };
-                    if let Some(args) = decode_second_instance(&line) {
-                        let _ =
-                            stream.write_all(format!("{SINGLE_INSTANCE_MAGIC} OK\n").as_bytes());
-                        on_second_instance(args);
                     }
+                    let active = Arc::clone(&active);
+                    let on_second_instance = Arc::clone(&on_second_instance);
+                    std::thread::spawn(move || {
+                        struct ConnectionGuard(Arc<AtomicUsize>);
+                        impl Drop for ConnectionGuard {
+                            fn drop(&mut self) {
+                                self.0.fetch_sub(1, Ordering::SeqCst);
+                            }
+                        }
+                        let _guard = ConnectionGuard(active);
+                        let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+                        let deadline = Instant::now() + SECOND_INSTANCE_READ_DEADLINE;
+                        let Some(line) = read_capped_line(&mut stream, deadline) else {
+                            return;
+                        };
+                        if let Some(args) = decode_second_instance(&line) {
+                            let _ = stream
+                                .write_all(format!("{SINGLE_INSTANCE_MAGIC} OK\n").as_bytes());
+                            on_second_instance(args);
+                        }
+                    });
                 }
             });
             true
@@ -3920,19 +4037,26 @@ pub fn run() {
     // Filled in during setup: the data dir for window-state saves
     // from the window-event handler, and the app handle the
     // single-instance listener uses to focus the main window.
+    // The handle is published only once setup has built the
+    // state and main window a handoff needs; until then the
+    // listener queues handoffs beside it instead of answering
+    // OK and dropping them.
     let state_dir: Arc<Mutex<Option<PathBuf>>> = Arc::new(Mutex::new(None));
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    let app_handle_slot: Arc<Mutex<(Option<tauri::AppHandle>, Vec<Vec<String>>)>> =
+        Arc::new(Mutex::new((None, Vec::new())));
+    #[cfg(any(target_os = "android", target_os = "ios"))]
     let app_handle_slot: Arc<Mutex<Option<tauri::AppHandle>>> = Arc::new(Mutex::new(None));
     // Like the Electron shell, development runs skip the lock so a
     // dev build can sit beside the installed app.
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    let launch_args: Vec<String> = std::env::args().skip(1).collect();
+    let launch_args: Vec<String> = capped_launch_args(std::env::args_os().skip(1));
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     if !cfg!(debug_assertions) {
         let slot = Arc::clone(&app_handle_slot);
         let addr: SocketAddr = SINGLE_INSTANCE_ADDR.parse().expect("loopback address");
         let proceed = claim_single_instance_at(addr, &launch_args, move |args| {
-            let handle = slot.lock().ok().and_then(|slot| slot.clone());
-            if let Some(handle) = handle {
+            if let Some((handle, args)) = route_second_instance(&slot, args) {
                 handle_second_instance(&handle, &args);
             }
         });
@@ -4025,9 +4149,6 @@ pub fn run() {
             {
                 if let Ok(mut dir) = state_dir.lock() {
                     *dir = Some(data_dir.clone());
-                }
-                if let Ok(mut slot) = app_handle_slot.lock() {
-                    *slot = Some(app.handle().clone());
                 }
             }
             app.manage(po_token::PoTokenState::new());
@@ -4141,6 +4262,14 @@ pub fn run() {
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             if let Some(url) = first_launch_link(&launch_args) {
                 deliver_deep_link(app.handle(), "main", url);
+            }
+            // State and the main window exist now: publish the
+            // handle and run handoffs that arrived during setup,
+            // after the first launch's own link so a later
+            // launch wins the pending-link slot.
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            for args in mark_second_instance_ready(&app_handle_slot, app.handle().clone()) {
+                handle_second_instance(app.handle(), &args);
             }
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             build_app_menu(app)?;
@@ -4344,6 +4473,94 @@ mod tests {
                 .expect("handoff"),
             args
         );
+    }
+
+    #[test]
+    fn launch_args_are_lossy_and_capped() {
+        use std::ffi::OsString;
+        let mut raw: Vec<OsString> = vec![
+            OsString::from("--new-window"),
+            OsString::from("x".repeat(MAX_SECOND_INSTANCE_ARG_LEN + 1)),
+        ];
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            raw.push(OsString::from_vec(vec![b'/', 0xff, b'a']));
+        }
+        let capped = capped_launch_args(raw);
+        assert_eq!(capped[0], "--new-window");
+        assert!(capped
+            .iter()
+            .all(|arg| arg.len() <= MAX_SECOND_INSTANCE_ARG_LEN));
+        #[cfg(unix)]
+        assert_eq!(capped[1], "/\u{fffd}a");
+        // Count and encoded-line caps: what this process would
+        // hand off is always a line the first instance accepts.
+        let many = capped_launch_args(
+            (0..200).map(|_| OsString::from("y".repeat(MAX_SECOND_INSTANCE_ARG_LEN))),
+        );
+        assert!(many.len() <= MAX_SECOND_INSTANCE_ARGS);
+        assert!(encode_second_instance(&many).len() <= MAX_SECOND_INSTANCE_LINE);
+        assert_eq!(
+            decode_second_instance(&encode_second_instance(&many)),
+            Some(many)
+        );
+    }
+
+    #[test]
+    fn second_instance_queues_until_ready() {
+        let slot: Mutex<(Option<&str>, Vec<Vec<String>>)> = Mutex::new((None, Vec::new()));
+        for index in 0..MAX_QUEUED_SECOND_INSTANCE + 4 {
+            assert_eq!(route_second_instance(&slot, vec![index.to_string()]), None);
+        }
+        let queued = mark_second_instance_ready(&slot, "app");
+        assert_eq!(queued.len(), MAX_QUEUED_SECOND_INSTANCE);
+        assert_eq!(queued[0], vec!["0".to_string()]);
+        assert_eq!(
+            route_second_instance(&slot, vec!["--new-window".to_string()]),
+            Some(("app", vec!["--new-window".to_string()]))
+        );
+        assert!(mark_second_instance_ready(&slot, "app").is_empty());
+    }
+
+    #[test]
+    fn slow_second_instance_does_not_block_handoff() {
+        let addr = TcpListener::bind("127.0.0.1:0")
+            .expect("bind")
+            .local_addr()
+            .expect("addr");
+        let (sender, receiver) = std::sync::mpsc::channel();
+        assert!(claim_single_instance_at(addr, &[], move |args| {
+            let _ = sender.send(args);
+        }));
+        // A peer that connects and never finishes its line.
+        let mut slow = TcpStream::connect(addr).expect("connect");
+        slow.write_all(b"OPENTUBEX/1 [\"--new").expect("write");
+        let args = vec!["--new-window".to_string()];
+        assert!(!claim_single_instance_at(addr, &args, |_| {}));
+        assert_eq!(
+            receiver
+                .recv_timeout(Duration::from_secs(5))
+                .expect("handoff behind slow peer"),
+            args
+        );
+        drop(slow);
+    }
+
+    #[test]
+    fn second_instance_read_has_a_total_deadline() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let mut peer = TcpStream::connect(addr).expect("connect");
+        let (mut stream, _) = listener.accept().expect("accept");
+        peer.write_all(b"OPENTUBEX/1 [").expect("write");
+        // The peer stays open and silent; only the deadline ends
+        // the read.
+        assert_eq!(
+            read_capped_line(&mut stream, Instant::now() + Duration::from_millis(100)),
+            None
+        );
+        drop(peer);
     }
 
     #[test]
