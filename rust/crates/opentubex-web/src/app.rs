@@ -5722,12 +5722,12 @@ fn apply_next_page(page: &mut RoutePage, route: &Route, result: Result<Value, St
 }
 
 /// The API URL of the next page, from the data layer's builders.
-/// Watch pages are its comments, newest first, matching the first
-/// comments fetch.
+/// Watch pages are its comments, top first (the JS default
+/// sortOrder), matching the first comments fetch.
 fn next_page_api_url(instance: &str, route: &Route, next: &NextPage) -> Option<String> {
     match (route, next) {
         (Route::Watch { id }, NextPage::Continuation(token)) => {
-            comments_next_page_url(instance, id, token, true)
+            comments_next_page_url(instance, id, token, false)
         }
         (_, NextPage::Continuation(token)) => next_page_url(instance, route, token),
         (_, NextPage::Page(number)) => paged_route_url(instance, route, *number),
@@ -5740,11 +5740,11 @@ fn first_page_urls(instance: &str, route: &Route) -> Vec<String> {
     route_api_urls(instance, route)
 }
 
-/// First comments page for a video, newest first
+/// First comments page for a video, top first (JS default)
 /// (`invidiousGetComments` with an empty continuation).
 #[cfg(any(target_arch = "wasm32", test))]
 fn comments_first_url(instance: &str, video_id: &str) -> String {
-    comments_first_page_url(instance, video_id, true)
+    comments_first_page_url(instance, video_id, false)
 }
 
 /// In-channel search page (`searchInvidiousChannel`).
@@ -11234,9 +11234,13 @@ fn render_destination(
                             .doc
                             .get("recommendedVideos")
                             .and_then(Value::as_array)
-                            .map(|videos| videos.iter().map(VideoRow::from_value).collect())
+                            .map(|videos| videos.iter().take(50).map(VideoRow::from_value).collect())
                             .unwrap_or_default();
-                        let comments = match comments_fetch(comments_cache, &id, &snapshot) {
+                        let hide_comments = snapshot.setting_bool("hideComments", false);
+                        let comments = if hide_comments {
+                            ().into_any()
+                        } else {
+                            match comments_fetch(comments_cache, &id, &snapshot) {
                             FetchState::Loading => loading_note("comments").into_any(),
                             FetchState::Error(message) => view! {
                                 <div>
@@ -11285,6 +11289,7 @@ fn render_destination(
                                     </div>
                                 }
                                 .into_any()
+                            }
                             }
                         };
                         let cast_states = RwSignal::new(cast_states_from_data(&snapshot));
@@ -11711,12 +11716,14 @@ fn render_destination(
                                         }
                                     })
                                 }}
-                                <section class="comments">
-                                    <h3>
-                                        {crate::i18n::tr("Comments.Comments", "Comments")}
-                                    </h3>
-                                    {comments}
-                                </section>
+                                {(!hide_comments).then(|| view! {
+                                    <section class="comments">
+                                        <h3>
+                                            {crate::i18n::tr("Comments.Comments", "Comments")}
+                                        </h3>
+                                        {comments}
+                                    </section>
+                                })}
                             </div>
                         }
                         .into_any()
@@ -16812,7 +16819,7 @@ mod tests {
         );
         assert_eq!(
             comments_first_url(instance, "v 1"),
-            "https://inv.example/api/v1/comments/v%201?continuation=&sort_by=new"
+            "https://inv.example/api/v1/comments/v%201?continuation=&sort_by=top"
         );
         // Channel search encodes both segments.
         assert_eq!(
@@ -17181,7 +17188,7 @@ mod tests {
         let watch = Route::Watch { id: "v1".into() };
         assert_eq!(
             next_page_api_url(instance, &watch, &NextPage::Continuation("tok/1".into())).as_deref(),
-            Some("https://inv.example/api/v1/comments/v1?continuation=tok%2F1&sort_by=new")
+            Some("https://inv.example/api/v1/comments/v1?continuation=tok%2F1&sort_by=top")
         );
     }
 

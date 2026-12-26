@@ -643,14 +643,52 @@ fn document_error(doc: &Value) -> Option<String> {
     }
 }
 
-/// The widest image URL from an Invidious thumbnail/banner array
-/// (`[{url, width, height}]`), or the value itself when a document
-/// already carries a plain string.
+/// An image URL a row may carry into an `<img>` and, for a
+/// channel avatar, into the persisted subscription: http(s) or
+/// relative (instances serve some thumbnails relatively), never
+/// userinfo (`https://user:pass@host/…` would be fetched and
+/// stored with the credential in it), never another scheme, and
+/// bounded. Protocol-relative URLs keep their shape; the screen
+/// absolutizes them like the JS does.
+fn image_url_ok(url: &str) -> bool {
+    if url.is_empty()
+        || url.len() > 4096
+        || url.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return false;
+    }
+    let authority = if let Some(rest) = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))
+        .or_else(|| url.strip_prefix("//"))
+    {
+        rest.split(['/', '?', '#']).next().unwrap_or_default()
+    } else if url.contains(':') {
+        // Any other scheme (`javascript:`, `data:`, …), or a
+        // colon in a relative path's first segment, which a
+        // browser would read as a scheme anyway.
+        return false;
+    } else {
+        return true;
+    };
+    !authority.is_empty() && !authority.contains('@')
+}
+
+/// The widest usable image URL from an Invidious
+/// thumbnail/banner array (`[{url, width, height}]`), or the
+/// value itself when a document already carries a plain string.
+/// Unusable URLs (see [`image_url_ok`]) never win, however wide.
 fn widest_image_url(value: Option<&Value>) -> String {
     match value {
-        Some(Value::String(url)) => url.clone(),
+        Some(Value::String(url)) if image_url_ok(url) => url.clone(),
         Some(Value::Array(images)) => images
             .iter()
+            .filter(|image| {
+                image
+                    .get("url")
+                    .and_then(Value::as_str)
+                    .is_some_and(image_url_ok)
+            })
             .max_by(|a, b| {
                 let width =
                     |image: &Value| image.get("width").and_then(Value::as_f64).unwrap_or(0.0);
@@ -726,6 +764,16 @@ pub fn merge_route_documents(route: &Route, mut docs: Vec<Value>) -> Result<Valu
     }
     if matches!(route, Route::Playlist { .. }) {
         return Ok(playlist_document(docs.remove(0)));
+    }
+    if matches!(route, Route::Search { .. }) {
+        // The bare Invidious answer is the first page the screen
+        // lists as-is, so it gets the same dedupe and bound a
+        // merged later page gets instead of showing an instance's
+        // repeated rows (or an unbounded list) verbatim.
+        let doc = docs.remove(0);
+        let mut rows = Vec::new();
+        merge_page_items(&mut rows, page_items(&doc));
+        return Ok(Value::Array(rows));
     }
     if !matches!(route, Route::Channel { .. }) {
         return Ok(docs.remove(0));
@@ -832,8 +880,20 @@ pub fn playlist_document(mut doc: Value) -> Value {
                 && row.get("authorId").is_none_or(Value::is_null))
         })
         .collect();
+    // One page is ~100 rows; an instance answering far more is
+    // not paging, and the screen lists the first page as-is.
+    videos.truncate(MAX_PAGE_ROWS);
     for row in &mut videos {
         normalize_feed_row(row, None, "videos", 0);
+        if let Some(thumbnails) = row.get_mut("videoThumbnails").and_then(Value::as_array_mut) {
+            thumbnails.retain(|image| {
+                image
+                    .get("url")
+                    .and_then(Value::as_str)
+                    .is_some_and(image_url_ok)
+            });
+            thumbnails.truncate(MAX_THUMBNAILS);
+        }
     }
     if let Some(mix_id) = object.get("mixId").filter(|id| !id.is_null()).cloned() {
         object.insert("playlistId".to_owned(), mix_id);
@@ -856,6 +916,30 @@ pub fn playlist_document(mut doc: Value) -> Value {
 
 // ---- pagination ----
 
+/// Longest continuation token a page may hand back. Real
+/// Innertube/Invidious tokens are a few hundred bytes to a few
+/// KiB; past this the token is not one either minted, and
+/// percent-encoding it into a next-page URL (or echoing it in a
+/// request body) only amplifies a hostile answer.
+const MAX_CONTINUATION_TOKEN_LEN: usize = 16 * 1024;
+
+/// Rows one fetched page may contribute. A page is tens of
+/// rows (a playlist page ~100); this bounds a hostile or broken
+/// answer before the screen lists it.
+const MAX_PAGE_ROWS: usize = 2000;
+
+/// Rows [`merge_page_items`] accumulates across pages. Above
+/// the largest real list it serves (a YouTube playlist caps at
+/// 5000 videos) and far below an unbounded paging loop.
+const MAX_MERGED_ROWS: usize = 10_000;
+
+/// Thumbnail variants one row keeps; renderers send a handful.
+const MAX_THUMBNAILS: usize = 16;
+
+fn valid_continuation(token: &str) -> bool {
+    !token.is_empty() && token.len() <= MAX_CONTINUATION_TOKEN_LEN
+}
+
 /// The continuation token of a fetched page document, mirroring
 /// the `continuation` field Invidious returns beside `videos`,
 /// `playlists` or `comments` (`getInvidiousChannelTab`,
@@ -868,7 +952,7 @@ pub fn playlist_document(mut doc: Value) -> Value {
 pub fn continuation_from_document(doc: &Value) -> Option<String> {
     doc.get("continuation")
         .and_then(Value::as_str)
-        .filter(|token| !token.is_empty())
+        .filter(|token| valid_continuation(token))
         .map(str::to_owned)
 }
 
@@ -882,7 +966,7 @@ pub fn continuation_from_document(doc: &Value) -> Option<String> {
 /// API can pass is not part of [`Route`], so a sorted tab cannot
 /// page through this yet.
 pub fn next_page_url(instance: &str, route: &Route, continuation: &str) -> Option<String> {
-    if continuation.is_empty() {
+    if !valid_continuation(continuation) {
         return None;
     }
     let Route::Channel { id, tab } = route else {
@@ -946,7 +1030,7 @@ pub fn comments_next_page_url(
     continuation: &str,
     sort_newest: bool,
 ) -> Option<String> {
-    if continuation.is_empty() {
+    if !valid_continuation(continuation) {
         return None;
     }
     Some(format!(
@@ -962,7 +1046,7 @@ pub fn comments_next_page_url(
 /// goes to the same comments endpoint, without a sort order.
 /// `None` for an empty token.
 pub fn comment_replies_url(instance: &str, video_id: &str, reply_token: &str) -> Option<String> {
-    if reply_token.is_empty() {
+    if !valid_continuation(reply_token) {
         return None;
     }
     Some(format!(
@@ -1036,10 +1120,13 @@ pub fn page_items(doc: &Value) -> &[Value] {
 /// is present at all. `None` when the row carries no known ID;
 /// such rows are never treated as duplicates.
 fn page_item_id(item: &Value) -> Option<String> {
+    // Real IDs are tens of bytes; a giant one is not an
+    // identity worth copying into the dedupe set, and the row
+    // falls back to ID-less (bounded by the merge cap).
     let field = |key: &str| {
         item.get(key)
             .and_then(Value::as_str)
-            .filter(|id| !id.is_empty())
+            .filter(|id| !id.is_empty() && id.len() <= 512)
     };
     if item.get("videoId").is_some() {
         if let Some(index) = item
@@ -1087,14 +1174,18 @@ fn page_item_id(item: &Value) -> Option<String> {
 /// Appends one fetched page to the rows already shown, skipping
 /// rows whose ID is already present (pages overlap when new
 /// uploads shift the list between fetches) and duplicates inside
-/// the page itself. Returns how many rows were added; 0 means
-/// the page brought nothing new, which the caller can treat as
-/// the end alongside a missing continuation token.
+/// the page itself, up to [`MAX_MERGED_ROWS`] rows in total.
+/// Returns how many rows were added; 0 means the page brought
+/// nothing new (or the cap is reached), which the caller can
+/// treat as the end alongside a missing continuation token.
 pub fn merge_page_items(existing: &mut Vec<Value>, next: &[Value]) -> usize {
     let mut seen: std::collections::HashSet<String> =
         existing.iter().filter_map(page_item_id).collect();
     let mut added = 0;
     for item in next {
+        if existing.len() >= MAX_MERGED_ROWS {
+            break;
+        }
         if let Some(id) = page_item_id(item) {
             if !seen.insert(id) {
                 continue;
@@ -1703,7 +1794,13 @@ pub fn innertube_search_request(
 ) -> Option<InnertubeRequest> {
     let mut body = Map::new();
     body.insert("context".into(), innertube_context_json(context));
-    if let Some(continuation) = continuation.filter(|token| !token.is_empty()) {
+    if let Some(continuation) = continuation {
+        // An oversized token was not minted by Innertube; paging
+        // from it (or silently restarting at the query) is wrong
+        // either way, so there is no request.
+        if !valid_continuation(continuation) {
+            return None;
+        }
         body.insert(
             "continuation".into(),
             Value::String(continuation.to_owned()),
@@ -1712,7 +1809,10 @@ pub fn innertube_search_request(
         return None;
     } else {
         body.insert("query".into(), Value::String(query.to_owned()));
-        if let Some(params) = params {
+        if let Some(params) = params.filter(|params| !params.is_empty()) {
+            if params.len() > 4096 {
+                return None;
+            }
             body.insert("params".into(), Value::String(params.to_owned()));
         }
     }
@@ -1893,7 +1993,12 @@ fn innertube_thumbnails(value: Option<&Value>) -> Value {
         .map(|items| {
             items
                 .iter()
-                .filter(|item| innertube_str(item, "url").is_some())
+                .filter(|item| {
+                    item.get("url")
+                        .and_then(Value::as_str)
+                        .is_some_and(image_url_ok)
+                })
+                .take(MAX_THUMBNAILS)
                 .cloned()
                 .collect()
         })
@@ -1949,6 +2054,24 @@ pub fn innertube_search_document(raw: &Value) -> Result<Value, String> {
 }
 
 fn collect_search_rows(value: &Value, rows: &mut Vec<Value>, continuation: &mut Option<String>) {
+    collect_search_rows_at(value, rows, continuation, 0);
+}
+
+/// [`collect_search_rows`] with the walk bounded: a page holds
+/// at most [`MAX_PAGE_ROWS`] rows and renderers sit a handful
+/// of levels deep, so a hostile answer nesting or listing far
+/// past that stops instead of growing the row list (or the
+/// stack) without limit. Hitting the row cap also drops any
+/// later continuation: that page was not a real page.
+fn collect_search_rows_at(
+    value: &Value,
+    rows: &mut Vec<Value>,
+    continuation: &mut Option<String>,
+    depth: u32,
+) {
+    if depth > 64 || rows.len() >= MAX_PAGE_ROWS {
+        return;
+    }
     match value {
         Value::Object(map) => {
             if let Some(renderer) = map
@@ -2027,21 +2150,44 @@ fn collect_search_rows(value: &Value, rows: &mut Vec<Value>, continuation: &mut 
                 }
                 return;
             }
+            if let Some(renderer) = map.get("hashtagTileRenderer") {
+                // `HashtagTile` in youtubei.js, the local search
+                // row `parseListItem` maps to the Invidious
+                // hashtag shape: title carries the `#`, the tag
+                // rides `url`, counts are compact text.
+                let title = innertube_text(renderer.get("hashtag"));
+                let tag = title.trim().trim_start_matches('#');
+                if !tag.is_empty() && tag.len() <= 128 {
+                    rows.push(serde_json::json!({
+                        "type": "hashtag",
+                        "title": format!("#{tag}"),
+                        "url": format!("/hashtag/{}", tag.to_lowercase()),
+                        "videoCount": innertube_count(
+                            &innertube_text(renderer.get("hashtagVideoCount"))
+                        ),
+                        "channelCount": innertube_count(
+                            &innertube_text(renderer.get("hashtagChannelCount"))
+                        ),
+                    }));
+                }
+                return;
+            }
             if let Some(renderer) = map.get("continuationItemRenderer") {
                 *continuation = renderer
                     .get("continuationEndpoint")
                     .and_then(|endpoint| endpoint.get("continuationCommand"))
                     .and_then(|command| innertube_str(command, "token"))
+                    .filter(|token| valid_continuation(token))
                     .or_else(|| continuation.take());
                 return;
             }
             for child in map.values() {
-                collect_search_rows(child, rows, continuation);
+                collect_search_rows_at(child, rows, continuation, depth + 1);
             }
         }
         Value::Array(items) => {
             for child in items {
-                collect_search_rows(child, rows, continuation);
+                collect_search_rows_at(child, rows, continuation, depth + 1);
             }
         }
         _ => {}
@@ -2125,7 +2271,13 @@ fn search_short_lockup_row(renderer: &Value) -> Option<Value> {
         .map(|sources| {
             sources
                 .iter()
-                .filter(|source| innertube_str(source, "url").is_some())
+                .filter(|source| {
+                    source
+                        .get("url")
+                        .and_then(Value::as_str)
+                        .is_some_and(image_url_ok)
+                })
+                .take(MAX_THUMBNAILS)
                 .cloned()
                 .collect::<Vec<Value>>()
         })
@@ -3219,7 +3371,13 @@ fn lockup_video_row(renderer: &Value) -> Option<Value> {
         .map(|sources| {
             sources
                 .iter()
-                .filter(|source| innertube_str(source, "url").is_some())
+                .filter(|source| {
+                    source
+                        .get("url")
+                        .and_then(Value::as_str)
+                        .is_some_and(image_url_ok)
+                })
+                .take(MAX_THUMBNAILS)
                 .cloned()
                 .collect::<Vec<Value>>()
         })
@@ -9867,6 +10025,99 @@ mod tests {
         let next = json!({"posts": [{"postId": "p1"}, {"postId": "p2"}]});
         assert_eq!(merge_page_items(&mut rows, page_items(&next)), 1);
         assert_eq!(rows.len(), 2);
+    }
+
+    #[test]
+    fn pagination_caps_hashtag_tile_and_credential_thumbnails() {
+        // An oversized token is not a continuation anywhere:
+        // document, next-page URL, or Innertube request.
+        let huge = "t".repeat(MAX_CONTINUATION_TOKEN_LEN + 1);
+        assert_eq!(
+            continuation_from_document(&json!({ "continuation": huge })),
+            None
+        );
+        let channel = Route::Channel {
+            id: "UC1".into(),
+            tab: Some("videos".into()),
+        };
+        assert_eq!(next_page_url("https://inv.example", &channel, &huge), None);
+        assert_eq!(
+            comments_next_page_url("https://inv.example", "v1", &huge, true),
+            None
+        );
+
+        // Merging stops at the cap instead of growing per page.
+        let mut rows: Vec<Value> = (0..MAX_MERGED_ROWS)
+            .map(|index| json!({ "type": "video", "videoId": format!("v{index}") }))
+            .collect();
+        let next = json!([{ "type": "video", "videoId": "one-more" }]);
+        assert_eq!(merge_page_items(&mut rows, page_items(&next)), 0);
+        assert_eq!(rows.len(), MAX_MERGED_ROWS);
+
+        // The Invidious search first page dedupes like later pages.
+        let merged = merge_route_documents(
+            &Route::Search {
+                query: "rust".into(),
+            },
+            vec![json!([
+                { "type": "video", "videoId": "v1" },
+                { "type": "video", "videoId": "v1" },
+                { "type": "hashtag", "title": "#rust", "url": "/hashtag/rust" }
+            ])],
+        )
+        .unwrap();
+        assert_eq!(merged.as_array().unwrap().len(), 2);
+
+        // A hashtag tile becomes the Invidious hashtag row, and
+        // a credentialed thumbnail never reaches a search row.
+        let raw = json!({ "contents": [
+            { "hashtagTileRenderer": {
+                "hashtag": { "simpleText": "#RustLang" },
+                "hashtagVideoCount": { "simpleText": "1.2M videos" },
+                "hashtagChannelCount": { "simpleText": "34 channels" }
+            } },
+            { "videoRenderer": {
+                "videoId": "v1",
+                "title": { "simpleText": "One" },
+                "thumbnail": { "thumbnails": [
+                    { "url": "https://user:pass@evil.example/x.jpg", "width": 999 },
+                    { "url": "https://i.ytimg.com/vi/v1/default.jpg", "width": 120 }
+                ] }
+            } },
+            { "continuationItemRenderer": {
+                "continuationEndpoint": { "continuationCommand": { "token": huge } }
+            } }
+        ] });
+        let doc = innertube_search_document(&raw).unwrap();
+        let items = page_items(&doc);
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0]["type"], "hashtag");
+        assert_eq!(items[0]["title"], "#RustLang");
+        assert_eq!(items[0]["url"], "/hashtag/rustlang");
+        assert_eq!(items[0]["videoCount"], 1_200_000);
+        assert_eq!(items[0]["channelCount"], 34);
+        assert_eq!(items[1]["videoThumbnails"].as_array().unwrap().len(), 1);
+        assert_eq!(continuation_from_document(&doc), None);
+
+        // A credentialed channel avatar does not win widest, and
+        // a plain-string one is dropped instead of persisted.
+        let merged = merge_route_documents(
+            &channel,
+            vec![
+                json!({
+                    "authorId": "UC1",
+                    "authorThumbnails": [
+                        { "url": "https://user:pass@evil.example/a.jpg", "width": 999 },
+                        { "url": "//yt3.example/a.jpg", "width": 88 }
+                    ],
+                    "authorBanners": "javascript:alert(1)"
+                }),
+                json!({ "videos": [] }),
+            ],
+        )
+        .unwrap();
+        assert_eq!(merged["authorThumbnails"], "//yt3.example/a.jpg");
+        assert_eq!(merged["authorBanners"], "");
     }
 
     #[test]

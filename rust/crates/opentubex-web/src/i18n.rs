@@ -92,9 +92,12 @@ pub struct Locale {
 
 impl Locale {
     /// Parses locale YAML text (the `static/locales/*.yaml` subset).
+    /// The code is stored in canonical BCP 47 case (`EN_us` becomes
+    /// `en-US`), so plural rules, direction, and the document `lang`
+    /// attribute all see the same spelling.
     pub fn from_yaml(code: &str, text: &str) -> Self {
         Self {
-            code: code.to_owned(),
+            code: normalize_locale_code(code),
             messages: parse_yaml_messages(text),
             fallback: None,
         }
@@ -103,7 +106,8 @@ impl Locale {
     /// Built-in navigation-only locale for `en`/`en-US`/`en-GB` and
     /// `id`/`id-ID` (the latter falling back to English), else `None`.
     pub fn builtin(code: &str) -> Option<Self> {
-        let table = match code {
+        let code = &normalize_locale_code(code);
+        let table = match code.as_str() {
             "en" | "en-US" | "en-GB" => NAV_LABELS_EN,
             "id" | "id-ID" => NAV_LABELS_ID,
             _ => return None,
@@ -273,7 +277,7 @@ pub fn nav_locale_key(label: &str) -> Option<&'static str> {
 /// Built-in navigation label for `code` (`id`/`id-ID`, else English),
 /// falling back to the English label, `None` for an unknown key.
 pub fn nav_label(code: &str, key: &str) -> Option<&'static str> {
-    let table = if matches!(code, "id" | "id-ID") {
+    let table = if language_of(code).eq_ignore_ascii_case("id") {
         NAV_LABELS_ID
     } else {
         NAV_LABELS_EN
@@ -297,12 +301,53 @@ pub fn fallback_code(code: &str) -> Option<&str> {
 }
 
 /// Text direction for a locale code, mirroring
-/// `isLocaleRightToLeft` in `src/renderer/App.vue`.
+/// `isLocaleRightToLeft` in `src/renderer/App.vue` for the shipped
+/// catalogs, plus the other RTL languages and an explicit script
+/// subtag (`az-Arab` is RTL, `ku-Latn` is not) so a future catalog
+/// flips correctly without another edit here.
 pub fn locale_direction(code: &str) -> &'static str {
-    match language_of(code).to_ascii_lowercase().as_str() {
-        "ar" | "fa" | "he" | "ur" | "yi" | "ku" => "rtl",
+    let code = code.trim().replace('_', "-").to_ascii_lowercase();
+    let mut parts = code.split('-');
+    let language = parts.next().unwrap_or_default();
+    for part in parts {
+        match part {
+            "latn" => return "ltr",
+            "arab" | "hebr" | "thaa" | "nkoo" | "syrc" => return "rtl",
+            _ => {}
+        }
+    }
+    match language {
+        "ar" | "ckb" | "dv" | "fa" | "he" | "ku" | "nqo" | "ps" | "sd" | "ug" | "ur" | "yi" => {
+            "rtl"
+        }
         _ => "ltr",
     }
+}
+
+/// Canonical BCP 47 case for a locale code: language lowercase,
+/// script titlecase, region uppercase, `_` becomes `-`, surrounding
+/// whitespace dropped. `zh-hant-tw` becomes `zh-Hant-TW`.
+pub fn normalize_locale_code(code: &str) -> String {
+    code.trim()
+        .replace('_', "-")
+        .split('-')
+        .enumerate()
+        .map(|(index, part)| {
+            if index == 0 {
+                part.to_ascii_lowercase()
+            } else if part.len() == 4 && part.chars().all(|c| c.is_ascii_alphabetic()) {
+                let lower = part.to_ascii_lowercase();
+                format!("{}{}", lower[..1].to_ascii_uppercase(), &lower[1..])
+            } else if (part.len() == 2 && part.chars().all(|c| c.is_ascii_alphabetic()))
+                || (part.len() == 3 && part.chars().all(|c| c.is_ascii_digit()))
+            {
+                part.to_ascii_uppercase()
+            } else {
+                part.to_ascii_lowercase()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("-")
 }
 
 /// Codes listed in `activeLocales.json` text (a JSON array of strings).
@@ -358,7 +403,7 @@ pub fn select_plural_form<'a>(code: &str, template: &'a str, count: i64) -> &'a 
 /// fraction-only categories are absent). Unknown languages get the
 /// common `one | other` pair.
 fn plural_categories(code: &str) -> &'static [&'static str] {
-    match language_of(code) {
+    match language_of(code).to_ascii_lowercase().as_str() {
         "ar" | "cy" => &["zero", "one", "two", "few", "many", "other"],
         "br" => &["one", "two", "few", "many", "other"],
         "sl" => &["one", "two", "few", "other"],
@@ -372,7 +417,7 @@ fn plural_categories(code: &str) -> &'static [&'static str] {
 }
 
 fn language_of(code: &str) -> &str {
-    code.split(['-', '_']).next().unwrap_or(code)
+    code.trim().split(['-', '_']).next().unwrap_or(code)
 }
 
 /// CLDR integer plural category of `n` for the languages in
@@ -380,7 +425,8 @@ fn language_of(code: &str) -> &str {
 fn plural_category(code: &str, n: u64) -> &'static str {
     let (mod10, mod100) = (n % 10, n % 100);
     let millions = n != 0 && n % 1_000_000 == 0;
-    match language_of(code) {
+    let language = language_of(code).to_ascii_lowercase();
+    match language.as_str() {
         "ar" => match n {
             0 => "zero",
             1 => "one",
@@ -430,7 +476,7 @@ fn plural_category(code: &str, n: u64) -> &'static str {
                 "one"
             } else if (2..=4).contains(&mod10) && !(12..=14).contains(&mod100) {
                 "few"
-            } else if matches!(language_of(code), "hr" | "sr") {
+            } else if matches!(language.as_str(), "hr" | "sr") {
                 "other"
             } else {
                 "many"
@@ -507,9 +553,29 @@ pub fn interpolate(template: &str, vars: &[(&str, &str)]) -> String {
     out
 }
 
+/// Largest locale YAML accepted. The biggest shipped catalog is
+/// about 570 KiB, so this is generous headroom; a fetch that
+/// returns something far larger (an error page, a wrong asset)
+/// parses as no messages and the caller falls back instead of
+/// allocating without bound.
+pub const MAX_LOCALE_YAML_BYTES: usize = 4 * 1024 * 1024;
+
+/// Most messages kept from one catalog (en-US has under 5,000).
+pub const MAX_LOCALE_MESSAGES: usize = 16_384;
+
+/// Longest single message kept; longer values are truncated. A
+/// quoted scalar still open after 8 KiB is dropped as missing
+/// instead (rescanning it per line would otherwise be quadratic).
+pub const MAX_LOCALE_VALUE_BYTES: usize = 64 * 1024;
+
 /// Flattens locale YAML into dotted-key messages. Lines outside the
 /// supported subset are skipped rather than failing the whole file.
+/// Oversized input yields no messages; see [`MAX_LOCALE_YAML_BYTES`].
 pub fn parse_yaml_messages(text: &str) -> BTreeMap<String, String> {
+    if text.len() > MAX_LOCALE_YAML_BYTES {
+        return BTreeMap::new();
+    }
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let mut messages: BTreeMap<String, String> = BTreeMap::new();
     // (indent, key) of each open parent mapping.
     let mut stack: Vec<(usize, String)> = Vec::new();
@@ -557,6 +623,7 @@ pub fn parse_yaml_messages(text: &str) -> BTreeMap<String, String> {
                         value.push('\n');
                     }
                     value.push_str(text.trim_end());
+                    truncate_value(value);
                 }
                 *blanks = 0;
                 continue;
@@ -586,9 +653,18 @@ pub fn parse_yaml_messages(text: &str) -> BTreeMap<String, String> {
                     value.push(' ');
                 }
                 value.push_str(content.trim());
-                if let Some((parsed, _)) = read_quoted(value, *quote) {
-                    *value = parsed;
+                // Only a line carrying the quote can close the
+                // scalar; rescanning the whole value on every line
+                // would be quadratic. The length backstop covers
+                // lines that carry an escaped quote every time.
+                if value.len() > 8 * 1024 {
+                    value.clear();
                     pending_quote = None;
+                } else if content.contains(*quote) {
+                    if let Some((parsed, _)) = read_quoted(value, *quote) {
+                        *value = parsed;
+                        pending_quote = None;
+                    }
                 }
             }
             continue;
@@ -596,6 +672,9 @@ pub fn parse_yaml_messages(text: &str) -> BTreeMap<String, String> {
 
         if content.is_empty() || content.starts_with('#') {
             continue;
+        }
+        if messages.len() >= MAX_LOCALE_MESSAGES {
+            break;
         }
 
         let Some((key, value)) = split_key_value(content) else {
@@ -605,12 +684,17 @@ pub fn parse_yaml_messages(text: &str) -> BTreeMap<String, String> {
                     if let Some(existing) = messages.get_mut(dotted) {
                         existing.push(' ');
                         existing.push_str(content.trim());
+                        truncate_value(existing);
                     }
                 }
             }
             continue;
         };
 
+        if key.len() > 1024 {
+            last = None;
+            continue;
+        }
         while stack.last().is_some_and(|(parent, _)| *parent >= indent) {
             stack.pop();
         }
@@ -643,6 +727,13 @@ pub fn parse_yaml_messages(text: &str) -> BTreeMap<String, String> {
                 messages.insert(dotted.clone(), unquote(value));
                 last = Some((indent, dotted));
             }
+        }
+    }
+    // A quoted scalar never closed (truncated file) is missing,
+    // not a label still wearing its opening quote.
+    if let Some((dotted, _)) = &pending_quote {
+        if let Some(value) = messages.get_mut(dotted) {
+            value.clear();
         }
     }
     if let Some((_, key, _, strip, _, _)) = &block {
@@ -706,17 +797,41 @@ fn read_quoted(text: &str, quote: char) -> Option<(String, &str)> {
     None
 }
 
+fn truncate_value(value: &mut String) {
+    if value.len() > MAX_LOCALE_VALUE_BYTES {
+        let mut end = MAX_LOCALE_VALUE_BYTES;
+        while !value.is_char_boundary(end) {
+            end -= 1;
+        }
+        value.truncate(end);
+    }
+}
+
 /// Value of a scalar: unquotes it, or strips a trailing ` #comment`
-/// from a plain scalar.
+/// from a plain scalar. Plain YAML `null`/`~`/`false` are not
+/// translations (`hasTranslationValue` in `localeComposition.js`
+/// treats them as missing), so they become the empty string that
+/// [`Locale::get`] falls back from.
 fn unquote(value: &str) -> String {
     if let Some(quote) = value.chars().next().filter(|c| *c == '\'' || *c == '"') {
-        if let Some((parsed, _)) = read_quoted(value, quote) {
+        if let Some((mut parsed, _)) = read_quoted(value, quote) {
+            truncate_value(&mut parsed);
             return parsed;
         }
     }
-    match value.find(" #") {
-        Some(at) => value[..at].trim_end().to_owned(),
-        None => value.to_owned(),
+    let plain = match value.find(" #") {
+        Some(at) => value[..at].trim_end(),
+        None => value,
+    };
+    if matches!(
+        plain,
+        "~" | "null" | "Null" | "NULL" | "false" | "False" | "FALSE"
+    ) {
+        String::new()
+    } else {
+        let mut plain = plain.to_owned();
+        truncate_value(&mut plain);
+        plain
     }
 }
 
@@ -965,6 +1080,56 @@ Wrapped: 'first part
         assert_eq!(locale.get("Strip"), Some("one\n\ntwo"));
         assert_eq!(locale.get("Folded"), Some("one\ntwo"));
         assert_eq!(locale.get("Next"), Some("done"));
+    }
+
+    #[test]
+    fn codes_are_normalized_and_direction_reads_script() {
+        assert_eq!(normalize_locale_code(" EN_us "), "en-US");
+        assert_eq!(normalize_locale_code("zh-hant-tw"), "zh-Hant-TW");
+        assert_eq!(Locale::from_yaml("ID_id", "A: a\n").code, "id-ID");
+        assert!(Locale::builtin("ID-id").is_some());
+        assert_eq!(nav_label("ID", "Home"), Some("Beranda"));
+        // Polish plural rules apply whatever case the code arrived in.
+        let pl = Locale::from_yaml("PL", "Votes: '{count} a | {count} b | {count} c'\n");
+        assert_eq!(pl.count_or("Votes", "x", 2, "2"), "2 b");
+        assert_eq!(locale_direction("az-Arab"), "rtl");
+        assert_eq!(locale_direction("ku-Latn"), "ltr");
+        assert_eq!(locale_direction("dv"), "rtl");
+        assert_eq!(locale_direction(" ps-AF "), "rtl");
+    }
+
+    #[test]
+    fn parser_caps_bom_null_and_unterminated_quote() {
+        let locale = Locale::from_yaml(
+            "id",
+            "\u{feff}Home: Beranda\nMissing: ~\nOff: false\nCut: 'never closed",
+        )
+        .with_fallback(Locale::from_yaml(
+            "en-US",
+            "Home: Home\nMissing: Here\nOff: On\nCut: Done\n",
+        ));
+        assert_eq!(locale.t("Home"), "Beranda");
+        assert_eq!(locale.t("Missing"), "Here");
+        assert_eq!(locale.t("Off"), "On");
+        assert_eq!(locale.t("Cut"), "Done");
+        // Oversized input is no catalog at all, not a partial one.
+        let huge = "A: a\n".repeat(MAX_LOCALE_YAML_BYTES / 5 + 1);
+        assert!(parse_yaml_messages(&huge).is_empty());
+        // Message count is capped.
+        let mut many = String::new();
+        for n in 0..MAX_LOCALE_MESSAGES + 10 {
+            many.push_str(&format!("K{n}: v\n"));
+        }
+        assert_eq!(parse_yaml_messages(&many).len(), MAX_LOCALE_MESSAGES);
+        // A quoted scalar open past the value cap is dropped, and
+        // parsing it stays linear instead of rescanning per line.
+        let mut open = String::from("A: 'start\n");
+        for _ in 0..MAX_LOCALE_VALUE_BYTES {
+            open.push_str("  x\n");
+        }
+        open.push_str("B: done\n");
+        let parsed = parse_yaml_messages(&open);
+        assert_eq!(parsed.get("A").map(String::as_str), Some(""));
     }
 
     #[test]

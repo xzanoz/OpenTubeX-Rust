@@ -7,6 +7,18 @@
 
 use super::{fallback_code, Locale, DEFAULT_LOCALE};
 
+/// A code safe to turn into a file name / URL segment: ASCII
+/// letters, digits, and interior hyphens only (`en-US`, `zh-Hant`).
+/// Anything else (path separators, `..`, query markers, spaces)
+/// must never reach a fetch URL built from it.
+fn is_safe_locale_code(code: &str) -> bool {
+    !code.is_empty()
+        && code.len() <= 35
+        && !code.starts_with('-')
+        && !code.ends_with('-')
+        && code.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+}
+
 /// Locale codes available from `static/locales` file names: the stem
 /// of each `*.yaml`/`*.yml` name (paths allowed), sorted and deduped.
 /// Other entries (`activeLocales.json`, the `ai` directory) are ignored.
@@ -21,7 +33,7 @@ pub fn available_locale_codes<'a>(file_names: impl IntoIterator<Item = &'a str>)
                 .or_else(|| lower.strip_suffix(".yml"))?
                 .len();
             let stem = &base[..stem_len];
-            (!stem.is_empty()).then(|| stem.to_owned())
+            is_safe_locale_code(stem).then(|| stem.to_owned())
         })
         .collect();
     codes.sort();
@@ -29,21 +41,60 @@ pub fn available_locale_codes<'a>(file_names: impl IntoIterator<Item = &'a str>)
     codes
 }
 
-/// File name under `static/locales` for a resolved code.
+/// File name under `static/locales` for a resolved code. An unsafe
+/// code (path traversal, URL markers) yields the default catalog
+/// instead of escaping the locales directory.
 pub fn locale_file_name(code: &str) -> String {
-    format!("{code}.yaml")
+    if is_safe_locale_code(code) {
+        format!("{code}.yaml")
+    } else {
+        format!("{DEFAULT_LOCALE}.yaml")
+    }
 }
 
 /// Resolves a settings/OS locale code against the available codes:
 /// `system`, empty, and unknown codes become `en-US`; `id-ID` falls
 /// back to `id` and `en` to `en-US` (see [`fallback_code`]); `_` and
 /// case differences from OS locale strings (`id_ID`, `EN-us`) match
-/// the available spelling. `en-US` is returned even when it is not in
+/// the available spelling. A language whose only catalog is regional
+/// takes that catalog (`de-AT` and `de` become `de-DE`, `fr` becomes
+/// `fr-FR`, `nb`/`no` become `nb-NO`), and a Chinese script/region
+/// picks its catalog (`zh-Hant` becomes `zh-TW`) instead of dropping
+/// to English, mirroring `resolveSystemLocale` in
+/// `src/systemLocale.js`. `en-US` is returned even when it is not in
 /// `available`, since it is the built-in default.
 pub fn resolve_locale_code(code: &str, available: &[String]) -> String {
     let normalized = code.trim().replace('_', "-");
     if normalized.is_empty() || normalized.eq_ignore_ascii_case("system") {
         return DEFAULT_LOCALE.to_owned();
+    }
+    // Norwegian `no` is written Bokmal here, as in systemLocale.js.
+    let normalized = if normalized.eq_ignore_ascii_case("no")
+        || normalized
+            .get(..3)
+            .is_some_and(|head| head.eq_ignore_ascii_case("no-"))
+    {
+        format!("nb{}", &normalized[2..])
+    } else {
+        normalized
+    };
+    let lower = normalized.to_ascii_lowercase();
+    if lower == "zh" || lower.starts_with("zh-") {
+        // An explicit script wins over the region (`zh-Hans-TW`).
+        let traditional = if lower.split('-').any(|part| part == "hans") {
+            false
+        } else {
+            ["hant", "tw", "hk", "mo"]
+                .iter()
+                .any(|tag| lower.split('-').any(|part| part == *tag))
+        };
+        let wanted = if traditional { "zh-TW" } else { "zh-CN" };
+        if let Some(found) = available
+            .iter()
+            .find(|known| known.eq_ignore_ascii_case(wanted))
+        {
+            return found.clone();
+        }
     }
     let mut candidate: &str = &normalized;
     loop {
@@ -55,6 +106,26 @@ pub fn resolve_locale_code(code: &str, available: &[String]) -> String {
         }
         if candidate.eq_ignore_ascii_case(DEFAULT_LOCALE) {
             return DEFAULT_LOCALE.to_owned();
+        }
+        if !candidate.contains('-') {
+            // Bare language with only a regional catalog: take it,
+            // preferring the default catalog for English so `en`
+            // never lands on `en-GB` by list order.
+            let regional = available.iter().find(|known| {
+                known.eq_ignore_ascii_case(DEFAULT_LOCALE) && candidate.eq_ignore_ascii_case("en")
+            });
+            let regional = regional.or_else(|| {
+                available.iter().find(|known| {
+                    known
+                        .split('-')
+                        .next()
+                        .is_some_and(|language| language.eq_ignore_ascii_case(candidate))
+                        && known.contains('-')
+                })
+            });
+            if let Some(found) = regional {
+                return found.clone();
+            }
         }
         match fallback_code(candidate) {
             Some(next) => candidate = next,
@@ -139,6 +210,18 @@ pub fn load_locale_with_base(
     load_locale_composed(code, english_yaml, base_yaml, chosen_yaml, None, None)
 }
 
+/// English catalog from fetched text, or the built-in table when
+/// the text carries no usable message (failed fetch body, error
+/// page, oversized input), so labels never degrade to raw keys.
+fn english_locale(english_yaml: &str) -> Locale {
+    let english = Locale::from_yaml(DEFAULT_LOCALE, english_yaml);
+    if english.messages.values().any(|value| !value.is_empty()) {
+        english
+    } else {
+        Locale::builtin(DEFAULT_LOCALE).expect("en-US builtin")
+    }
+}
+
 /// [`load_locale_with_base`] plus the AI-completion catalogs from
 /// `static/locales/ai/`, composed like `composeLocaleMessages` in
 /// `src/localeComposition.js`: human chosen, human base, AI chosen,
@@ -155,7 +238,7 @@ pub fn load_locale_composed(
     ai_base_yaml: Option<&str>,
     ai_chosen_yaml: Option<&str>,
 ) -> Locale {
-    let english = Locale::from_yaml(DEFAULT_LOCALE, english_yaml);
+    let english = english_locale(english_yaml);
     let code = code.trim();
     if code.is_empty()
         || code.eq_ignore_ascii_case("system")
@@ -180,7 +263,14 @@ pub fn load_locale_composed(
             continue;
         }
         if let Some(text) = text.filter(|text| !text.trim().is_empty()) {
-            locale = Locale::from_yaml(level_code, text).with_fallback(locale);
+            let level = Locale::from_yaml(level_code, text);
+            // A catalog with no usable message (error page parsed
+            // as YAML, all values empty) must not become the active
+            // locale: its code would set `lang`/`dir` (RTL for `ar`)
+            // around the fallback text actually shown.
+            if level.messages.values().any(|value| !value.is_empty()) {
+                locale = level.with_fallback(locale);
+            }
         }
     }
     locale
@@ -202,6 +292,17 @@ pub fn locale_fetch_is_current(requested_resolved: Option<&str>, fetched_resolve
     !locale_reload_needed(requested_resolved, fetched_resolved)
 }
 
+/// Request key for one locale fetch round, for
+/// [`locale_fetch_is_current`]. The generation must increase on
+/// every round the shell starts: switching `id` -> `es` -> `id`
+/// otherwise gives the first and last `id` fetches the same key,
+/// and a slow first fetch (say its English text failed) finishing
+/// last would overwrite the newer `id` catalog with no reload
+/// left to repair it.
+pub fn locale_request_key(resolved: &str, ai_completions: bool, generation: u64) -> String {
+    format!("{resolved}\0{ai_completions}\0{generation}")
+}
+
 /// Builds the active [`Locale`] from the `en-US.yaml` text and, when
 /// the resolved code is not English, that locale's YAML text. The
 /// chosen locale falls back to English for untranslated keys (the
@@ -211,7 +312,7 @@ pub fn locale_fetch_is_current(requested_resolved: Option<&str>, fetched_resolve
 /// English; resolving an unknown code to a fetchable one is
 /// [`resolve_locale_code`]'s job, before any fetch.
 pub fn load_locale(code: &str, english_yaml: &str, chosen_yaml: Option<&str>) -> Locale {
-    let english = Locale::from_yaml(DEFAULT_LOCALE, english_yaml);
+    let english = english_locale(english_yaml);
     let code = code.trim();
     let chosen = chosen_yaml.filter(|text| !text.trim().is_empty());
     if code.is_empty()
@@ -222,7 +323,14 @@ pub fn load_locale(code: &str, english_yaml: &str, chosen_yaml: Option<&str>) ->
         return english;
     }
     match chosen {
-        Some(text) => Locale::from_yaml(code, text).with_fallback(english),
+        Some(text) => {
+            let chosen = Locale::from_yaml(code, text);
+            if chosen.messages.values().any(|value| !value.is_empty()) {
+                chosen.with_fallback(english)
+            } else {
+                english
+            }
+        }
         None => english,
     }
 }
@@ -470,6 +578,95 @@ History:
         assert_eq!(
             locale.t("Global.Counts.View Count"),
             "1 view | {count} views"
+        );
+    }
+
+    #[test]
+    fn regional_only_languages_resolve_to_their_catalog() {
+        let codes: Vec<String> = [
+            "en-US", "en-GB", "de-DE", "fr-FR", "nb-NO", "nn", "pt", "pt-BR", "zh-CN", "zh-TW",
+        ]
+        .iter()
+        .map(|code| code.to_string())
+        .collect();
+        // Austrian/German system locales get the German catalog,
+        // not English; same for the other regional-only catalogs.
+        assert_eq!(resolve_locale_code("de-AT", &codes), "de-DE");
+        assert_eq!(resolve_locale_code("de", &codes), "de-DE");
+        assert_eq!(resolve_locale_code("fr-CA", &codes), "fr-FR");
+        assert_eq!(resolve_locale_code("fr", &codes), "fr-FR");
+        assert_eq!(resolve_locale_code("nb", &codes), "nb-NO");
+        assert_eq!(resolve_locale_code("no", &codes), "nb-NO");
+        assert_eq!(resolve_locale_code("no-NO", &codes), "nb-NO");
+        assert_eq!(resolve_locale_code("nn-NO", &codes), "nn");
+        assert_eq!(resolve_locale_code("zh-Hant", &codes), "zh-TW");
+        assert_eq!(resolve_locale_code("zh-HK", &codes), "zh-TW");
+        assert_eq!(resolve_locale_code("zh-Hans-TW", &codes), "zh-CN");
+        assert_eq!(resolve_locale_code("zh", &codes), "zh-CN");
+        // Exact and base catalogs still win over regional siblings,
+        // and English keeps its default.
+        assert_eq!(resolve_locale_code("pt-AO", &codes), "pt");
+        assert_eq!(resolve_locale_code("en", &codes), "en-US");
+        assert_eq!(resolve_locale_code("en-AU", &codes), "en-US");
+        // Through the system-candidate path too: de-AT no longer
+        // falls through to the next preference.
+        assert_eq!(
+            resolve_system_locale(&["de-AT".to_string(), "fr-FR".to_string()], &codes),
+            "de-DE"
+        );
+    }
+
+    #[test]
+    fn unusable_catalogs_never_become_the_active_locale() {
+        // Chosen text is an error page, not YAML messages: English
+        // stays active instead of `ar` code/dir around English text.
+        let locale = load_locale("ar", EN, Some("<html><body>Not Found</body></html>"));
+        assert_eq!(locale.code, "en-US");
+        // All values empty is equally unusable.
+        let locale = load_locale_composed(
+            "ar",
+            EN,
+            None,
+            Some("History:\n  History: ''\n"),
+            None,
+            Some("History:\n  History: AI\n"),
+        );
+        assert_eq!(locale.t("History.History"), "AI");
+        // English text unusable: built-in table, not raw keys.
+        let locale = locale_after_fetch("id", Some("<html>error</html>"), Some(ID));
+        assert_eq!(locale.t("History.History"), "Riwayat");
+        assert_eq!(locale.t("Search"), "Search");
+    }
+
+    #[test]
+    fn unsafe_codes_never_reach_a_file_name() {
+        for code in [
+            "../en-US",
+            "id/../../secret",
+            "id?x=1",
+            "id#frag",
+            "",
+            "-id",
+            "id ",
+        ] {
+            assert_eq!(locale_file_name(code), "en-US.yaml", "{code:?}");
+        }
+        assert_eq!(locale_file_name("zh-Hant"), "zh-Hant.yaml");
+        assert_eq!(
+            available_locale_codes(["id.yaml", "..yaml", "a b.yaml"]),
+            ["id"]
+        );
+    }
+
+    #[test]
+    fn same_code_refetch_needs_a_new_generation() {
+        let first = locale_request_key("id", true, 1);
+        let latest = locale_request_key("id", true, 3);
+        assert!(!locale_fetch_is_current(Some(&latest), &first));
+        assert!(locale_fetch_is_current(Some(&latest), &latest));
+        assert_ne!(
+            locale_request_key("id", true, 3),
+            locale_request_key("id", false, 3)
         );
     }
 

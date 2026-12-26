@@ -6094,12 +6094,15 @@ impl VideoRow {
 pub type PlaylistItem = VideoRow;
 
 /// Total length of the playable rows; unavailable rows do not count.
+/// Saturating: row lengths are document-controlled, so two rows
+/// near `i64::MAX` must not overflow the sum.
 pub fn total_duration(items: &[VideoRow]) -> i64 {
     items
         .iter()
         .filter(|item| !item.unavailable)
-        .map(|item| item.length_seconds.max(0))
-        .sum()
+        .fold(0i64, |total, item| {
+            total.saturating_add(item.length_seconds.max(0))
+        })
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -6278,6 +6281,52 @@ pub fn PlaylistList(
 
 // ------------------------------------------------------------------- watch
 
+/// Watch display text from an untrusted document, bounded like
+/// the comment text in `extra.rs`: control and bidi-override
+/// characters drop (a U+202E in a title, author, description, or
+/// chapter name can disguise the text around it), newlines and
+/// tabs survive only where `keep_newlines`, and the length caps
+/// at `max` chars so one hostile document cannot mount a huge
+/// text node. Ordinary right-to-left text is untouched; only the
+/// override/isolate controls go.
+fn clean_watch_text(value: &str, max: usize, keep_newlines: bool) -> String {
+    value
+        .chars()
+        .filter(|c| {
+            (!c.is_control() || (keep_newlines && matches!(c, '\n' | '\t')))
+                && !matches!(
+                    c,
+                    '\u{200e}'
+                        | '\u{200f}'
+                        | '\u{202a}'..='\u{202e}'
+                        | '\u{2066}'..='\u{2069}'
+                        | '\u{feff}'
+                )
+        })
+        .take(max)
+        .collect()
+}
+
+/// The one gate every chapter source passes, document or
+/// SponsorBlock fetch alike: chapters at or past a known
+/// duration drop, the list caps at 512 (one button each in the
+/// chapter nav), and titles lose control/bidi characters.
+pub fn sanitize_chapters(
+    chapters: Vec<crate::player::Chapter>,
+    length_seconds: i64,
+) -> Vec<crate::player::Chapter> {
+    chapters
+        .into_iter()
+        .filter(|chapter| length_seconds <= 0 || chapter.start < length_seconds as f64)
+        .take(512)
+        .map(|mut chapter| {
+            chapter.title = clean_watch_text(&chapter.title, 200, false);
+            chapter
+        })
+        .filter(|chapter| !chapter.title.trim().is_empty())
+        .collect()
+}
+
 /// One downloadable format from the watch document, resolved to
 /// an instance relay URL by [`WatchInfo::resolve_downloads`].
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -6412,11 +6461,16 @@ fn valid_instance(instance: &str) -> bool {
 /// silent video by mistake. Duplicates by itag keep the highest
 /// bitrate; video-only keeps one MP4-preferred row per quality.
 fn download_options(doc: &Value) -> Vec<DownloadOption> {
-    let rows = |key: &str| -> Vec<Value> {
+    // Rows are borrowed, not cloned, and only the first 512 of
+    // each list are scanned: a real document carries a few dozen
+    // formats, and the dedupe scans below are quadratic in the
+    // row count, so an unbounded hostile list is a hang, not a
+    // menu. Each section then caps its rows after sorting, so
+    // the best combined, audio, and video-only choices survive.
+    let rows = |key: &str| -> &[Value] {
         doc.get(key)
             .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default()
+            .map_or(&[], Vec::as_slice)
     };
     let option = |format: &Value, label: String| -> Option<DownloadOption> {
         let itag = number(format, "itag")?;
@@ -6456,21 +6510,27 @@ fn download_options(doc: &Value) -> Vec<DownloadOption> {
             return label;
         }
         match number(format, "height") {
-            Some(height) if height > 0 => format!("{height}p"),
+            // Past 8K a height is document noise, not a label.
+            Some(height) if (1..=4320).contains(&height) => format!("{height}p"),
             _ => clean_label(text(format, "quality")),
         }
     };
     let mut combined: Vec<(i64, i64, DownloadOption)> = Vec::new();
-    for format in rows("formatStreams") {
+    for format in rows("formatStreams").iter().take(512) {
+        let quality = quality(format);
         let label = format!(
             "{} video+audio {}",
-            quality(&format),
-            download_extension(&format).to_ascii_uppercase()
+            if quality.is_empty() {
+                "Video"
+            } else {
+                &quality
+            },
+            download_extension(format).to_ascii_uppercase()
         );
-        if let Some(option) = option(&format, label) {
+        if let Some(option) = option(format, label) {
             combined.push((
-                number(&format, "height").unwrap_or(0),
-                number(&format, "bitrate").unwrap_or(0).max(0),
+                number(format, "height").unwrap_or(0),
+                number(format, "bitrate").unwrap_or(0).max(0),
                 option,
             ));
         }
@@ -6489,17 +6549,23 @@ fn download_options(doc: &Value) -> Vec<DownloadOption> {
             true
         }
     });
+    combined.truncate(32);
 
-    let adaptive = rows("adaptiveFormats");
+    let adaptive: Vec<&Value> = rows("adaptiveFormats").iter().take(512).collect();
     let mut audio: Vec<(i64, DownloadOption)> = Vec::new();
-    for format in adaptive.iter().filter(|format| {
+    for format in adaptive.iter().copied().filter(|format| {
         text(format, "type").starts_with("audio/") || text(format, "mimeType").starts_with("audio/")
     }) {
         let kbps = number(format, "bitrate").unwrap_or(0).max(0) / 1000;
-        let label = format!(
-            "Audio {kbps} kbps {}",
-            download_extension(format).to_ascii_uppercase()
-        );
+        // A missing bitrate is unknown, not "0 kbps".
+        let label = if kbps > 0 {
+            format!(
+                "Audio {kbps} kbps {}",
+                download_extension(format).to_ascii_uppercase()
+            )
+        } else {
+            format!("Audio {}", download_extension(format).to_ascii_uppercase())
+        };
         if let Some(option) = option(format, label) {
             match audio.iter_mut().find(|(_, kept)| kept.itag == option.itag) {
                 Some((kept_kbps, kept)) if kbps > *kept_kbps => {
@@ -6512,6 +6578,7 @@ fn download_options(doc: &Value) -> Vec<DownloadOption> {
         }
     }
     audio.sort_by_key(|(kbps, _)| std::cmp::Reverse(*kbps));
+    audio.truncate(16);
 
     let mut options: Vec<DownloadOption> =
         combined.into_iter().map(|(_, _, option)| option).collect();
@@ -6519,7 +6586,7 @@ fn download_options(doc: &Value) -> Vec<DownloadOption> {
     options.extend(audio.into_iter().map(|(_, option)| option));
     if !has_combined {
         let mut video: Vec<(String, (bool, i64), DownloadOption)> = Vec::new();
-        for format in adaptive.iter().filter(|format| {
+        for format in adaptive.iter().copied().filter(|format| {
             text(format, "type").starts_with("video/")
                 || text(format, "mimeType").starts_with("video/")
         }) {
@@ -6560,6 +6627,7 @@ fn download_options(doc: &Value) -> Vec<DownloadOption> {
                     .unwrap_or(0),
             )
         });
+        video.truncate(32);
         // Video choices lead when there is no combined format;
         // audio follows.
         let audio_options = options.split_off(0);
@@ -6672,7 +6740,10 @@ impl WatchInfo {
     /// fetch 404s.
     pub fn resolve_captions(&mut self, instance: &str) {
         let instance = instance.trim().trim_end_matches('/');
-        if instance.is_empty() {
+        // The same second lock as downloads and manifests: a
+        // `javascript:` or credential-carrying instance must not
+        // become the prefix of a caption URL the bridge fetches.
+        if !valid_instance(instance) {
             return;
         }
         for caption in &mut self.captions {
@@ -6681,6 +6752,9 @@ impl WatchInfo {
                 && !url.starts_with("http://")
                 && !url.starts_with("https://")
                 && !url.starts_with("data:")
+                && !url
+                    .chars()
+                    .any(|c| c.is_whitespace() || c.is_control() || c == '\\')
             {
                 caption.url = format!("{instance}/{}", url.trim_start_matches('/'));
             }
@@ -6707,14 +6781,23 @@ impl WatchInfo {
     }
 
     pub fn from_value(doc: &Value) -> Self {
-        let list = |keys: &[&str]| -> Vec<Value> {
+        // Borrowed and capped: formats and caption tracks feed
+        // player lists and a `<select>`, so a hostile document
+        // must not clone or mount an unbounded list. A real
+        // document stays far under both caps.
+        let list = |keys: &[&str], cap: usize| -> Vec<&Value> {
             keys.iter()
                 .filter_map(|key| doc.get(key).and_then(Value::as_array))
                 .flatten()
-                .cloned()
+                .take(cap)
                 .collect()
         };
         let video_id = text(doc, "videoId");
+        // Cleaned once, used for both the description box and
+        // its chapter timestamps, so they cannot disagree.
+        // Trimmed, so a whitespace-only description stays empty
+        // and no blank details box renders.
+        let description = clean_watch_text(text(doc, "description").trim(), 10_000, true);
         let correction = doc
             .get("deArrow")
             .and_then(|branding| crate::player::correction_from_branding(branding, &video_id))
@@ -6724,8 +6807,21 @@ impl WatchInfo {
                     title: Some(title),
                     ..Default::default()
                 })
+            })
+            .map(|mut correction| {
+                // An embedded correction is document text like
+                // the title it replaces.
+                correction.title = correction
+                    .title
+                    .map(|title| clean_watch_text(title.trim(), 500, false))
+                    .filter(|title| !title.is_empty());
+                correction
             });
-        let length_seconds = number(doc, "lengthSeconds").unwrap_or(0);
+        // A year is past any real video; past that the value is
+        // document noise that would poison duration math.
+        let length_seconds = number(doc, "lengthSeconds")
+            .unwrap_or(0)
+            .clamp(0, 366 * 24 * 3600);
         let is_live = flag(doc, "liveNow")
             || flag(doc, "isLive")
             || doc
@@ -6751,14 +6847,7 @@ impl WatchInfo {
         // block the next source: `set_chapters` would only drop
         // them later, leaving no chapters at all.
         let usable = |chapters: Vec<crate::player::Chapter>| -> Vec<crate::player::Chapter> {
-            if length_seconds > 0 {
-                chapters
-                    .into_iter()
-                    .filter(|chapter| chapter.start < length_seconds as f64)
-                    .collect()
-            } else {
-                chapters
-            }
+            sanitize_chapters(chapters, length_seconds)
         };
         let mut chapters = usable(crate::player::chapters_from_value(doc, &video_id));
         if chapters.is_empty() {
@@ -6767,10 +6856,7 @@ impl WatchInfo {
             }
         }
         if chapters.is_empty() {
-            chapters = usable(crate::player::chapters_from_description(&text(
-                doc,
-                "description",
-            )));
+            chapters = usable(crate::player::chapters_from_description(&description));
         }
         let mut chapters_from_sponsor = false;
         // Community chapters only for a finished video of known
@@ -6825,12 +6911,12 @@ impl WatchInfo {
             length_seconds,
             is_live,
             hide_chapters: false,
-            formats: list(&["adaptiveFormats", "formatStreams", "legacyFormats"])
-                .iter()
+            formats: list(&["adaptiveFormats", "formatStreams", "legacyFormats"], 256)
+                .into_iter()
                 .map(crate::player::Format::from_value)
                 .collect(),
-            captions: list(&["captions", "captionTracks"])
-                .iter()
+            captions: list(&["captions", "captionTracks"], 256)
+                .into_iter()
                 .map(crate::player::CaptionTrack::from_value)
                 .collect(),
             segments: doc
@@ -6840,14 +6926,16 @@ impl WatchInfo {
             correction,
             downloads: download_options(doc),
             video_id,
-            title: text(doc, "title"),
-            author: text(doc, "author"),
+            title: clean_watch_text(text(doc, "title").trim(), 500, false),
+            author: clean_watch_text(text(doc, "author").trim(), 200, false),
             author_id: text(doc, "authorId"),
-            // Trimmed, so a whitespace-only description stays
-            // empty and no blank details box renders.
-            description: text(doc, "description").trim().to_owned(),
-            view_count: number(doc, "viewCount"),
-            like_count: number(doc, "likeCount"),
+            description,
+            // Negative or absurd counts drop instead of
+            // rendering, as the comment counts in `extra.rs` do.
+            view_count: number(doc, "viewCount")
+                .filter(|count| (0..=1_000_000_000_000).contains(count)),
+            like_count: number(doc, "likeCount")
+                .filter(|count| (0..=1_000_000_000_000).contains(count)),
         }
     }
 }
@@ -6874,7 +6962,12 @@ pub fn invidious_manifest_src(instance: &str, video_id: &str, proxy: bool) -> Op
     if !valid_instance(instance) || video_id.trim().is_empty() {
         return None;
     }
-    let mut url = format!("{instance}/api/manifest/dash/id/{}", video_id.trim());
+    // Encoded: a document video id carrying `/`, `?`, or `#`
+    // must stay one path segment, not rewrite the manifest URL.
+    let mut url = format!(
+        "{instance}/api/manifest/dash/id/{}",
+        proxy_percent_encode(video_id.trim())
+    );
     if proxy {
         url.push_str("?local=true");
     }
@@ -6892,15 +6985,26 @@ pub fn invidious_manifest_src(instance: &str, video_id: &str, proxy: bool) -> Op
 /// proxied, the segments relay through the instance instead.
 pub fn resolve_manifest_src(instance: &str, src: &str, proxy: bool) -> String {
     let src = src.trim();
+    let instance = instance.trim().trim_end_matches('/');
     let url =
         if src.starts_with("http://") || src.starts_with("https://") || src.starts_with("data:") {
             src.to_owned()
+        } else if let Some(rest) = src.strip_prefix("//") {
+            // Protocol-relative names its own host; joining it onto
+            // the instance would silently fetch a different path.
+            format!("https://{rest}")
+        } else if valid_instance(instance)
+            && !src
+                .chars()
+                .any(|c| c.is_whitespace() || c.is_control() || c == '\\')
+        {
+            format!("{instance}/{}", src.trim_start_matches('/'))
         } else {
-            format!(
-                "{}/{}",
-                instance.trim().trim_end_matches('/'),
-                src.trim_start_matches('/')
-            )
+            // No safe base to join onto (a `javascript:` or
+            // credential-carrying instance, a smuggled separator):
+            // hand the relative path back untouched for the bridge
+            // to reject, never a scheme the document chose.
+            src.to_owned()
         };
     if proxy && url.contains("/api/manifest/dash/") && !url.contains("local=") {
         let separator = if url.contains('?') { '&' } else { '?' };
@@ -7016,6 +7120,25 @@ pub fn sabr_tick_commands(
         }
     }
     player.sabr_tick(now_ms, mint_request)
+}
+
+/// Whether a focusin/focusout on the autoplay overlay is focus
+/// moving between its own buttons. `focusout` fires before the
+/// next button's `focusin`, so without this guard tabbing from
+/// Play Now to Cancel releases the countdown hold (firing a
+/// deferred expiry) and re-takes it a moment later.
+fn focus_stays_inside(ev: &leptos::ev::FocusEvent) -> bool {
+    use leptos::web_sys::wasm_bindgen::JsCast;
+    let (Some(current), Some(related)) = (ev.current_target(), ev.related_target()) else {
+        return false;
+    };
+    match (
+        current.dyn_into::<leptos::web_sys::Node>(),
+        related.dyn_into::<leptos::web_sys::Node>(),
+    ) {
+        (Ok(current), Ok(related)) => current.contains(Some(&related)),
+        _ => false,
+    }
 }
 
 /// Watch page wired to the phase 7 player bridge: the shell mounts
@@ -7261,11 +7384,17 @@ pub fn WatchShell(
                             player.update(|p| commands = p.resume_autoplay_commands());
                             act.run(commands);
                         }
-                        on:focusin=move |_| player.update(|p| { p.pause_autoplay_countdown(); })
-                        on:focusout=move |_| {
-                            let mut commands = Vec::new();
-                            player.update(|p| commands = p.resume_autoplay_commands());
-                            act.run(commands);
+                        on:focusin=move |ev: leptos::ev::FocusEvent| {
+                            if !focus_stays_inside(&ev) {
+                                player.update(|p| { p.pause_autoplay_countdown(); });
+                            }
+                        }
+                        on:focusout=move |ev: leptos::ev::FocusEvent| {
+                            if !focus_stays_inside(&ev) {
+                                let mut commands = Vec::new();
+                                player.update(|p| commands = p.resume_autoplay_commands());
+                                act.run(commands);
+                            }
                         }
                     >
                         <span>{format!("Up next in {seconds}s: {}", countdown.title)}</span>
@@ -10171,6 +10300,100 @@ mod tests {
         assert!(!info.segments.is_empty());
         assert_eq!(info.chapters.len(), 1);
         assert!(info.correction.is_some());
+    }
+
+    #[test]
+    fn watch_text_caps_counts_and_url_gates() {
+        // Bidi/control text is cleaned and capped, absurd
+        // counts and lengths drop or clamp, and every list a
+        // hostile document can inflate is bounded.
+        let formats: Vec<Value> = (0..600)
+            .map(|i| {
+                json!({"itag": 1000 + i, "qualityLabel": format!("{}p", 144 + i),
+                       "height": 144 + i, "bitrate": 1000 + i, "type": "video/mp4"})
+            })
+            .collect();
+        let captions: Vec<Value> = (0..600)
+            .map(|i| json!({"label": format!("L{i}"), "url": "/api/v1/captions/v1"}))
+            .collect();
+        let chapters: Vec<Value> = (0..600)
+            .map(|i| json!({"title": format!("C{i}\u{202e}"), "start": i}))
+            .collect();
+        let mut info = WatchInfo::from_value(&json!({
+            "videoId": "v 1/../x?y#z",
+            "title": format!("T\u{202e}{}", "x".repeat(600)),
+            "author": "A\u{2066}B",
+            "description": format!("0:00 Intro\u{202e}\n{}", "y".repeat(20_000)),
+            "lengthSeconds": 9_999_999_999i64,
+            "viewCount": -5,
+            "likeCount": 9_999_999_999_999i64,
+            "formatStreams": formats,
+            "captions": captions,
+            "chapters": chapters,
+            "deArrowTitle": "Calm\u{202e}er"
+        }));
+        assert_eq!(info.title.chars().count(), 500);
+        assert!(!info.title.contains('\u{202e}'));
+        assert_eq!(info.author, "AB");
+        assert_eq!(info.description.chars().count(), 10_000);
+        assert!(!info.description.contains('\u{202e}'));
+        assert_eq!(info.length_seconds, 366 * 24 * 3600);
+        assert_eq!(info.view_count, None);
+        assert_eq!(info.like_count, None);
+        assert_eq!(info.downloads.len(), 32);
+        assert_eq!(info.captions.len(), 256);
+        assert_eq!(info.chapters.len(), 512);
+        assert!(!info.chapters[0].title.contains('\u{202e}'));
+        assert_eq!(
+            info.correction.as_ref().unwrap().title.as_deref(),
+            Some("Calmer")
+        );
+
+        // The manifest video id stays one encoded segment, a
+        // relative manifest/caption never joins a hostile
+        // instance, and protocol-relative keeps its own host.
+        assert_eq!(
+            invidious_manifest_src("https://inv.example", "v 1/../x?y#z", true).as_deref(),
+            Some("https://inv.example/api/manifest/dash/id/v%201%2F..%2Fx%3Fy%23z?local=true")
+        );
+        assert_eq!(
+            resolve_manifest_src("javascript:alert(1)", "/api/manifest/hls/id/v1", false),
+            "/api/manifest/hls/id/v1"
+        );
+        assert_eq!(
+            resolve_manifest_src("https://inv.example", "//cdn.example/x.m3u8", false),
+            "https://cdn.example/x.m3u8"
+        );
+        info.resolve_captions("javascript:alert(1)");
+        assert_eq!(info.captions[0].url, "/api/v1/captions/v1");
+        info.resolve_captions("https://inv.example");
+        assert_eq!(
+            info.captions[0].url,
+            "https://inv.example/api/v1/captions/v1"
+        );
+
+        // Missing quality/bitrate labels stay honest, and an
+        // absurd height never becomes a quality label.
+        let info = WatchInfo::from_value(&json!({
+            "videoId": "v1",
+            "formatStreams": [{"itag": 18, "height": 99999, "type": "video/mp4"}],
+            "adaptiveFormats": [{"itag": 140, "type": "audio/mp4"}]
+        }));
+        let labels: Vec<&str> = info.downloads.iter().map(|o| o.label.as_str()).collect();
+        assert_eq!(labels, ["Video video+audio MP4", "Audio M4A"]);
+
+        // Playlist totals saturate instead of overflowing.
+        let rows = vec![
+            VideoRow {
+                length_seconds: i64::MAX,
+                ..Default::default()
+            },
+            VideoRow {
+                length_seconds: i64::MAX,
+                ..Default::default()
+            },
+        ];
+        assert_eq!(total_duration(&rows), i64::MAX);
     }
 
     #[test]
