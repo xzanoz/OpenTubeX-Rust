@@ -482,21 +482,43 @@ fn write_download(
                     }
                 }
             }
-            Err(_) if !final_path.exists() => {
-                // Filesystem without hard links: the name is still
-                // free, so rename cannot overwrite anything.
-                if let Err(error) = std::fs::rename(&part_path, &final_path) {
-                    let _ = std::fs::remove_file(&part_path);
-                    return Err(format!("cannot finish download: {error}"));
+            Err(_) => {
+                // Filesystem without hard links: claim the name
+                // atomically with create_new, then rename over
+                // our own empty placeholder. Checking exists()
+                // first would leave a window where a file created
+                // in between is silently overwritten by rename.
+                match OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&final_path)
+                {
+                    Ok(placeholder) => {
+                        drop(placeholder);
+                        if let Err(error) = std::fs::rename(&part_path, &final_path) {
+                            let _ = std::fs::remove_file(&final_path);
+                            let _ = std::fs::remove_file(&part_path);
+                            return Err(format!("cannot finish download: {error}"));
+                        }
+                        return Ok(Downloaded {
+                            path: final_path,
+                            bytes,
+                        });
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                        match unique_file_name(file_name, taken) {
+                            Some(next) => candidate = next,
+                            None => {
+                                let _ = std::fs::remove_file(&part_path);
+                                return Err("no free file name for the download".to_string());
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        let _ = std::fs::remove_file(&part_path);
+                        return Err(format!("cannot finish download: {error}"));
+                    }
                 }
-                return Ok(Downloaded {
-                    path: final_path,
-                    bytes,
-                });
-            }
-            Err(error) => {
-                let _ = std::fs::remove_file(&part_path);
-                return Err(format!("cannot finish download: {error}"));
             }
         }
     }

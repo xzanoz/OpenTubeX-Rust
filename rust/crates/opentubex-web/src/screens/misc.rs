@@ -7247,6 +7247,35 @@ impl WatchInfo {
         }
     }
 
+    /// Merges community chapters the shell fetched
+    /// (`data::sponsor_chapters_request`/`chapters_response`)
+    /// into a watch page that has none: document and description
+    /// chapters always win, and hidden chapters, a live video, or
+    /// an unknown length refuse the merge, the same gates the
+    /// fetch planner applied before the request. The fetched list
+    /// still passes [`sanitize_chapters`] (cap, duration, title
+    /// cleaning), so a caller that skipped the response guard
+    /// cannot mount an unbounded or disguised list. Call after
+    /// [`WatchInfo::gate_embedded_sponsor`], which would clear
+    /// sponsor chapters while SponsorBlock is off; the fetch is
+    /// already settings-gated. Returns whether chapters landed.
+    pub fn apply_fetched_chapters(&mut self, chapters: Vec<crate::player::Chapter>) -> bool {
+        if !self.chapters.is_empty()
+            || self.hide_chapters
+            || self.is_live
+            || self.length_seconds <= 0
+        {
+            return false;
+        }
+        let chapters = sanitize_chapters(chapters, self.length_seconds);
+        if chapters.is_empty() {
+            return false;
+        }
+        self.chapters = chapters;
+        self.chapters_from_sponsor = true;
+        true
+    }
+
     pub fn from_value(doc: &Value) -> Self {
         // Borrowed and capped: formats and caption tracks feed
         // player lists and a `<select>`, so a hostile document
@@ -10734,6 +10763,44 @@ mod tests {
         let (player, _) = watch_player(&info, &[], crate::player::SabrUmpHost::Absent);
         assert!(player.chapters.is_empty());
         assert_eq!(player.looped_chapter_index(), None);
+
+        // Fetched community chapters fill only a chapterless,
+        // finished, unhidden watch page, through the same
+        // sanitize gate (bidi stripped, past-duration dropped).
+        let fetched = || {
+            vec![
+                crate::player::Chapter {
+                    title: "Intro\u{202e}".into(),
+                    start: 0.0,
+                    end: 30.0,
+                },
+                crate::player::Chapter {
+                    title: "Past".into(),
+                    start: 100.0,
+                    end: 110.0,
+                },
+            ]
+        };
+        let mut info = WatchInfo::from_value(&json!({"videoId": "v1", "lengthSeconds": 100}));
+        assert!(info.apply_fetched_chapters(fetched()));
+        assert_eq!(info.chapters.len(), 1);
+        assert_eq!(info.chapters[0].title, "Intro");
+        assert!(info.chapters_from_sponsor);
+        // A second answer never replaces chapters already shown.
+        assert!(!info.apply_fetched_chapters(fetched()));
+        for doc in [
+            json!({"videoId": "v1", "lengthSeconds": 100, "liveNow": true}),
+            json!({"videoId": "v1"}),
+            json!({"videoId": "v1", "lengthSeconds": 100,
+                   "chapters": [{"title": "Doc", "startSeconds": 0}]}),
+        ] {
+            let mut info = WatchInfo::from_value(&doc);
+            assert!(!info.apply_fetched_chapters(fetched()), "{doc}");
+        }
+        let mut info = WatchInfo::from_value(&json!({"videoId": "v1", "lengthSeconds": 100}));
+        info.hide_chapters = true;
+        assert!(!info.apply_fetched_chapters(fetched()));
+        assert!(info.chapters.is_empty());
     }
 
     #[test]

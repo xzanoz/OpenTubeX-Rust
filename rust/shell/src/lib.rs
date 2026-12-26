@@ -140,16 +140,30 @@ impl UmpState {
 /// cancel flag instead, and the start checks it between SOAP
 /// actions (sending Stop itself if the device already holds the
 /// URI) before it may become `Active`. `Active` owns the media
-/// proxy, which stops with the cast.
+/// proxy, which stops with the cast. The slot carries the whole
+/// device, not just its id: `cast_stop` must reach the exact host
+/// Play went to even after a discovery round dropped the device
+/// from the remembered map.
 enum CastSlot {
     Starting {
-        device_id: String,
+        device: DlnaDevice,
         cancel: Arc<AtomicBool>,
     },
     Active {
-        device_id: String,
+        device: DlnaDevice,
         proxy: CastMediaProxy,
     },
+}
+
+/// Locks cast state, recovering a poisoned lock instead of
+/// honoring it: the guarded values are plain data with no
+/// invariant a panic could leave half-applied, and honoring the
+/// poison would strand a `Starting`/`Active` slot no later
+/// start or stop could ever clear.
+fn cast_lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 /// One native download. The worker thread updates the atomics and
@@ -1067,7 +1081,11 @@ fn download_start_inner(
     let snapshot = job.snapshot();
     let worker = Arc::clone(&job);
     let notify_app = app.clone();
-    std::thread::spawn(move || {
+    // Builder::spawn reports an OS spawn failure instead of
+    // panicking like thread::spawn: the job is already in the
+    // remembered list as active, so a panic here would leave
+    // a phantom active download holding a slot forever.
+    let spawned = std::thread::Builder::new().spawn(move || {
         let progress_job = Arc::clone(&worker);
         let mut progress = move |bytes: u64, total: Option<u64>| {
             // Pausing blocks here, between chunks: the socket is
@@ -1113,6 +1131,21 @@ fn download_start_inner(
             notify_download_finished(&notify_app, &worker);
         }
     });
+    if let Err(error) = spawned {
+        // No worker will ever settle this job: mark it error
+        // (so it stops counting as active even if the list
+        // lock is poisoned) and drop it from the list.
+        if let Ok(mut slot) = job.error.lock() {
+            *slot = Some(format!("cannot start download thread: {error}"));
+        }
+        if let Ok(mut slot) = job.status.lock() {
+            *slot = "error".to_string();
+        }
+        if let Ok(mut downloads) = state.downloads.lock() {
+            downloads.retain(|remembered| remembered.id != job.id);
+        }
+        return Err(format!("cannot start download thread: {error}"));
+    }
     Ok(snapshot)
 }
 
@@ -1304,16 +1337,16 @@ async fn cast_discover(
     // entry is kept as-is, overriding this round's sighting, so
     // `cast_stop` reaches the exact host `cast_start` sent Play to
     // even if it missed this round or its address moved since.
-    let active_id = match active_cast.lock() {
-        Ok(active) => match &*active {
-            Some(CastSlot::Starting { device_id, .. })
-            | Some(CastSlot::Active { device_id, .. }) => Some(device_id.clone()),
-            None => None,
-        },
-        Err(_) => None,
+    // The device comes from the slot itself, not the map: a
+    // poisoned lock or a map entry already dropped by an
+    // earlier round must not lose it here.
+    let active_device = match &*cast_lock(&active_cast) {
+        Some(CastSlot::Starting { device, .. }) | Some(CastSlot::Active { device, .. }) => {
+            Some(device.clone())
+        }
+        None => None,
     };
-    let mut known = cast_devices.lock().map_err(|e| e.to_string())?;
-    let active_device = active_id.and_then(|id| known.get(&id).cloned());
+    let mut known = cast_lock(&cast_devices);
     *known = devices
         .into_iter()
         .map(|device| (device.id.clone(), device))
@@ -1323,7 +1356,8 @@ async fn cast_discover(
     }
     // A selection that vanished this round is cleared, so a later
     // cast_start cannot aim at a device that is gone.
-    if let Ok(mut selected) = selected_cast_device.lock() {
+    {
+        let mut selected = cast_lock(&selected_cast_device);
         if selected.as_ref().is_some_and(|id| !known.contains_key(id)) {
             *selected = None;
         }
@@ -1444,10 +1478,7 @@ fn cast_select_device(
         return Err("unknown window".to_string());
     }
     let Some(device_id) = device_id else {
-        *state
-            .selected_cast_device
-            .lock()
-            .map_err(|e| e.to_string())? = None;
+        *cast_lock(&state.selected_cast_device) = None;
         return Ok(serde_json::json!({"deviceId": null, "deviceName": null}));
     };
     let device_id = device_id.trim().to_string();
@@ -1455,17 +1486,14 @@ fn cast_select_device(
         return Err("device_id must not be empty; pass null to clear the selection".to_string());
     }
     let device = {
-        let known = state.cast_devices.lock().map_err(|e| e.to_string())?;
+        let known = cast_lock(&state.cast_devices);
         known.get(&device_id).cloned().ok_or_else(|| {
             "casting device is not discovered or no longer connected; \
              run cast_discover first"
                 .to_string()
         })?
     };
-    *state
-        .selected_cast_device
-        .lock()
-        .map_err(|e| e.to_string())? = Some(device.id.clone());
+    *cast_lock(&state.selected_cast_device) = Some(device.id.clone());
     Ok(serde_json::json!({
         "deviceId": device.id,
         "deviceName": device.name,
@@ -1517,10 +1545,7 @@ async fn cast_start(
     }
     let device_id = device_id.trim().to_string();
     let device_id = if device_id.is_empty() {
-        state
-            .selected_cast_device
-            .lock()
-            .map_err(|e| e.to_string())?
+        cast_lock(&state.selected_cast_device)
             .clone()
             .ok_or_else(|| {
                 "no casting device selected; run cast_discover and \
@@ -1531,7 +1556,7 @@ async fn cast_start(
         device_id
     };
     let device = {
-        let known = cast_devices.lock().map_err(|e| e.to_string())?;
+        let known = cast_lock(&cast_devices);
         known.get(&device_id).cloned().ok_or_else(|| {
             "casting device is not discovered or no longer connected; \
              run cast_discover first"
@@ -1540,12 +1565,12 @@ async fn cast_start(
     };
     let cancel = Arc::new(AtomicBool::new(false));
     {
-        let mut active = active_cast.lock().map_err(|e| e.to_string())?;
+        let mut active = cast_lock(&active_cast);
         if active.is_some() {
             return Err("already casting; stop the current cast first".to_string());
         }
         *active = Some(CastSlot::Starting {
-            device_id: device.id.clone(),
+            device: device.clone(),
             cancel: Arc::clone(&cancel),
         });
     }
@@ -1574,21 +1599,14 @@ async fn cast_start(
                 avtransport(&stop_device, "Stop", &[("InstanceID", "0")])
             })
             .await;
-            if let Ok(mut active) = active_cast.lock() {
-                *active = None;
-            }
+            *cast_lock(&active_cast) = None;
             let _ = tray::cast_power_save_sync(&app, tray::DLNA_CAST_POWER_SAVE_HOLDER, false);
             Err("cast start cancelled".to_string())
         }
         Ok(proxy) => {
-            let Ok(mut active) = active_cast.lock() else {
-                // Poisoned lock: dropping the proxy stops it rather
-                // than leaving a cast nobody can stop.
-                drop(proxy);
-                return Err("cast state is unavailable".to_string());
-            };
+            let mut active = cast_lock(&active_cast);
             *active = Some(CastSlot::Active {
-                device_id: device.id.clone(),
+                device: device.clone(),
                 proxy,
             });
             drop(active);
@@ -1599,9 +1617,7 @@ async fn cast_start(
             }))
         }
         Err(error) => {
-            if let Ok(mut active) = active_cast.lock() {
-                *active = None;
-            }
+            *cast_lock(&active_cast) = None;
             let _ = tray::cast_power_save_sync(&app, tray::DLNA_CAST_POWER_SAVE_HOLDER, false);
             Err(error)
         }
@@ -1700,7 +1716,6 @@ async fn cast_stop(
     if !cast_discovery::renderer_window(window.label()) {
         return Err("unknown window".into());
     }
-    let cast_devices = Arc::clone(&state.cast_devices);
     let active_cast = Arc::clone(&state.active_cast);
     // A stop during Starting cancels the start and waits for
     // it to unwind (its SOAP actions are budget-bounded, so
@@ -1710,24 +1725,22 @@ async fn cast_stop(
     // normal stop below.
     loop {
         let starting = {
-            let active = active_cast.lock().map_err(|e| e.to_string())?;
+            let active = cast_lock(&active_cast);
             match &*active {
-                Some(CastSlot::Starting { device_id, cancel }) => {
+                Some(CastSlot::Starting { device, cancel }) => {
                     cancel.store(true, Ordering::Relaxed);
-                    Some(device_id.clone())
+                    Some(device.clone())
                 }
                 _ => None,
             }
         };
-        let Some(device_id) = starting else { break };
+        let Some(device) = starting else { break };
         let wait_cast = Arc::clone(&active_cast);
         let settled = tauri::async_runtime::spawn_blocking(move || {
             let deadline = Instant::now() + Duration::from_secs(20);
             loop {
-                match wait_cast.lock() {
-                    Ok(active) if matches!(&*active, Some(CastSlot::Starting { .. })) => {}
-                    Ok(_) => return true,
-                    Err(_) => return false,
+                if !matches!(&*cast_lock(&wait_cast), Some(CastSlot::Starting { .. })) {
+                    return true;
                 }
                 if Instant::now() >= deadline {
                     return false;
@@ -1744,29 +1757,26 @@ async fn cast_stop(
             );
         }
         let still_active = {
-            let active = active_cast.lock().map_err(|e| e.to_string())?;
+            let active = cast_lock(&active_cast);
             // Only this start becoming Active falls through;
             // a different cast that somehow started since is
             // not this stop's to kill.
             matches!(
                 &*active,
-                Some(CastSlot::Active { device_id: active_id, .. }) if *active_id == device_id
+                Some(CastSlot::Active { device: active_device, .. })
+                    if active_device.id == device.id
             )
         };
         if !still_active {
             let _ = tray::cast_power_save_sync(&app, tray::DLNA_CAST_POWER_SAVE_HOLDER, false);
-            let device = {
-                let known = cast_devices.lock().map_err(|e| e.to_string())?;
-                known.get(&device_id).cloned()
-            };
             return Ok(serde_json::json!({
-                "deviceId": device_id,
-                "deviceName": device.map(|device| device.name).unwrap_or_default(),
+                "deviceId": device.id,
+                "deviceName": device.name,
             }));
         }
     }
     let slot = {
-        let mut active = active_cast.lock().map_err(|e| e.to_string())?;
+        let mut active = cast_lock(&active_cast);
         match &*active {
             None => {
                 drop(active);
@@ -1779,18 +1789,15 @@ async fn cast_stop(
             Some(CastSlot::Active { .. }) => active.take(),
         }
     };
-    let Some(CastSlot::Active { device_id, proxy }) = slot else {
+    // The device rides in the slot, so Stop is sent to the
+    // exact host Play went to even if discovery has since
+    // dropped its map entry; a missing entry no longer
+    // strands the device playing after the proxy stopped.
+    let Some(CastSlot::Active { device, proxy }) = slot else {
         return Err("no active cast to stop".to_string());
     };
     proxy.stop();
     let _ = tray::cast_power_save_sync(&app, tray::DLNA_CAST_POWER_SAVE_HOLDER, false);
-    let device = {
-        let known = cast_devices.lock().map_err(|e| e.to_string())?;
-        known.get(&device_id).cloned()
-    };
-    let Some(device) = device else {
-        return Err("casting device is no longer connected".to_string());
-    };
     let stop_device = device.clone();
     tauri::async_runtime::spawn_blocking(move || {
         avtransport(&stop_device, "Stop", &[("InstanceID", "0")])
@@ -4625,6 +4632,20 @@ pub fn run() {
 #[cfg(all(test, not(any(target_os = "android", target_os = "ios"))))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cast_lock_recovers_a_poisoned_lock() {
+        let mutex = Arc::new(Mutex::new(1));
+        let poisoner = Arc::clone(&mutex);
+        let _ = std::thread::spawn(move || {
+            let _guard = poisoner.lock().unwrap();
+            panic!("poison the cast lock");
+        })
+        .join();
+        assert!(mutex.lock().is_err());
+        *cast_lock(&mutex) = 2;
+        assert_eq!(*cast_lock(&mutex), 2);
+    }
 
     fn state(x: i32, y: i32) -> WindowState {
         WindowState {

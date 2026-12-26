@@ -1238,7 +1238,7 @@ use opentubex_core::sponsorblock::{
 };
 
 use crate::player::{
-    correction_from_branding, segments_from_skip_response, Correction, SponsorSegment,
+    correction_from_branding, segments_from_skip_response, Chapter, Correction, SponsorSegment,
 };
 
 /// `sponsorBlockUrl` default in `src/settingsDefaults.js`; DeArrow
@@ -1316,7 +1316,10 @@ pub fn dearrow_branding_request(data: &AppData, hash_prefix: &str) -> Option<Fet
 /// in `helpers/player/utils.js` (`poi` joins `skip` when the
 /// highlight category is asked for); pass them explicitly for the
 /// chapter and info fetches. `None` when SponsorBlock is off, no
-/// category is asked for, the base URL is broken, or the prefix is
+/// category is asked for, a category or action type is outside
+/// the `SponsorBlockCategory`/`SponsorBlockActionType` unions in
+/// `sponsorblock.js` (or repeated past their size, which only
+/// bloats the query), the base URL is broken, or the prefix is
 /// not a hash prefix. Segments are not prefix-cached in the JS, so
 /// the cache key is the URL itself.
 pub fn sponsor_segments_request(
@@ -1325,8 +1328,27 @@ pub fn sponsor_segments_request(
     categories: &[&str],
     action_types: &[&str],
 ) -> Option<FetchRequest> {
+    const CATEGORIES: [&str; 12] = [
+        "sponsor",
+        "selfpromo",
+        "interaction",
+        "intro",
+        "outro",
+        "preview",
+        "hook",
+        "music_offtopic",
+        "filler",
+        "poi_highlight",
+        "exclusive_access",
+        "chapter",
+    ];
+    const ACTION_TYPES: [&str; 5] = ["skip", "mute", "full", "poi", "chapter"];
     if !data.setting_bool("useSponsorBlock", false)
         || categories.is_empty()
+        || categories.len() > CATEGORIES.len()
+        || !categories.iter().all(|c| CATEGORIES.contains(c))
+        || action_types.len() > ACTION_TYPES.len()
+        || !action_types.iter().all(|a| ACTION_TYPES.contains(a))
         || !valid_hash_prefix(hash_prefix)
     {
         return None;
@@ -1431,6 +1453,104 @@ pub fn segments_response(
         return Err("SponsorBlock segments response is not a JSON array".to_owned());
     }
     Ok(segments_from_skip_response(&doc, video_id))
+}
+
+/// The SponsorBlock community-chapters request
+/// (`getSponsorBlockCommunityChapters` in Watch.js): the
+/// `chapter` category with the `chapter` action type, asked only
+/// as a fallback. `None` when the watch page already has chapters
+/// (document or description timestamps win), chapters are hidden,
+/// the video is live, or its length is unknown, mirroring the JS
+/// gates; SponsorBlock being off or a broken base/prefix is
+/// [`sponsor_segments_request`]'s `None`. Ready for the shell to
+/// wire beside its segments fetch: it needs the document first
+/// (has-chapters/live/length), unlike the parallel segments fetch.
+pub fn sponsor_chapters_request(
+    data: &AppData,
+    hash_prefix: &str,
+    has_chapters: bool,
+    is_live: bool,
+    hide_chapters: bool,
+    length_seconds: i64,
+) -> Option<FetchRequest> {
+    if has_chapters || is_live || hide_chapters || length_seconds <= 0 {
+        return None;
+    }
+    sponsor_segments_request(data, hash_prefix, &["chapter"], &["chapter"])
+}
+
+/// What a community-chapters response means: a stale answer
+/// (`requested_video_id` is no longer the video on screen, the JS
+/// `isCurrentVideoLoad` check) is dropped as an empty list
+/// before the body is even parsed, never applied to the new
+/// video. Otherwise 404 is "no chapters registered", any other
+/// non-2xx is an error like [`segments_response`]'s, and a 2xx
+/// body must be the prefix list: only this video's rows whose
+/// category and action type both say `chapter` count (a skip
+/// segment relabeled by a hostile server is not a chapter),
+/// chapters at or past a known length drop, and the list caps at
+/// 512 in source order, the same cap `sanitize_chapters` applies
+/// in the watch screen, which the caller still runs (through
+/// `WatchInfo::apply_fetched_chapters`) for title cleaning.
+pub fn chapters_response(
+    status: u16,
+    status_text: &str,
+    body: &str,
+    requested_video_id: &str,
+    current_video_id: &str,
+    length_seconds: i64,
+) -> Result<Vec<Chapter>, String> {
+    if requested_video_id.is_empty() || requested_video_id != current_video_id {
+        return Ok(Vec::new());
+    }
+    if status == 404 {
+        return Ok(Vec::new());
+    }
+    if !(200..300).contains(&status) {
+        let message = sponsor_error_message(body, status, status_text);
+        return Err(if message.is_empty() {
+            format!("HTTP {status} {status_text}").trim().to_owned()
+        } else {
+            message
+        });
+    }
+    let doc: Value = serde_json::from_str(body)
+        .map_err(|error| format!("SponsorBlock chapters response is not JSON: {error}"))?;
+    let Some(rows) = doc.as_array() else {
+        return Err("SponsorBlock chapters response is not a JSON array".to_owned());
+    };
+    let chapter_row = |row: &Value| {
+        (row.get("category").and_then(Value::as_str) == Some("chapter")
+            && row.get("actionType").and_then(Value::as_str) == Some("chapter"))
+        .then(|| Chapter::from_value(row))
+        .flatten()
+    };
+    let mut chapters = Vec::new();
+    for row in rows {
+        // Prefix rows carry another video's segments beside ours;
+        // a bare row is a segment of the answer itself.
+        let segments: &[Value] = match row.get("segments").and_then(Value::as_array) {
+            Some(segments)
+                if row.get("videoID").and_then(Value::as_str) == Some(requested_video_id) =>
+            {
+                segments
+            }
+            Some(_) => continue,
+            None => std::slice::from_ref(row),
+        };
+        for segment in segments {
+            if chapters.len() >= 512 {
+                return Ok(chapters);
+            }
+            if let Some(chapter) = chapter_row(segment).filter(|chapter| {
+                !chapter.title.is_empty()
+                    && (length_seconds <= 0 || chapter.start < length_seconds as f64)
+            }) {
+                chapters.push(chapter);
+            }
+        }
+    }
+    Ok(chapters)
 }
 
 /// The SponsorBlock full-video label request
@@ -10460,6 +10580,99 @@ mod tests {
         assert!(request.url.contains("actionTypes=%5B%22chapter%22%5D"));
 
         assert_eq!(sponsor_segments_request(&data, "ab12", &[], &[]), None);
+
+        // Unknown or over-repeated categories/action types never
+        // reach the query.
+        assert_eq!(
+            sponsor_segments_request(&data, "ab12", &["chapter/../x"], &[]),
+            None
+        );
+        assert_eq!(
+            sponsor_segments_request(&data, "ab12", &["sponsor"], &["skip", "bogus"]),
+            None
+        );
+        assert_eq!(
+            sponsor_segments_request(&data, "ab12", &["sponsor"; 13], &[]),
+            None
+        );
+    }
+
+    #[test]
+    fn sponsor_chapters_request_and_response_guard() {
+        let off = sponsor_data(json!({}));
+        assert_eq!(
+            sponsor_chapters_request(&off, "ab12", false, false, false, 100),
+            None
+        );
+        let data = sponsor_data(json!({"useSponsorBlock": true}));
+        let request = sponsor_chapters_request(&data, "ab12", false, false, false, 100).unwrap();
+        assert!(request.url.contains("categories=%5B%22chapter%22%5D"));
+        assert!(request.url.contains("actionTypes=%5B%22chapter%22%5D"));
+        // Fallback only: existing chapters, live, hidden, or an
+        // unknown length each stop the fetch before it starts.
+        for (has, live, hide, length) in [
+            (true, false, false, 100),
+            (false, true, false, 100),
+            (false, false, true, 100),
+            (false, false, false, 0),
+        ] {
+            assert_eq!(
+                sponsor_chapters_request(&data, "ab12", has, live, hide, length),
+                None
+            );
+        }
+
+        let body = r#"[
+            {"videoID": "other", "segments": [
+                {"category": "chapter", "actionType": "chapter",
+                 "description": "Wrong video", "segment": [0.0, 10.0]}]},
+            {"videoID": "v1", "segments": [
+                {"category": "sponsor", "actionType": "chapter",
+                 "description": "Relabeled skip", "segment": [0.0, 5.0]},
+                {"category": "chapter", "actionType": "skip",
+                 "description": "Skip action", "segment": [5.0, 9.0]},
+                {"category": "chapter", "actionType": "chapter",
+                 "description": "Intro", "segment": [0.0, 30.0]},
+                {"category": "chapter", "actionType": "chapter",
+                 "description": "Past the end", "segment": [100.0, 110.0]},
+                {"category": "chapter", "actionType": "chapter",
+                 "description": "  ", "segment": [30.0, 40.0]}]}
+        ]"#;
+        let chapters = chapters_response(200, "OK", body, "v1", "v1", 100).unwrap();
+        assert_eq!(chapters.len(), 1);
+        assert_eq!(chapters[0].title, "Intro");
+
+        // A stale answer for the previous video drops unparsed,
+        // even an error status; a current failure stays an error.
+        assert_eq!(
+            chapters_response(500, "Error", "down", "v1", "v2", 100).unwrap(),
+            vec![]
+        );
+        assert_eq!(
+            chapters_response(200, "OK", "not json", "v1", "v2", 100).unwrap(),
+            vec![]
+        );
+        assert_eq!(
+            chapters_response(404, "Not Found", "", "v1", "v1", 100).unwrap(),
+            vec![]
+        );
+        assert!(chapters_response(500, "Error", "down", "v1", "v1", 100).is_err());
+        assert!(chapters_response(200, "OK", "{}", "v1", "v1", 100).is_err());
+
+        // The cap stops collection at 512 however long the list.
+        let segments: Vec<Value> = (0..600)
+            .map(|i| {
+                json!({"category": "chapter", "actionType": "chapter",
+                       "description": format!("C{i}"), "segment": [i as f64, i as f64 + 0.5]})
+            })
+            .collect();
+        let body = json!([{"videoID": "v1", "segments": segments}]).to_string();
+        assert_eq!(
+            chapters_response(200, "OK", &body, "v1", "v1", 10_000)
+                .unwrap()
+                .len(),
+            512
+        );
     }
 
     #[test]

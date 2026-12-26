@@ -5149,6 +5149,43 @@ pub fn external_host_command(command: &crate::player::BridgeCommand) -> Value {
     }
 }
 
+/// Whether one queued bridge command JSON is an embed load the
+/// dispatch guard in `player::bridge::dispatch` would refuse: an
+/// embed renders a page, so its `src` must be a cross-origin
+/// `http(s)` URL with a host. Queued commands are raw JSON (the
+/// external host's `mountExternal` shape has no `BridgeCommand`),
+/// so the flush re-checks them here instead of trusting that
+/// every producer went through `dispatch`. Non-embed commands and
+/// unparsable JSON pass through unchanged; the bridge itself
+/// rejects what it cannot route.
+#[cfg(any(target_arch = "wasm32", test))]
+fn queued_embed_refused(json: &str, origin: &str) -> bool {
+    let Ok(doc) = serde_json::from_str::<Value>(json) else {
+        return false;
+    };
+    if !matches!(
+        doc.get("type").and_then(Value::as_str),
+        Some("mountExternal" | "loadExternal")
+    ) || doc.get("embed").and_then(Value::as_bool) != Some(true)
+    {
+        return false;
+    }
+    let Some(url) = doc.get("url").and_then(Value::as_str) else {
+        return true;
+    };
+    let url = url.trim();
+    // Same host test as the dispatch guard: lowercase `http(s)://`
+    // plus a non-empty host in the authority.
+    let host = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))
+        .map(|rest| rest.split(['/', '?', '#']).next().unwrap_or_default())
+        .map(|authority| authority.rsplit('@').next().unwrap_or_default())
+        .map(|authority| authority.split(':').next().unwrap_or_default())
+        .unwrap_or_default();
+    host.is_empty() || crate::player::embed_url_same_origin(url, origin)
+}
+
 /// Sends one external command through [`external_host_command`];
 /// before the bridge module loads this lands on the stub
 /// `bridge_mount` installs and queues for the flush, like watch
@@ -5295,10 +5332,44 @@ mod bridge_mount {
             .filter(|bridge| promise::get(bridge, "createPlayer").is_some())
     }
 
+    /// Sends one command JSON to the real bridge, refusing an
+    /// embed load the dispatch guard would refuse (see
+    /// [`super::queued_embed_refused`]) with the same `error`
+    /// event `player::bridge::dispatch` emits, never a silent
+    /// drop. Everything else passes through unchanged.
+    fn send_guarded(bridge: &JsValue, json: &str) {
+        let origin = window()
+            .and_then(|window| promise::get(&window, "location"))
+            .and_then(|location| promise::get(&location, "origin"))
+            .and_then(|origin| origin.as_string())
+            .unwrap_or_default();
+        if super::queued_embed_refused(json, &origin) {
+            let detail = Object::new();
+            let _ = Reflect::set(
+                &detail,
+                &JsValue::from_str("message"),
+                &JsValue::from_str("external embed refused: not a cross-origin page"),
+            );
+            let _ = promise::call(
+                bridge,
+                "emitEvent",
+                &[JsValue::from_str("error"), JsValue::from(detail)],
+            );
+            return;
+        }
+        let _ = promise::call(bridge, "send", &[JsValue::from_str(json)]);
+    }
+
     /// Sends one command JSON to the bridge, or queues it on the
-    /// stub until the module loads and the mount flushes it.
+    /// stub until the module loads and the mount flushes it. A
+    /// loaded bridge gets the embed guard at once; a queued
+    /// command gets it at flush time, so the refusal is reported
+    /// against the real bridge either way.
     pub fn send_json(json: &str) {
         match window().and_then(|window| promise::get(&window, "OpenTubeXBridge")) {
+            Some(bridge) if promise::get(&bridge, "createPlayer").is_some() => {
+                send_guarded(&bridge, json);
+            }
             Some(bridge) => {
                 let _ = promise::call(&bridge, "send", &[JsValue::from_str(json)]);
             }
@@ -5308,7 +5379,7 @@ mod bridge_mount {
 
     fn flush_queue(bridge: &JsValue) {
         for json in QUEUE.with(|queue| std::mem::take(&mut *queue.borrow_mut())) {
-            let _ = promise::call(bridge, "send", &[JsValue::from_str(&json)]);
+            send_guarded(bridge, &json);
         }
     }
 
@@ -5473,7 +5544,7 @@ mod bridge_mount {
         let _ = Reflect::set(&bridge, &JsValue::from_str("send"), &queue_send());
         let shaka_url = promise::get(&window, "OpenTubeXShakaUrl")
             .and_then(|url| url.as_string())
-            .filter(|url| !url.is_empty())
+            .and_then(|url| crate::player::trimmed_shaka_url(&url).map(str::to_owned))
             .unwrap_or_else(|| "./shaka-player.js".to_owned());
         let bridge_events = bridge.clone();
         let on_event = Closure::wrap(Box::new(move |kind: JsValue, detail: JsValue| {
@@ -5514,14 +5585,11 @@ mod bridge_mount {
                         }
                         let _ = promise::call(&bridge_ok, "attachPlayer", &[player.clone()]);
                         PLAYER.with(|slot| *slot.borrow_mut() = Some(player));
-                        if let Some(send) = restore_ok() {
-                            if let Ok(send) = send.dyn_into::<Function>() {
-                                for json in
-                                    QUEUE.with(|queue| std::mem::take(&mut *queue.borrow_mut()))
-                                {
-                                    let _ = send.call1(&bridge_ok, &JsValue::from_str(&json));
-                                }
-                            }
+                        // `restore_ok` put the bridge's own `send`
+                        // back, so flushing through it keeps the
+                        // order and adds the embed guard.
+                        if restore_ok().is_some() {
+                            flush_queue(&bridge_ok);
                         }
                         JsValue::UNDEFINED
                     }),
@@ -10603,15 +10671,26 @@ fn builtin_locale(code: &str) -> crate::i18n::Locale {
 /// Fetches the real locale YAML in the background and swaps it in
 /// with [`crate::i18n::set_locale`], recording the request key in
 /// `requested` so a fetch that finishes after the user picked
-/// another locale (or toggled AI completions) is dropped. A
-/// failed chosen/AI fetch still applies what arrived; a failed
-/// English fetch applies built-in `en-US`. Never blocks the
-/// first paint.
+/// another locale (or toggled AI completions) is dropped. The
+/// key carries a generation that increases every round, so
+/// switching `id` -> `es` -> `id` cannot let the slow first `id`
+/// fetch overwrite the newer one. A failed chosen/AI fetch still
+/// applies what arrived; a failed English fetch applies built-in
+/// `en-US`. Never blocks the first paint.
 #[cfg(target_arch = "wasm32")]
-fn load_locale_yaml(code: String, ai_completions: bool, requested: RwSignal<Option<String>>) {
-    use crate::i18n::locale_load::{locale_after_fetch_composed, locale_fetch_is_current};
+fn load_locale_yaml(
+    code: String,
+    ai_completions: bool,
+    requested: RwSignal<Option<String>>,
+    generation: RwSignal<u64>,
+) {
+    use crate::i18n::locale_load::{
+        locale_after_fetch_composed, locale_fetch_is_current, locale_request_key,
+    };
     let urls = locale_yaml_urls(&code, ai_completions);
-    let request_key = format!("{}\0{ai_completions}", urls.resolved);
+    let round = generation.get_untracked().wrapping_add(1);
+    generation.set(round);
+    let request_key = locale_request_key(&urls.resolved, ai_completions, round);
     requested.set(Some(request_key.clone()));
     // Promise callbacks run outside the reactive owner tree, so
     // capture it here for `set_locale`'s context lookup.
@@ -10649,38 +10728,48 @@ fn load_locale_yaml(code: String, ai_completions: bool, requested: RwSignal<Opti
     );
 }
 
-/// Fetches each non-empty URL in order as text; an empty slot or a
-/// failed fetch yields `None` in its place.
+/// Fetches every non-empty URL as text in parallel; an empty
+/// slot or a failed fetch yields `None` in its place, and the
+/// results keep slot order however the fetches settle.
 #[cfg(target_arch = "wasm32")]
 fn fetch_locale_texts(urls: Vec<String>, done: Box<dyn FnOnce(Vec<Option<String>>)>) {
-    let mut urls = urls.into_iter();
-    match urls.next() {
-        None => done(Vec::new()),
-        Some(url) if url.is_empty() => {
-            fetch_locale_texts(
-                urls.collect(),
-                Box::new(move |mut tail| {
-                    let mut texts = vec![None];
-                    texts.append(&mut tail);
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    struct Pending {
+        texts: Vec<Option<String>>,
+        remaining: usize,
+        done: Option<Box<dyn FnOnce(Vec<Option<String>>)>>,
+    }
+    let remaining = urls.iter().filter(|url| !url.is_empty()).count();
+    if remaining == 0 {
+        done(vec![None; urls.len()]);
+        return;
+    }
+    let pending = Rc::new(RefCell::new(Pending {
+        texts: vec![None; urls.len()],
+        remaining,
+        done: Some(done),
+    }));
+    for (index, url) in urls.into_iter().enumerate() {
+        if url.is_empty() {
+            continue;
+        }
+        let pending = pending.clone();
+        fetch_text(
+            url,
+            Box::new(move |result| {
+                let finished = {
+                    let mut pending = pending.borrow_mut();
+                    pending.texts[index] = result.ok();
+                    pending.remaining -= 1;
+                    (pending.remaining == 0)
+                        .then(|| (std::mem::take(&mut pending.texts), pending.done.take()))
+                };
+                if let Some((texts, Some(done))) = finished {
                     done(texts);
-                }),
-            );
-        }
-        Some(url) => {
-            fetch_text(
-                url,
-                Box::new(move |result| {
-                    fetch_locale_texts(
-                        urls.collect(),
-                        Box::new(move |mut tail| {
-                            let mut texts = vec![result.ok()];
-                            texts.append(&mut tail);
-                            done(texts);
-                        }),
-                    );
-                }),
-            );
-        }
+                }
+            }),
+        );
     }
 }
 
@@ -12793,6 +12882,10 @@ pub fn AppShell(#[prop(optional)] data: Option<AppData>) -> impl IntoView {
         &locale_yaml_urls(&current_locale_code(&data.get_untracked()), true).resolved,
     ));
     let requested_locale = RwSignal::new(None::<String>);
+    // Fetch-round generation for `load_locale_yaml`'s request
+    // key; the effect's own dedupe key below stays generation-free
+    // so same-locale edits still do not refetch.
+    let locale_generation = RwSignal::new(0_u64);
     // Bumped on `languagechange` so a `system` locale re-resolves
     // against the browser's new preferred languages; a fixed
     // locale resolves to the same key and does not refetch.
@@ -12836,9 +12929,9 @@ pub fn AppShell(#[prop(optional)] data: Option<AppData>) -> impl IntoView {
                 None => crate::i18n::set_locale(locale),
             };
             #[cfg(target_arch = "wasm32")]
-            load_locale_yaml(code, ai_completions, requested_locale);
+            load_locale_yaml(code, ai_completions, requested_locale, locale_generation);
             #[cfg(not(target_arch = "wasm32"))]
-            let _ = (code, ai_completions, requested_locale);
+            let _ = (code, ai_completions, requested_locale, locale_generation);
         }
         request_key
     });
@@ -14285,6 +14378,45 @@ mod tests {
             external_host_command(&BridgeCommand::Pause),
             json!({ "type": "pause" })
         );
+    }
+
+    #[test]
+    fn queued_embed_flush_passes_the_dispatch_guard() {
+        let origin = "https://app.example.test";
+        let mount = |url: &str, embed: bool| {
+            json!({ "type": "mountExternal", "url": url, "embed": embed }).to_string()
+        };
+        // A cross-origin embed page flushes; same-origin,
+        // non-http(s), and host-less embeds are refused, in both
+        // the host shape and the raw command shape.
+        assert!(!queued_embed_refused(
+            &mount("https://player.example.test/embed/ext1", true),
+            origin
+        ));
+        assert!(queued_embed_refused(
+            &mount("https://app.example.test/embed/ext1", true),
+            origin
+        ));
+        assert!(queued_embed_refused(
+            &mount("javascript:alert(1)", true),
+            origin
+        ));
+        assert!(queued_embed_refused(&mount("https:///embed", true), origin));
+        assert!(queued_embed_refused(
+            &json!({ "type": "loadExternal", "embed": true }).to_string(),
+            origin
+        ));
+        // Direct streams (including the inline DASH manifest) and
+        // non-load commands are not the guard's business.
+        assert!(!queued_embed_refused(
+            &mount("data:application/dash+xml,%3CMPD%2F%3E", false),
+            origin
+        ));
+        assert!(!queued_embed_refused(
+            &json!({ "type": "pause" }).to_string(),
+            origin
+        ));
+        assert!(!queued_embed_refused("not json", origin));
     }
 
     #[test]

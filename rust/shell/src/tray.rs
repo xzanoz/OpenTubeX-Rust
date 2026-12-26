@@ -1885,9 +1885,10 @@ fn inhibitor_is_active(inhibitor: &mut Option<Inhibitor>) -> bool {
 /// same holder records no second hold and takes no second
 /// inhibitor, and a repeat after the inhibitor died retakes
 /// it. The whole transition runs under the tray lock,
-/// inhibitor spawn included (a spawn or an FFI call, never a
-/// wait), so concurrent acquires cannot each take an
-/// inhibitor and leak the overwritten one. The coordinator
+/// inhibitor spawn included (a spawn with a brief death
+/// grace on Linux, or an FFI call), so concurrent acquires
+/// cannot each take an inhibitor and leak the overwritten
+/// one. The coordinator
 /// forwards the renderer request from a sync command, so
 /// this runs on the main thread the Windows inhibitor needs.
 #[allow(dead_code)]
@@ -2113,9 +2114,10 @@ pub fn cast_power_save_sync(
                 // caller's next sync thinks was never taken.
                 Err("cast power save sync did not run".to_string())
             } else {
-                // Already applying: a spawn or an FFI call
-                // under the tray lock, never a wait, so its
-                // result is the honest one to record.
+                // Already applying: a spawn (brief Linux
+                // death grace) or an FFI call under the tray
+                // lock, so its result is the honest one to
+                // record.
                 match receiver.recv() {
                     Ok(result) => result,
                     Err(_) => Err("cast power save sync did not run".to_string()),
@@ -2157,11 +2159,27 @@ fn start_inhibitor() -> Result<Inhibitor, String> {
         .stderr(Stdio::null())
         .spawn()
         .map_err(|e| format!("systemd-inhibit: {e}"))?;
-    // No logind session means the inhibitor exits at once;
-    // report that instead of holding nothing.
-    match child.try_wait() {
-        Ok(Some(status)) => Err(format!("systemd-inhibit exited with {status}")),
-        _ => Ok(child),
+    // No logind session means the inhibitor exits at once,
+    // but not always before an immediate try_wait; give it a
+    // short grace to die so success is not reported for a
+    // hold that is already gone. The caller holds the tray
+    // lock, so the grace stays brief.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(200);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                return Err(format!("systemd-inhibit exited with {status}"));
+            }
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Ok(None) => return Ok(child),
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("systemd-inhibit: {error}"));
+            }
+        }
     }
 }
 
