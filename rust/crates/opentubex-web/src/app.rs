@@ -12202,14 +12202,14 @@ pub fn AppShell(#[prop(optional)] data: Option<AppData>) -> impl IntoView {
                 {NAV_ITEMS[..=PLATFORM_MENU_AFTER]
                     .iter()
                     .map(|(label, target)| {
-                        nav_button(*label, target.clone(), destination, navigate)
+                        nav_button(label, target.clone(), destination, navigate)
                     })
                     .collect_view()}
                 {platform_menu(destination, navigate, open_menu)}
                 {NAV_ITEMS[PLATFORM_MENU_AFTER + 1..]
                     .iter()
                     .map(|(label, target)| {
-                        nav_button(*label, target.clone(), destination, navigate)
+                        nav_button(label, target.clone(), destination, navigate)
                     })
                     .collect_view()}
                 {nav_more_menu(destination, navigate, open_menu)}
