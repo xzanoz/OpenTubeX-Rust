@@ -29,6 +29,12 @@ sama yang dulu pernah dibuat.
    dan jadwal pantau tiap jam dihapus sesudahnya. Berlaku juga
    bila 100% tercapai di tengah ronde: selesaikan commit yang
    sedang jalan, perbarui peta, lalu berhenti.
+9. Gerbang CI (perintah Zan 26 Des 2026 09.45 MYT): wilayah
+   hanya boleh dihitung `selesai` kalau workflow **Rust** pada
+   commit-nya sukses, bukan workflow Conflicts. 100% berarti
+   semua wilayah `selesai` DAN workflow Rust hijau pada commit
+   terakhir. Bila workflow Rust merah, perbaiki penyebabnya
+   dulu sebelum mengambil wilayah baru.
 
 Status: `belum` belum disentuh, `jalan` sedang dikerjakan,
 `selesai` sudah dikeraskan (tanggal = audit terakhir),
@@ -39,26 +45,26 @@ Status: `belum` belum disentuh, `jalan` sedang dikerjakan,
 | Wilayah | Status | Terakhir | Penemuan / commit |
 |---|---|---|---|
 | UI/nav/menu/rail/target sentuh | selesai | 26 Des 2026 | menu eksklusif, rail fit, 44px, chip mask; flyout Platform lain fixed + safe-area + fokus `cbd42107`, safe-area atas `89473ed3` |
-| i18n/locale/tema/a11y | selesai | 26 Des 2026 | lang/dir RTL, palet black, label reaktif `df97edd4`. Antre: label chrome sisa, locale system, 86 kunci tr hilang, skip link |
+| i18n/locale/tema/a11y | jalan | 26 Des 2026 | lang/dir RTL, palet black, label reaktif `df97edd4`. Pekerja jalan: label chrome sisa, locale system, 86 kunci tr hilang, skip link |
 | Tab/session/deep link/incognito | selesai | 26 Des 2026 | incognito tidak bocor hash, restore merge, deep link ack. Antre: cap tab, aria tab pattern, pin persist |
-| Home/feed/trending/subscriptions | jalan | 26 Des 2026 | pekerja data feed jalan. Sudah: error parsial banner, cache region, retry, paginasi 100 |
+| Home/feed/trending/subscriptions | antre | 26 Des 2026 | Sudah: error parsial banner, cache region, retry, paginasi 100 |
 | Search/channel/playlist | antre | 26 Des 2026 | pagination lokal salah backend, tab streams/releases rusak, playlist hal.2+, hashtag dibuang, count negatif |
 | Watch page (deskripsi/chapter/download menu) | antre | 26 Des 2026 | patch siap: dedupe itag, overflow bitrate, instance javascript:, chapter bogus blokir fallback, SponsorBlock consent |
-| Player state machine web | jalan | 26 Des 2026 | pekerja player.rs jalan. Sudah: autoplay expiry `3f83bc1f` `f45bc3d9`. Antre: hold autoplay hitungan |
+| Player state machine web | antre | 26 Des 2026 | Sudah: autoplay expiry `3f83bc1f` `f45bc3d9`. Antre: hold autoplay hitungan |
 | Bridge JS player | selesai | 26 Des 2026 | shakaUrl pin lokal `997b8cdf`, sandbox iframe, PiP/fullscreen event. Antre: trim shakaUrl, embed same-origin, redaksi URL error |
 | Playback/caption/quality/live | antre | 26 Des 2026 | audio tertinggal saat keluar watch, caption mati semua jalur, live DASH bukan HLS, seek DVR |
 | Download web/queue/history | selesai | 26 Des 2026 | move via shell, retry guard, renumber `3c722b44`. Antre: resume carrier, nama file cap |
 | Comments/community/post | antre | 26 Des 2026 | Route Post selalu Loading, gambar/count tak tepercaya, strip_post_html double-decode |
-| Platform eksternal web | jalan | 26 Des 2026 | pekerja eksternal jalan. Sudah: tanggal delegate, reward image, client_id `6cbed676` |
+| Platform eksternal web | antre | 26 Des 2026 | Sudah: tanggal delegate, reward image, client_id `6cbed676` |
 | Settings/sync/pairing web UI | antre | 26 Des 2026 | settingsPassword sembunyi + sponsorBlockUserId mask `fbf48380`. Antre: cap impor 4MiB+dedupe, cancel pairing Created, panel sync server |
 | Settings export/sanitizer kredensial | selesai | 26 Des 2026 | protocol-relative, satu sanitizer `945c69b5`, panel kredensial `2be3a754`, generic rows `11241b90` |
 | Import/export backup (storage) | selesai | 26 Des 2026 | dedupe linear, Takeout tanggal, OPML body `11241b90`, offset digit + OPML linear `89473ed3`. Antre: wiring UI, implementasi ganda core/storage |
 | Storage/persist/quota | antre | 26 Des 2026 | quota gagal diam selamanya, cap history decode, dua tab overwrite, encode penuh tiap ubah |
 | Core data/tanggal/normalizer | selesai | 26 Des 2026 | date_timestamp validasi, feed-cache cap, history dedupe. Antre: normalizer ganda, seen marks uncapped |
-| Core/net RSS | selesai | 26 Des 2026 | batas parser core `e9b523ac`. Antre: parser net shell tanpa batas, decode_entities kuadratik |
-| Proxy/Invidious fetch | selesai | 26 Des 2026 | komponen proxy `29edfd43`, kredensial tidak escape path `5e7ea379`. Antre: double-encoded dot-segment, proxy userinfo leak |
+| Core/net RSS | selesai | 26 Des 2026 | batas parser core `e9b523ac`; batas parser net shell (kedalaman 32, entri 1000, atribut 64/64KiB, teks terbaca 16KiB) + decode_entities linear core/platform. Pola sama di luar wilayah dicatat pekerja: cast_manifest_rewrite, new_upload_notifications, bilibili, dailymotion, opml |
+| Proxy/Invidious fetch | jalan | 26 Des 2026 | komponen proxy `29edfd43`, kredensial tidak escape path `5e7ea379`. Pekerja jalan: double-encoded dot-segment, proxy userinfo leak |
 | Innertube/SABR/PO token core+net | antre | 26 Des 2026 | transport tanpa cap/timeout/header-safe, budget timeline DASH, proxy kosong PO token |
-| Shell gerbang jendela perintah Tauri | antre | 26 Des 2026 | peninjau ronde 10: datastore/invidious/innertube/window/bilibili/rss/soundcloud tanpa gerbang, bisa dipanggil jendela mint |
+| Shell gerbang jendela perintah Tauri | jalan | 26 Des 2026 | peninjau ronde 10: datastore/invidious/innertube/window/bilibili/rss/soundcloud tanpa gerbang, bisa dipanggil jendela mint |
 | Shell pairing/single-instance/updater | antre | 26 Des 2026 | port 47821 tanpa auth, AES handroll lambat, pairing abaikan proxy, updater mati |
 | Shell download/cast/tray | antre | 26 Des 2026 | DLNA tanpa single-flight/deadline, download SSRF redirect privat, proxy_enable kredensial ke endpoint lain |
 | Shell yt-dlp/context menu | selesai | 26 Des 2026 | deny flag berbahaya, gerbang context menu renderer, cap 32GiB. Antre: simulate/dump family |

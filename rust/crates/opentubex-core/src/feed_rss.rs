@@ -318,11 +318,22 @@ fn decode_entities(text: &str) -> String {
     while let Some(index) = rest.find('&') {
         out.push_str(&rest[..index]);
         let after = &rest[index + 1..];
-        let Some(semi) = after.find(';') else {
+        // Only an alphanumeric/`#` run can be an entity body.
+        // Scanning for ';' past anything else rescans the same
+        // tail for every '&' in it, which is quadratic on a
+        // run of ampersands; stopping at the first character
+        // no entity contains keeps the scan linear and leaves
+        // the same text literal.
+        let body_len = after
+            .bytes()
+            .take_while(|byte| byte.is_ascii_alphanumeric() || *byte == b'#')
+            .count();
+        if after.as_bytes().get(body_len) != Some(&b';') {
             out.push('&');
             rest = after;
             continue;
-        };
+        }
+        let semi = body_len;
         let entity = &after[..semi];
         let decoded = match entity {
             "amp" => Some('&'),
@@ -557,6 +568,30 @@ mod tests {
                 .len(),
             1
         );
+    }
+
+    #[test]
+    fn entity_decoding_stays_literal_where_it_should() {
+        // Unknown and doubled entities stay literal, a known one
+        // after them still decodes, and leading zeros in a
+        // numeric reference keep working.
+        let feed = "<feed><author><name>C</name></author><entry>\
+            <yt:videoId>v</yt:videoId>\
+            <title>&bogus; &amp; &#0000065; &&amp;</title>\
+            <published>2026-01-01T00:00:00Z</published></entry></feed>";
+        assert_eq!(
+            parse_subscription_rss(feed, "UC").unwrap().videos[0].title,
+            "&bogus; & A &&"
+        );
+        // A long ampersand run is rejected by the text cap, not
+        // by rescanning for ';' once per '&'.
+        let run = format!(
+            "<feed><author><name>C</name></author><entry>\
+             <yt:videoId>v</yt:videoId><title>{}</title>\
+             <published>2026-01-01T00:00:00Z</published></entry></feed>",
+            "&".repeat(100_000)
+        );
+        assert_eq!(parse_subscription_rss(&run, "UC"), Err(RssError::Malformed));
     }
 
     fn channel_feed(entries: &[(&str, &str, &str)]) -> String {

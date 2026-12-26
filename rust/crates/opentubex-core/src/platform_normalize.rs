@@ -317,7 +317,16 @@ pub fn decode_entities(value: &str) -> String {
 /// One `&...;` reference at the start of `entity`: its decoding (or the
 /// reference itself when it names nothing known) and its byte length.
 fn decode_entity(entity: &str) -> Option<(String, usize)> {
-    let semi = entity.find(';')?;
+    // The longest reference accepted below is ten bytes
+    // (`&#1114111;` / `&#x10FFFF;`), so a ';' further out is
+    // not this entity's. Searching the whole tail for it
+    // rescans that tail for every '&' in it, which is
+    // quadratic on a run of ampersands.
+    let semi = entity
+        .as_bytes()
+        .iter()
+        .take(10)
+        .position(|byte| *byte == b';')?;
     let body = &entity[1..semi];
     let whole = || entity[..=semi].to_string();
     if let Some(hex) = body.strip_prefix("#x").or_else(|| body.strip_prefix("#X")) {
@@ -463,6 +472,9 @@ mod tests {
             decode_entities("Tom &amp; Jerry &#39;&#x1F600;&apos; &copy; & &#xD800;"),
             "Tom & Jerry '\u{1f600}' &copy; & &#xD800;"
         );
+        // A long ampersand run stays literal without rescanning
+        // for ';' once per '&'.
+        assert_eq!(decode_entities(&"&".repeat(100_000)), "&".repeat(100_000));
         // One global pass of /<(script)\b[\s\S]*?<\/\1\s*>/gi
         let remove_script = |value: &str| {
             let lower = value.to_ascii_lowercase();

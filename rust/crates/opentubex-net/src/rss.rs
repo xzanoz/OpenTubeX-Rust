@@ -96,6 +96,32 @@ struct Node {
     declared_prefixes: Vec<String>,
 }
 
+/// Bounds for untrusted feed XML, mirroring the core feed
+/// parser: a real channel feed nests about six elements and
+/// carries 15 entries, so these only stop abuse. The shell
+/// already caps the body at 2 MiB; without these that body
+/// still buys unbounded stack depth (a quadratic
+/// namespace-prefix scan per level), unbounded entries and
+/// attribute lists (a quadratic duplicate check), and text
+/// retained for elements nobody reads, cloned into every
+/// entry's author.
+const MAX_RSS_DEPTH: usize = 32;
+const MAX_RSS_ENTRIES: usize = 1000;
+const MAX_RSS_ATTRIBUTES: usize = 64;
+const MAX_RSS_ATTRIBUTE_LENGTH: usize = 64 * 1024;
+const MAX_RSS_TEXT_LENGTH: usize = 16 * 1024;
+
+/// The only elements whose text is read; other text
+/// (descriptions and the like) is validated, then dropped
+/// instead of accumulated.
+fn keeps_text(local: &str) -> bool {
+    matches!(local, "videoId" | "title" | "published" | "name")
+}
+
+fn too_large() -> RssError {
+    xml_error("Feed exceeds size limits")
+}
+
 /// Parse feed entries without DOM access or network enrichment.
 pub fn parse_subscription_rss(rss: &str, channel_id: &str) -> Result<RssFeed, RssError> {
     let mut parser = Parser {
@@ -736,7 +762,14 @@ impl Parser {
         match self.stack.last_mut() {
             // Text belongs to the innermost open element only, as in
             // the source's stack of node text.
-            Some(node) => node.text.push_str(&decoded),
+            Some(node) => {
+                if keeps_text(&node.local) {
+                    if node.text.len() + decoded.len() > MAX_RSS_TEXT_LENGTH {
+                        return Err(too_large());
+                    }
+                    node.text.push_str(&decoded);
+                }
+            }
             None if decoded.trim().is_empty() => {}
             None => return Err(xml_error("Text outside of root element")),
         }
@@ -756,7 +789,14 @@ impl Parser {
                 .find("]]>")
                 .ok_or_else(|| xml_error("Unclosed CDATA section"))?;
             match self.stack.last_mut() {
-                Some(node) => node.text.push_str(&cdata[..end]),
+                Some(node) => {
+                    if keeps_text(&node.local) {
+                        if node.text.len() + end > MAX_RSS_TEXT_LENGTH {
+                            return Err(too_large());
+                        }
+                        node.text.push_str(&cdata[..end]);
+                    }
+                }
                 None => return Err(xml_error("CDATA outside of root element")),
             }
             return Ok(&cdata[end + 3..]);
@@ -813,6 +853,9 @@ impl Parser {
                 rest = after;
                 break false;
             }
+            if attributes.len() >= MAX_RSS_ATTRIBUTES {
+                return Err(too_large());
+            }
             let attr_end = rest
                 .find(|c: char| c.is_whitespace() || c == '=' || c == '/' || c == '>')
                 .unwrap_or(rest.len());
@@ -833,6 +876,9 @@ impl Parser {
                 .find(quote)
                 .ok_or_else(|| xml_error("Unclosed attribute value"))?;
             let raw_value = &value[..value_end];
+            if raw_value.len() > MAX_RSS_ATTRIBUTE_LENGTH {
+                return Err(too_large());
+            }
             if raw_value.contains('<') {
                 return Err(xml_error("Invalid character in attribute value"));
             }
@@ -891,6 +937,9 @@ impl Parser {
             }
             self.root_seen = true;
         }
+        if self.stack.len() >= MAX_RSS_DEPTH {
+            return Err(too_large());
+        }
         self.stack.push(Node {
             qualified: qualified.to_string(),
             local: local.to_string(),
@@ -899,6 +948,9 @@ impl Parser {
         });
         let depth = self.stack.len();
         if local == "entry" && depth == 2 {
+            if self.videos.len() >= MAX_RSS_ENTRIES {
+                return Err(too_large());
+            }
             self.entry = Some(Entry::default());
         }
         if let Some(entry) = &mut self.entry {
@@ -1360,6 +1412,48 @@ mod tests {
         ] {
             assert!(parse_subscription_rss(feed, "UC").is_err(), "{feed}");
         }
+    }
+
+    #[test]
+    fn oversized_feeds_are_rejected_but_long_descriptions_are_not() {
+        let deep = format!("<feed>{}</feed>", "<x>".repeat(64));
+        assert_eq!(
+            parse_subscription_rss(&deep, "UC"),
+            Err(xml_error("Feed exceeds size limits"))
+        );
+        let entry = "<entry><yt:videoId>v</yt:videoId><title>T</title>\
+                     <published>2026-01-01T00:00:00Z</published></entry>";
+        let many = format!(
+            "<feed xmlns:yt=\"urn:yt\"><author><name>C</name></author>{}</feed>",
+            entry.repeat(MAX_RSS_ENTRIES + 1)
+        );
+        assert!(parse_subscription_rss(&many, "UC").is_err());
+        let attributes: String = (0..=MAX_RSS_ATTRIBUTES)
+            .map(|i| format!(" a{i}=\"1\""))
+            .collect();
+        let wide = format!("<feed{attributes}><author><name>C</name></author></feed>");
+        assert!(parse_subscription_rss(&wide, "UC").is_err());
+        let long_title = format!(
+            "<feed xmlns:yt=\"urn:yt\"><author><name>C</name></author><entry>\
+             <yt:videoId>v</yt:videoId><title>{}</title>\
+             <published>2026-01-01T00:00:00Z</published></entry></feed>",
+            "x".repeat(MAX_RSS_TEXT_LENGTH + 1)
+        );
+        assert!(parse_subscription_rss(&long_title, "UC").is_err());
+        let long_description = format!(
+            "<feed xmlns:yt=\"urn:yt\"><author><name>C</name></author><entry>\
+             <yt:videoId>v</yt:videoId><title>T</title>\
+             <published>2026-01-01T00:00:00Z</published>\
+             <description>{}</description></entry></feed>",
+            "x".repeat(1024 * 1024)
+        );
+        assert_eq!(
+            parse_subscription_rss(&long_description, "UC")
+                .unwrap()
+                .videos
+                .len(),
+            1
+        );
     }
 
     #[test]

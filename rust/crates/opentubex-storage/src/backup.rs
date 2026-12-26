@@ -2548,7 +2548,7 @@ fn parse_opml_feeds(content: &str) -> Vec<(String, Option<String>, Vec<String>)>
         position = start + tag_end + 1;
         let boundary = after.chars().next();
         // The source's `\b` after "outline": not a word character.
-        if !boundary.is_some_and(|c| !(c.is_ascii_alphanumeric() || c == '_')) {
+        if boundary.is_none_or(|c| c.is_ascii_alphanumeric() || c == '_') {
             continue;
         }
         // Attribute name="value" / name='value' pairs.
