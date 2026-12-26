@@ -369,6 +369,33 @@ impl<T: Transport> Client<T> {
 /// (`https://www.youtube.com/youtubei/v1/player?...` in `local.js`).
 pub const INNERTUBE_BASE_URL: &str = "https://www.youtube.com/youtubei/v1";
 
+/// Transport budgets for [`HttpTransport`]. The shell caps its own
+/// Innertube calls tighter (256 KiB request, 30 s); these bounds keep
+/// a direct `ureq_client` caller from hanging on a dead peer, posting
+/// an unbounded body (search query, continuation, PO token), or
+/// buffering an unbounded answer before it is parsed. A player or
+/// search answer is well under the response cap; the request cap
+/// leaves room for a long continuation token.
+const MAX_REQUEST_BYTES: usize = 1024 * 1024;
+const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
+const DEFAULT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+const MAX_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Parser budgets for one player/search answer. Real answers carry
+/// tens of formats, a handful of caption tracks and thumbnails, and
+/// one page of search items; the caps only bite on a hostile or
+/// broken answer, whose arrays would otherwise be cloned whole into
+/// the renderer. The search walk also bounds depth and node count:
+/// a bridge-built `Value` never passed serde_json's own recursion
+/// limit, so nesting alone must not overflow the stack.
+const MAX_FORMATS: usize = 1024;
+const MAX_CAPTION_TRACKS: usize = 256;
+const MAX_THUMBNAILS: usize = 32;
+const MAX_SEARCH_ITEMS: usize = 500;
+const MAX_SEARCH_DEPTH: usize = 64;
+const MAX_SEARCH_NODES: usize = 100_000;
+const MAX_TEXT_BYTES: usize = 16 * 1024;
+
 /// Real transport: one POST per request over [`crate::http::Transport`]
 /// (ureq native; a shell can supply its own). The session values stay
 /// the bridge's: `api_key` is the session's `INNERTUBE_API_KEY` when it
@@ -394,24 +421,35 @@ impl<T: crate::http::Transport> HttpTransport<T> {
             base_url: INNERTUBE_BASE_URL.to_owned(),
             api_key: None,
             client_name_id: None,
-            timeout: None,
+            timeout: Some(DEFAULT_TIMEOUT),
         }
     }
 
     /// Session API key, sent as the `key` query parameter like
-    /// youtubei.js does. Empty clears it.
+    /// youtubei.js does. Empty clears it. The key is percent-encoded
+    /// into the query, so only its length needs a bound.
     pub fn api_key(mut self, api_key: Option<String>) -> Self {
-        self.api_key = api_key.filter(|key| !key.is_empty());
+        self.api_key = api_key.filter(|key| !key.is_empty() && key.len() <= 512);
         self
     }
 
+    /// Numeric `X-Youtube-Client-Name` id; anything that is not a
+    /// short digit string is dropped rather than sent as a header.
     pub fn client_name_id(mut self, id: Option<String>) -> Self {
-        self.client_name_id = id.filter(|id| !id.is_empty());
+        self.client_name_id = id.filter(|id| {
+            !id.is_empty() && id.len() <= 8 && id.bytes().all(|byte| byte.is_ascii_digit())
+        });
         self
     }
 
+    /// Whole-operation budget. `None` and zero mean the default,
+    /// not "wait forever": a blocking transport with no deadline
+    /// hangs the caller on a dead peer. Longer budgets clamp.
     pub fn timeout(mut self, timeout: Option<std::time::Duration>) -> Self {
-        self.timeout = timeout;
+        self.timeout = Some(match timeout {
+            Some(timeout) if !timeout.is_zero() => timeout.min(MAX_TIMEOUT),
+            _ => DEFAULT_TIMEOUT,
+        });
         self
     }
 
@@ -422,6 +460,7 @@ impl<T: crate::http::Transport> HttpTransport<T> {
     }
 
     fn url(&self, endpoint: &str) -> Result<String> {
+        validate_base_url(&self.base_url)?;
         // Endpoints are this module's own ("/player", "/search");
         // anything else is a caller bug, not a URL to guess at.
         if !endpoint.starts_with('/')
@@ -461,19 +500,37 @@ impl<T: crate::http::Transport> Transport for HttpTransport<T> {
         if let Some(name_id) = name_id {
             headers.push(("X-Youtube-Client-Name".into(), name_id));
         }
-        if let Some(version) = client.and_then(|client| str_field(client, "clientVersion")) {
+        // Header values come out of the request body, which a
+        // renderer or bridge can shape: only short visible-ASCII
+        // tokens ride as headers, so a CRLF or an oversized value
+        // is dropped instead of reaching the wire (or the HTTP
+        // library's header parser).
+        if let Some(version) = header_token(
+            client.and_then(|client| str_field(client, "clientVersion")),
+            64,
+        ) {
             headers.push(("X-Youtube-Client-Version".into(), version));
         }
-        if let Some(visitor) = client.and_then(|client| str_field(client, "visitorData")) {
+        if let Some(visitor) = header_token(
+            client.and_then(|client| str_field(client, "visitorData")),
+            8 * 1024,
+        ) {
             headers.push(("X-Goog-Visitor-Id".into(), visitor));
+        }
+        let serialized = body.to_string();
+        if serialized.len() > MAX_REQUEST_BYTES {
+            return Err(Error::Transport(format!(
+                "Innertube request over {MAX_REQUEST_BYTES} bytes"
+            )));
         }
         // Manual redirects: the player body can carry a PO token,
         // and a followed 307/308 would re-send it to an unchecked
         // Location host.
         let mut request =
-            crate::http::Request::post(self.url(endpoint)?, body.to_string()).manual_redirects();
+            crate::http::Request::post(self.url(endpoint)?, serialized).manual_redirects();
         request.headers = headers;
         request.timeout = self.timeout;
+        request.max_body_bytes = Some(MAX_RESPONSE_BYTES);
         // Fetch semantics from http::Transport: a JSON body comes
         // back whatever the status. An Innertube `{error}` payload
         // is classified here, not by the parsers, so the
@@ -592,6 +649,57 @@ fn percent_encode(value: &str) -> String {
         }
     }
     encoded
+}
+
+/// A body-derived header value worth sending: present, within
+/// `max` bytes, and visible ASCII only (no spaces, controls, or
+/// CRLF). Client versions and visitor data are such tokens.
+fn header_token(value: Option<String>, max: usize) -> Option<String> {
+    value.filter(|text| {
+        !text.is_empty()
+            && text.len() <= max
+            && text.bytes().all(|byte| (0x21..=0x7e).contains(&byte))
+    })
+}
+
+/// The Innertube root must be https, or http on loopback for tests:
+/// the request body can carry a PO token, so a plaintext or
+/// credential-bearing root must never receive it. No userinfo,
+/// query, fragment, or dot segments; the error never echoes the
+/// URL, which may itself carry credentials.
+fn validate_base_url(base_url: &str) -> Result<()> {
+    let bad = || Error::Transport("bad Innertube base URL".into());
+    if base_url.is_empty()
+        || base_url.len() > 2048
+        || base_url.contains(['?', '#', ' ', '\\'])
+        || base_url.contains("..")
+        || base_url.chars().any(char::is_control)
+    {
+        return Err(bad());
+    }
+    let (https, rest) = match base_url.strip_prefix("https://") {
+        Some(rest) => (true, rest),
+        None => (false, base_url.strip_prefix("http://").ok_or_else(bad)?),
+    };
+    let authority = rest.split('/').next().unwrap_or_default();
+    if authority.is_empty()
+        || authority.contains('@')
+        || !authority.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b':' | b'[' | b']')
+        })
+    {
+        return Err(bad());
+    }
+    if !https {
+        let host = authority
+            .strip_prefix('[')
+            .and_then(|rest| rest.split(']').next())
+            .unwrap_or_else(|| authority.split(':').next().unwrap_or_default());
+        if !matches!(host, "localhost" | "127.0.0.1" | "::1") {
+            return Err(bad());
+        }
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1058,6 +1166,7 @@ fn parse_formats(formats: Option<&Value>) -> Vec<Format> {
     };
     formats
         .iter()
+        .take(MAX_FORMATS)
         .filter_map(|format| {
             Some(Format {
                 itag: u64_field(format, "itag")?,
@@ -1104,6 +1213,7 @@ fn parse_sabr_ranges(formats: Option<&Value>) -> Vec<SabrFormatRanges> {
     };
     formats
         .iter()
+        .take(MAX_FORMATS)
         .filter_map(|format| {
             Some(SabrFormatRanges {
                 itag: u64_field(format, "itag")?,
@@ -1145,6 +1255,7 @@ fn parse_captions(raw: &Value) -> Vec<CaptionTrack> {
     };
     tracks
         .iter()
+        .take(MAX_CAPTION_TRACKS)
         .filter_map(|track| {
             Some(CaptionTrack {
                 base_url: str_field(track, "baseUrl")?,
@@ -1211,28 +1322,39 @@ pub fn parse_search_response(raw: &Value) -> Result<SearchPage> {
         continuation: None,
         estimated_results: u64_field(raw, "estimatedResults"),
     };
-    collect_search_items(raw, &mut page);
+    let mut nodes = MAX_SEARCH_NODES;
+    collect_search_items(raw, &mut page, 0, &mut nodes);
     Ok(page)
 }
 
-fn collect_search_items(value: &Value, page: &mut SearchPage) {
+fn collect_search_items(value: &Value, page: &mut SearchPage, depth: usize, nodes: &mut usize) {
+    if depth > MAX_SEARCH_DEPTH || *nodes == 0 {
+        return;
+    }
+    *nodes -= 1;
     match value {
         Value::Object(map) => {
             if let Some(renderer) = map.get("videoRenderer") {
-                if let Some(item) = parse_search_video(renderer) {
-                    page.items.push(item);
+                if page.items.len() < MAX_SEARCH_ITEMS {
+                    if let Some(item) = parse_search_video(renderer) {
+                        page.items.push(item);
+                    }
                 }
                 return;
             }
             if let Some(renderer) = map.get("channelRenderer") {
-                if let Some(item) = parse_search_channel(renderer) {
-                    page.items.push(item);
+                if page.items.len() < MAX_SEARCH_ITEMS {
+                    if let Some(item) = parse_search_channel(renderer) {
+                        page.items.push(item);
+                    }
                 }
                 return;
             }
             if let Some(renderer) = map.get("playlistRenderer") {
-                if let Some(item) = parse_search_playlist(renderer) {
-                    page.items.push(item);
+                if page.items.len() < MAX_SEARCH_ITEMS {
+                    if let Some(item) = parse_search_playlist(renderer) {
+                        page.items.push(item);
+                    }
                 }
                 return;
             }
@@ -1245,12 +1367,12 @@ fn collect_search_items(value: &Value, page: &mut SearchPage) {
                 return;
             }
             for child in map.values() {
-                collect_search_items(child, page);
+                collect_search_items(child, page, depth + 1, nodes);
             }
         }
         Value::Array(items) => {
             for child in items {
-                collect_search_items(child, page);
+                collect_search_items(child, page, depth + 1, nodes);
             }
         }
         _ => {}
@@ -1556,7 +1678,12 @@ fn u64_field(value: &Value, field: &str) -> Option<u64> {
             // A float that is exactly an integer (`140.0`) still counts.
             number
                 .as_f64()
-                .filter(|float| float.fract() == 0.0 && *float >= 0.0)
+                // Below 2^64 exactly: at or above it `as u64`
+                // saturates, so a huge float itag would alias
+                // u64::MAX instead of being refused.
+                .filter(|float| {
+                    float.fract() == 0.0 && *float >= 0.0 && *float < 18_446_744_073_709_551_616.0
+                })
                 .map(|float| float as u64)
         }),
         Value::String(text) => text.trim().parse().ok(),
@@ -1566,18 +1693,29 @@ fn u64_field(value: &Value, field: &str) -> Option<u64> {
 
 /// Innertube text is `{ simpleText }` or `{ runs: [{ text }] }`.
 fn text_of(value: &Value) -> String {
-    if let Some(text) = value.get("simpleText").and_then(Value::as_str) {
-        return text.to_owned();
+    // Titles and labels, never descriptions: cap what one renderer
+    // can clone into the page, on a char boundary.
+    let mut text = String::new();
+    if let Some(simple) = value.get("simpleText").and_then(Value::as_str) {
+        text.push_str(simple);
+    } else if let Some(runs) = value.get("runs").and_then(Value::as_array) {
+        for run in runs.iter().take(256) {
+            if text.len() >= MAX_TEXT_BYTES {
+                break;
+            }
+            if let Some(part) = run.get("text").and_then(Value::as_str) {
+                text.push_str(part);
+            }
+        }
     }
-    value
-        .get("runs")
-        .and_then(Value::as_array)
-        .map(|runs| {
-            runs.iter()
-                .filter_map(|run| run.get("text").and_then(Value::as_str))
-                .collect()
-        })
-        .unwrap_or_default()
+    if text.len() > MAX_TEXT_BYTES {
+        let mut end = MAX_TEXT_BYTES;
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        text.truncate(end);
+    }
+    text
 }
 
 fn parse_thumbnails(thumbnails: &Value) -> Vec<Thumbnail> {
@@ -1586,6 +1724,7 @@ fn parse_thumbnails(thumbnails: &Value) -> Vec<Thumbnail> {
     };
     thumbnails
         .iter()
+        .take(MAX_THUMBNAILS)
         .filter_map(|thumbnail| {
             Some(Thumbnail {
                 url: str_field(thumbnail, "url")?,
@@ -2349,6 +2488,98 @@ mod tests {
             Err(Error::Transport(_))
         ));
         assert!(client.transport.inner.requests.borrow().len() == 1);
+    }
+
+    #[test]
+    fn http_transport_bounds_timeout_headers_base_url_and_bodies() {
+        use std::time::Duration;
+        let fake = || FakeHttp {
+            requests: RefCell::new(Vec::new()),
+            headers: Vec::new(),
+            response: Ok(crate::http::Response {
+                status: 200,
+                body: "{}".into(),
+            }),
+        };
+        // Default and clamped timeouts, response cap on the wire
+        // request, and CRLF/oversized body-derived headers dropped.
+        let transport = HttpTransport::new(fake()).timeout(Some(Duration::from_secs(3600)));
+        let body = json!({"context": {"client": {
+            "clientName": "WEB",
+            "clientVersion": "2.0\r\nX-Injected: 1",
+            "visitorData": "v".repeat(9000),
+        }}});
+        transport.post_json("/search", &body).unwrap();
+        let requests = transport.inner.requests.borrow();
+        assert_eq!(requests[0].timeout, Some(Duration::from_secs(60)));
+        assert_eq!(requests[0].max_body_bytes, Some(MAX_RESPONSE_BYTES));
+        assert!(!requests[0]
+            .headers
+            .iter()
+            .any(|(name, _)| name == "X-Youtube-Client-Version" || name == "X-Goog-Visitor-Id"));
+        drop(requests);
+        let transport = HttpTransport::new(fake()).timeout(None);
+        transport.post_json("/search", &json!({})).unwrap();
+        assert_eq!(
+            transport.inner.requests.borrow()[0].timeout,
+            Some(DEFAULT_TIMEOUT)
+        );
+        // Plaintext non-loopback, userinfo, and query roots never
+        // receive the body; loopback http stays usable for tests.
+        for base in [
+            "http://www.youtube.com/youtubei/v1",
+            "https://user:secret@www.youtube.com/youtubei/v1",
+            "https://www.youtube.com/youtubei/v1?key=x",
+            "https://www.youtube.com/../youtubei/v1",
+        ] {
+            let transport = HttpTransport::new(fake()).base_url(base);
+            let error = transport.post_json("/player", &json!({})).unwrap_err();
+            assert!(matches!(error, Error::Transport(_)), "{base}");
+            assert!(!error.to_string().contains("secret"), "{error}");
+            assert!(transport.inner.requests.borrow().is_empty(), "{base}");
+        }
+        // An over-cap request is refused before anything is sent.
+        let transport = HttpTransport::new(fake());
+        let body = json!({"query": "x".repeat(MAX_REQUEST_BYTES)});
+        assert!(matches!(
+            transport.post_json("/search", &body),
+            Err(Error::Transport(_))
+        ));
+        assert!(transport.inner.requests.borrow().is_empty());
+    }
+
+    #[test]
+    fn parsers_cap_arrays_search_walk_and_float_saturation() {
+        // Formats/captions/thumbnails stop at their caps; a float
+        // itag at 2^64 is refused instead of saturating.
+        let format = json!({"itag": 18, "mimeType": "video/mp4"});
+        let mut formats = vec![format; MAX_FORMATS + 5];
+        formats.push(json!({"itag": 18_446_744_073_709_551_616.0_f64}));
+        let track = json!({"baseUrl": "https://www.youtube.com/api/timedtext?v=x",
+                            "languageCode": "en"});
+        let thumb = json!({"url": "https://i.ytimg.com/x.jpg", "width": 120});
+        let raw = json!({
+            "playabilityStatus": {"status": "OK"},
+            "videoDetails": {"videoId": "x", "thumbnail": {
+                "thumbnails": vec![thumb; MAX_THUMBNAILS + 5]}},
+            "streamingData": {"formats": formats},
+            "captions": {"playerCaptionsTracklistRenderer": {
+                "captionTracks": vec![track; MAX_CAPTION_TRACKS + 5]}},
+        });
+        let info = parse_player_response(&raw).unwrap();
+        assert_eq!(info.formats.len(), MAX_FORMATS);
+        assert_eq!(info.captions.len(), MAX_CAPTION_TRACKS);
+        assert_eq!(info.details.unwrap().thumbnails.len(), MAX_THUMBNAILS);
+        // Deep nesting and item floods stay bounded.
+        let mut deep = json!({"videoRenderer": {"videoId": "deep"}});
+        for _ in 0..500 {
+            deep = json!({"contents": [deep]});
+        }
+        assert!(parse_search_response(&deep).unwrap().items.is_empty());
+        let item = json!({"videoRenderer": {"videoId": "x"}});
+        let page =
+            parse_search_response(&json!({"contents": vec![item; MAX_SEARCH_ITEMS + 5]})).unwrap();
+        assert_eq!(page.items.len(), MAX_SEARCH_ITEMS);
     }
 
     #[test]

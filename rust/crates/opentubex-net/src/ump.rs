@@ -614,7 +614,10 @@ impl UmpHost {
             playback_rate: Some(1.0),
             viewport_width: None,
             viewport_height: None,
-            timeout: None,
+            // A segment fetch with no deadline hangs the player
+            // on a dead googlevideo node; the shell sets the same
+            // 30 s explicitly.
+            timeout: Some(Duration::from_secs(30)),
             max_attempts: MAX_UMP_ATTEMPTS,
             honor_backoff: true,
             session: None,
@@ -1303,6 +1306,14 @@ fn backoff_wait(backoff_time_ms: i32) -> Duration {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn ump_host_defaults_to_a_segment_timeout() {
+        assert_eq!(
+            UmpHost::new(None, None).timeout,
+            Some(Duration::from_secs(30))
+        );
+    }
+
     use super::*;
     use crate::sabr::{part_id, BytesResponse};
     use serde_json::json;

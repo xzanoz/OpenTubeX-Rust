@@ -628,6 +628,17 @@ fn validate_interpreter_url(url: &str) -> Result<(), Error> {
             let host = host.to_ascii_lowercase();
             !host.contains('@')
                 && !host.contains(':')
+                // ".youtube.com" and "a..youtube.com" end with the
+                // suffix below but name no real host; every label
+                // must be a plain DNS label.
+                && host.split('.').all(|label| {
+                    !label.is_empty()
+                        && !label.starts_with('-')
+                        && !label.ends_with('-')
+                        && label
+                            .bytes()
+                            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+                })
                 && [
                     "youtube.com",
                     "youtube-nocookie.com",

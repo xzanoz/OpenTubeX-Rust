@@ -54,11 +54,17 @@ pub fn caption_documents(data: &[u8]) -> Vec<&[u8]> {
                     break;
                 }
                 let large = u64::from_be_bytes(data[offset + 8..offset + 16].try_into().unwrap());
-                (16, large as usize)
+                // `as usize` truncates on wasm32: a size of 2^32+16
+                // would read as a plausible 16-byte box. Refuse a
+                // size this target cannot even address.
+                let Ok(size) = usize::try_from(large) else {
+                    break;
+                };
+                (16, size)
             }
             size => (8, size),
         };
-        if size < header || offset + size > data.len() {
+        if size < header || offset.checked_add(size).is_none_or(|end| end > data.len()) {
             break;
         }
         if kind == b"mdat" && size > header {

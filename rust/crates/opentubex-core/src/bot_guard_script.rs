@@ -166,10 +166,12 @@ pub fn attestation_headers(
 /// `X-Youtube-Client-Name: 1` is the web client.)
 pub const ATTESTATION_CLIENT_NAME: (&str, &str) = ("X-Youtube-Client-Name", "1");
 
-/// The error for a non-OK attestation response: status line, then the
-/// response body verbatim after a newline.
-pub fn challenge_response_error(url: &str, status: u16, body: &str) -> String {
-    format!("Request to {url} failed with status {status}\n{body}")
+/// The error for a non-OK attestation response. Status only: the
+/// URL query and the response body can both echo session material,
+/// so neither rides into an error a log line could carry. The
+/// parameters stay for the caller's shape.
+pub fn challenge_response_error(_url: &str, status: u16, _body: &str) -> String {
+    format!("Attestation request failed with status {status}")
 }
 
 /// An empty interpreter script is `Could not load VM.`; any non-empty
@@ -325,10 +327,9 @@ mod tests {
         assert_eq!(headers[2].1, "visitor");
         assert_eq!(headers[3].1, "2.20240101");
         assert_eq!(ATTESTATION_CLIENT_NAME, ("X-Youtube-Client-Name", "1"));
-        assert_eq!(
-            challenge_response_error("https://www.youtube.com/x", 403, "no"),
-            "Request to https://www.youtube.com/x failed with status 403\nno"
-        );
+        let error = challenge_response_error("https://www.youtube.com/x?key=secret", 403, "no");
+        assert_eq!(error, "Attestation request failed with status 403");
+        assert!(!error.contains("secret"));
     }
 
     #[test]

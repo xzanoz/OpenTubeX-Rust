@@ -127,6 +127,7 @@ const MAX_MIME_TYPE_BYTES: usize = 256;
 /// (quadratic in distinct mime types) and the manifest strings a
 /// hostile format list can expand into.
 const MAX_MANIFEST_FORMATS: usize = 1024;
+const MAX_MANIFEST_TIMELINE_SEGMENTS: usize = 200_000;
 const MAX_MANIFEST_SCHEME_BYTES: usize = 64;
 
 /// `Number.MAX_SAFE_INTEGER`: timeline values past it lose integer
@@ -1665,7 +1666,13 @@ pub(crate) fn post_segment_reporting_backup(
     let body = request.encode();
     let attempt = |target: &str| -> Result<BytesResponse, Error> {
         validate_sabr_url(target)?;
-        let response = transport.post_bytes(target, &SABR_HEADERS, &body, request.timeout)?;
+        // No deadline (or an absurd one) must not hang the player
+        // on a dead node: default like the UMP host, clamp long.
+        let timeout = Some(match request.timeout {
+            Some(timeout) if !timeout.is_zero() => timeout.min(std::time::Duration::from_secs(120)),
+            _ => std::time::Duration::from_secs(30),
+        });
+        let response = transport.post_bytes(target, &SABR_HEADERS, &body, timeout)?;
         if response.body.len() > MAX_SABR_RESPONSE_BYTES {
             return Err(Error::TooLarge);
         }
@@ -3452,6 +3459,11 @@ pub fn dash_manifest(
     {
         return None;
     }
+    // Total SegmentTimeline entries across every representation:
+    // per-format segment lists are capped, but 1024 formats at that
+    // cap would still build a hundred-million-entry MPD. Formats
+    // past the budget fall back to the duration template.
+    let mut timeline_budget = MAX_MANIFEST_TIMELINE_SEGMENTS;
     let mut seen: HashSet<String> = HashSet::new();
     let mut groups: Vec<(&str, Vec<&SabrFormat>)> = Vec::new();
     for format in formats {
@@ -3553,10 +3565,16 @@ pub fn dash_manifest(
             // Only measured segments become a timeline; asking a
             // tiled format for its references would allocate the
             // whole list just to discard it here.
-            match (!format.segments.is_empty())
+            // Budget checked before segment_references clones the
+            // measured list, not after.
+            let timeline = (!format.segments.is_empty()
+                && format.segments.len() <= timeline_budget)
                 .then(|| format.segment_references(options.duration_ms))
-                .flatten()
-            {
+                .flatten();
+            if let Some(segments) = &timeline {
+                timeline_budget -= segments.len();
+            }
+            match timeline {
                 Some(segments) => {
                     mpd.push_str(&format!(
                         "<SegmentTemplate timescale=\"1000\" startNumber=\"{}\" \
