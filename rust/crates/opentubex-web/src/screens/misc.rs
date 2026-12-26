@@ -7670,7 +7670,7 @@ pub fn WatchShell(
     // One dispatch path for control clicks and bridge-event
     // reactions alike.
     let dispatch = Callback::new(move |commands: Vec<BridgeCommand>| {
-        if !alive.get_value() {
+        if alive.try_get_value() != Some(true) {
             return;
         }
         for command in &commands {
@@ -7752,12 +7752,19 @@ pub fn WatchShell(
         }
         #[cfg(target_arch = "wasm32")]
         crate::player::bridge::register_event_handler(move |event| {
-            if !alive.get_value() {
+            // try_ accessors: a bridge event queued past
+            // unmount must not panic on disposed signals
+            // (Android smoke logcat, 26 Dec 2026).
+            if alive.try_get_value() != Some(true) {
                 return;
             }
             let mut commands = Vec::new();
-            player.update(|player| commands = player.apply_event(event));
-            dispatch.run(commands);
+            if player
+                .try_update(|player| commands = player.apply_event(event))
+                .is_some()
+            {
+                dispatch.run(commands);
+            }
         });
         // Ask once, before any generate: on Android/iOS the
         // unsupported answer lands here, cancels any mint state
