@@ -6873,9 +6873,17 @@ pub fn WatchShell(
                         class="autoplay-countdown"
                         role="status"
                         on:mouseenter=move |_| player.update(|p| { p.pause_autoplay_countdown(); })
-                        on:mouseleave=move |_| player.update(|p| { p.resume_autoplay_countdown(); })
+                        on:mouseleave=move |_| {
+                            let mut commands = Vec::new();
+                            player.update(|p| commands = p.resume_autoplay_commands());
+                            act.run(commands);
+                        }
                         on:focusin=move |_| player.update(|p| { p.pause_autoplay_countdown(); })
-                        on:focusout=move |_| player.update(|p| { p.resume_autoplay_countdown(); })
+                        on:focusout=move |_| {
+                            let mut commands = Vec::new();
+                            player.update(|p| commands = p.resume_autoplay_commands());
+                            act.run(commands);
+                        }
                     >
                         <span>{format!("Up next in {seconds}s: {}", countdown.title)}</span>
                         <button type="button" on:click=move |_| {

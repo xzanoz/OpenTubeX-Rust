@@ -4147,6 +4147,22 @@ impl Player {
         }
     }
 
+    /// Resume, firing a deferred expiry: a host `AutoplayComplete`
+    /// that arrived while held leaves `remaining_secs` at 0, and
+    /// releasing the hold is what advances then.
+    pub fn resume_autoplay_commands(&mut self) -> Vec<BridgeCommand> {
+        if self.resume_autoplay_countdown()
+            && self
+                .autoplay_countdown
+                .as_ref()
+                .is_some_and(|countdown| countdown.remaining_secs <= 0.0)
+        {
+            self.tick_autoplay_countdown(f64::EPSILON)
+        } else {
+            Vec::new()
+        }
+    }
+
     /// Host clock tick for the countdown (the Vue overlay ticks
     /// every 250 ms); returns the advance commands at expiry.
     /// Non-positive/non-finite elapsed time never expires it, a
@@ -5790,15 +5806,16 @@ impl Player {
                 self.pause_autoplay_countdown();
                 Vec::new()
             }
-            BridgeEvent::AutoplayResume => {
-                self.resume_autoplay_countdown();
-                Vec::new()
-            }
+            BridgeEvent::AutoplayResume => self.resume_autoplay_commands(),
             BridgeEvent::ToggleAutoplay => {
                 self.toggle_autoplay();
                 Vec::new()
             }
             BridgeEvent::AutoplayTick { remaining_secs } => {
+                if !self.autoplay_next || self.is_repeating() {
+                    self.autoplay_countdown = None;
+                    return Vec::new();
+                }
                 if let Some(countdown) = &mut self.autoplay_countdown {
                     if !countdown.paused && remaining_secs.is_finite() {
                         // A tick reports time left; it never adds any.
@@ -5810,13 +5827,14 @@ impl Player {
                 Vec::new()
             }
             BridgeEvent::AutoplayComplete => {
-                let remaining = self
-                    .autoplay_countdown
-                    .as_ref()
-                    .map_or(0.0, |countdown| countdown.remaining_secs);
-                // Complete means expiry even when the last tick
-                // already reported 0 left; tick(0) is a no-op.
-                self.tick_autoplay_countdown(remaining.max(f64::EPSILON))
+                // Complete means expiry: mark it (0 left) so a
+                // held countdown fires on resume instead of
+                // stranding, and non-finite remainders cannot
+                // swallow it.
+                if let Some(countdown) = &mut self.autoplay_countdown {
+                    countdown.remaining_secs = 0.0;
+                }
+                self.tick_autoplay_countdown(f64::EPSILON)
             }
             // The browser is the truth for native layouts: Esc or
             // a swipe leaving fullscreen/PiP returns to the inline
@@ -7036,6 +7054,22 @@ mod tests {
             remaining_secs: 0.0,
         });
         let commands = player.apply_event(BridgeEvent::AutoplayComplete);
+        assert!(matches!(commands[0], BridgeCommand::Load { .. }));
+        assert_eq!(player.current().unwrap().video_id, "b");
+        assert!(player.autoplay_countdown.is_none());
+    }
+
+    #[test]
+    fn autoplay_complete_while_paused_fires_on_resume() {
+        let mut player = playing_player();
+        player.autoplay_interval_secs = 5.0;
+        player.apply_event(BridgeEvent::Ended);
+        player.apply_event(BridgeEvent::AutoplayPause);
+        // Host timer expires under the hold: no advance yet,
+        // but the expiry is not lost.
+        assert!(player.apply_event(BridgeEvent::AutoplayComplete).is_empty());
+        assert!(player.autoplay_countdown.is_some());
+        let commands = player.apply_event(BridgeEvent::AutoplayResume);
         assert!(matches!(commands[0], BridgeCommand::Load { .. }));
         assert_eq!(player.current().unwrap().video_id, "b");
         assert!(player.autoplay_countdown.is_none());
