@@ -7498,7 +7498,6 @@ pub const SETTINGS_PANEL_ROWS: &[SettingsPanelRow] = &[
     row("advanced", "proxyVideos", "Settings.Player Settings.Proxy Videos Through Invidious", "Proxy videos through Invidious", Toggle),
     row("advanced", "yatteeProxyVideos", "Settings.General Settings.Yattee Server.Proxy Videos", "Proxy videos through the Yattee server", Toggle),
     row("advanced", "defaultInvidiousInstance", "Settings.General Settings.Current Invidious Instance", "Invidious instance", Text),
-    row("advanced", "invidiousInstanceCredentials", "Settings.General Settings.Invidious Instance Username", "Instance username", Json),
     row("advanced", "yatteeServerUrl", "Settings.General Settings.Yattee Server.Server URL", "Yattee server URL", Text),
     row("advanced", "yatteeUsername", "Settings.General Settings.Yattee Server.Username", "Username", Text),
     row("advanced", "yatteePassword", "Settings.General Settings.Yattee Server.Password", "Password", Password),
@@ -8672,6 +8671,11 @@ mod tests {
         for panel in SETTINGS_PANEL_IDS {
             assert!(!settings_panel_rows(panel).is_empty(), "{panel}");
         }
+        // Instance credentials carry a password; no panel row
+        // may render them as plain text.
+        assert!(settings_panel_rows("advanced")
+            .iter()
+            .all(|row| row.key != "invidiousInstanceCredentials"));
         assert!(settings_panel_rows("general").is_empty());
         assert!(settings_panel_rows("nope").is_empty());
         // Spot parity with the Vue sections.

@@ -5449,9 +5449,12 @@ pub fn Settings(
                                         other => other.to_string(),
                                     };
                                     let aria = def.label.clone();
-                                    // The proxy password is a secret,
-                                    // not a plain text row.
-                                    let input_type = if def.key == "proxyPassword" {
+                                    // Password settings are secrets,
+                                    // not plain text rows.
+                                    let input_type = if matches!(
+                                        def.key.as_str(),
+                                        "proxyPassword" | "yatteePassword"
+                                    ) {
                                         "password"
                                     } else {
                                         "text"
