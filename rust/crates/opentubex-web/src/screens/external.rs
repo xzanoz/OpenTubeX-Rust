@@ -502,54 +502,7 @@ fn percent_decode(value: &str) -> String {
 /// (`2024-12-27`, `2024-12-27T10:00:00.000+01:00`): milliseconds
 /// since 1970, `None` for anything else.
 fn iso_timestamp_ms(value: &str) -> Option<i64> {
-    let (date, time) = match value.split_once('T') {
-        Some((date, time)) => (date, Some(time)),
-        None => (value, None),
-    };
-    let mut parts = date.split('-');
-    let year: i64 = parts.next()?.parse().ok()?;
-    let month: i64 = parts.next()?.parse().ok()?;
-    let day: i64 = parts.next()?.parse().ok()?;
-    if parts.next().is_some() || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
-        return None;
-    }
-    // Days from civil date (Howard Hinnant's algorithm).
-    let shifted = if month <= 2 { year - 1 } else { year };
-    let era = shifted.div_euclid(400);
-    let year_of_era = shifted - era * 400;
-    let month_prime = if month > 2 { month - 3 } else { month + 9 };
-    let day_of_year = (153 * month_prime + 2) / 5 + day - 1;
-    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
-    let mut seconds = (era * 146_097 + day_of_era - 719_468) * 86_400;
-    if let Some(time) = time {
-        let (clock, offset_seconds) = split_utc_offset(time)?;
-        let mut clock_parts = clock.split(':');
-        let hour: i64 = clock_parts.next()?.parse().ok()?;
-        let minute: i64 = clock_parts.next().unwrap_or("0").parse().ok()?;
-        let second: f64 = clock_parts.next().unwrap_or("0").parse().ok()?;
-        if hour > 23 || minute > 59 || !(0.0..60.0).contains(&second) {
-            return None;
-        }
-        seconds += hour * 3600 + minute * 60 - offset_seconds;
-        return Some(
-            seconds * 1000 + (second.fract() * 1000.0) as i64 + second.trunc() as i64 * 1000,
-        );
-    }
-    Some(seconds * 1000)
-}
-
-/// Splits `10:00:00.000+01:00` into its clock part and offset seconds.
-fn split_utc_offset(time: &str) -> Option<(&str, i64)> {
-    if let Some(clock) = time.strip_suffix('Z') {
-        return Some((clock, 0));
-    }
-    let sign_at = time.rfind(['+', '-'])?;
-    let (clock, offset) = time.split_at(sign_at);
-    let mut parts = offset[1..].split(':');
-    let hours: i64 = parts.next()?.parse().ok()?;
-    let minutes: i64 = parts.next().unwrap_or("0").parse().ok()?;
-    let sign = if offset.starts_with('-') { -1 } else { 1 };
-    Some((clock, sign * (hours * 3600 + minutes * 60)))
+    opentubex_core::platform_normalize::date_timestamp(Some(value))
 }
 
 /// `getConference` in mediaccc.js over an already-fetched document:
@@ -1159,10 +1112,11 @@ pub struct TwitchChannelRewards {
 }
 
 fn reward_image(image: Option<&Value>) -> Option<String> {
-    let url = image
-        .and_then(|image| image.get("url2x").or_else(|| image.get("url")))
-        .and_then(Value::as_str)?;
-    url.starts_with("https://").then(|| url.to_owned())
+    let image = image?;
+    ["url2x", "url"].iter().find_map(|key| {
+        let url = https_url(image.get(key).and_then(Value::as_str)?);
+        (!url.is_empty()).then_some(url)
+    })
 }
 
 fn positive_integer(value: Option<&Value>) -> Option<i64> {
@@ -1520,7 +1474,11 @@ pub fn soundcloud_url_with_client_id(url: &str, client_id: &str) -> String {
     };
     let mut pairs: Vec<String> = query
         .split('&')
-        .filter(|pair| !pair.is_empty() && pair.split('=').next() != Some("client_id"))
+        .filter(|pair| {
+            !pair.is_empty()
+                && percent_decode_strict(pair.split('=').next().unwrap_or_default()).as_deref()
+                    != Some("client_id")
+        })
         .map(str::to_owned)
         .collect();
     pairs.push(format!("client_id={}", encode_query(client_id)));
@@ -5368,6 +5326,10 @@ mod tests {
         assert_eq!(iso_timestamp_ms("1970-01-02T00:00:00Z"), Some(86_400_000));
         assert_eq!(iso_timestamp_ms("not a date"), None);
         assert_eq!(iso_timestamp_ms("2024-13-01"), None);
+        assert_eq!(iso_timestamp_ms("2024-02-31"), None);
+        assert_eq!(iso_timestamp_ms("2024-01-01T10:-5:00Z"), None);
+        assert_eq!(iso_timestamp_ms("2024-01-01T10:00:00+99:99"), None);
+        assert_eq!(iso_timestamp_ms("999999999999-01-01"), None);
     }
     #[test]
     fn channel_urls_match_each_platforms_js_cases() {
@@ -5965,6 +5927,14 @@ mod tests {
         assert_eq!(
             soundcloud_url_with_client_id("https://api-v2.soundcloud.com/playlists/9", "abc"),
             "https://api-v2.soundcloud.com/playlists/9?client_id=abc"
+        );
+        // An encoded key is the same parameter to URLSearchParams.
+        assert_eq!(
+            soundcloud_url_with_client_id(
+                "https://api-v2.soundcloud.com/users/1?client%5Fid=old&x=1",
+                "new"
+            ),
+            "https://api-v2.soundcloud.com/users/1?x=1&client_id=new"
         );
     }
 
