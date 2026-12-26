@@ -101,7 +101,9 @@ struct AppState {
     /// `deliver_sync_deletion` fills it and emits `sync-deletion`;
     /// `sync_deletion_resolve` takes the calling window's entry,
     /// so a choice can only bind to a prompt this shell raised
-    /// for that window, never to a later merge.
+    /// for that window, never to a later merge. The window-event
+    /// handler drops the entry when its window is destroyed, so
+    /// a later window reusing the label inherits no prompt.
     pending_sync_deletions: Mutex<HashMap<String, Value>>,
     /// Window labels whose tab session this process owns (saved,
     /// cleared, or already loaded once). A non-`main` label's
@@ -4449,7 +4451,16 @@ fn deliver_sync_deletion(app: &tauri::AppHandle, label: &str, prompt: &Value) ->
         }
         pending.insert(label.to_string(), prompt.clone());
     }
-    let _ = app.emit_to(label, "sync-deletion", prompt);
+    if app.emit_to(label, "sync-deletion", prompt).is_err() {
+        // The window went away between the check above and
+        // the emit: no renderer saw the prompt, so the
+        // pending entry must not wait for a later window
+        // reusing the label to resolve it.
+        if let Ok(mut pending) = state.pending_sync_deletions.lock() {
+            pending.remove(label);
+        }
+        return false;
+    }
     true
 }
 
@@ -4612,6 +4623,21 @@ pub fn run() {
     builder
         .on_window_event(move |_window, _event| {
             let _ = (&event_state_dir, &last_window_save);
+            // A destroyed window's label can be reused by a
+            // later window, which must not inherit (or be
+            // able to resolve) the sync-deletion prompt the
+            // closed window was deciding. `Destroyed`, not
+            // `CloseRequested`: a close request can still be
+            // prevented, and clearing then would strand the
+            // prompt the user is still looking at.
+            if matches!(_event, tauri::WindowEvent::Destroyed) {
+                use tauri::Manager as _;
+                if let Some(state) = _window.app_handle().try_state::<AppState>() {
+                    if let Ok(mut pending) = state.pending_sync_deletions.lock() {
+                        pending.remove(_window.label());
+                    }
+                }
+            }
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             {
                 // Only renderer geometry is saved: the mint

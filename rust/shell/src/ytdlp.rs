@@ -261,7 +261,17 @@ impl DownloadRequest {
 // `--legacy-server-connect` let a network attacker present any
 // certificate for the media host, and `--prefer-insecure` (old
 // alias `--prefer-unsecure`) retrieves over plain HTTP, so either
-// hands the configured cookies to whoever is on the path.
+// hands the configured cookies to whoever is on the path. The
+// simulate/dump family is denied too: the shell appends
+// `--no-simulate` after the custom arguments, so a custom
+// `--simulate` is overridden today, but `--skip-download`
+// (alias `--no-download`) is not, and a job that downloads
+// nothing would finish with no media file; `--dump-json`,
+// `--dump-single-json`, `--print-json`, and the `--list-*`
+// options still print the full info record (signed format
+// URLs included) to the stdout the job log keeps, in quiet
+// mode that hides the download's own lines. None of them is
+// the download the request named.
 const DENIED_CUSTOM_ARGS: &[&str] = &[
     "--alias",
     "--ap-password",
@@ -276,7 +286,9 @@ const DENIED_CUSTOM_ARGS: &[&str] = &[
     "--config-locations",
     "--cookies",
     "--cookies-from-browser",
+    "--dump-json",
     "--dump-pages",
+    "--dump-single-json",
     "--download-archive",
     "--downloader",
     "--downloader-args",
@@ -289,6 +301,9 @@ const DENIED_CUSTOM_ARGS: &[&str] = &[
     "--ffmpeg-location",
     "--js-runtimes",
     "--legacy-server-connect",
+    "--list-formats",
+    "--list-subs",
+    "--list-thumbnails",
     "--load-info-json",
     "--load-pages",
     "--mark-watched",
@@ -297,6 +312,7 @@ const DENIED_CUSTOM_ARGS: &[&str] = &[
     "--netrc-cmd",
     "--netrc-location",
     "--no-check-certificates",
+    "--no-download",
     "--output",
     "--output-na-placeholder",
     "--parse-metadata",
@@ -307,11 +323,14 @@ const DENIED_CUSTOM_ARGS: &[&str] = &[
     "--ppa",
     "--prefer-insecure",
     "--prefer-unsecure",
+    "--print-json",
     "--print-traffic",
     "--print-to-file",
     "--remote-components",
     "--replace-in-metadata",
     "--rm-cache-dir",
+    "--simulate",
+    "--skip-download",
     "--trim-file-names",
     "--trim-filenames",
     "--twofactor",
@@ -326,9 +345,11 @@ const DENIED_CUSTOM_ARGS: &[&str] = &[
 // Exact options win over abbreviations, so these prefixes of denied
 // options are safe.
 const ALLOWED_PREFIXES: &[&str] = &["--print"];
-// -U/--update, -a/--batch-file, -P/--paths, -o/--output, and the
-// credential shorts -u/--username, -p/--password, -2/--twofactor.
-const DENIED_SHORT_ARGS: &str = "UaPoup2vn";
+// -U/--update, -a/--batch-file, -P/--paths, -o/--output, the
+// credential shorts -u/--username, -p/--password, -2/--twofactor,
+// and the simulate/dump shorts -s/--simulate, -j/--dump-json,
+// -J/--dump-single-json, -F/--list-formats.
+const DENIED_SHORT_ARGS: &str = "UaPoup2vnsjJF";
 // Short options that take a value consume the rest of a combined
 // argument such as `-fbest`.
 const SHORT_ARGS_WITH_VALUES: &str = "2INOPRSafoprtu";
@@ -4974,6 +4995,28 @@ mod tests {
             "--legacy-server-connect",
             "--force-overwrites",
             "--force-overwrite",
+            // The simulate/dump family, prefixes and combined
+            // shorts included: none of these downloads the
+            // media the request named, and the dump/list ones
+            // print the info record instead.
+            "--simulate",
+            "--sim",
+            "--skip-download",
+            "--skip-down",
+            "--no-download",
+            "--dump-json",
+            "--dump-single-json",
+            "--dump-s",
+            "--print-json",
+            "--list-formats",
+            "--list-subs",
+            "--list-thumbnails",
+            "--list-t",
+            "-s",
+            "-xs",
+            "-j",
+            "-J",
+            "-F",
             "-u",
             "-phunter2",
             "-xpsecret",
@@ -4993,6 +5036,13 @@ mod tests {
             "--write-thumbnail",
             "-x",
             "--no-force-overwrites",
+            // The negations and the table-format switch stay
+            // allowed: only the simulate/dump forms above are
+            // refused, not every option sharing their prefix.
+            "--no-simulate",
+            "--no-skip-download",
+            "--list-formats-old",
+            "--no-list-formats-as-table",
         ] {
             assert!(!is_denied_custom_argument(allowed), "{allowed}");
         }

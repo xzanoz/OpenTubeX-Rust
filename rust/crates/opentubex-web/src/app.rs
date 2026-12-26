@@ -68,14 +68,19 @@
 //! events and an initial `ytdlp_download_list`, so a restored
 //! queue shows with current status instead of stale carrier
 //! rows, and a finished row's Add to queue writes its playable
-//! files into the `watchQueue` carrier. Watch
+//! files into the `watchQueue` carrier, which Home lists
+//! and the watch page plays through as its Up Next queue
+//! (a queued row leaves the carrier as it opens, by click
+//! or by autoplay after `ended`). Watch
 //! fetches DeArrow branding and SponsorBlock segments from the
 //! app (see `sponsor_fetch`) and merges them into the watch info
 //! the player starts with; SponsorBlock community chapters fetch
 //! after the document is Ready, when its own chapters are known
 //! absent (see `sponsor_chapters_fetch`), and a live video's
 //! YouTube live chat polls its Innertube continuation into the
-//! panel under the player (see `live_chat_fetch`). The watch screen shows the cast menu
+//! panel under the player (see `live_chat_fetch`, through
+//! the shell's `innertube_fetch` in Tauri and a direct POST
+//! on the plain web). The watch screen shows the cast menu
 //! when the `castProtocols` setting enables a protocol; DLNA
 //! discovery and sessions use the shell's `cast_discover`,
 //! `cast_start`, and `cast_stop` commands, and Google Cast/FCast
@@ -2762,6 +2767,200 @@ fn queue_download(data: &mut AppData, id: i64, queue_item_id: &str) -> Result<us
     Ok(added)
 }
 
+/// The `watchQueue` carrier as playable rows, in queue
+/// order, each with its `queueItemId` (empty when the row
+/// carries none). Rows without a video id can neither play
+/// nor be removed by identity, so they drop here; text caps
+/// ride on `VideoRow::from_value`, and a thumbnail that is
+/// not https drops instead of reaching an `img` src.
+fn watch_queue_rows(data: &AppData) -> Vec<(String, VideoRow)> {
+    let Some(Value::Array(items)) = data.setting("watchQueue") else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .take(WATCH_QUEUE_MAX)
+        .filter_map(|item| {
+            let mut row = VideoRow::from_value(item);
+            if row.video_id.is_empty()
+                || row
+                    .video_id
+                    .chars()
+                    .any(|c| c.is_whitespace() || c.is_control())
+            {
+                return None;
+            }
+            if !row.thumbnail.starts_with("https://") {
+                row.thumbnail.clear();
+            }
+            let queue_item_id = item
+                .get("queueItemId")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .chars()
+                .take(512)
+                .collect();
+            Some((queue_item_id, row))
+        })
+        .collect()
+}
+
+/// Removes one queued item (`removeVideoFromWatchQueue`):
+/// by `queueItemId` when given, else the first row with
+/// that video id. Answers whether a row left the carrier.
+fn remove_watch_queue_item(data: &mut AppData, queue_item_id: &str, video_id: &str) -> bool {
+    let Some(Value::Array(items)) = data.setting("watchQueue").cloned() else {
+        return false;
+    };
+    let mut items = items;
+    let position = items.iter().position(|item| {
+        if queue_item_id.is_empty() {
+            item.get("videoId").and_then(Value::as_str) == Some(video_id)
+        } else {
+            item.get("queueItemId").and_then(Value::as_str) == Some(queue_item_id)
+        }
+    });
+    let Some(position) = position else {
+        return false;
+    };
+    items.remove(position);
+    data.settings
+        .insert("watchQueue".to_owned(), Value::Array(items));
+    true
+}
+
+thread_local! {
+    /// The watch page the queue last opened (`playedVideoId`
+    /// in the JavaScript store) and whether the current
+    /// watch page was that opening, so a following copy of
+    /// the same video stays queued to play again while a
+    /// copy queued behind a video opened from elsewhere
+    /// drops (`dropQueuedCopyOfCurrentVideo`).
+    static QUEUE_OPENED: std::cell::RefCell<(String, bool)> =
+        const { std::cell::RefCell::new((String::new(), false)) };
+}
+
+/// Opens one queued row: it leaves the carrier first
+/// (`playQueuedVideo`), then its watch page opens.
+fn open_watch_queue_item(
+    data: RwSignal<AppData>,
+    go: Callback<Route>,
+    queue_item_id: String,
+    video_id: String,
+) {
+    data.update(|data| {
+        remove_watch_queue_item(data, &queue_item_id, &video_id);
+    });
+    QUEUE_OPENED.with(|slot| *slot.borrow_mut() = (video_id.clone(), true));
+    go.run(Route::Watch { id: video_id });
+}
+
+/// The queue rows a watch page shows and autoplays through:
+/// the carrier rows (capped like the recommended rows they
+/// replace), minus a front copy of the video already
+/// playing when it was not opened from the queue, which
+/// also leaves the carrier so it cannot replay after the
+/// next queued video. Empty when nothing is queued, and
+/// the caller keeps its recommended rows then.
+fn watch_queue_for_watch(
+    data: RwSignal<AppData>,
+    snapshot: &AppData,
+    video_id: &str,
+) -> Vec<(String, VideoRow)> {
+    let opened_from_queue = QUEUE_OPENED.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        if slot.0 != video_id {
+            *slot = (video_id.to_owned(), false);
+        }
+        slot.1
+    });
+    let mut rows = watch_queue_rows(snapshot);
+    if !opened_from_queue
+        && rows
+            .first()
+            .is_some_and(|(_, row)| row.video_id == video_id)
+    {
+        let (queue_item_id, _) = rows.remove(0);
+        data.update(|data| {
+            remove_watch_queue_item(data, &queue_item_id, video_id);
+        });
+    }
+    rows.truncate(50);
+    rows
+}
+
+/// The Home watch-queue section: queued rows in order,
+/// click to play (the row leaves the queue), remove to
+/// drop one without playing. Nothing renders when the
+/// queue is empty or the section is hidden in the layout,
+/// like Home.vue's section.
+fn watch_queue_view(data: RwSignal<AppData>, snapshot: &AppData, go: Callback<Route>) -> AnyView {
+    if !home_section_visible(snapshot, "watchQueue") {
+        return ().into_any();
+    }
+    let rows = watch_queue_rows(snapshot);
+    if rows.is_empty() {
+        return ().into_any();
+    }
+    let count = rows.len();
+    let items = rows
+        .into_iter()
+        .take(50)
+        .map(|(queue_item_id, row)| {
+            let title = if row.title.is_empty() {
+                row.video_id.clone()
+            } else {
+                row.title.clone()
+            };
+            let play_id = queue_item_id.clone();
+            let play_video = row.video_id.clone();
+            let remove_title = title.clone();
+            let remove_video = row.video_id.clone();
+            view! {
+                <li>
+                    <button
+                        type="button"
+                        on:click=move |_| {
+                            open_watch_queue_item(data, go, play_id.clone(), play_video.clone())
+                        }
+                    >
+                        {title}
+                        {(!row.author.is_empty()).then(|| view! {
+                            <span>{format!(" - {}", row.author)}</span>
+                        })}
+                    </button>
+                    <button
+                        type="button"
+                        aria-label=format!(
+                            "{}: {remove_title}",
+                            crate::i18n::tr("Video.Remove Video from Queue", "Remove from Queue"),
+                        )
+                        on:click=move |_| {
+                            let queue_item_id = queue_item_id.clone();
+                            let video_id = remove_video.clone();
+                            data.update(|data| {
+                                remove_watch_queue_item(data, &queue_item_id, &video_id);
+                            });
+                        }
+                    >
+                        "\u{00d7}"
+                    </button>
+                </li>
+            }
+        })
+        .collect_view();
+    view! {
+        <section class="watch-queue-home" data-home-section="watchQueue">
+            <h2>
+                {crate::i18n::tr("Home Page.Watch queue", "Watch queue")}
+                {format!(" ({count})")}
+            </h2>
+            <ol>{items}</ol>
+        </section>
+    }
+    .into_any()
+}
+
 /// Played-time accumulation from bridge events, mirroring
 /// `createWatchTimeTracker`: timeupdate ticks while playing
 /// add their wall-clock gap (a gap over five seconds is a
@@ -4814,12 +5013,14 @@ fn valid_live_chat_continuation(token: &str) -> bool {
 /// endpoints the chat needs (`/next` for the first
 /// continuation, `/live_chat/get_live_chat` to poll it), the
 /// session context `innertube_context_from_settings` resolved,
-/// and the caller's fields. The shell's `innertube_fetch`
-/// allowlist does not carry these endpoints yet, so the web
-/// POST is the transport in both builds; where CORS or the
-/// shell stops it, the panel shows that failure instead of an
-/// empty chat. An API key outside the key charset is left off
-/// rather than encoded into a different key.
+/// and the caller's fields. In the Tauri shell the request
+/// rides the shell's allowlisted `innertube_fetch` command
+/// (`next` / `live_chat/get_live_chat`, see
+/// [`fetch_live_chat`]); on the plain web the POST below is
+/// the transport, and where CORS stops it the panel shows
+/// that failure instead of an empty chat. An API key outside
+/// the key charset is left off rather than encoded into a
+/// different key, on either transport.
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 fn live_chat_request(
     context: &InnertubeContext,
@@ -4850,12 +5051,7 @@ fn live_chat_request(
     }
     let mut url =
         format!("https://www.youtube.com/youtubei/v1{endpoint}?prettyPrint=false&alt=json");
-    if let Some(api_key) = context.api_key.as_deref().filter(|key| {
-        !key.is_empty()
-            && key
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
-    }) {
+    if let Some(api_key) = context.api_key.as_deref().filter(|key| valid_api_key(key)) {
         url.push_str("&key=");
         url.push_str(api_key);
     }
@@ -4882,6 +5078,59 @@ fn live_chat_request(
         headers,
         body: Value::Object(body),
     })
+}
+
+/// A session API key in the charset both transports accept
+/// (the shell rejects anything else instead of forwarding
+/// it into the `key` query parameter).
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+fn valid_api_key(key: &str) -> bool {
+    !key.is_empty()
+        && key
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+}
+
+/// Arguments for the shell's `innertube_fetch` command for
+/// one live-chat request: the allowlisted endpoint name
+/// (no leading slash, like `player`/`search`/`browse`), the
+/// body [`live_chat_request`] built, and the session API
+/// key when it passes [`valid_api_key`]. `None` for any
+/// other endpoint, so the caller never invokes blindly.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+fn live_chat_shell_args(
+    context: &InnertubeContext,
+    endpoint: &str,
+    request: &crate::data::InnertubeRequest,
+) -> Option<Value> {
+    let endpoint = match endpoint {
+        "/next" => "next",
+        "/live_chat/get_live_chat" => "live_chat/get_live_chat",
+        _ => return None,
+    };
+    Some(json!({
+        "endpoint": endpoint,
+        "body": request.body,
+        "apiKey": context.api_key.as_deref().filter(|key| valid_api_key(key)),
+    }))
+}
+
+/// One live-chat Innertube POST: the shell's CORS-free
+/// `innertube_fetch` in Tauri, the direct web POST
+/// otherwise (the plain-web path, unchanged).
+#[cfg(target_arch = "wasm32")]
+fn fetch_live_chat(
+    shell_args: Option<Value>,
+    request: crate::data::InnertubeRequest,
+    done: Box<dyn FnOnce(Result<Value, String>)>,
+) {
+    if in_tauri_shell() {
+        if let Some(args) = shell_args {
+            invoke_shell("innertube_fetch", args, done);
+            return;
+        }
+    }
+    fetch_post_json(request, done);
 }
 
 /// Innertube text as plain text for the chat rows: `simpleText`,
@@ -5253,7 +5502,8 @@ fn start_live_chat_fetch(
         fail_live_chat(cache, &key, "Live chat is unavailable.".to_owned());
         return;
     };
-    fetch_post_json(
+    fetch_live_chat(
+        live_chat_shell_args(&context, "/next", &request),
         request,
         Box::new(move |result| {
             let continuation = result.and_then(reject_error_document).ok().and_then(|doc| {
@@ -5297,7 +5547,8 @@ fn poll_live_chat(
         fail_live_chat(cache, &key, "Live chat is unavailable.".to_owned());
         return;
     };
-    fetch_post_json(
+    fetch_live_chat(
+        live_chat_shell_args(&context, "/live_chat/get_live_chat", &request),
         request,
         Box::new(move |result| match result.and_then(reject_error_document) {
             Ok(doc) => {
@@ -12337,6 +12588,9 @@ fn render_destination(
         _ => None,
     };
     merge_pending_watch(data, watch_video_id);
+    if watch_video_id.is_none() {
+        QUEUE_OPENED.with(|slot| *slot.borrow_mut() = (String::new(), false));
+    }
     let snapshot = data.get();
     let go = Callback::new(move |route: Route| navigate.run(Destination::Route(route)));
     match destination {
@@ -12549,7 +12803,10 @@ fn render_destination(
                 // from the backend plan with its loading and
                 // error states showing.
                 let recommendations = home_recommendations(&snapshot, &videos, &status);
+                let watch_queue = watch_queue_view(data, &snapshot, go);
                 view! {
+                    <div>
+                    {watch_queue}
                     <Home
                         videos=videos
                         status=status
@@ -12579,6 +12836,7 @@ fn render_destination(
                             });
                         })
                     />
+                    </div>
                 }
                 .into_any()
             }
@@ -13216,12 +13474,27 @@ fn render_destination(
                         if !incognito && record_watch_history(&mut probe, &info, now_ms()) {
                             data.set(probe);
                         }
-                        let queue: Vec<VideoRow> = page
-                            .doc
-                            .get("recommendedVideos")
-                            .and_then(Value::as_array)
-                            .map(|videos| videos.iter().take(50).map(VideoRow::from_value).collect())
-                            .unwrap_or_default();
+                        // Queued videos are the Up Next queue
+                        // while any wait (Watch.js
+                        // `nextQueuedVideo`): they show in the
+                        // queue panel and autoplay through
+                        // after `ended` whatever the
+                        // recommended-autoplay setting says,
+                        // because the viewer chose them.
+                        // Nothing queued keeps the recommended
+                        // rows and the setting as they were.
+                        let queued = watch_queue_for_watch(data, &snapshot, &id);
+                        let queue: Vec<VideoRow> = if queued.is_empty() {
+                            page.doc
+                                .get("recommendedVideos")
+                                .and_then(Value::as_array)
+                                .map(|videos| {
+                                    videos.iter().take(50).map(VideoRow::from_value).collect()
+                                })
+                                .unwrap_or_default()
+                        } else {
+                            queued.iter().map(|(_, row)| row.clone()).collect()
+                        };
                         let hide_comments = snapshot.setting_bool("hideComments", false);
                         let sort_newest = comments_sort_newest.get();
                         let comments = if hide_comments {
@@ -13683,7 +13956,10 @@ fn render_destination(
                                 cast_control_busy,
                             );
                         });
-                        let autoplay = autoplay_host_config(&snapshot);
+                        let mut autoplay = autoplay_host_config(&snapshot);
+                        if !queued.is_empty() {
+                            autoplay.autoplay_next = true;
+                        }
                         // A SABR document without attestation asks
                         // the shell to produce it (bounded attempts
                         // per visit); until it lands, after a
@@ -13763,7 +14039,29 @@ fn render_destination(
                                     autoplay,
                                     sabr_request,
                                     Callback::new(move |item: VideoRow| {
-                                        go.run(Route::Watch { id: item.video_id });
+                                        // A queued row leaves the
+                                        // carrier as it opens, by
+                                        // click or by autoplay
+                                        // advancement alike; a
+                                        // recommended row is not
+                                        // in the carrier and just
+                                        // opens.
+                                        match queued
+                                            .iter()
+                                            .find(|(_, row)| row.video_id == item.video_id)
+                                        {
+                                            Some((queue_item_id, _)) => {
+                                                open_watch_queue_item(
+                                                    data,
+                                                    go,
+                                                    queue_item_id.clone(),
+                                                    item.video_id,
+                                                );
+                                            }
+                                            None => {
+                                                go.run(Route::Watch { id: item.video_id });
+                                            }
+                                        }
                                     }),
                                 )}
                                 {watch_extras}
@@ -18700,6 +18998,47 @@ mod tests {
     }
 
     #[test]
+    fn watch_queue_rows_parse_and_remove_by_identity() {
+        let mut data = AppData::default();
+        assert!(watch_queue_rows(&data).is_empty());
+        data.settings.insert(
+            "watchQueue".to_owned(),
+            json!([
+                { "videoId": "v1", "title": "One", "author": "Chan",
+                  "thumbnail": "https://img.example/1.jpg", "queueItemId": "q1" },
+                { "videoId": "", "title": "No id", "queueItemId": "q2" },
+                { "videoId": "v 2", "title": "Bad id", "queueItemId": "q3" },
+                { "videoId": "v1", "title": "One again",
+                  "thumbnail": "javascript:alert(1)", "queueItemId": "q4" },
+                { "videoId": "v3", "title": "Three" }
+            ]),
+        );
+        let rows = watch_queue_rows(&data);
+        assert_eq!(
+            rows.iter()
+                .map(|(id, row)| (id.as_str(), row.video_id.as_str()))
+                .collect::<Vec<_>>(),
+            [("q1", "v1"), ("q4", "v1"), ("", "v3")],
+            "id-less and whitespace-id rows drop, duplicates stay distinct"
+        );
+        assert_eq!(rows[0].1.thumbnail, "https://img.example/1.jpg");
+        assert_eq!(rows[1].1.thumbnail, "", "non-https thumbnail drops");
+        // Removal by queueItemId takes that duplicate only;
+        // by video id takes the first match; a miss changes
+        // nothing.
+        assert!(remove_watch_queue_item(&mut data, "q4", "v1"));
+        assert!(!remove_watch_queue_item(&mut data, "missing", "v1"));
+        assert!(remove_watch_queue_item(&mut data, "", "v3"));
+        let rows = watch_queue_rows(&data);
+        assert_eq!(
+            rows.iter()
+                .map(|(id, row)| (id.as_str(), row.video_id.as_str()))
+                .collect::<Vec<_>>(),
+            [("q1", "v1")]
+        );
+    }
+
+    #[test]
     fn watch_time_tracker_flushes_played_seconds_and_completion() {
         let mut tracker = WatchTimeTracker::default();
         // Paused ticks record nothing.
@@ -19310,6 +19649,31 @@ mod tests {
         );
         // No other endpoint is built here.
         assert!(live_chat_request(&context, "/player", json!({})).is_none());
+
+        // The shell transport names the same two endpoints
+        // without the leading slash, body and key riding
+        // along; anything else never invokes.
+        let args = live_chat_shell_args(&context, "/live_chat/get_live_chat", &request)
+            .expect("poll endpoint allowlisted");
+        assert_eq!(args["endpoint"], json!("live_chat/get_live_chat"));
+        assert_eq!(args["body"]["continuation"], json!("tok"));
+        assert_eq!(args["apiKey"], json!("key_1"));
+        let next = live_chat_request(&context, "/next", json!({ "videoId": "v1" }))
+            .expect("next endpoint allowed");
+        assert_eq!(
+            live_chat_shell_args(&context, "/next", &next).expect("next allowlisted")["endpoint"],
+            json!("next")
+        );
+        assert!(live_chat_shell_args(&context, "/player", &next).is_none());
+        // A key outside the charset is left off, not forwarded.
+        let bad_key = InnertubeContext {
+            api_key: Some("key with spaces".to_owned()),
+            ..context.clone()
+        };
+        assert_eq!(
+            live_chat_shell_args(&bad_key, "/next", &next).expect("next allowlisted")["apiKey"],
+            Value::Null
+        );
     }
 
     #[test]

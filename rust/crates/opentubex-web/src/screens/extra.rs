@@ -26,6 +26,7 @@
 use std::collections::{BTreeMap, HashSet};
 
 use leptos::prelude::*;
+use opentubex_core::{download_row as core_row, downloads_view as core_view};
 use serde_json::Value;
 
 use super::home::FeedStatus;
@@ -1586,57 +1587,37 @@ impl Download {
     }
 
     pub fn progress_percent(&self) -> f64 {
-        if self.percent.is_finite() {
-            self.percent.clamp(0.0, 100.0)
-        } else {
-            0.0
-        }
+        core_row::progress_percentage(self.percent)
     }
 
     /// The one author shared by every file, else empty (DownloadRow).
     pub fn channel_name(&self) -> String {
-        let mut authors: Vec<&str> = self
+        let authors: Vec<Option<&str>> = self
             .files
             .iter()
-            .map(|file| file.author.as_str())
-            .filter(|author| !author.is_empty())
+            .map(|file| Some(file.author.as_str()))
             .collect();
-        authors.sort_unstable();
-        authors.dedup();
-        if authors.len() == 1 {
-            authors[0].to_owned()
-        } else {
-            String::new()
-        }
+        core_row::channel_name(&authors).to_owned()
     }
 
     pub fn is_paused(&self) -> bool {
-        matches!(self.status.as_str(), "paused" | "pausing")
+        core_row::is_paused(&self.status)
     }
 
     /// A pause, or a download the shell found interrupted (the app
     /// stopped mid-transfer), can be resumed from its partial file.
     pub fn is_resumable(&self) -> bool {
-        self.is_paused() || self.status == "interrupted"
+        core_view::is_resumable(&self.status)
     }
 
     /// Statuses the row can still control (pause/resume/cancel).
     pub fn is_controllable(&self) -> bool {
-        matches!(
-            self.status.as_str(),
-            "queued"
-                | "preparing"
-                | "downloading"
-                | "processing"
-                | "pausing"
-                | "paused"
-                | "interrupted"
-        )
+        core_row::is_controllable(&self.status)
     }
 
     /// Waiting in the queue, so it can move earlier or later.
     pub fn is_queue_pending(&self) -> bool {
-        matches!(self.status.as_str(), "queued" | "paused") && !self.started
+        core_row::is_queue_pending(&self.status, self.started)
     }
 
     pub fn is_recording(&self) -> bool {
@@ -1646,10 +1627,7 @@ impl Download {
     /// The progress bar shows only while work runs, or while a queued
     /// download installs the missing tools (`step === 'setup'`).
     pub fn shows_progress(&self) -> bool {
-        matches!(
-            self.status.as_str(),
-            "preparing" | "downloading" | "processing"
-        ) || (self.status == "queued" && self.step == "setup")
+        core_row::shows_progress(&self.status, Some(&self.step))
     }
 
     /// Only a plain transfer has a meaningful percentage.
@@ -1658,8 +1636,10 @@ impl Download {
     }
 
     pub fn can_retry(&self) -> bool {
-        matches!(self.status.as_str(), "failed" | "cancelled")
-            && (self.has_retry_payload || !self.video_id.is_empty() || !self.playlist_id.is_empty())
+        core_row::can_retry(
+            &self.status,
+            self.has_retry_payload || !self.video_id.is_empty() || !self.playlist_id.is_empty(),
+        )
     }
 }
 
@@ -1677,9 +1657,12 @@ impl Download {
     /// share or delete. Capacitor also exposes a failed download's
     /// partial files.
     pub fn can_access_files(&self, platform: DownloadPlatform) -> bool {
-        (self.status == "completed" || (platform.capacitor && self.status == "failed"))
-            && !self.destination.is_empty()
-            && self.availability != "missing"
+        core_row::can_access_files(
+            &self.status,
+            platform.capacitor,
+            !self.destination.is_empty(),
+            Some(&self.availability),
+        )
     }
 
     /// `canPlay`: playback-supported mode with at least one playable
@@ -1774,14 +1757,14 @@ pub enum DownloadSection {
 /// running, so it stays with the active rows until resumed or
 /// canceled. Anything not listed is finished.
 pub fn classify_download(download: &Download) -> DownloadSection {
-    match download.status.as_str() {
-        "preparing" | "downloading" | "processing" | "pausing" | "interrupted" => {
-            DownloadSection::Active
-        }
-        "paused" if download.started => DownloadSection::Active,
-        "queued" | "paused" => DownloadSection::Queued,
-        "cancelled" => DownloadSection::Canceled,
-        _ => DownloadSection::Finished,
+    if core_view::is_active(&download.status, download.started) {
+        DownloadSection::Active
+    } else if core_view::is_queued(&download.status, download.started) {
+        DownloadSection::Queued
+    } else if core_view::is_cancelled(&download.status) {
+        DownloadSection::Canceled
+    } else {
+        DownloadSection::Finished
     }
 }
 
@@ -1805,9 +1788,12 @@ pub fn partition_downloads(downloads: &[Download]) -> DownloadSections {
     }
     // `compareQueuedDownloads`: queue position (id when absent),
     // then id, so the shown order is the order moves swap within.
-    sections
-        .queued
-        .sort_by_key(|download| (download.queue_position.unwrap_or(download.id), download.id));
+    sections.queued.sort_by_key(|download| {
+        (
+            core_view::queue_sort_key(download.queue_position, download.id),
+            download.id,
+        )
+    });
     sections
 }
 
@@ -2035,24 +2021,22 @@ pub fn downloads_total_size(downloads: &[Download]) -> i64 {
 /// all leaves live recordings running, so they do not count.
 pub fn download_bulk_actions(downloads: &[Download]) -> Vec<&'static str> {
     let mut actions = Vec::new();
-    if downloads.iter().any(|d| {
-        matches!(
-            d.status.as_str(),
-            "queued" | "preparing" | "downloading" | "processing"
-        ) && !d.live
-    }) {
+    if downloads
+        .iter()
+        .any(|d| core_view::is_pausable(&d.status, d.live))
+    {
         actions.push("pause-all");
     }
     if downloads.iter().any(|d| d.is_resumable()) {
         actions.push("resume-all");
     }
-    if downloads.iter().any(|d| d.status == "failed") {
+    if downloads.iter().any(|d| core_view::is_failed(&d.status)) {
         actions.push("retry-all");
     }
-    if downloads.iter().any(|d| {
-        matches!(d.status.as_str(), "failed" | "cancelled" | "skipped")
-            || (d.status == "completed" && d.availability == "missing")
-    }) {
+    if downloads
+        .iter()
+        .any(|d| core_view::is_clearable(&d.status, &d.availability))
+    {
         actions.push("clear-failed");
     }
     actions
@@ -2549,11 +2533,7 @@ pub fn download_activity_start(download: &Download) -> Option<i64> {
 /// Progress with one decimal, as `formatDownloadPercent` renders it
 /// in English; the shell localizes the decimal separator itself.
 pub fn format_download_percent(percent: f64) -> String {
-    let percent = if percent.is_finite() {
-        percent.clamp(0.0, 100.0)
-    } else {
-        0.0
-    };
+    let percent = core_row::progress_percentage(percent);
     format!("{:.1}%", (percent * 10.0).round() / 10.0)
 }
 
@@ -2625,30 +2605,57 @@ pub fn download_status_text(download: &Download, queue_position: i64) -> String 
     if !activity.is_empty() {
         return with_position(activity);
     }
-    match download.status.as_str() {
-        "queued" => match download.waiting_for.as_str() {
-            "unmetered" => with_position(tr(
-                "Downloads.Waiting for Unmetered Network",
-                "Waiting for an unmetered network",
-            )),
-            "charging" => with_position(tr(
-                "Downloads.Waiting for Charging",
-                "Waiting for a charger",
-            )),
-            _ => queued_position.unwrap_or_else(|| tr("Downloads.Queued", "Queued")),
+    // Core picks the status key; this row only renders it, keeping
+    // the queue position beside a waiting row and the reached
+    // percent beside a stopped one. A started queued row claims no
+    // position, so core only sees a position for a pending row.
+    let key = core_row::status_text_key(
+        &download.status,
+        download.live,
+        false,
+        Some(&download.waiting_for),
+        if download.is_queue_pending() {
+            queue_position
+        } else {
+            0
         },
-        "paused" => with_position(with_percent(download, tr("Downloads.Paused", "Paused"))),
-        "interrupted" => with_percent(download, tr("Downloads.Interrupted", "Interrupted")),
-        "pausing" => tr("Downloads.Pausing", "Pausing"),
-        "downloading" => tr("Downloads.Downloading", "Downloading"),
-        "preparing" => tr("Downloads.Preparing", "Preparing"),
-        "processing" => tr("Downloads.Processing", "Processing"),
-        "completed" | "cancelled" => String::new(),
-        "skipped" => tr(
-            "Downloads.Automatic Download Skipped",
-            "Skipped by automatic download filters",
-        ),
-        _ => tr("Downloads.Download Failed", "Download failed"),
+    );
+    match key {
+        // Live downloading is the recording line, handled above.
+        None => recording_status_text(download),
+        Some("") => String::new(),
+        Some("Downloads.Queued Position") => {
+            queued_position.unwrap_or_else(|| tr("Downloads.Queued", "Queued"))
+        }
+        Some("Downloads.Paused") => {
+            with_position(with_percent(download, tr("Downloads.Paused", "Paused")))
+        }
+        Some("Downloads.Interrupted") => {
+            with_percent(download, tr("Downloads.Interrupted", "Interrupted"))
+        }
+        Some(key) => {
+            let fallback = match key {
+                "Downloads.Waiting for Unmetered Network" => "Waiting for an unmetered network",
+                "Downloads.Waiting for Charging" => "Waiting for a charger",
+                "Downloads.Queued" => "Queued",
+                "Downloads.Pausing" => "Pausing",
+                "Downloads.Downloading" => "Downloading",
+                "Downloads.Preparing" => "Preparing",
+                "Downloads.Processing" => "Processing",
+                "Downloads.Automatic Download Skipped" => "Skipped by automatic download filters",
+                _ => "Download failed",
+            };
+            // Only a waiting row carries its position beside the
+            // reason; the other keys here never queue-pend.
+            if matches!(
+                key,
+                "Downloads.Waiting for Unmetered Network" | "Downloads.Waiting for Charging"
+            ) {
+                with_position(tr(key, fallback))
+            } else {
+                tr(key, fallback)
+            }
+        }
     }
 }
 
@@ -2658,15 +2665,16 @@ pub fn download_current_video_text(download: &Download) -> String {
     if !download.is_controllable() || !download.retry_is_playlist {
         return String::new();
     }
-    let index = if download.playlist_index != 0 {
-        download.playlist_index
-    } else {
-        download
-            .retry_video_ids
-            .iter()
-            .position(|id| id == &download.current_video_id)
-            .map_or(0, |position| position as i64 + 1)
-    };
+    let video_ids: Vec<&str> = download
+        .retry_video_ids
+        .iter()
+        .map(String::as_str)
+        .collect();
+    let index = core_row::current_video_index(
+        download.playlist_index,
+        &video_ids,
+        Some(&download.current_video_id),
+    );
     let count = if download.playlist_count != 0 {
         download.playlist_count
     } else {
@@ -2732,14 +2740,19 @@ pub fn download_error_message(error: &str) -> String {
 /// error message when yt-dlp skipped videos, so it shows there too,
 /// and an interrupted download shows why it stopped.
 pub fn download_error_text(download: &Download) -> String {
-    let skipped = download.status == "completed" && !download.error_message.is_empty();
-    if (!matches!(download.status.as_str(), "failed" | "interrupted") && !skipped)
-        || download.error_message.is_empty()
-    {
+    // Core decides whether the line shows and which coded key it
+    // carries; `None` is the caller's formatted message below. An
+    // empty message is also `None` in core, so it ends here first.
+    if download.error_message.is_empty() {
         return String::new();
     }
-    match download.error_message.as_str() {
-        "INSUFFICIENT_SPACE" => tr_format(
+    match core_row::error_text_key(
+        &download.status,
+        has_skipped_playlist_videos(download),
+        Some(&download.error_message),
+    ) {
+        Some("") => String::new(),
+        Some("Downloads.Insufficient Disk Space") => tr_format(
             "Downloads.Insufficient Disk Space",
             "Not enough disk space. About {required} is needed and {available} is available.",
             &[
@@ -2753,33 +2766,30 @@ pub fn download_error_text(download: &Download) -> String {
                 ),
             ],
         ),
-        "ENOENT" => tr(
+        Some("Downloads.yt-dlp Not Found") => tr(
             "Downloads.yt-dlp Not Found",
             "yt-dlp was not found. Install it or set its path in Settings.",
         ),
-        error => download_error_message(error),
+        _ => download_error_message(&download.error_message),
     }
 }
 
 /// Whether some playlist videos were skipped, from the same error
 /// message a completed download carries.
 pub fn has_skipped_playlist_videos(download: &Download) -> bool {
-    download.status == "completed" && !download.error_message.is_empty()
+    core_row::has_skipped_playlist_videos(&download.status, Some(&download.error_message))
 }
 
 /// Missing or partial files, for a completed download.
 pub fn download_availability_text(download: &Download) -> String {
-    if download.status != "completed" {
-        return String::new();
-    }
-    match download.availability.as_str() {
-        "missing" => tr_count(
+    match core_row::availability_text_key(&download.status, Some(&download.availability)) {
+        "Downloads.Files Missing" => tr_count(
             "Downloads.Files Missing",
             "The downloaded files are no longer available on the filesystem.",
             download.destination_count,
             &download.destination_count.to_string(),
         ),
-        "partial" => tr_format(
+        "Downloads.Files Available" => tr_format(
             "Downloads.Files Available",
             "{available} of {total} downloaded files are available.",
             &[
@@ -2796,19 +2806,24 @@ pub fn download_availability_text(download: &Download) -> String {
 
 /// Disk-space warning while a download is still controllable.
 pub fn download_space_warning_text(download: &Download) -> String {
-    if !download.is_controllable() {
-        return String::new();
-    }
-    match download.space_warning.as_str() {
-        "unknown-estimate" => match download.available_space_bytes {
-            Some(available) => tr_format(
-                "Downloads.Unknown Download Size",
-                "Download size is unknown. {available} is available on the destination filesystem.",
-                &[("available", &format_bytes(available))],
-            ),
-            None => String::new(),
-        },
-        "space-check-unavailable" => tr(
+    // Core shows the unknown-size warning only for a finite byte
+    // count, so an absent count passes as NaN, as in the row port.
+    match core_row::space_warning_key(
+        &download.status,
+        Some(&download.space_warning),
+        download
+            .available_space_bytes
+            .map_or(f64::NAN, |available| available as f64),
+    ) {
+        "Downloads.Unknown Download Size" => tr_format(
+            "Downloads.Unknown Download Size",
+            "Download size is unknown. {available} is available on the destination filesystem.",
+            &[(
+                "available",
+                &format_bytes(download.available_space_bytes.unwrap_or(0)),
+            )],
+        ),
+        "Downloads.Disk Space Check Unavailable" => tr(
             "Downloads.Disk Space Check Unavailable",
             "Available disk space could not be checked before starting this download.",
         ),
@@ -2817,11 +2832,11 @@ pub fn download_space_warning_text(download: &Download) -> String {
 }
 
 fn download_mode_label(mode: &str) -> String {
-    match mode {
-        "video" => tr("Downloads.Video", "Video"),
-        "audio" => tr("Downloads.Audio", "Audio"),
-        "subtitles" => tr("Search Listing.Label.Subtitles", "Subtitles"),
-        _ => String::new(),
+    match core_row::mode_label_key(mode) {
+        "" => String::new(),
+        key @ "Downloads.Video" => tr(key, "Video"),
+        key @ "Downloads.Audio" => tr(key, "Audio"),
+        key => tr(key, "Subtitles"),
     }
 }
 
@@ -2933,7 +2948,6 @@ pub fn download_compact_summary(download: &Download) -> String {
 /// the page, with how many more there are. Downloads from before
 /// the file list was recorded only know their last file.
 pub fn download_destinations(download: &Download) -> (Vec<String>, usize) {
-    const MAX_VISIBLE: usize = 3;
     let all: Vec<String> = if download.destinations.is_empty() {
         if download.destination.is_empty() {
             Vec::new()
@@ -2943,8 +2957,9 @@ pub fn download_destinations(download: &Download) -> (Vec<String>, usize) {
     } else {
         download.destinations.clone()
     };
-    let hidden = all.len().saturating_sub(MAX_VISIBLE);
-    (all.into_iter().take(MAX_VISIBLE).collect(), hidden)
+    let hidden = core_row::hidden_destination_count(all.len());
+    let visible = core_row::visible_destination_count(all.len());
+    (all.into_iter().take(visible).collect(), hidden)
 }
 
 fn download_row(
@@ -2954,7 +2969,7 @@ fn download_row(
     on_action: Option<Callback<(i64, String)>>,
 ) -> impl IntoView {
     let id = download.id;
-    let channel = if download.status == "completed" {
+    let channel = if core_view::is_completed(&download.status) {
         download.channel_name()
     } else {
         String::new()
@@ -10331,6 +10346,31 @@ mod tests {
             download_status_text(&download(6, "downloading"), 2),
             "Downloading"
         );
+        // A started queued row claims no position; waiting reasons
+        // keep theirs, and the remaining statuses read as before.
+        let mut started_queued = download(6, "queued");
+        started_queued.started = true;
+        assert_eq!(download_status_text(&started_queued, 3), "Queued");
+        queued.step = String::new();
+        queued.waiting_for = "unmetered".to_owned();
+        assert_eq!(
+            download_status_text(&queued, 3),
+            "Waiting for an unmetered network • Queued, position 3"
+        );
+        assert_eq!(download_status_text(&download(6, "pausing"), 0), "Pausing");
+        // Preparing always carries activity text, which wins.
+        assert_eq!(
+            download_status_text(&download(6, "preparing"), 0),
+            "Fetching video info…"
+        );
+        assert_eq!(
+            download_status_text(&download(6, "processing"), 0),
+            "Processing"
+        );
+        assert_eq!(
+            download_status_text(&download(6, "failed"), 0),
+            "Download failed"
+        );
         assert_eq!(download_status_text(&download(3, "completed"), 0), "");
         assert_eq!(download_status_text(&download(3, "cancelled"), 0), "");
         assert_eq!(
@@ -10435,6 +10475,20 @@ mod tests {
             download_error_text(&interrupted),
             "The download stopped unexpectedly."
         );
+        // Coded errors render for interrupted too; other statuses
+        // with a message still show no error line.
+        interrupted.error_message = "ENOENT".to_owned();
+        assert!(download_error_text(&interrupted).starts_with("yt-dlp was not found"));
+        interrupted.error_message = "INSUFFICIENT_SPACE".to_owned();
+        interrupted.estimated_size_bytes = Some(2048);
+        interrupted.available_space_bytes = Some(512);
+        assert_eq!(
+            download_error_text(&interrupted),
+            "Not enough disk space. About 2 KiB is needed and 512 B is available."
+        );
+        let mut paused = download(3, "paused");
+        paused.error_message = "ENOENT".to_owned();
+        assert_eq!(download_error_text(&paused), "");
 
         done.error_message = String::new();
         done.availability = "partial".to_owned();

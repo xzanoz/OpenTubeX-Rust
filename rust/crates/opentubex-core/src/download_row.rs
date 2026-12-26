@@ -79,7 +79,8 @@ pub fn error_text_key(
     error_message: Option<&str>,
 ) -> Option<&'static str> {
     let message = error_message.filter(|message| !message.is_empty())?;
-    if status != "failed" && !skipped_playlist_videos {
+    // An interrupted download shows why it stopped, like a failed one.
+    if !matches!(status, "failed" | "interrupted") && !skipped_playlist_videos {
         return Some("");
     }
     match message {
@@ -130,6 +131,7 @@ pub fn status_text_key(
             _ => "Downloads.Queued",
         },
         "paused" => "Downloads.Paused",
+        "interrupted" => "Downloads.Interrupted",
         "pausing" => "Downloads.Pausing",
         "downloading" => "Downloads.Downloading",
         "preparing" => "Downloads.Preparing",
@@ -283,6 +285,18 @@ mod tests {
             Some("Downloads.yt-dlp Not Found")
         );
         assert_eq!(error_text_key("failed", false, Some("other")), None);
+        // Interrupted shows its error like failed, codes included.
+        assert_eq!(
+            error_text_key("interrupted", false, Some("INSUFFICIENT_SPACE")),
+            Some("Downloads.Insufficient Disk Space")
+        );
+        assert_eq!(
+            error_text_key("interrupted", false, Some("ENOENT")),
+            Some("Downloads.yt-dlp Not Found")
+        );
+        assert_eq!(error_text_key("interrupted", false, Some("other")), None);
+        assert_eq!(error_text_key("interrupted", false, Some("")), None);
+        assert_eq!(error_text_key("paused", false, Some("other")), Some(""));
         assert_eq!(error_text_key("completed", false, Some("other")), Some(""));
         assert_eq!(error_text_key("failed", false, None), None);
         assert_eq!(
@@ -327,6 +341,12 @@ mod tests {
             status_text_key("failed", false, false, None, 0),
             Some("Downloads.Download Failed")
         );
+        assert_eq!(
+            status_text_key("interrupted", false, false, None, 0),
+            Some("Downloads.Interrupted")
+        );
+        // Activity text still wins over the interrupted label.
+        assert_eq!(status_text_key("interrupted", false, true, None, 0), None);
         assert_eq!(mode_label_key("audio"), "Downloads.Audio");
         assert_eq!(mode_label_key("other"), "");
     }
