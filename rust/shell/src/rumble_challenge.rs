@@ -85,7 +85,9 @@ use opentubex_core::rumble_pages::{
 };
 
 /// Label of the challenge window. Deliberately outside the
-/// `main` / `window-*` capability patterns.
+/// `main` / `window-*` capability patterns. Mobile builds never
+/// open it, so nothing there reads the label.
+#[cfg_attr(any(target_os = "android", target_os = "ios"), allow(dead_code))]
 pub const WINDOW_LABEL: &str = "rumble-challenge";
 
 /// How long callers wait for the user to pass the check before
