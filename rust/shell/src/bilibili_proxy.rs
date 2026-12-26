@@ -1329,7 +1329,11 @@ mod tests {
 /// 404) for the platform code, exactly as `fetch` would hand it
 /// over. The blocking fetch runs off the main thread.
 #[tauri::command]
-pub async fn bilibili_fetch(url: String) -> Result<serde_json::Value, String> {
+pub async fn bilibili_fetch(
+    window: tauri::WebviewWindow,
+    url: String,
+) -> Result<serde_json::Value, String> {
+    crate::require_renderer(&window)?;
     tauri::async_runtime::spawn_blocking(move || {
         fetch_bilibili(&url)
             .map(|response| serde_json::json!({"status": response.status, "body": response.body}))
@@ -1348,9 +1352,11 @@ pub async fn bilibili_fetch(url: String) -> Result<serde_json::Value, String> {
 #[allow(dead_code)] // registered by the coordinator in lib.rs
 #[tauri::command]
 pub async fn bilibili_playlist(
+    window: tauri::WebviewWindow,
     id: String,
     continuation: Option<String>,
 ) -> Result<serde_json::Value, String> {
+    crate::require_renderer(&window)?;
     tauri::async_runtime::spawn_blocking(move || {
         playlist_page(&id, continuation.as_deref(), &fetch_bilibili)
     })

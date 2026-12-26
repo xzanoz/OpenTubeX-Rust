@@ -552,9 +552,11 @@ fn resolve_redirect(current: &str, location: &str) -> Result<String, String> {
 #[cfg(not(soundcloud_standalone))]
 #[tauri::command]
 pub async fn soundcloud_client_id(
+    window: tauri::WebviewWindow,
     state: tauri::State<'_, SoundCloudState>,
     rejected: Option<String>,
 ) -> Result<String, String> {
+    crate::require_renderer(&window)?;
     let cache = Arc::clone(&state.cache);
     tauri::async_runtime::spawn_blocking(move || {
         cache.get_or_scrape(now_ms(), rejected.as_deref(), || {
@@ -575,9 +577,11 @@ pub async fn soundcloud_client_id(
 #[cfg(not(soundcloud_standalone))]
 #[tauri::command]
 pub async fn soundcloud_resolve_permalink(
+    window: tauri::WebviewWindow,
     state: tauri::State<'_, SoundCloudState>,
     permalink: String,
 ) -> Result<serde_json::Value, String> {
+    crate::require_renderer(&window)?;
     let cache = Arc::clone(&state.cache);
     let resolved = tauri::async_runtime::spawn_blocking(move || {
         resolve_permalink_with(

@@ -44,6 +44,25 @@ mod ytdlp;
 use invidious_route::{check_instance, parse_route, Route, Tab};
 use native_media::{CastMediaProxy, CastStream, DlnaDevice};
 
+/// Renderer gate for Tauri commands: only shell renderer windows
+/// (`main` / canonical `window-<n>`, see
+/// `cast_discovery::renderer_window`) may invoke them. The
+/// isolated `po-token` mint window loads an app-local page, so
+/// Tauri's ACL lets it reach custom commands; BotGuard code
+/// running there must not reach the datastore, the network
+/// proxies, or window control. The `rumble-challenge` window is
+/// refused the same way. Error text never echoes the label.
+/// Every command in `generate_handler!` gates through this or
+/// an equivalent check; `command_gate_inventory` below fails
+/// when a new command does not.
+pub(crate) fn require_renderer(window: &tauri::WebviewWindow) -> Result<(), String> {
+    if cast_discovery::renderer_window(window.label()) {
+        Ok(())
+    } else {
+        Err("unknown window".to_string())
+    }
+}
+
 struct AppState {
     data_dir: PathBuf,
     opened: Arc<Mutex<Vec<OpenedDatastore>>>,
@@ -263,9 +282,11 @@ fn doc_id(value: &Value) -> Result<DocId, String> {
 // where a find-all or a write would stall the window.
 #[tauri::command]
 async fn datastore_documents(
+    window: tauri::WebviewWindow,
     state: tauri::State<'_, AppState>,
     name: String,
 ) -> Result<Vec<Value>, String> {
+    require_renderer(&window)?;
     let data_dir = state.data_dir.clone();
     let opened = Arc::clone(&state.opened);
     tauri::async_runtime::spawn_blocking(move || {
@@ -286,11 +307,13 @@ async fn datastore_documents(
 /// an existing document's `has_children` flag and child rows are kept.
 #[tauri::command]
 async fn datastore_upsert(
+    window: tauri::WebviewWindow,
     app: tauri::AppHandle,
     state: tauri::State<'_, AppState>,
     name: String,
     doc: Value,
 ) -> Result<Value, String> {
+    require_renderer(&window)?;
     // A tray preference written to the settings datastore applies
     // at once, like Electron's settings IPC calling
     // `tray.configure` + `updateEnabled` on change. A non-boolean
@@ -350,11 +373,13 @@ async fn datastore_upsert(
 /// Electron default in the tray.
 #[tauri::command]
 async fn datastore_remove(
+    window: tauri::WebviewWindow,
     app: tauri::AppHandle,
     state: tauri::State<'_, AppState>,
     name: String,
     id: Value,
 ) -> Result<bool, String> {
+    require_renderer(&window)?;
     let tray_update = (name == "settings")
         .then(|| tray_preference_update(id.as_str()?, None))
         .flatten();
@@ -387,10 +412,12 @@ async fn datastore_remove(
 /// blocking transport runs off the main thread.
 #[tauri::command]
 async fn invidious_get(
+    window: tauri::WebviewWindow,
     instance: String,
     path: Option<String>,
     query: Option<String>,
 ) -> Result<Value, String> {
+    require_renderer(&window)?;
     tauri::async_runtime::spawn_blocking(move || {
         invidious_get_blocking(&instance, path.as_deref(), query.as_deref())
     })
@@ -505,7 +532,11 @@ fn validate_client_version(value: &str) -> Result<String, String> {
 /// `innertubeClientVersion` setting; without it the local backend
 /// stays off and the Invidious fallback applies, as in `data.rs`.
 #[tauri::command]
-fn innertube_client_version(state: tauri::State<'_, AppState>) -> Result<Option<String>, String> {
+fn innertube_client_version(
+    window: tauri::WebviewWindow,
+    state: tauri::State<'_, AppState>,
+) -> Result<Option<String>, String> {
+    require_renderer(&window)?;
     state
         .innertube_client_version
         .lock()
@@ -602,13 +633,21 @@ fn renderer_injection_script(version: Option<&str>) -> String {
     )
 }
 
-/// Pushes the version into every open window by `eval` (no
-/// capability entry needed, so nothing is widened to accept-all)
-/// and as a targeted `innertube-client-version` event per label.
+/// Pushes the version into every open renderer window by `eval`
+/// (no capability entry needed, so nothing is widened to
+/// accept-all) and as a targeted `innertube-client-version`
+/// event per label. Non-renderer windows (the `po-token` mint
+/// window, `rumble-challenge`) never get the renderer script:
+/// it would hand BotGuard code the SABR host hook and the
+/// context-menu hook.
 fn inject_innertube_client_version(app: &tauri::AppHandle, version: Option<&str>) {
     use tauri::{Emitter, Manager};
     let script = renderer_injection_script(version);
-    for (label, window) in app.webview_windows() {
+    for (label, window) in app
+        .webview_windows()
+        .into_iter()
+        .filter(|(label, _)| cast_discovery::renderer_window(label))
+    {
         let _ = window.eval(script.clone());
         let _ = app.emit_to(label, "innertube-client-version", version);
     }
@@ -623,10 +662,12 @@ fn inject_innertube_client_version(app: &tauri::AppHandle, version: Option<&str>
 /// stored value.
 #[tauri::command]
 fn innertube_set_client_version(
+    window: tauri::WebviewWindow,
     app: tauri::AppHandle,
     state: tauri::State<'_, AppState>,
     version: String,
 ) -> Result<String, String> {
+    require_renderer(&window)?;
     let version = validate_client_version(&version)?;
     {
         let mut slot = state
@@ -756,11 +797,13 @@ impl HttpTransport for LimitedTransport {
 /// decipher, PO token, and SABR stay bridge work.
 #[tauri::command]
 async fn innertube_fetch(
+    window: tauri::WebviewWindow,
     state: tauri::State<'_, AppState>,
     endpoint: String,
     body: Value,
     api_key: Option<String>,
 ) -> Result<Value, String> {
+    require_renderer(&window)?;
     let endpoint = innertube_endpoint(&endpoint)?;
     let api_key = validate_api_key(api_key)?;
     if !body.is_object() {
@@ -903,9 +946,11 @@ fn prepare_ump_host(state: &mut UmpState, request: &UmpHostRequest) {
 /// thread.
 #[tauri::command]
 async fn sabr_ump_request(
+    window: tauri::WebviewWindow,
     state: tauri::State<'_, AppState>,
     request: Value,
 ) -> Result<tauri::ipc::Response, String> {
+    require_renderer(&window)?;
     if !request.is_object() {
         return Err("SABR UMP request must be a JSON object".to_string());
     }
@@ -2054,10 +2099,10 @@ fn sanitize_tab_session(value: &Value) -> Option<Value> {
 /// else is not a shell window and is rejected, so a label can
 /// never become a path or an arbitrary event target.
 fn valid_window_label(label: &str) -> bool {
-    label == "main"
-        || label
-            .strip_prefix("window-")
-            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+    // Canonical form only, like the renderer gate: `window-01`
+    // must not alias `window-1`'s tab-session file or pass as a
+    // `window_focus`/`window_close` target.
+    cast_discovery::renderer_window(label)
 }
 
 /// One session file per window; `main` keeps the original name so
@@ -2097,6 +2142,7 @@ fn tab_session_save(
     state: tauri::State<'_, AppState>,
     session: Value,
 ) -> Result<bool, String> {
+    require_renderer(&window)?;
     claim_tab_session(&state, window.label());
     let path = tab_session_path(&state.data_dir, window.label())
         .ok_or_else(|| format!("unknown window label {:?}", window.label()))?;
@@ -2126,6 +2172,9 @@ fn tab_session_load(
     window: tauri::WebviewWindow,
     state: tauri::State<'_, AppState>,
 ) -> Option<Value> {
+    if require_renderer(&window).is_err() {
+        return None;
+    }
     let stale = state
         .claimed_tab_sessions
         .lock()
@@ -2148,6 +2197,7 @@ fn tab_session_clear(
     window: tauri::WebviewWindow,
     state: tauri::State<'_, AppState>,
 ) -> Result<bool, String> {
+    require_renderer(&window)?;
     claim_tab_session(&state, window.label());
     let path = tab_session_path(&state.data_dir, window.label())
         .ok_or_else(|| format!("unknown window label {:?}", window.label()))?;
@@ -2194,7 +2244,12 @@ fn validate_window_route(url: Option<&str>) -> Result<String, String> {
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn open_app_window(app: &tauri::AppHandle, route: &str) -> Result<String, String> {
     use tauri::Manager;
-    if app.webview_windows().len() >= MAX_WINDOWS {
+    let renderer_windows = app
+        .webview_windows()
+        .keys()
+        .filter(|label| cast_discovery::renderer_window(label.as_str()))
+        .count();
+    if renderer_windows >= MAX_WINDOWS {
         return Err(format!("too many open windows (limit {MAX_WINDOWS})"));
     }
     let state = app.state::<AppState>();
@@ -2311,7 +2366,12 @@ fn build_main_window(app: &tauri::AppHandle) -> Result<tauri::WebviewWindow, Str
 /// Opens a new tab-host window, optionally on a hash route such
 /// as `#/watch?v=...`. Desktop only; mobile has the one window.
 #[tauri::command]
-fn window_open(app: tauri::AppHandle, url: Option<String>) -> Result<Value, String> {
+fn window_open(
+    window: tauri::WebviewWindow,
+    app: tauri::AppHandle,
+    url: Option<String>,
+) -> Result<Value, String> {
+    require_renderer(&window)?;
     let route = validate_window_route(url.as_deref())?;
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {
@@ -2327,11 +2387,17 @@ fn window_open(app: tauri::AppHandle, url: Option<String>) -> Result<Value, Stri
 
 /// Every open window as `{label, title, focused}`, label order.
 #[tauri::command]
-fn window_list(app: tauri::AppHandle) -> Vec<Value> {
+fn window_list(window: tauri::WebviewWindow, app: tauri::AppHandle) -> Vec<Value> {
     use tauri::Manager;
+    if require_renderer(&window).is_err() {
+        return Vec::new();
+    }
+    // Renderer windows only: the mint and challenge windows are
+    // shell internals, not entries in the renderer's list.
     let mut windows: Vec<Value> = app
         .webview_windows()
         .values()
+        .filter(|window| cast_discovery::renderer_window(window.label()))
         .map(|window| {
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             let focused = window.is_focused().unwrap_or(false);
@@ -2360,7 +2426,12 @@ fn shell_window(app: &tauri::AppHandle, label: &str) -> Result<tauri::WebviewWin
 /// Brings one open window to the front. Unknown labels are an
 /// error, never a pretend success.
 #[tauri::command]
-fn window_focus(app: tauri::AppHandle, label: String) -> Result<bool, String> {
+fn window_focus(
+    window: tauri::WebviewWindow,
+    app: tauri::AppHandle,
+    label: String,
+) -> Result<bool, String> {
+    require_renderer(&window)?;
     let window = shell_window(&app, &label)?;
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {
@@ -2379,7 +2450,12 @@ fn window_focus(app: tauri::AppHandle, label: String) -> Result<bool, String> {
 /// Closes one open window; its saved tab session stays for
 /// restore. Unknown labels are an error.
 #[tauri::command]
-fn window_close(app: tauri::AppHandle, label: String) -> Result<bool, String> {
+fn window_close(
+    window: tauri::WebviewWindow,
+    app: tauri::AppHandle,
+    label: String,
+) -> Result<bool, String> {
+    require_renderer(&window)?;
     let window = shell_window(&app, &label)?;
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {
@@ -2591,6 +2667,7 @@ fn presentation_apply(
     state: tauri::State<'_, AppState>,
     mode: String,
 ) -> Result<Value, String> {
+    require_renderer(&window)?;
     let mode = PresentationMode::parse(&mode)?;
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {
@@ -3654,6 +3731,9 @@ fn deep_link_take(
     window: tauri::WebviewWindow,
     state: tauri::State<'_, AppState>,
 ) -> Option<String> {
+    if require_renderer(&window).is_err() {
+        return None;
+    }
     state.pending_deep_links.lock().ok()?.remove(window.label())
 }
 
@@ -3706,9 +3786,11 @@ pub fn run() {
         .on_permission_request(tray::permission_handler)
         .on_page_load(|webview, _payload| {
             use tauri::Manager;
-            // The Rumble challenge window shows a remote page;
-            // the renderer injection script never runs there.
-            if webview.label() == rumble_challenge::WINDOW_LABEL {
+            // Renderer windows only: the `po-token` mint window
+            // and the Rumble challenge window never get the
+            // renderer injection script (SABR host hook,
+            // context-menu hook, client version).
+            if !cast_discovery::renderer_window(webview.label()) {
                 return;
             }
             if let Some(state) = webview.app_handle().try_state::<AppState>() {
@@ -3734,9 +3816,11 @@ pub fn run() {
             let _ = (&event_state_dir, &last_window_save);
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             {
-                // The challenge window's geometry is not the
-                // main window's; never save it as such.
-                if _window.label() == rumble_challenge::WINDOW_LABEL {
+                // Only renderer geometry is saved: the mint
+                // window (1920x1080, hidden) and the challenge
+                // window would otherwise overwrite the main
+                // window's saved state on close.
+                if !cast_discovery::renderer_window(_window.label()) {
                     return;
                 }
                 let force = matches!(_event, tauri::WindowEvent::CloseRequested { .. });
@@ -4176,7 +4260,16 @@ mod tests {
             tab_session_path(dir, "window-3"),
             Some(dir.join("tab-session-window-3.json"))
         );
-        for bad in ["", "window-", "window-x", "../etc", "main-1"] {
+        for bad in [
+            "",
+            "window-",
+            "window-x",
+            "window-01",
+            "po-token",
+            "rumble-challenge",
+            "../etc",
+            "main-1",
+        ] {
             assert_eq!(tab_session_path(dir, bad), None, "{bad}");
             assert!(!valid_window_label(bad), "{bad}");
         }
@@ -4618,5 +4711,117 @@ mod tests {
             );
         }
         assert!(script.contains("value:null"));
+    }
+}
+
+#[cfg(test)]
+mod command_gate_inventory {
+    //! Every registered Tauri command must gate on the calling
+    //! window before doing work: renderer commands refuse the
+    //! isolated `po-token` mint window (and any other
+    //! non-renderer window), and `po_token_fetch` is the one
+    //! inverse gate, mint window only. This reads the shell
+    //! sources so a new command without a gate fails here
+    //! instead of shipping reachable from BotGuard code in the
+    //! mint window. It is a source inventory, not a proof: the
+    //! gate call must appear in the first 800 bytes of the
+    //! command body, which also keeps it ahead of argument
+    //! validation and state. A command defined in a file not
+    //! listed here still fails the registered/defined set
+    //! comparison below.
+
+    const SOURCES: &[&str] = &[
+        include_str!("lib.rs"),
+        include_str!("attestation_command.rs"),
+        include_str!("bilibili_proxy.rs"),
+        include_str!("cast_discovery.rs"),
+        include_str!("pairing.rs"),
+        include_str!("po_token.rs"),
+        include_str!("rss_refresh.rs"),
+        include_str!("rumble_challenge.rs"),
+        include_str!("rumble_session.rs"),
+        include_str!("soundcloud.rs"),
+        include_str!("tray.rs"),
+        include_str!("twitch_account.rs"),
+        include_str!("ytdlp.rs"),
+    ];
+
+    const GATE_CALLS: &[&str] = &[
+        "require_renderer",
+        "renderer_window(",
+        "check_renderer_window(",
+        "owner_id(",
+        "set_visible(",
+        "renderer_power_save_holder(",
+        "context_menu_window_allowed(",
+        "window.label() != WINDOW_LABEL",
+    ];
+
+    fn command_bodies(source: &str) -> Vec<(&str, &str)> {
+        let needle = concat!("#[tauri::", "command]");
+        let mut found = Vec::new();
+        let mut rest = source;
+        while let Some(at) = rest.find(needle) {
+            rest = &rest[at + needle.len()..];
+            let Some(fn_at) = rest.find("fn ") else {
+                break;
+            };
+            let after_fn = &rest[fn_at + 3..];
+            let name_len = after_fn
+                .bytes()
+                .take_while(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
+                .count();
+            let name = &after_fn[..name_len];
+            let Some(brace) = after_fn.find('{') else {
+                break;
+            };
+            let body = &after_fn[brace..];
+            let head = body.get(..body.len().min(800)).unwrap_or(body);
+            found.push((name, head));
+            rest = body;
+        }
+        found
+    }
+
+    #[test]
+    fn every_registered_command_gates_on_its_window() {
+        let mut commands = Vec::new();
+        for source in SOURCES {
+            commands.extend(command_bodies(source));
+        }
+        assert_eq!(
+            commands.len(),
+            79,
+            "command count changed; gate the new command on its window, then update this inventory"
+        );
+        for (name, body) in &commands {
+            assert!(
+                GATE_CALLS.iter().any(|call| body.contains(call)),
+                "{name} has no window gate in the first 800 bytes of its body"
+            );
+        }
+        let handler = SOURCES[0]
+            .split(concat!("generate_handler", "!["))
+            .nth(1)
+            .expect("generate_handler registration in lib.rs");
+        let handler = handler.split("])").next().unwrap_or_default();
+        let mut registered: Vec<&str> = handler
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .map(|line| {
+                line.trim_end_matches(',')
+                    .rsplit("::")
+                    .next()
+                    .unwrap_or(line)
+            })
+            .collect();
+        let mut defined: Vec<&str> = commands.iter().map(|(name, _)| *name).collect();
+        registered.sort_unstable();
+        defined.sort_unstable();
+        assert_eq!(
+            registered, defined,
+            "registered commands and gated command definitions differ"
+        );
     }
 }

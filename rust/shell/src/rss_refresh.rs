@@ -309,6 +309,7 @@ impl Transport for FeedTransport {
 /// runs off the main thread.
 #[tauri::command]
 pub async fn rss_refresh_feed(
+    window: tauri::WebviewWindow,
     url: String,
     instance: Option<String>,
     channel_id: String,
@@ -316,6 +317,7 @@ pub async fn rss_refresh_feed(
     etag: Option<String>,
     last_modified: Option<String>,
 ) -> Result<Value, String> {
+    crate::require_renderer(&window)?;
     let validators = FeedValidators {
         etag: cached_validator(etag),
         last_modified: cached_validator(last_modified),

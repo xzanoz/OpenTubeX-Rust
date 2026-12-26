@@ -2191,7 +2191,7 @@ impl Host {
         self.app
             .webview_windows()
             .keys()
-            .any(|label| label.as_str() != WINDOW_LABEL)
+            .any(|label| renderer_window(label))
     }
 
     /// `mintPoTokenFromAttestation`: `None` without a usable
