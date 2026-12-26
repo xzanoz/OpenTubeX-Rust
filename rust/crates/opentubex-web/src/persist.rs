@@ -42,7 +42,15 @@
 //! is reported to the caller instead of failing silently. A save
 //! also refuses to overwrite a document another tab wrote since
 //! this tab last loaded or saved (compare-and-swap on the raw
-//! text), so a stale tab cannot erase a newer tab's state. Storage
+//! text, re-checked before every write attempt and verified
+//! after it, since `localStorage` has no atomic CAS), so a stale
+//! tab cannot erase a newer tab's state. Saves are queued
+//! through [`queue_save`], which coalesces a burst of changes
+//! into one encode and write and flushes on page-hide, instead
+//! of encoding the whole document on every change. Decode caps
+//! every slice that survives the minimal trim (profiles,
+//! subscriptions, playlists, settings), so a runaway document
+//! cannot quota-block every later save. Storage
 //! access itself can throw (blocked cookies, private mode), so every
 //! call goes through `Reflect` and treats errors as "no storage",
 //! like the rest of the shell, because the `web-sys` `Storage`
@@ -90,6 +98,41 @@ pub const MAX_PLAYLIST_VIDEOS: usize = 5_000;
 /// anything larger is dropped rather than quota-blocking
 /// every save.
 pub const MAX_EXTRA_BYTES: usize = 4_096;
+/// Profiles kept on decode. Settings and profiles survive
+/// every trim level, so an unbounded profile list (a corrupt
+/// or runaway document can hold tens of thousands of tiny
+/// ones) would make even the minimal save quota-fail forever
+/// and no settings change would ever persist again. Far
+/// above any real profile count.
+pub const MAX_PROFILES: usize = 256;
+/// Subscriptions kept per profile on decode, for the same
+/// reason as [`MAX_PROFILES`]; far above any real channel
+/// count a person follows.
+pub const MAX_SUBSCRIPTIONS_PER_PROFILE: usize = 20_000;
+/// Playlists kept on decode; summaries survive the minimal
+/// trim, so the count needs the same runaway bound.
+pub const MAX_PLAYLISTS: usize = 10_000;
+/// Settings keys kept on decode. The settings import already
+/// caps at 4 MiB and knows ~558 keys; this only bounds a
+/// runaway document.
+pub const MAX_SETTINGS_KEYS: usize = 4_096;
+/// Serialized size cap for one setting value on decode,
+/// matching the settings import cap: a larger value cannot
+/// have arrived through import and alone can exceed the
+/// whole storage quota, blocking every save at every trim
+/// level.
+pub const MAX_SETTING_BYTES: usize = 4 * 1024 * 1024;
+/// Serialized size cap for one profile or subscription field
+/// kept verbatim on decode (icon, bookmarks, thumbnail, …).
+/// Generous, like [`MAX_SETTING_BYTES`]: only a blob that
+/// quota-blocks every save is dropped.
+pub const MAX_PROFILE_FIELD_BYTES: usize = 1024 * 1024;
+/// How long [`queue_save`] coalesces a burst of changes
+/// before encoding and writing once. Long enough to fold a
+/// tab switch plus its route/title updates, short enough
+/// that the data-loss window stays under a second; a
+/// page-hide flushes immediately regardless.
+pub const SAVE_DEBOUNCE_MS: u32 = 500;
 
 /// One tab in the persisted session: its route (`url`, a hash route
 /// like `#/watch/…` in this shell), title, and pinned flag.
@@ -486,6 +529,78 @@ fn document(data: &AppData, trim: Trim) -> String {
     .to_string()
 }
 
+/// Drops fields over `limit` serialized bytes from one
+/// document, in place. `keep` names a field exempt from the
+/// cap (a profile's `subscriptions`, capped by count instead).
+fn drop_oversized_fields(doc: &mut Value, limit: usize, keep: Option<&str>) {
+    if let Some(object) = doc.as_object_mut() {
+        object.retain(|key, value| Some(key.as_str()) == keep || value.to_string().len() <= limit);
+    }
+}
+
+/// Bounds the profile list on decode: duplicate IDs keep the
+/// first (matching the playlist/history stashes; a duplicate
+/// profile's subscriptions were unreachable anyway, since
+/// every lookup finds the first), the count caps at
+/// [`MAX_PROFILES`], subscriptions dedupe by channel ID and
+/// cap per profile, and blob fields drop. Without this a
+/// runaway document loads whole and every later save,
+/// minimal included, re-encodes and quota-fails on it.
+fn cap_profiles(profiles: Vec<Value>) -> Vec<Value> {
+    let mut kept: Vec<Value> = Vec::new();
+    let mut kept_ids: std::collections::HashSet<String> = Default::default();
+    for mut profile in profiles {
+        if kept.len() >= MAX_PROFILES {
+            break;
+        }
+        let id = profile
+            .get("_id")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        if !id.is_empty() && !kept_ids.insert(id) {
+            continue;
+        }
+        drop_oversized_fields(&mut profile, MAX_PROFILE_FIELD_BYTES, Some("subscriptions"));
+        if let Some(subscriptions) = profile
+            .get_mut("subscriptions")
+            .and_then(Value::as_array_mut)
+        {
+            let mut seen: std::collections::HashSet<String> = Default::default();
+            subscriptions.retain(|channel| {
+                let id = channel
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                id.is_empty() || seen.insert(id.to_owned())
+            });
+            subscriptions.truncate(MAX_SUBSCRIPTIONS_PER_PROFILE);
+            for channel in subscriptions.iter_mut() {
+                drop_oversized_fields(channel, MAX_PROFILE_FIELD_BYTES, None);
+            }
+        }
+        kept.push(profile);
+    }
+    kept
+}
+
+/// Bounds the settings map on decode: first
+/// [`MAX_SETTINGS_KEYS`] keys whose value fits
+/// [`MAX_SETTING_BYTES`]. Settings survive every trim level,
+/// so this is the only bound that keeps a runaway settings
+/// map from quota-blocking every save forever.
+fn cap_settings(settings: Value) -> Value {
+    match settings {
+        Value::Object(map) => Value::Object(
+            map.into_iter()
+                .filter(|(_, value)| value.to_string().len() <= MAX_SETTING_BYTES)
+                .take(MAX_SETTINGS_KEYS)
+                .collect(),
+        ),
+        other => other,
+    }
+}
+
 /// Decodes a stored document. Missing fields fall back to defaults
 /// (a partial document still holds real user data), but a field
 /// present with the wrong type is corruption, not a default:
@@ -525,6 +640,8 @@ pub fn decode(raw: &str) -> LoadOutcome {
     ) else {
         return LoadOutcome::Corrupt;
     };
+    let profiles = cap_profiles(profiles);
+    playlists.truncate(MAX_PLAYLISTS);
     // Cap history at decode, newest first, so an imported or
     // runaway document cannot make every later encode/save
     // carry (and quota-fail on) an unbounded list. The extras
@@ -552,7 +669,7 @@ pub fn decode(raw: &str) -> LoadOutcome {
     }
     let settings = match doc.get("settings") {
         None => Value::Null,
-        Some(settings @ Value::Object(_)) => settings.clone(),
+        Some(settings @ Value::Object(_)) => cap_settings(settings.clone()),
         Some(_) => return LoadOutcome::Corrupt,
     };
     let active_profile_id = match doc.get("activeProfileId") {
@@ -736,7 +853,9 @@ pub fn decode(raw: &str) -> LoadOutcome {
 /// document, which this build must not overwrite.
 #[cfg(target_arch = "wasm32")]
 pub fn load() -> (Option<AppData>, bool) {
-    let Some(raw) = storage_get(STORAGE_KEY) else {
+    // Blocked storage reads as no document; the first save
+    // then reports Failed instead of pretending a conflict.
+    let Ok(Some(raw)) = storage_read(STORAGE_KEY) else {
         return (None, true);
     };
     // Even a corrupt document counts as "seen": replacing it
@@ -754,7 +873,7 @@ pub fn load() -> (Option<AppData>, bool) {
         LoadOutcome::Corrupt => {
             // Preserve the first corrupt copy only; later ones are
             // most likely this session's own defaults gone wrong.
-            if storage_get(CORRUPT_KEY).is_none() {
+            if storage_read(CORRUPT_KEY) == Ok(None) {
                 let _ = storage_set(CORRUPT_KEY, &raw);
             }
             (None, true)
@@ -819,6 +938,39 @@ fn can_write(last_saved: Option<&str>, existing: Option<&str>, encoded: &str) ->
     existing == last_saved || existing == Some(encoded)
 }
 
+/// One write attempt with the two-tab guard re-checked
+/// immediately before the write and verified after it.
+/// `localStorage` has no atomic compare-and-swap, so the
+/// guard cannot be perfect: another tab can still write
+/// between the re-check and the write. Re-checking before
+/// every attempt (instead of once before the quota retries,
+/// whose re-encodes widen the window to milliseconds) and
+/// verifying after shrink the window to the gap between two
+/// adjacent calls and, when a write does land over ours,
+/// report Conflict instead of a silent Saved. A blocked
+/// read is Failed, not Conflict: private mode must not tell
+/// the user another tab changed their state.
+/// `Ok(true)` stored (or already stored verbatim),
+/// `Ok(false)` the write itself failed (quota), `Err` the
+/// outcome to report without trying further trim levels.
+#[cfg(target_arch = "wasm32")]
+fn try_write(text: &str, last_saved: Option<&str>) -> Result<bool, SaveOutcome> {
+    let existing = storage_read(STORAGE_KEY).map_err(|()| SaveOutcome::Failed)?;
+    if !can_write(last_saved, existing.as_deref(), text) {
+        return Err(SaveOutcome::Conflict);
+    }
+    if existing.as_deref() == Some(text) {
+        return Ok(true);
+    }
+    if !storage_set(STORAGE_KEY, text) {
+        return Ok(false);
+    }
+    match storage_read(STORAGE_KEY) {
+        Ok(Some(stored)) if stored != text => Err(SaveOutcome::Conflict),
+        _ => Ok(true),
+    }
+}
+
 /// Saves `encoded` (from [`encode`]). Refuses to overwrite a
 /// document another tab wrote in the meantime; on a write
 /// failure (quota being the usual cause) retries trimmed,
@@ -831,10 +983,21 @@ fn can_write(last_saved: Option<&str>, existing: Option<&str>, encoded: &str) ->
 /// in-memory state keeps working.
 #[cfg(target_arch = "wasm32")]
 pub fn save_encoded(encoded: &str, data: &AppData) -> SaveOutcome {
-    let existing = storage_get(STORAGE_KEY);
+    let existing = match storage_read(STORAGE_KEY) {
+        Ok(existing) => existing,
+        Err(()) => return SaveOutcome::Failed,
+    };
     let last_saved = LAST_SAVED.with(|slot| slot.borrow().clone());
     if !can_write(last_saved.as_deref(), existing.as_deref(), encoded) {
         return SaveOutcome::Conflict;
+    }
+    // Already stored verbatim (an unchanged state re-saved,
+    // or another tab wrote exactly this document): no write,
+    // and the full document fitting again ends sticky trim.
+    if existing.as_deref() == Some(encoded) {
+        TRIM_LEVEL.with(|slot| slot.set(Trim::Full));
+        LAST_SAVED.with(|slot| *slot.borrow_mut() = Some(encoded.to_owned()));
+        return SaveOutcome::Saved;
     }
     let start = start_trim(
         TRIM_LEVEL.with(std::cell::Cell::get),
@@ -862,29 +1025,43 @@ pub fn save_encoded(encoded: &str, data: &AppData) -> SaveOutcome {
             }
             continue;
         }
-        if storage_set(STORAGE_KEY, &text) {
-            TRIM_LEVEL.with(|slot| slot.set(level));
-            LAST_SAVED.with(|slot| *slot.borrow_mut() = Some(text));
-            return match level {
-                Trim::Full => SaveOutcome::Saved,
-                Trim::Quota => SaveOutcome::SavedTrimmed,
-                Trim::Minimal => SaveOutcome::SavedMinimal,
-            };
-        }
-        if level == Trim::Minimal {
-            minimal = Some(text);
+        match try_write(&text, last_saved.as_deref()) {
+            Ok(true) => {
+                TRIM_LEVEL.with(|slot| slot.set(level));
+                LAST_SAVED.with(|slot| *slot.borrow_mut() = Some(text));
+                return match level {
+                    Trim::Full => SaveOutcome::Saved,
+                    Trim::Quota => SaveOutcome::SavedTrimmed,
+                    Trim::Minimal => SaveOutcome::SavedMinimal,
+                };
+            }
+            Ok(false) => {
+                if level == Trim::Minimal {
+                    minimal = Some(text);
+                }
+            }
+            Err(outcome) => return outcome,
         }
     }
     // Nothing fit. A preserved corrupt document can hold as
     // much quota as the state itself; current settings matter
     // more than the diagnostic copy, so drop it and retry the
-    // minimal document once.
+    // minimal document once. The guard is checked before the
+    // drop too, so a conflict does not cost the copy.
     if let Some(minimal) = minimal {
-        storage_remove(CORRUPT_KEY);
-        if storage_set(STORAGE_KEY, &minimal) {
-            TRIM_LEVEL.with(|slot| slot.set(Trim::Minimal));
-            LAST_SAVED.with(|slot| *slot.borrow_mut() = Some(minimal));
-            return SaveOutcome::SavedMinimal;
+        if let Ok(existing) = storage_read(STORAGE_KEY) {
+            if can_write(last_saved.as_deref(), existing.as_deref(), &minimal) {
+                storage_remove(CORRUPT_KEY);
+                match try_write(&minimal, last_saved.as_deref()) {
+                    Ok(true) => {
+                        TRIM_LEVEL.with(|slot| slot.set(Trim::Minimal));
+                        LAST_SAVED.with(|slot| *slot.borrow_mut() = Some(minimal));
+                        return SaveOutcome::SavedMinimal;
+                    }
+                    Ok(false) => {}
+                    Err(outcome) => return outcome,
+                }
+            }
         }
     }
     SaveOutcome::Failed
@@ -894,6 +1071,151 @@ pub fn save_encoded(encoded: &str, data: &AppData) -> SaveOutcome {
 #[cfg(not(target_arch = "wasm32"))]
 pub fn save_encoded(_encoded: &str, _data: &AppData) -> SaveOutcome {
     SaveOutcome::Saved
+}
+
+/// One queued save: how to read the latest state, and
+/// where to report the outcome.
+type PendingSave = (Box<dyn FnOnce() -> AppData>, Box<dyn FnOnce(SaveOutcome)>);
+
+thread_local! {
+    /// The coalesced save waiting out [`SAVE_DEBOUNCE_MS`]:
+    /// how to read the latest state and where to report the
+    /// outcome. A newer [`queue_save`] replaces both, so a
+    /// burst of changes encodes and writes once, from the
+    /// newest state, instead of encoding the whole document
+    /// (profiles, history, feed cache, playlist items) and
+    /// synchronously writing `localStorage` on every change.
+    static PENDING_SAVE: std::cell::RefCell<Option<PendingSave>> =
+        const { std::cell::RefCell::new(None) };
+    /// Whether the debounce timer is already running for the
+    /// current burst; the save lands at most
+    /// [`SAVE_DEBOUNCE_MS`] after the burst's first change,
+    /// so continuous changes still persist twice a second
+    /// rather than being postponed indefinitely.
+    static SAVE_TIMER_SCHEDULED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Whether the page-hide flush hooks are installed.
+    static FLUSH_HOOKS_INSTALLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Queues a save of the state `read` returns when the
+/// debounce fires, reporting the outcome to `on_outcome`.
+/// Reading lazily means queueing itself is O(1): no clone,
+/// no encode, no write per change. The tab session and feed
+/// cache ride along from their thread-locals at flush time,
+/// so they are the newest too. On the host there is no
+/// timer; the pending save waits for [`flush_pending_save`].
+pub fn queue_save(
+    read: impl FnOnce() -> AppData + 'static,
+    on_outcome: impl FnOnce(SaveOutcome) + 'static,
+) {
+    PENDING_SAVE.with(|slot| *slot.borrow_mut() = Some((Box::new(read), Box::new(on_outcome))));
+    #[cfg(target_arch = "wasm32")]
+    {
+        install_flush_hooks();
+        schedule_save_timer();
+    }
+}
+
+/// Saves the queued state now, if any. Called by the
+/// debounce timer and by the page-hide hooks, so closing or
+/// backgrounding the tab inside the debounce window does
+/// not lose the burst. Safe to call with nothing queued.
+pub fn flush_pending_save() {
+    SAVE_TIMER_SCHEDULED.with(|slot| slot.set(false));
+    let pending = PENDING_SAVE.with(|slot| slot.borrow_mut().take());
+    if let Some((read, on_outcome)) = pending {
+        let data = read();
+        let outcome = save_encoded(&encode(&data), &data);
+        on_outcome(outcome);
+    }
+}
+
+/// Starts the debounce timer unless one is already running
+/// for this burst. If scheduling is impossible (no window),
+/// flushes immediately rather than stranding the save.
+#[cfg(target_arch = "wasm32")]
+fn schedule_save_timer() {
+    use leptos::web_sys::js_sys::{Function, Reflect};
+    use wasm_bindgen::{JsCast, JsValue};
+    if SAVE_TIMER_SCHEDULED.with(std::cell::Cell::get) {
+        return;
+    }
+    SAVE_TIMER_SCHEDULED.with(|slot| slot.set(true));
+    let scheduled = (|| {
+        let window = leptos::web_sys::window().map(JsValue::from)?;
+        let set_timeout = Reflect::get(&window, &JsValue::from_str("setTimeout"))
+            .ok()?
+            .dyn_into::<Function>()
+            .ok()?;
+        let callback = wasm_bindgen::closure::Closure::once_into_js(|| {
+            flush_pending_save();
+            JsValue::UNDEFINED
+        });
+        set_timeout
+            .call2(
+                &window,
+                &callback,
+                &JsValue::from_f64(f64::from(SAVE_DEBOUNCE_MS)),
+            )
+            .ok()
+    })();
+    if scheduled.is_none() {
+        flush_pending_save();
+    }
+}
+
+/// Installs the flush hooks once: `pagehide` (tab close,
+/// navigation, mobile Safari) and `visibilitychange` to
+/// hidden (backgrounding, where the OS may kill the tab
+/// without a pagehide). Both flush synchronously, which
+/// `localStorage` allows in these handlers.
+#[cfg(target_arch = "wasm32")]
+fn install_flush_hooks() {
+    use leptos::web_sys::js_sys::{Function, Reflect};
+    use wasm_bindgen::{JsCast, JsValue};
+    if FLUSH_HOOKS_INSTALLED.with(std::cell::Cell::get) {
+        return;
+    }
+    FLUSH_HOOKS_INSTALLED.with(|slot| slot.set(true));
+    let Some(window) = leptos::web_sys::window().map(JsValue::from) else {
+        return;
+    };
+    let add_listener = |target: &JsValue, event: &str, callback: JsValue| {
+        if let Ok(add) = Reflect::get(target, &JsValue::from_str("addEventListener"))
+            .and_then(|function| function.dyn_into::<Function>().map_err(|_| JsValue::NULL))
+        {
+            let _ = add.call2(target, &JsValue::from_str(event), &callback);
+        }
+    };
+    let on_page_hide = wasm_bindgen::closure::Closure::<dyn FnMut()>::new(flush_pending_save);
+    add_listener(
+        &window,
+        "pagehide",
+        on_page_hide.as_ref().unchecked_ref::<JsValue>().clone(),
+    );
+    // The listeners live as long as the app.
+    on_page_hide.forget();
+    if let Ok(document) = Reflect::get(&window, &JsValue::from_str("document")) {
+        if !document.is_null() && !document.is_undefined() {
+            let document_for_check = document.clone();
+            let on_visibility = wasm_bindgen::closure::Closure::<dyn FnMut()>::new(move || {
+                let hidden =
+                    Reflect::get(&document_for_check, &JsValue::from_str("visibilityState"))
+                        .ok()
+                        .and_then(|state| state.as_string())
+                        .is_some_and(|state| state == "hidden");
+                if hidden {
+                    flush_pending_save();
+                }
+            });
+            add_listener(
+                &document,
+                "visibilitychange",
+                on_visibility.as_ref().unchecked_ref::<JsValue>().clone(),
+            );
+            on_visibility.forget();
+        }
+    }
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -906,19 +1228,26 @@ fn storage() -> Option<wasm_bindgen::JsValue> {
     (!storage.is_null() && !storage.is_undefined()).then_some(storage)
 }
 
+/// Reads one key: `Ok(None)` absent, `Err(())` storage
+/// blocked or throwing. The two must not merge: absent is a
+/// first run, blocked is a save that will fail.
 #[cfg(target_arch = "wasm32")]
-fn storage_get(key: &str) -> Option<String> {
+fn storage_read(key: &str) -> Result<Option<String>, ()> {
     use leptos::web_sys::js_sys::{Function, Reflect};
     use wasm_bindgen::{JsCast, JsValue};
-    let storage = storage()?;
+    let storage = storage().ok_or(())?;
     let get_item = Reflect::get(&storage, &JsValue::from_str("getItem"))
-        .ok()?
+        .map_err(|_| ())?
         .dyn_into::<Function>()
-        .ok()?;
-    get_item
+        .map_err(|_| ())?;
+    let value = get_item
         .call1(&storage, &JsValue::from_str(key))
-        .ok()?
-        .as_string()
+        .map_err(|_| ())?;
+    if value.is_null() || value.is_undefined() {
+        Ok(None)
+    } else {
+        value.as_string().map(Some).ok_or(())
+    }
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -1474,6 +1803,113 @@ mod tests {
             saved["playlists"][0]["videos"].as_array().map(Vec::len),
             Some(MAX_PLAYLIST_VIDEOS)
         );
+    }
+
+    #[test]
+    fn decode_caps_profiles_subscriptions_playlists_and_settings() {
+        // A runaway document: more profiles, subscriptions,
+        // playlists, and settings keys than any real state,
+        // plus duplicate profile/subscription IDs and blob
+        // fields. Settings and profiles survive every trim
+        // level, so uncapped this would quota-fail even the
+        // minimal save forever.
+        let profiles: Vec<Value> = (0..MAX_PROFILES + 5)
+            .map(|index| {
+                json!({
+                    "_id": format!("p{index}"), "name": "P",
+                    // Blob fields only on the first profile:
+                    // one per profile would make the fixture
+                    // itself hundreds of megabytes.
+                    "blob": if index == 0 {
+                        "x".repeat(MAX_PROFILE_FIELD_BYTES + 1)
+                    } else {
+                        String::new()
+                    },
+                    "subscriptions": [
+                        {"id": "UC1", "name": "First"},
+                        {"id": "UC1", "name": "Duplicate"},
+                        {"id": "UC2", "thumbnail": if index == 0 {
+                            "x".repeat(MAX_PROFILE_FIELD_BYTES + 1)
+                        } else {
+                            String::new()
+                        }},
+                    ],
+                })
+            })
+            .chain([json!({"_id": "p0", "name": "Duplicate profile"})])
+            .collect();
+        let mut settings = serde_json::Map::new();
+        for index in 0..MAX_SETTINGS_KEYS + 5 {
+            settings.insert(format!("key{index}"), json!(index));
+        }
+        settings.insert("blob".into(), json!("x".repeat(MAX_SETTING_BYTES + 1)));
+        let playlists: Vec<Value> = (0..MAX_PLAYLISTS + 5)
+            .map(|index| json!({"_id": format!("pl{index}"), "playlistName": "L"}))
+            .collect();
+        let raw = json!({
+            "version": SCHEMA_VERSION,
+            "activeProfileId": "p0",
+            "profiles": profiles,
+            "settings": Value::Object(settings),
+            "playlists": playlists,
+        })
+        .to_string();
+        let LoadOutcome::Loaded(loaded) = decode(&raw) else {
+            panic!("capped document must decode");
+        };
+        assert_eq!(loaded.profiles.len(), MAX_PROFILES);
+        // Duplicate profile ID kept the first, not the last.
+        assert_eq!(loaded.profiles[0].name, "P");
+        // Duplicate subscription kept the first; blob fields
+        // dropped from profile and subscription alike.
+        let subscriptions = &loaded.profiles[0].subscriptions;
+        assert_eq!(subscriptions.len(), 2);
+        assert_eq!(subscriptions[0]["name"], json!("First"));
+        assert!(subscriptions[1].get("thumbnail").is_none());
+        assert!(loaded.profiles[0].extras.get("blob").is_none());
+        assert_eq!(loaded.playlists.len(), MAX_PLAYLISTS);
+        assert_eq!(loaded.settings.len(), MAX_SETTINGS_KEYS);
+        assert!(loaded.setting("blob").is_none());
+        // The capped state re-encodes far smaller than the
+        // runaway document it came from.
+        assert!(encode(&loaded).len() < raw.len() / 2);
+    }
+
+    #[test]
+    fn queued_saves_coalesce_to_the_newest_state() {
+        use std::cell::Cell;
+        use std::rc::Rc;
+        let first_reads = Rc::new(Cell::new(0));
+        let second_reads = Rc::new(Cell::new(0));
+        let outcomes = Rc::new(std::cell::RefCell::new(Vec::new()));
+        let counter = Rc::clone(&first_reads);
+        queue_save(
+            move || {
+                counter.set(counter.get() + 1);
+                sample()
+            },
+            |_| panic!("a replaced queue must not report"),
+        );
+        let counter = Rc::clone(&second_reads);
+        let sink = Rc::clone(&outcomes);
+        queue_save(
+            move || {
+                counter.set(counter.get() + 1);
+                sample()
+            },
+            move |outcome| sink.borrow_mut().push(outcome),
+        );
+        // Nothing encoded or read until the flush.
+        assert_eq!(first_reads.get(), 0);
+        assert_eq!(second_reads.get(), 0);
+        flush_pending_save();
+        assert_eq!(first_reads.get(), 0, "the stale queue never reads");
+        assert_eq!(second_reads.get(), 1);
+        assert_eq!(*outcomes.borrow(), vec![SaveOutcome::Saved]);
+        // A second flush with nothing queued is a no-op.
+        flush_pending_save();
+        assert_eq!(second_reads.get(), 1);
+        assert_eq!(outcomes.borrow().len(), 1);
     }
 
     #[test]

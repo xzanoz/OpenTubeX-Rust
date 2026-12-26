@@ -2769,7 +2769,7 @@ pub fn subscription_channels(data: &AppData, feed: &str) -> Vec<FeedChannel> {
         .iter()
         .filter_map(|channel| {
             let id = channel.get("id").and_then(Value::as_str)?;
-            if id.is_empty() || !seen.insert(id.to_owned()) {
+            if id.is_empty() {
                 return None;
             }
             let enabled = !matches!(feed, "videos" | "shorts" | "live" | "posts")
@@ -2777,7 +2777,13 @@ pub fn subscription_channels(data: &AppData, feed: &str) -> Vec<FeedChannel> {
                     None => true,
                     Some(types) => types.iter().any(|kind| kind.as_str() == Some(feed)),
                 };
-            enabled.then(|| FeedChannel {
+            // Dedupe after the feed check: a duplicate entry
+            // that opted out of this feed must not shadow a
+            // later duplicate that opted in.
+            if !enabled || !seen.insert(id.to_owned()) {
+                return None;
+            }
+            Some(FeedChannel {
                 id: id.to_owned(),
                 name: channel
                     .get("name")
@@ -3075,15 +3081,24 @@ pub fn invidious_trending_document(doc: &Value, now_ms: i64) -> Result<Value, St
     let Some(rows) = doc.as_array() else {
         return Err("trending feed answer is not a list".to_owned());
     };
-    let mut videos = Vec::new();
+    let mut listed = Vec::new();
     for row in rows {
-        if row.get("type").and_then(Value::as_str) != Some("video") {
+        if row.get("type").and_then(Value::as_str) != Some("video")
+            || row
+                .get("videoId")
+                .and_then(Value::as_str)
+                .is_none_or(str::is_empty)
+        {
             continue;
         }
         let mut row = row.clone();
         normalize_feed_row(&mut row, None, "videos", now_ms);
-        merge_page_items(&mut videos, &[row]);
+        listed.push(row);
     }
+    // One merge for the whole list: merging row by row
+    // rebuilds the seen-ID set each time (quadratic).
+    let mut videos = Vec::new();
+    merge_page_items(&mut videos, &listed);
     Ok(serde_json::json!({ "videos": videos }))
 }
 
@@ -3095,7 +3110,7 @@ fn innertube_feed_rows(raw: &Value, channel: Option<&FeedChannel>) -> (Vec<Value
     let mut rows = Vec::new();
     let mut continuation = None;
     collect_search_rows(raw, &mut rows, &mut continuation);
-    let mut videos = Vec::new();
+    let mut listed = Vec::new();
     for mut row in rows {
         if row.get("type").and_then(Value::as_str) != Some("video") {
             continue;
@@ -3114,8 +3129,12 @@ fn innertube_feed_rows(raw: &Value, channel: Option<&FeedChannel>) -> (Vec<Value
                 }
             }
         }
-        merge_page_items(&mut videos, &[row]);
+        listed.push(row);
     }
+    // One merge for the whole answer, not one per row (each
+    // merge rebuilds the seen-ID set: quadratic).
+    let mut videos = Vec::new();
+    merge_page_items(&mut videos, &listed);
     (videos, continuation)
 }
 
@@ -3324,9 +3343,15 @@ fn normalize_feed_row(row: &mut Value, channel_id: Option<&str>, feed: &str, now
         object.remove("published");
         object.remove("premiereTimestamp");
     }
-    if object.get("authorId").and_then(Value::as_str) == Some("") {
+    let author_id_known = object
+        .get("authorId")
+        .and_then(Value::as_str)
+        .is_some_and(|id| !id.is_empty());
+    if !author_id_known {
         // `normalizeOneInvidiousVideoAttributes`: an empty author
-        // ID takes the fallback, or null when there is none.
+        // ID takes the fallback, or null when there is none. A
+        // missing/null/non-string ID is the same hole, so it
+        // takes the known channel too instead of staying blank.
         let author_id = channel_id
             .filter(|id| !id.is_empty())
             .map(|id| Value::String(id.to_owned()))
@@ -3343,18 +3368,25 @@ fn normalize_feed_row(row: &mut Value, channel_id: Option<&str>, feed: &str, now
     let live = flag(object, "liveNow");
     object.insert("isPremiere".into(), Value::Bool(live && premiere.is_some()));
     if feed != "shorts" {
+        // Epoch seconds stay below 1e10 until 2286 while
+        // milliseconds passed it in 1970, so magnitude tells
+        // the two apart (the model's `epoch_ms` rule); an
+        // instance already sending milliseconds must not be
+        // scaled into the far future.
+        let epoch_ms = |time: f64| {
+            let ms = if time < 10_000_000_000.0 {
+                time * 1000.0
+            } else {
+                time
+            };
+            ms.is_finite().then_some(ms)
+        };
         let published_ms = if live && now_ms > 0 {
             Some(now_ms as f64)
         } else if flag(object, "isUpcoming") {
-            premiere.map(|time| time * 1000.0)
+            premiere.and_then(epoch_ms)
         } else {
-            seconds(object, "published").map(|time| {
-                if time < 10_000_000_000.0 {
-                    time * 1000.0
-                } else {
-                    time
-                }
-            })
+            seconds(object, "published").and_then(epoch_ms)
         };
         if let Some(published_ms) = published_ms {
             object.insert("published".into(), serde_json::json!(published_ms));
@@ -3376,18 +3408,30 @@ pub fn popular_feed_document(doc: &Value, now_ms: i64) -> Result<Value, String> 
     let Some(rows) = doc.as_array() else {
         return Err("popular feed answer is not a list".to_owned());
     };
-    let mut results = Vec::new();
+    let mut listed = Vec::new();
     for row in rows {
         let kind = row.get("type").and_then(Value::as_str).unwrap_or_default();
         if !matches!(kind, "video" | "shortVideo" | "channel" | "playlist") {
+            continue;
+        }
+        // An id-less video row is a blank card that dedupe can
+        // never collapse; drop it.
+        if matches!(kind, "video" | "shortVideo")
+            && row
+                .get("videoId")
+                .and_then(Value::as_str)
+                .is_none_or(str::is_empty)
+        {
             continue;
         }
         let mut row = row.clone();
         if matches!(kind, "video" | "shortVideo") {
             normalize_feed_row(&mut row, None, "videos", now_ms);
         }
-        merge_page_items(&mut results, &[row]);
+        listed.push(row);
     }
+    let mut results = Vec::new();
+    merge_page_items(&mut results, &listed);
     let videos: Vec<Value> = results
         .iter()
         .filter(|row| {
@@ -3423,20 +3467,24 @@ pub fn subscription_feed_document(
     now_ms: i64,
 ) -> Value {
     let channel_count = answers.len();
-    let mut videos: Vec<Value> = Vec::new();
+    let mut listed: Vec<Value> = Vec::new();
     let mut errors = Vec::new();
     for (channel, answer) in answers {
         let rows = answer.and_then(|doc| channel_feed_rows(&doc, &channel, feed, now_ms));
         match rows {
-            Ok(rows) => {
-                merge_page_items(&mut videos, &rows);
-            }
+            Ok(rows) => listed.extend(rows),
             Err(error) => errors.push(serde_json::json!({
                 "channelId": channel.id,
                 "error": error,
             })),
         }
     }
+    // One merge for every channel's rows: merging per channel
+    // rebuilds the seen-ID set from the whole feed each time,
+    // quadratic in channels x videos on a large subscription
+    // list. Answer order (and so dedupe's first-wins) is kept.
+    let mut videos: Vec<Value> = Vec::new();
+    merge_page_items(&mut videos, &listed);
     if feed != "posts" {
         // Stable: equal/undated rows keep answer order.
         videos.sort_by(|a, b| {
@@ -3482,11 +3530,20 @@ fn channel_feed_rows(
         return Ok(rows
             .iter()
             .filter(|row| {
-                feed == "posts"
-                    || matches!(
-                        row.get("type").and_then(Value::as_str),
-                        Some("video" | "shortVideo") | None
-                    )
+                // A non-object row, or a video row without an
+                // ID, renders as a blank card and counts as a
+                // successful answer, suppressing the backend
+                // retry; drop it like the Innertube parser,
+                // which never emits an id-less row.
+                row.is_object()
+                    && (feed == "posts"
+                        || (matches!(
+                            row.get("type").and_then(Value::as_str),
+                            Some("video" | "shortVideo") | None
+                        ) && row
+                            .get("videoId")
+                            .and_then(Value::as_str)
+                            .is_some_and(|id| !id.is_empty())))
             })
             .map(|row| {
                 let mut row = row.clone();
@@ -3631,6 +3688,9 @@ pub fn feed_retry_plan(
 /// out; first-appearance order is kept.
 pub fn merge_recommendation_candidates(rows: &[Value]) -> Vec<Value> {
     let mut merged: Vec<Value> = Vec::new();
+    // Index by video ID: candidates run to hundreds of rows
+    // and a linear scan per row is quadratic.
+    let mut index: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     for row in rows {
         let Some(id) = row
             .get("videoId")
@@ -3639,18 +3699,17 @@ pub fn merge_recommendation_candidates(rows: &[Value]) -> Vec<Value> {
         else {
             continue;
         };
-        let Some(existing) = merged
-            .iter_mut()
-            .find(|seen| seen.get("videoId").and_then(Value::as_str) == Some(id))
-        else {
+        let Some(&slot) = index.get(id) else {
             let mut row = row.clone();
             if let Some(object) = row.as_object_mut() {
                 let sources = dedupe_recommendation_sources(object.get("recommendationSources"));
                 object.insert("recommendationSources".into(), Value::Array(sources));
             }
+            index.insert(id.to_owned(), merged.len());
             merged.push(row);
             continue;
         };
+        let existing = &mut merged[slot];
         let (Some(target), Some(source)) = (existing.as_object_mut(), row.as_object()) else {
             continue;
         };
@@ -3765,6 +3824,11 @@ pub fn merge_feed_documents(primary: &Value, fallback: &Value) -> Value {
     let mut errors: Vec<Value> = Vec::new();
     for error in fallback_errors {
         let id = error.get("channelId").and_then(Value::as_str);
+        // Unnamed errors dedupe by whole value, like the
+        // primary side below, instead of stacking repeats.
+        if id.is_none() && errors.contains(error) {
+            continue;
+        }
         match errors
             .iter_mut()
             .find(|seen| seen.get("channelId").and_then(Value::as_str) == id && id.is_some())
@@ -8889,9 +8953,22 @@ pub enum FeedCacheError {
 }
 
 fn feed_cache_id_valid(id: &str) -> bool {
-    ["rss:", "platform:"]
-        .iter()
-        .any(|prefix| id.starts_with(prefix) && id.len() > prefix.len())
+    // An `rss:` id embeds the feed URL and is persisted, so a
+    // URL carrying userinfo (`https://user:pass@host/…`) must
+    // never become a cache id: the credential would be stored
+    // with the cache entry. Such a feed simply does not cache.
+    let credentialed = id
+        .strip_prefix("rss:")
+        .and_then(|url| url.split_once("://"))
+        .is_some_and(|(_, rest)| {
+            rest.split(['/', '?', '#'])
+                .next()
+                .is_some_and(|authority| authority.contains('@'))
+        });
+    !credentialed
+        && ["rss:", "platform:"]
+            .iter()
+            .any(|prefix| id.starts_with(prefix) && id.len() > prefix.len())
         && id.len() <= 4096
         && !id.chars().any(char::is_control)
 }
@@ -11406,6 +11483,90 @@ mod tests {
     }
 
     #[test]
+    fn feed_rows_drop_malformed_and_fill_missing_author() {
+        // A duplicate subscription entry that opted out of
+        // videos must not shadow a later duplicate that opted
+        // in.
+        let mut data = AppData::default();
+        data.profiles[0].subscriptions = vec![
+            json!({ "id": "UCdup", "name": "Off", "feedTypes": ["shorts"] }),
+            json!({ "id": "UCdup", "name": "On" }),
+        ];
+        assert_eq!(
+            subscription_channels(&data, "videos"),
+            [FeedChannel {
+                id: "UCdup".into(),
+                name: "On".into()
+            }]
+        );
+
+        let channel = FeedChannel {
+            id: "UCaaa".into(),
+            name: "A".into(),
+        };
+        let doc = subscription_feed_document(
+            vec![(
+                channel,
+                Ok(json!({ "videos": [
+                    null,
+                    "junk",
+                    { "type": "video", "title": "No id" },
+                    { "type": "video", "videoId": "", "title": "Empty id" },
+                    { "type": "video", "videoId": "ok", "authorId": null,
+                      "published": 1_700_000_000 },
+                    { "type": "video", "videoId": "premiere", "isUpcoming": true,
+                      "premiereTimestamp": 1_800_000_000_000_i64 },
+                ] })),
+            )],
+            "videos",
+            1_700_100_000_000,
+        );
+        let videos = doc["videos"].as_array().unwrap();
+        let ids: Vec<&str> = videos
+            .iter()
+            .map(|video| video["videoId"].as_str().unwrap())
+            .collect();
+        // Malformed rows are gone, so they cannot pose as a
+        // successful answer; the premiere sorts by its real
+        // (already-milliseconds) time, not scaled again.
+        assert_eq!(ids, ["premiere", "ok"]);
+        assert_eq!(videos[0]["published"], json!(1_800_000_000_000.0));
+        // A null authorId takes the known channel.
+        assert_eq!(videos[1]["authorId"], "UCaaa");
+
+        // Id-less rows drop from trending/popular too.
+        let trending = invidious_trending_document(
+            &json!([
+                { "type": "video", "title": "No id" },
+                { "type": "video", "videoId": "t1" },
+            ]),
+            0,
+        )
+        .unwrap();
+        assert_eq!(trending["videos"].as_array().unwrap().len(), 1);
+        let popular = popular_feed_document(
+            &json!([
+                { "type": "video", "title": "No id" },
+                { "type": "shortVideo", "videoId": "" },
+                { "type": "video", "videoId": "p1" },
+            ]),
+            0,
+        )
+        .unwrap();
+        assert_eq!(popular["videos"].as_array().unwrap().len(), 1);
+
+        // Duplicate unnamed fallback errors banner once.
+        let merged = merge_feed_documents(
+            &json!({ "videos": [], "channelCount": 1, "errors": [] }),
+            &json!({
+                "videos": [], "channelCount": 1,
+                "errors": [{ "error": "down" }, { "error": "down" }]
+            }),
+        );
+        assert_eq!(merged["failedCount"], json!(1));
+    }
+
+    #[test]
     fn feed_backend_plans_mirror_the_js_sources() {
         let mut data = AppData::default();
         // Plain browser: Popular, the subscription feed, and
@@ -13320,6 +13481,26 @@ mod tests {
         // Non-feed documents are not cache entries.
         assert_eq!(FeedCache::from_value(&json!({ "_id": "rss:" })), None);
         assert_eq!(FeedCache::from_value(&json!({ "_id": "profiles:1" })), None);
+        // A feed URL carrying credentials never becomes a
+        // persisted cache id.
+        assert_eq!(
+            FeedCache::from_value(&json!({
+                "_id": "rss:https://user:pass@example.com/feed",
+                "items": [{ "videoId": "a" }],
+            })),
+            None
+        );
+        assert_eq!(
+            feed_cache_after_response(
+                None,
+                "rss:https://user:pass@example.com/feed",
+                200,
+                &[],
+                Some((vec![], vec![])),
+                1_000,
+            ),
+            Err(FeedCacheError::InvalidId)
+        );
         // The persist entry shape carries everything, timestamp
         // included.
         let entry = cached.to_persist_entry();

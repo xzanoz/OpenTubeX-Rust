@@ -179,9 +179,16 @@ pub fn merge_rss_feeds(
 /// above whatever rows exist once settled, and append to an
 /// existing failure. While loading they wait for the settled
 /// render the shell makes next.
-fn status_with_rss_errors(status: FeedStatus, errors: Vec<String>) -> FeedStatus {
+fn status_with_rss_errors(status: FeedStatus, mut errors: Vec<String>) -> FeedStatus {
     if errors.is_empty() || status == FeedStatus::Loading {
         return status;
+    }
+    // Cap the banner like the shell's per-channel error lines,
+    // so hundreds of dead subscriptions do not bury the feed.
+    if errors.len() > 5 {
+        let rest = errors.len() - 5;
+        errors.truncate(5);
+        errors.push(format!("\u{2026}and {rest} more channel errors"));
     }
     let joined = errors.join("\n");
     match status {
@@ -228,13 +235,17 @@ fn sorted_newest_first(mut videos: Vec<VideoItem>) -> Vec<VideoItem> {
 /// Whole days since the Unix epoch for `ms` shifted by the viewer's
 /// UTC offset, so "today" follows local midnight, not UTC.
 fn local_day(ms: i64, utc_offset_minutes: i32) -> i64 {
-    (ms + i64::from(utc_offset_minutes) * 60_000).div_euclid(DAY_MS)
+    // Saturating: a stored/imported timestamp near the i64
+    // extremes must not overflow (panic in debug, wrap to the
+    // opposite era in release) on the offset shift.
+    ms.saturating_add(i64::from(utc_offset_minutes) * 60_000)
+        .div_euclid(DAY_MS)
 }
 
 /// `YYYY-MM-DD` for a day count since the Unix epoch
 /// (Howard Hinnant's civil-from-days algorithm).
 fn date_label(day: i64) -> String {
-    let z = day + 719_468;
+    let z = day.saturating_add(719_468);
     let era = z.div_euclid(146_097);
     let day_of_era = z.rem_euclid(146_097);
     let year_of_era =
@@ -261,14 +272,21 @@ pub fn group_by_day(
     utc_offset_minutes: i32,
 ) -> Vec<FeedGroup> {
     let today = local_day(now_ms, utc_offset_minutes);
+    let yesterday = today.saturating_sub(1);
     let mut days: Vec<(Option<i64>, Vec<VideoItem>)> = Vec::new();
+    // Index by day: a long cached feed spans many days, and a
+    // linear scan per video is quadratic in the feed size.
+    let mut index: std::collections::HashMap<Option<i64>, usize> = std::collections::HashMap::new();
     for video in sorted_newest_first(deduped(videos)) {
         let day = video
             .published_ms
             .map(|ms| local_day(ms, utc_offset_minutes));
-        match days.iter_mut().find(|(known, _)| *known == day) {
-            Some((_, group)) => group.push(video),
-            None => days.push((day, vec![video])),
+        match index.get(&day) {
+            Some(&slot) => days[slot].1.push(video),
+            None => {
+                index.insert(day, days.len());
+                days.push((day, vec![video]));
+            }
         }
     }
     // Newest day first, undated last; stable for equal keys.
@@ -278,7 +296,9 @@ pub fn group_by_day(
             href: None,
             label: match day {
                 Some(day) if day == today => tr("Search Filters.Time.Today", "Today"),
-                Some(day) if day == today - 1 => tr("Global.Yesterday", "Yesterday"),
+                Some(day) if day == yesterday && day != today => {
+                    tr("Global.Yesterday", "Yesterday")
+                }
                 Some(day) => date_label(day),
                 None => tr("Global.Unknown date", "Unknown date"),
             },
@@ -294,37 +314,48 @@ pub fn group_by_day(
 /// A label or channel link missing on a channel's first entry is
 /// filled in from a later entry of the same channel.
 pub fn group_by_channel(videos: Vec<VideoItem>) -> Vec<FeedGroup> {
-    let mut channels: Vec<(String, FeedGroup)> = Vec::new();
+    // (label still the placeholder, group) in first-seen order,
+    // indexed by (keyed-by-id, key): an id-less channel named
+    // like another channel's ID is a different channel, and a
+    // channel really named "Unknown channel" keeps its name
+    // instead of being overwritten by a later row's author.
+    // The index keeps grouping linear in the feed size.
+    let mut channels: Vec<(bool, FeedGroup)> = Vec::new();
+    let mut index: std::collections::HashMap<(bool, String), usize> =
+        std::collections::HashMap::new();
     for video in sorted_newest_first(deduped(videos)) {
         let key = if video.author_id.is_empty() {
-            video.author.clone()
+            (false, video.author.clone())
         } else {
-            video.author_id.clone()
+            (true, video.author_id.clone())
         };
-        match channels.iter_mut().find(|(known, _)| *known == key) {
-            Some((_, group)) => {
+        match index.get(&key) {
+            Some(&slot) => {
+                let (placeholder, group) = &mut channels[slot];
                 if group.href.is_none() {
                     group.href = channel_href(&video.author_id);
                 }
-                if group.label == tr("Stats.Unknown channel", "Unknown channel")
-                    && !video.author.is_empty()
-                {
+                if *placeholder && !video.author.is_empty() {
                     group.label = video.author.clone();
+                    *placeholder = false;
                 }
                 group.videos.push(video);
             }
-            None => channels.push((
-                key,
-                FeedGroup {
-                    href: channel_href(&video.author_id),
-                    label: if video.author.is_empty() {
-                        tr("Stats.Unknown channel", "Unknown channel")
-                    } else {
-                        video.author.clone()
+            None => {
+                index.insert(key, channels.len());
+                channels.push((
+                    video.author.is_empty(),
+                    FeedGroup {
+                        href: channel_href(&video.author_id),
+                        label: if video.author.is_empty() {
+                            tr("Stats.Unknown channel", "Unknown channel")
+                        } else {
+                            video.author.clone()
+                        },
+                        videos: vec![video],
                     },
-                    videos: vec![video],
-                },
-            )),
+                ));
+            }
         }
     }
     channels.into_iter().map(|(_, group)| group).collect()
@@ -535,7 +566,7 @@ fn RecommendationSection(
                                 class="feed-load-more"
                                 on:click=move |_| {
                                     set_rec_limit.update(|limit| {
-                                        *limit += RECOMMENDATIONS_PAGE_SIZE
+                                        *limit = limit.saturating_add(RECOMMENDATIONS_PAGE_SIZE)
                                     })
                                 }
                             >
@@ -614,7 +645,7 @@ pub fn Home(
                                 type="button"
                                 class="feed-load-more"
                                 on:click=move |_| {
-                                    set_limit.update(|limit| *limit += SUBSCRIPTIONS_PAGE_SIZE)
+                                    set_limit.update(|limit| *limit = limit.saturating_add(SUBSCRIPTIONS_PAGE_SIZE))
                                 }
                             >
                                 {tr("Subscriptions.Load More Videos", "Load More Videos")}
@@ -684,7 +715,7 @@ pub fn Subscriptions(
                             type="button"
                             class="feed-load-more"
                             on:click=move |_| {
-                                set_limit.update(|limit| *limit += SUBSCRIPTIONS_PAGE_SIZE)
+                                set_limit.update(|limit| *limit = limit.saturating_add(SUBSCRIPTIONS_PAGE_SIZE))
                             }
                         >
                             {tr("Subscriptions.Load More Videos", "Load More Videos")}
@@ -1010,6 +1041,54 @@ mod tests {
         assert!(!has_more);
         let (shown, has_more) = recommendation_page(&[], RECOMMENDATIONS_PAGE_SIZE);
         assert!(shown.is_empty() && !has_more);
+    }
+
+    #[test]
+    fn extreme_timestamps_group_without_overflow() {
+        // A stored/imported timestamp at the i64 extremes (the
+        // model saturates huge JSON numbers there) must group,
+        // not panic or wrap into the opposite era.
+        let groups = group_by_day(
+            vec![
+                video("far", "A", "a", Some(i64::MAX)),
+                video("past", "A", "a", Some(i64::MIN)),
+            ],
+            i64::MAX,
+            840,
+        );
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0].videos[0].video_id, "far");
+        assert_eq!(groups[1].videos[0].video_id, "past");
+        let groups = group_by_day(vec![video("v", "A", "a", Some(i64::MIN))], i64::MIN, -720);
+        assert_eq!(groups[0].label, "Today");
+    }
+
+    #[test]
+    fn channel_groups_do_not_merge_on_name_id_collision() {
+        // An id-less channel named like another channel's ID is
+        // not that channel, and a channel really named like the
+        // placeholder keeps its name.
+        let groups = group_by_channel(vec![
+            video("1", "UCaaa", "", Some(NOW)),
+            video("2", "Real A", "UCaaa", Some(NOW - DAY_MS)),
+            video("3", "Unknown channel", "UCbbb", Some(NOW - 2 * DAY_MS)),
+            video("4", "Later Name", "UCbbb", Some(NOW - 3 * DAY_MS)),
+        ]);
+        let labels: Vec<&str> = groups.iter().map(|group| group.label.as_str()).collect();
+        assert_eq!(labels, ["UCaaa", "Real A", "Unknown channel"]);
+        assert_eq!(groups[0].href, None);
+        assert_eq!(groups[1].href.as_deref(), Some("#/channel/UCaaa"));
+        assert_eq!(groups[2].videos.len(), 2);
+    }
+
+    #[test]
+    fn rss_error_banner_caps_dead_channels() {
+        let errors: Vec<String> = (0..8).map(|index| format!("UC{index}: down")).collect();
+        let FeedStatus::Error(message) = status_with_rss_errors(FeedStatus::Ready, errors) else {
+            panic!("expected an error banner");
+        };
+        assert_eq!(message.lines().count(), 6);
+        assert!(message.ends_with("\u{2026}and 3 more channel errors"));
     }
 
     #[test]

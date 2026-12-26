@@ -3284,9 +3284,9 @@ fn run_download_bulk(
     action: &str,
     targets: Vec<i64>,
 ) {
-    let (row_action, status, verb) = match action {
-        "pause-all" => ("pause", "paused", "paused"),
-        _ => ("resume", "downloading", "resumed"),
+    let (row_action, verb) = match action {
+        "pause-all" => ("pause", "paused"),
+        _ => ("resume", "resumed"),
     };
     if targets.is_empty() {
         notice.set(format!("Nothing to {row_action}."));
@@ -3315,11 +3315,14 @@ fn run_download_bulk(
                     Ok(_) => true,
                     Err(_) => false,
                 };
-                if confirmed {
-                    data.update(|data| {
-                        apply_download_list_action(data, id, status);
-                    });
-                }
+                // Do not write the carrier status from the bulk
+                // reply: the shell's yt-dlp-download snapshot owns
+                // it (queued/pausing/downloading as they really
+                // are). Writing "downloading"/"paused" here could
+                // overwrite a queued snapshot that arrived first
+                // and freeze a stale status while waiting for a
+                // slot.
+                let _ = (data, id);
                 let mut progress = progress.borrow_mut();
                 progress.0 += 1;
                 if confirmed {
@@ -12856,28 +12859,24 @@ pub fn AppShell(#[prop(optional)] data: Option<AppData>) -> impl IntoView {
         // cache: a settled Home/Subscriptions fetch has just
         // refreshed the feed cache's rows and validators, which
         // only this save writes to `localStorage`.
-        Effect::new(move |previous: Option<String>| {
+        Effect::new(move |_| {
             let _ = fetch_cache.get();
             if web_tabs {
                 crate::persist::set_tab_state(persisted_tab_state(&tabs.get(), &active_tab.get()));
             }
-            let encoded = data.with(crate::persist::encode);
-            if previous.as_deref() != Some(encoded.as_str()) {
-                use crate::persist::SaveOutcome;
-                let outcome =
-                    data.with_untracked(|data| crate::persist::save_encoded(&encoded, data));
-                persist_status.set(match outcome {
-                    SaveOutcome::Saved => None,
-                    other => Some(other),
-                });
-                if outcome == SaveOutcome::Failed {
-                    // Do not record the document as saved: the
-                    // next change retries it instead of the
-                    // failure being forgotten until reload.
-                    return String::new();
-                }
-            }
-            encoded
+            // Track data changes without cloning/encoding per
+            // change; queue_save debounces bursts into one
+            // encode + write and flushes on page hide.
+            data.with(|_| ());
+            crate::persist::queue_save(
+                move || data.get_untracked(),
+                move |outcome| {
+                    persist_status.set(match outcome {
+                        crate::persist::SaveOutcome::Saved => None,
+                        other => Some(other),
+                    });
+                },
+            );
         });
     }
 

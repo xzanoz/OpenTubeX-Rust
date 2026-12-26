@@ -82,7 +82,22 @@ pub enum StoreError {
         size: usize,
         limit: usize,
     },
+    /// More child rows for one document than the store keeps
+    /// (see [`MAX_CHILDREN_PER_DOCUMENT`]).
+    TooManyChildren {
+        count: usize,
+        limit: usize,
+    },
 }
+
+/// Child rows kept for one document. Children are the
+/// members of a large document (playlist videos, history
+/// entries), so this sits far above any real member count
+/// and only bounds a runaway writer; the per-child size cap
+/// is [`crud::MAX_DOCUMENT_SIZE`], the same limit a whole
+/// document gets, so splitting a document into children
+/// cannot bypass it.
+pub const MAX_CHILDREN_PER_DOCUMENT: usize = 1_000_000;
 
 impl std::fmt::Display for StoreError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -90,6 +105,9 @@ impl std::fmt::Display for StoreError {
             StoreError::Sqlite(error) => write!(f, "{error}"),
             StoreError::DocumentTooLarge { size, limit } => {
                 write!(f, "document of {size} bytes exceeds limit of {limit} bytes")
+            }
+            StoreError::TooManyChildren { count, limit } => {
+                write!(f, "{count} child rows exceeds limit of {limit}")
             }
             StoreError::NewerSchema { found } => {
                 write!(
@@ -129,6 +147,7 @@ impl DocStore {
     }
 
     fn from_connection(conn: Connection) -> Result<Self> {
+        conn.execute_batch("PRAGMA busy_timeout = 5000")?;
         let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
         if version > SCHEMA_VERSION {
             return Err(StoreError::NewerSchema { found: version });
@@ -162,10 +181,15 @@ impl DocStore {
                 limit: crud::MAX_DOCUMENT_SIZE,
             });
         }
-        self.conn.execute(
+        let tx = self.conn.unchecked_transaction()?;
+        if !doc.has_children {
+            tx.execute("DELETE FROM children WHERE parent = ?", params![id])?;
+        }
+        tx.execute(
             "INSERT INTO docs (id, data, has_children) VALUES (?, ?, ?) ON CONFLICT (id) DO UPDATE SET data = excluded.data, has_children = excluded.has_children",
             params![id, doc.data, i64::from(doc.has_children)],
         )?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -205,7 +229,25 @@ impl DocStore {
     }
 
     /// Replaces all child rows of a document, in order.
+    /// Refuses more than [`MAX_CHILDREN_PER_DOCUMENT`] rows
+    /// or a row over [`crud::MAX_DOCUMENT_SIZE`] before
+    /// deleting anything, so a refused write keeps the old
+    /// rows.
     pub fn set_children(&mut self, parent: &DocId, children: &[String]) -> Result<()> {
+        if children.len() > MAX_CHILDREN_PER_DOCUMENT {
+            return Err(StoreError::TooManyChildren {
+                count: children.len(),
+                limit: MAX_CHILDREN_PER_DOCUMENT,
+            });
+        }
+        for child in children {
+            if child.len() > crud::MAX_DOCUMENT_SIZE {
+                return Err(StoreError::DocumentTooLarge {
+                    size: child.len(),
+                    limit: crud::MAX_DOCUMENT_SIZE,
+                });
+            }
+        }
         let tx = self.conn.transaction()?;
         tx.execute("DELETE FROM children WHERE parent = ?", params![parent])?;
         for (pos, data) in children.iter().enumerate() {
@@ -245,8 +287,15 @@ impl DocStore {
         Ok(value)
     }
 
-    /// Writes one `meta` value.
+    /// Writes one `meta` value, capped at
+    /// [`crud::MAX_DOCUMENT_SIZE`] like a document.
     pub fn set_meta(&self, key: &str, value: &str) -> Result<()> {
+        if value.len() > crud::MAX_DOCUMENT_SIZE {
+            return Err(StoreError::DocumentTooLarge {
+                size: value.len(),
+                limit: crud::MAX_DOCUMENT_SIZE,
+            });
+        }
         self.conn.execute(
             "INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value",
             params![key, value],
@@ -414,6 +463,79 @@ mod tests {
         assert!(store.remove(&id).unwrap());
         assert!(store.children(&id).unwrap().is_empty());
         assert!(!store.remove(&id).unwrap());
+    }
+
+    #[test]
+    fn upsert_without_children_clears_orphan_child_rows() {
+        let mut store = DocStore::open_in_memory().unwrap();
+        let id: DocId = "playlist".into();
+        store
+            .upsert(
+                &id,
+                &Doc {
+                    data: "{}".to_owned(),
+                    has_children: true,
+                },
+            )
+            .unwrap();
+        store
+            .set_children(&id, &["a".to_owned(), "b".to_owned()])
+            .unwrap();
+        // Replacing with a childless document must not leave
+        // the old members behind for member reads to
+        // resurrect.
+        store.upsert(&id, &doc("{\"v\":2}")).unwrap();
+        assert!(store.children(&id).unwrap().is_empty());
+        assert_eq!(store.get(&id).unwrap().unwrap().data, "{\"v\":2}");
+        // Replacing with a document that still has children
+        // keeps them (the crud update path).
+        store
+            .upsert(
+                &id,
+                &Doc {
+                    data: "{}".to_owned(),
+                    has_children: true,
+                },
+            )
+            .unwrap();
+        store.set_children(&id, &["z".to_owned()]).unwrap();
+        store
+            .upsert(
+                &id,
+                &Doc {
+                    data: "{\"v\":3}".to_owned(),
+                    has_children: true,
+                },
+            )
+            .unwrap();
+        assert_eq!(store.children(&id).unwrap(), ["z"]);
+    }
+
+    #[test]
+    fn child_and_meta_size_caps_refuse_without_losing_old_rows() {
+        let mut store = DocStore::open_in_memory().unwrap();
+        let id: DocId = "playlist".into();
+        store.set_children(&id, &["keep".to_owned()]).unwrap();
+        let oversized = "x".repeat(crate::crud::MAX_DOCUMENT_SIZE + 1);
+        // One oversized child refuses the whole write and
+        // the old rows survive.
+        assert!(matches!(
+            store.set_children(&id, &[oversized.clone()]),
+            Err(StoreError::DocumentTooLarge { .. })
+        ));
+        assert_eq!(store.children(&id).unwrap(), ["keep"]);
+        let too_many = vec![String::new(); MAX_CHILDREN_PER_DOCUMENT + 1];
+        assert!(matches!(
+            store.set_children(&id, &too_many),
+            Err(StoreError::TooManyChildren { .. })
+        ));
+        assert_eq!(store.children(&id).unwrap(), ["keep"]);
+        store.set_meta("state", "ready").unwrap();
+        assert!(matches!(
+            store.set_meta("state", &oversized),
+            Err(StoreError::DocumentTooLarge { .. })
+        ));
+        assert_eq!(store.get_meta("state").unwrap().as_deref(), Some("ready"));
     }
 
     #[test]

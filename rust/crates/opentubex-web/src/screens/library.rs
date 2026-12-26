@@ -70,11 +70,15 @@ pub struct HistoryEntry {
 
 impl HistoryEntry {
     pub fn from_value(doc: &Value) -> Self {
+        // Cap like the download rows: a synced or imported
+        // document is not trusted to keep titles and ids short,
+        // and every field mounts in a row or a filter option.
+        let capped = |keys: &[&str]| text(doc, keys).chars().take(255).collect();
         Self {
-            video_id: text(doc, &["videoId"]),
-            title: text(doc, &["title"]),
-            author: text(doc, &["author"]),
-            author_id: text(doc, &["authorId"]),
+            video_id: capped(&["videoId"]),
+            title: capped(&["title"]),
+            author: capped(&["author"]),
+            author_id: capped(&["authorId"]),
             time_watched_ms: number(doc, "timeWatched")
                 .unwrap_or(0)
                 .clamp(-8_640_000_000_000_000, 8_640_000_000_000_000),
@@ -170,23 +174,28 @@ pub fn group_history_by_day_sorted(
     utc_offset_minutes: i64,
     oldest_first: bool,
 ) -> Vec<HistoryDay> {
-    if oldest_first {
-        entries.sort_by(|a, b| a.time_watched_ms.cmp(&b.time_watched_ms));
-    } else {
-        entries.sort_by(|a, b| b.time_watched_ms.cmp(&a.time_watched_ms));
-    }
+    // Newest first for the dedupe, so a duplicate always collapses
+    // to its newest record; reversing afterwards gives the
+    // oldest-first order without keeping the stale copy instead.
+    entries.sort_by(|a, b| b.time_watched_ms.cmp(&a.time_watched_ms));
     let mut seen = std::collections::HashSet::new();
     entries.retain(|entry| seen.insert(entry.video_id.clone()));
+    if oldest_first {
+        entries.reverse();
+    }
     let today = day_index(now_ms, utc_offset_minutes);
     let mut days: Vec<HistoryDay> = Vec::new();
     for entry in entries {
         let index = day_index(entry.time_watched_ms, utc_offset_minutes);
+        let day_start_ms = index
+            .saturating_mul(DAY_MS)
+            .saturating_sub(utc_offset_minutes.saturating_mul(60_000));
         match days.last_mut() {
-            Some(day) if day.day_start_ms == index * DAY_MS - utc_offset_minutes * 60_000 => {
+            Some(day) if day.day_start_ms == day_start_ms => {
                 day.entries.push(entry);
             }
             _ => days.push(HistoryDay {
-                day_start_ms: index * DAY_MS - utc_offset_minutes * 60_000,
+                day_start_ms,
                 label: match today - index {
                     0 => tr("Search Filters.Time.Today", "Today"),
                     1 => tr("Global.Yesterday", "Yesterday"),
@@ -231,7 +240,9 @@ pub fn paginate_history_days(days: Vec<HistoryDay>, limit: usize) -> (Vec<Histor
 /// Local `HH:MM` an entry was watched, for the row's time line
 /// under its day heading.
 pub fn watched_time_label(time_watched_ms: i64, utc_offset_minutes: i64) -> String {
-    let local_ms = (time_watched_ms + utc_offset_minutes * 60_000).rem_euclid(DAY_MS);
+    let local_ms = time_watched_ms
+        .saturating_add(utc_offset_minutes.saturating_mul(60_000))
+        .rem_euclid(DAY_MS);
     format!("{:02}:{:02}", local_ms / 3_600_000, local_ms / 60_000 % 60)
 }
 
@@ -259,7 +270,10 @@ pub fn parse_history_date(value: &str, utc_offset_minutes: i64) -> Option<i64> {
     let part = |range: std::ops::Range<usize>| value.get(range)?.parse::<i64>().ok();
     let days = days_from_civil(part(0..4)?, part(5..7)?, part(8..10)?);
     // Rolled-over dates (Feb 30) do not round-trip.
-    (iso_date(days) == value).then(|| days * DAY_MS - utc_offset_minutes * 60_000)
+    (iso_date(days) == value).then(|| {
+        days.saturating_mul(DAY_MS)
+            .saturating_sub(utc_offset_minutes.saturating_mul(60_000))
+    })
 }
 
 /// Name to channel ID, `None` where different IDs share the name
@@ -316,9 +330,10 @@ fn history_channel_key(
 pub fn history_channels(entries: &[HistoryEntry]) -> Vec<(String, String)> {
     let ids_by_name = channel_ids_by_name(entries);
     let mut channels: Vec<(String, String)> = Vec::new();
+    let mut seen_keys = std::collections::HashSet::new();
     for entry in entries {
         let key = history_channel_key(entry, &ids_by_name);
-        if !key.is_empty() && !channels.iter().any(|(known, _)| *known == key) {
+        if !key.is_empty() && seen_keys.insert(key.clone()) {
             let name = if entry.author.is_empty() {
                 entry.author_id.clone()
             } else {
@@ -327,10 +342,14 @@ pub fn history_channels(entries: &[HistoryEntry]) -> Vec<(String, String)> {
             channels.push((key, name));
         }
     }
+    let mut name_counts: std::collections::HashMap<&str, usize> = Default::default();
+    for (_, name) in &channels {
+        *name_counts.entry(name.as_str()).or_default() += 1;
+    }
     let mut options: Vec<(String, String)> = channels
         .iter()
         .map(|(value, name)| {
-            let shared = channels.iter().filter(|(_, other)| other == name).count() > 1;
+            let shared = name_counts.get(name.as_str()).copied().unwrap_or(0) > 1;
             let label = if shared && value.starts_with("id:") {
                 format!("{name} ({})", &value[3..])
             } else {
@@ -1608,5 +1627,33 @@ mod tests {
 
         let (page, has_more) = paginate_history_days(Vec::new(), HISTORY_PAGE_SIZE);
         assert!(page.is_empty() && !has_more);
+    }
+
+    #[test]
+    fn history_oldest_first_still_collapses_to_newest_and_caps_fields() {
+        let entry = |title: &str, time: i64| HistoryEntry {
+            video_id: "v1".to_owned(),
+            title: title.to_owned(),
+            time_watched_ms: time,
+            ..Default::default()
+        };
+        let days = group_history_by_day_sorted(
+            vec![entry("old", 1_000), entry("new", 2_000)],
+            10_000,
+            0,
+            true,
+        );
+        assert_eq!(days.len(), 1);
+        assert_eq!(days[0].entries.len(), 1);
+        assert_eq!(days[0].entries[0].title, "new");
+        // Imported fields cap at 255 chars; extreme times do not
+        // overflow the row label.
+        let parsed = HistoryEntry::from_value(&serde_json::json!({
+            "videoId": "v".repeat(1000),
+            "title": "t".repeat(1000),
+        }));
+        assert_eq!(parsed.video_id.chars().count(), 255);
+        assert_eq!(parsed.title.chars().count(), 255);
+        assert_eq!(watched_time_label(i64::MAX, i64::MAX).len(), 5);
     }
 }

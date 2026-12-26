@@ -1308,6 +1308,14 @@ pub fn About(info: AboutInfo) -> impl IntoView {
 // web build). Speed and ETA are yt-dlp's own strings, never
 // computed here.
 
+/// One carrier string, capped in characters. The shell already
+/// caps titles and authors at 255 (`ytDlpDownloads.js`); a synced
+/// or imported carrier is not trusted to, and an uncapped title,
+/// path or output line would mount whole in the row.
+fn capped_text(doc: &Value, key: &str, max_chars: usize) -> String {
+    text(doc, key).chars().take(max_chars).collect()
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct DownloadFile {
     pub title: String,
@@ -1373,43 +1381,45 @@ impl Download {
         let retry = doc.get("retryPayload");
         Self {
             id: number(doc, "id").unwrap_or(0),
-            title: text(doc, "title"),
-            status: text(doc, "status"),
+            title: capped_text(doc, "title", 255),
+            status: capped_text(doc, "status", 32),
             started: flag(doc, "started"),
             live: flag(doc, "live"),
             percent: doc.get("percent").and_then(Value::as_f64).unwrap_or(0.0),
             size_bytes: number(doc, "sizeBytes"),
-            mode: text(doc, "mode"),
-            destination: text(doc, "destination"),
+            mode: capped_text(doc, "mode", 32),
+            destination: capped_text(doc, "destination", 4096),
             destinations: array(doc, "destinations")
                 .iter()
-                .filter_map(|v| v.as_str().map(str::to_owned))
+                .take(1000)
+                .filter_map(|v| v.as_str().map(|v| v.chars().take(4096).collect()))
                 .collect(),
             files: array(doc, "files")
                 .iter()
+                .take(1000)
                 .map(|file| DownloadFile {
-                    title: text(file, "title"),
-                    author: text(file, "author"),
-                    extension: text(file, "extension"),
-                    video_id: text(file, "videoId"),
-                    path: text(file, "path"),
+                    title: capped_text(file, "title", 255),
+                    author: capped_text(file, "author", 255),
+                    extension: capped_text(file, "extension", 16),
+                    video_id: capped_text(file, "videoId", 255),
+                    path: capped_text(file, "path", 4096),
                     available: file.get("available").and_then(Value::as_bool) != Some(false),
                 })
                 .collect(),
             completed_at_ms: number(doc, "completedAt"),
             queue_position: number(doc, "queuePosition"),
-            availability: text(doc, "availability"),
-            error_message: text(doc, "errorMessage"),
-            video_id: text(doc, "videoId"),
-            playlist_id: text(doc, "playlistId"),
+            availability: capped_text(doc, "availability", 32),
+            error_message: capped_text(doc, "errorMessage", 4096),
+            video_id: capped_text(doc, "videoId", 255),
+            playlist_id: capped_text(doc, "playlistId", 255),
             has_retry_payload: retry.is_some_and(|v| !v.is_null()),
-            step: text(doc, "step"),
-            output: text(doc, "output"),
-            speed: text(doc, "speed"),
-            eta: text(doc, "eta"),
-            waiting_for: text(doc, "waitingFor"),
-            current_title: text(doc, "currentTitle"),
-            current_video_id: text(doc, "currentVideoId"),
+            step: capped_text(doc, "step", 64),
+            output: capped_text(doc, "output", 4096),
+            speed: capped_text(doc, "speed", 64),
+            eta: capped_text(doc, "eta", 64),
+            waiting_for: capped_text(doc, "waitingFor", 64),
+            current_title: capped_text(doc, "currentTitle", 255),
+            current_video_id: capped_text(doc, "currentVideoId", 255),
             playlist_index: number(doc, "playlistIndex").unwrap_or(0),
             playlist_count: number(doc, "playlistCount").unwrap_or(0),
             retry_is_playlist: retry.is_some_and(|v| flag(v, "isPlaylist")),
@@ -1417,7 +1427,8 @@ impl Download {
                 .map(|v| {
                     array(v, "videoIds")
                         .iter()
-                        .filter_map(|id| id.as_str().map(str::to_owned))
+                        .take(1000)
+                        .filter_map(|id| id.as_str().map(|id| id.chars().take(255).collect()))
                         .collect()
                 })
                 .unwrap_or_default(),
@@ -1425,10 +1436,10 @@ impl Download {
             available_destination_count: number(doc, "availableDestinationCount").unwrap_or(0),
             estimated_size_bytes: number(doc, "estimatedSizeBytes"),
             available_space_bytes: number(doc, "availableSpaceBytes"),
-            space_warning: text(doc, "spaceWarning"),
+            space_warning: capped_text(doc, "spaceWarning", 64),
             title_truncated: flag(doc, "titleTruncated"),
             has_log: flag(doc, "hasLog"),
-            template: text(doc, "template"),
+            template: capped_text(doc, "template", 255),
             recorded_seconds: doc
                 .get("recordedSeconds")
                 .and_then(Value::as_f64)
@@ -1725,7 +1736,10 @@ pub fn download_formats(download: &Download) -> Vec<String> {
     for format in download
         .files
         .iter()
-        .map(|file| file.extension.to_lowercase())
+        .filter_map(|file| {
+            let ext = file.extension.to_lowercase();
+            (ext.len() <= 16 && ext.chars().all(|c| c.is_ascii_alphanumeric())).then_some(ext)
+        })
         .chain(paths.iter().filter_map(|path| {
             let clean = path.split(['?', '#']).next().unwrap_or(path);
             clean
@@ -1893,8 +1907,9 @@ pub fn downloads_total_size(downloads: &[Download]) -> i64 {
     downloads
         .iter()
         .filter(|download| download.availability != "missing")
-        .map(|download| download.size_bytes.unwrap_or(0))
-        .sum()
+        .fold(0i64, |total, download| {
+            total.saturating_add(download.size_bytes.unwrap_or(0).max(0))
+        })
 }
 
 /// Bulk actions that currently do something, in menu order. Pausing
@@ -2114,6 +2129,13 @@ pub fn download_resume_reply_text(reply: &Value) -> Result<String, String> {
                 "Downloads.Still Interrupted",
                 "The download is still interrupted.",
             )),
+            // A finished row did not resume, whatever the reply
+            // shape; claiming a request would strand the row with
+            // Resume disabled and nothing running.
+            Some("failed" | "cancelled" | "completed" | "skipped") => Err(tr(
+                "Downloads.Resume Refused",
+                "The download did not resume.",
+            )),
             _ => Ok(resume_requested_text()),
         },
         _ => Ok(resume_requested_text()),
@@ -2132,7 +2154,10 @@ fn resume_requested_text() -> String {
 /// no such download (`false`/`null`); an empty string is a real
 /// reply with nothing recorded.
 pub fn download_log_text(reply: &Value) -> Option<String> {
-    match reply {
+    // The shell caps its log at 200 lines; cap again here so a
+    // reply of any shape cannot mount an unbounded text node.
+    const MAX_LOG_CHARS: usize = 65_536;
+    let text = match reply {
         Value::Bool(false) | Value::Null => None,
         Value::String(text) => Some(text.clone()),
         Value::Object(fields) => Some(
@@ -2155,7 +2180,14 @@ pub fn download_log_text(reply: &Value) -> Option<String> {
                 .unwrap_or_default(),
         ),
         _ => Some(String::new()),
-    }
+    };
+    text.map(|text| {
+        if text.chars().count() > MAX_LOG_CHARS {
+            format!("{}…", text.chars().take(MAX_LOG_CHARS).collect::<String>())
+        } else {
+            text
+        }
+    })
 }
 
 /// Whether the Tauri shell injected `window.__TAURI__.core.invoke`.
@@ -2409,14 +2441,17 @@ fn retry_attempt(output: &str) -> Option<i64> {
     if total != "inf" && (total.is_empty() || !total.chars().all(|c| c.is_ascii_digit())) {
         return None;
     }
-    attempt.parse().ok()
+    attempt.parse::<i64>().ok().filter(|attempt| *attempt > 0)
 }
 
 /// yt-dlp's `Sleeping 5.0 seconds`.
 fn sleep_seconds(output: &str) -> Option<f64> {
     let rest = output.split("Sleeping ").nth(1)?;
     let (number, _) = rest.split_once(" seconds")?;
-    number.parse().ok()
+    number
+        .parse::<f64>()
+        .ok()
+        .filter(|seconds| seconds.is_finite() && *seconds >= 0.0)
 }
 
 /// Whether the row keeps a second line for yt-dlp's output or the
@@ -9443,6 +9478,52 @@ mod tests {
         assert_eq!(download_log_text(&json!(true)), Some(String::new()));
         assert_eq!(download_log_text(&json!(false)), None);
         assert_eq!(download_log_text(&Value::Null), None);
+        // A finished status never reads as a resume request, and
+        // an oversized log reply is capped before it mounts.
+        assert!(download_resume_reply_text(&json!({ "status": "failed" })).is_err());
+        assert!(download_resume_reply_text(&json!({ "status": "completed" })).is_err());
+        let long_log = "x".repeat(100_000);
+        assert_eq!(
+            download_log_text(&json!(long_log)).map(|text| text.chars().count()),
+            Some(65_537)
+        );
+    }
+
+    #[test]
+    fn download_carrier_strings_and_arrays_are_capped() {
+        let long = "y".repeat(10_000);
+        let parsed = Download::from_value(&json!({
+            "id": 1,
+            "title": long,
+            "destination": long,
+            "output": long,
+            "files": (0..2000).map(|_| json!({"title": long, "extension": long})).collect::<Vec<_>>(),
+            "destinations": (0..2000).map(|_| long.clone()).collect::<Vec<_>>(),
+            "retryPayload": {"videoIds": (0..2000).map(|_| long.clone()).collect::<Vec<_>>()}
+        }));
+        assert_eq!(parsed.title.chars().count(), 255);
+        assert_eq!(parsed.destination.chars().count(), 4096);
+        assert_eq!(parsed.output.chars().count(), 4096);
+        assert_eq!(parsed.files.len(), 1000);
+        assert_eq!(parsed.files[0].extension.chars().count(), 16);
+        assert_eq!(parsed.destinations.len(), 1000);
+        assert_eq!(parsed.retry_video_ids.len(), 1000);
+        // A junk extension is not a format; the total saturates
+        // instead of wrapping and ignores negative sizes.
+        let mut junk = download(2, "completed");
+        junk.files = vec![DownloadFile {
+            extension: "../mp4".to_owned(),
+            ..Default::default()
+        }];
+        assert!(download_formats(&junk).is_empty());
+        let mut huge = download(3, "completed");
+        huge.size_bytes = Some(i64::MAX);
+        let mut negative = download(4, "completed");
+        negative.size_bytes = Some(-5);
+        assert_eq!(
+            downloads_total_size(&[huge.clone(), huge, negative]),
+            i64::MAX
+        );
     }
 
     #[test]
