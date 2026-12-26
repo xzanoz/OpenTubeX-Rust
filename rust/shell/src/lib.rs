@@ -842,14 +842,18 @@ const INNERTUBE_BASE_URL: &str = "https://youtubei.googleapis.com/youtubei/v1";
 const MAX_INNERTUBE_REQUEST_BYTES: usize = 256 * 1024;
 const MAX_INNERTUBE_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 
-/// `player`/`search`, with or without the leading slash the net crate
-/// spells endpoints with. Everything else is rejected.
+/// The allowlisted endpoints, with or without the single leading
+/// slash the net crate spells them with. Everything else is
+/// rejected, including padded or multi-slash spellings a caller
+/// bug would produce; the error never echoes the input back.
 fn innertube_endpoint(endpoint: &str) -> Result<&'static str, String> {
-    match endpoint.trim().trim_start_matches('/') {
-        "player" => Ok("/player"),
-        "search" => Ok("/search"),
-        "browse" => Ok("/browse"),
-        _ => Err(format!("unsupported Innertube endpoint {endpoint:?}")),
+    match endpoint {
+        "player" | "/player" => Ok("/player"),
+        "search" | "/search" => Ok("/search"),
+        "browse" | "/browse" => Ok("/browse"),
+        "next" | "/next" => Ok("/next"),
+        "live_chat/get_live_chat" | "/live_chat/get_live_chat" => Ok("/live_chat/get_live_chat"),
+        _ => Err("unsupported Innertube endpoint".to_string()),
     }
 }
 
@@ -857,23 +861,77 @@ fn innertube_endpoint(endpoint: &str) -> Result<&'static str, String> {
 /// allowlisted host (no userinfo, port, suffix lookalike, or
 /// fragment), and only the allowlisted endpoint paths under `/youtubei/v1`.
 fn validate_innertube_url(url: &str) -> Result<(), String> {
+    // Errors never echo the URL: its query carries the session key.
     let rest = url
         .strip_prefix("https://")
-        .ok_or_else(|| format!("Innertube URL must be https: {url:?}"))?;
+        .ok_or_else(|| "Innertube URL must be https".to_string())?;
     let (authority, path) = rest
         .split_once('/')
-        .ok_or_else(|| format!("Innertube URL has no path: {url:?}"))?;
+        .ok_or_else(|| "Innertube URL has no path".to_string())?;
     if authority != INNERTUBE_HOST {
-        return Err(format!("Innertube host not allowed: {authority:?}"));
+        return Err("Innertube host not allowed".to_string());
     }
     let path = path.split(['?', '#']).next().unwrap_or_default();
     if matches!(
         path,
-        "youtubei/v1/player" | "youtubei/v1/search" | "youtubei/v1/browse"
+        "youtubei/v1/player"
+            | "youtubei/v1/search"
+            | "youtubei/v1/browse"
+            | "youtubei/v1/next"
+            | "youtubei/v1/live_chat/get_live_chat"
     ) {
         Ok(())
     } else {
-        Err(format!("Innertube path not allowed: {path:?}"))
+        Err("Innertube path not allowed".to_string())
+    }
+}
+
+/// A continuation token worth forwarding: the web crate's live-chat
+/// bound (16 KiB, no whitespace or controls an oversized or
+/// smuggled token would carry). Real Innertube tokens are opaque
+/// base64-style strings and never contain either.
+fn valid_innertube_token(token: &str) -> bool {
+    !token.is_empty()
+        && token.len() <= 16 * 1024
+        && !token.chars().any(|c| c.is_whitespace() || c.is_control())
+}
+
+/// Per-endpoint body fields, checked before anything is sent so a
+/// malformed request fails here instead of upstream: a
+/// `continuation` on any endpoint must be a valid token, `/next`
+/// needs a usable `videoId` or `continuation` (the live-chat
+/// opener sends the former), and `/live_chat/get_live_chat` polls
+/// only a valid `continuation`. Other fields ride as they do for
+/// `player`/`search`/`browse`.
+fn validate_innertube_body(endpoint: &str, body: &Value) -> Result<(), String> {
+    let continuation = match body.get("continuation") {
+        None => None,
+        Some(Value::String(token)) if valid_innertube_token(token) => Some(token),
+        Some(_) => return Err("invalid Innertube continuation token".to_string()),
+    };
+    match endpoint {
+        "/next" => {
+            let video_id_ok = match body.get("videoId") {
+                None => false,
+                Some(Value::String(id))
+                    if !id.is_empty()
+                        && id.len() <= 256
+                        && !id.chars().any(|c| c.is_whitespace() || c.is_control()) =>
+                {
+                    true
+                }
+                Some(_) => return Err("invalid Innertube videoId".to_string()),
+            };
+            if video_id_ok || continuation.is_some() {
+                Ok(())
+            } else {
+                Err("Innertube next body needs videoId or continuation".to_string())
+            }
+        }
+        "/live_chat/get_live_chat" if continuation.is_none() => {
+            Err("Innertube live chat body needs a continuation token".to_string())
+        }
+        _ => Ok(()),
     }
 }
 
@@ -916,7 +974,15 @@ fn stamp_client_version(body: &mut Value, injected: Option<&str>) -> Result<(), 
             Ok(())
         }
         None => match client.get("clientVersion").and_then(Value::as_str) {
-            Some(version) => validate_client_version(version).map(|_| ()),
+            // Write the validated (trimmed) version back: a padded
+            // body version would pass validation here, then the net
+            // transport would silently drop it as a header token
+            // while the body kept the padding.
+            Some(version) => {
+                let version = validate_client_version(version)?;
+                client.insert("clientVersion".to_string(), Value::String(version));
+                Ok(())
+            }
             None => Err("no Innertube client version injected and body carries none".to_string()),
         },
     }
@@ -943,9 +1009,11 @@ impl HttpTransport for LimitedTransport {
     }
 }
 
-/// CORS-free Innertube POST for the renderer: `endpoint` is `player`,
-/// `search`, or `browse`, `body` the JSON the web crate built
-/// (`innertube_player_request`/`innertube_search_request`), and the
+/// CORS-free Innertube POST for the renderer: `endpoint` is one of
+/// the allowlisted names (`player`, `search`, `browse`, `next`,
+/// `live_chat/get_live_chat`), `body` the JSON the web crate built
+/// (`innertube_player_request`/`innertube_search_request` and the
+/// live-chat planner), and the
 /// raw Innertube JSON comes back for the same crate to fold. The
 /// shell owns the host, the client version stamp, and the size caps;
 /// decipher, PO token, and SABR stay bridge work.
@@ -968,6 +1036,7 @@ async fn innertube_fetch(
             "Innertube request over {MAX_INNERTUBE_REQUEST_BYTES} bytes"
         ));
     }
+    validate_innertube_body(endpoint, &body)?;
     validate_innertube_url(&format!("{INNERTUBE_BASE_URL}{endpoint}"))?;
     let injected = state
         .innertube_client_version
@@ -5476,17 +5545,37 @@ mod tests {
         assert_eq!(innertube_endpoint("player").unwrap(), "/player");
         assert_eq!(innertube_endpoint("/search").unwrap(), "/search");
         assert_eq!(innertube_endpoint("browse").unwrap(), "/browse");
+        assert_eq!(innertube_endpoint("next").unwrap(), "/next");
+        assert_eq!(
+            innertube_endpoint("/live_chat/get_live_chat").unwrap(),
+            "/live_chat/get_live_chat"
+        );
+        assert_eq!(
+            innertube_endpoint("live_chat/get_live_chat").unwrap(),
+            "/live_chat/get_live_chat"
+        );
         for bad in [
             "",
             "player/../search",
             "https://youtubei.googleapis.com/youtubei/v1/player",
+            // Padded/multi-slash spellings are caller bugs, and the
+            // replay endpoint stays off the allowlist for now.
+            " player",
+            "//player",
+            "next/",
+            "live_chat",
+            "live_chat/get_live_chat_replay",
+            "/live_chat//get_live_chat",
         ] {
             assert!(innertube_endpoint(bad).is_err(), "{bad}");
         }
-        assert!(validate_innertube_url(
-            "https://youtubei.googleapis.com/youtubei/v1/player?prettyPrint=false&alt=json"
-        )
-        .is_ok());
+        for good in [
+            "https://youtubei.googleapis.com/youtubei/v1/player?prettyPrint=false&alt=json",
+            "https://youtubei.googleapis.com/youtubei/v1/next?prettyPrint=false&alt=json",
+            "https://youtubei.googleapis.com/youtubei/v1/live_chat/get_live_chat?alt=json",
+        ] {
+            assert!(validate_innertube_url(good).is_ok(), "{good}");
+        }
         for bad in [
             "http://youtubei.googleapis.com/youtubei/v1/player",
             "https://youtubei.googleapis.com.evil.example/youtubei/v1/player",
@@ -5494,9 +5583,45 @@ mod tests {
             "https://youtubei.googleapis.com:8443/youtubei/v1/player",
             "https://www.youtube.com/youtubei/v1/player",
             "https://youtubei.googleapis.com/youtubei/v1/player/extra",
+            "https://youtubei.googleapis.com/youtubei/v1/live_chat/get_live_chat_replay",
+            "https://youtubei.googleapis.com/youtubei/v1/live_chat/get_live_chat/extra",
         ] {
             assert!(validate_innertube_url(bad).is_err(), "{bad}");
         }
+        // Body/token fields: next opens by video or continuation,
+        // live chat polls only a bounded token, and a malformed
+        // continuation is rejected on every endpoint.
+        assert!(
+            validate_innertube_body("/next", &serde_json::json!({"videoId": "abc123"})).is_ok()
+        );
+        assert!(
+            validate_innertube_body("/next", &serde_json::json!({"continuation": "tok"})).is_ok()
+        );
+        assert!(validate_innertube_body("/next", &serde_json::json!({})).is_err());
+        assert!(validate_innertube_body("/next", &serde_json::json!({"videoId": "a b"})).is_err());
+        assert!(validate_innertube_body("/next", &serde_json::json!({"videoId": 7})).is_err());
+        assert!(validate_innertube_body(
+            "/live_chat/get_live_chat",
+            &serde_json::json!({"continuation": "tok-1_2"})
+        )
+        .is_ok());
+        for bad in [
+            serde_json::json!({}),
+            serde_json::json!({"continuation": ""}),
+            serde_json::json!({"continuation": "a b"}),
+            serde_json::json!({"continuation": "x".repeat(16 * 1024 + 1)}),
+            serde_json::json!({"continuation": 7}),
+        ] {
+            assert!(
+                validate_innertube_body("/live_chat/get_live_chat", &bad).is_err(),
+                "{bad}"
+            );
+        }
+        assert!(validate_innertube_body("/search", &serde_json::json!({"query": "lofi"})).is_ok());
+        assert!(
+            validate_innertube_body("/search", &serde_json::json!({"continuation": "a b"}))
+                .is_err()
+        );
         assert_eq!(validate_api_key(None).unwrap(), None);
         assert_eq!(validate_api_key(Some("  ".into())).unwrap(), None);
         assert!(validate_api_key(Some("AIzaSyA-1_2".into())).is_ok());
@@ -5590,6 +5715,15 @@ mod tests {
         assert!(stamp_client_version(&mut missing, None).is_err());
         let mut malformed = serde_json::json!({"context": {"client": {"clientVersion": "mock"}}});
         assert!(stamp_client_version(&mut malformed, None).is_err());
+        // A padded body version is normalized, not forwarded padded
+        // for the transport to drop as a header token.
+        let mut padded =
+            serde_json::json!({"context": {"client": {"clientVersion": " 2.20261223.01.00 "}}});
+        stamp_client_version(&mut padded, None).unwrap();
+        assert_eq!(
+            padded["context"]["client"]["clientVersion"],
+            "2.20261223.01.00"
+        );
         assert!(stamp_client_version(&mut serde_json::json!({}), Some("2.0")).is_err());
     }
 

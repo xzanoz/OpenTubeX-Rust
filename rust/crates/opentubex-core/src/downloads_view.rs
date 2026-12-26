@@ -8,14 +8,23 @@ pub const DATE_FILTER_VALUES: [&str; 4] = ["", "week", "month", "year"];
 pub const SORT_VALUES: [&str; 4] = ["date-desc", "date-asc", "size-desc", "size-asc"];
 pub const DEFAULT_SORT: &str = "date-desc";
 
-const LIVE_STATUSES: [&str; 4] = ["preparing", "downloading", "processing", "pausing"];
-const UNFINISHED_STATUSES: [&str; 7] = [
+// Interrupted was running when the app stopped, so it stays active
+// (not queued or finished) until resumed or canceled.
+const LIVE_STATUSES: [&str; 5] = [
+    "preparing",
+    "downloading",
+    "processing",
+    "pausing",
+    "interrupted",
+];
+const UNFINISHED_STATUSES: [&str; 8] = [
     "queued",
     "preparing",
     "downloading",
     "processing",
     "pausing",
     "paused",
+    "interrupted",
     "cancelled",
 ];
 
@@ -58,7 +67,7 @@ pub fn is_pausable(status: &str, live: bool) -> bool {
 }
 
 pub fn is_resumable(status: &str) -> bool {
-    ["paused", "pausing"].contains(&status)
+    ["paused", "pausing", "interrupted"].contains(&status)
 }
 
 pub fn is_clearable(status: &str, availability: &str) -> bool {
@@ -184,6 +193,13 @@ mod tests {
         assert!(is_active("downloading", false));
         assert!(is_active("paused", true));
         assert!(!is_active("paused", false));
+        // Interrupted stays active and unfinished, never queued.
+        assert!(is_active("interrupted", false));
+        assert!(is_active("interrupted", true));
+        assert!(!is_queued("interrupted", false));
+        assert!(!is_finished("interrupted"));
+        assert!(!is_other_finished("interrupted"));
+        assert!(!is_failed("interrupted"));
         assert!(is_queued("queued", true));
         assert!(is_queued("paused", false));
         assert_eq!(queue_sort_key(None, 7), 7);
@@ -203,6 +219,9 @@ mod tests {
         assert!(!is_pausable("downloading", true));
         assert!(!is_pausable("paused", false));
         assert!(is_resumable("pausing"));
+        assert!(is_resumable("interrupted"));
+        assert!(!is_pausable("interrupted", false));
+        assert!(!is_clearable("interrupted", "available"));
         assert!(is_clearable("failed", "available"));
         assert!(is_clearable("completed", "missing"));
         assert!(!is_clearable("completed", "available"));

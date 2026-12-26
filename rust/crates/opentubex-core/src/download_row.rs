@@ -7,13 +7,15 @@
 /// Keeps a playlist download from filling the page with one line per video.
 pub const MAX_VISIBLE_DESTINATIONS: usize = 3;
 pub const IN_PROGRESS_STATUSES: [&str; 3] = ["preparing", "downloading", "processing"];
-pub const CONTROLLABLE_STATUSES: [&str; 6] = [
+pub const CONTROLLABLE_STATUSES: [&str; 7] = [
     "queued",
     "preparing",
     "downloading",
     "processing",
     "pausing",
     "paused",
+    // The shell found it stopped mid-transfer; it resumes or cancels.
+    "interrupted",
 ];
 
 pub fn is_paused(status: &str) -> bool {
@@ -235,6 +237,12 @@ mod tests {
         assert!(!shows_progress("queued", Some("download")));
         assert!(shows_progress("downloading", None));
         assert!(is_controllable("paused"));
+        // Interrupted resumes or cancels, but is not paused or queued.
+        assert!(is_controllable("interrupted"));
+        assert!(!is_paused("interrupted"));
+        assert!(!is_in_progress("interrupted"));
+        assert!(!shows_progress("interrupted", Some("setup")));
+        assert!(!is_queue_pending("interrupted", false));
         assert!(!is_controllable("completed"));
         assert!(is_queue_pending("queued", false));
         assert!(!is_queue_pending("queued", true));
@@ -243,10 +251,14 @@ mod tests {
 
     #[test]
     fn progress_and_actions() {
-        assert_eq!(progress_percentage(42.5), 42.5);
+        // The bar value clamps without rounding, as in web; only the
+        // formatted percent text rounds to one decimal.
+        assert_eq!(progress_percentage(42.55), 42.55);
         assert_eq!(progress_percentage(140.0), 100.0);
         assert_eq!(progress_percentage(-5.0), 0.0);
         assert_eq!(progress_percentage(f64::NAN), 0.0);
+        assert_eq!(progress_percentage(f64::INFINITY), 0.0);
+        assert_eq!(progress_percentage(f64::NEG_INFINITY), 0.0);
         assert!(can_retry("failed", true));
         assert!(!can_retry("failed", false));
         assert!(!can_retry("completed", true));
@@ -284,6 +296,10 @@ mod tests {
         assert_eq!(
             space_warning_key("completed", Some("space-check-unavailable"), 0.0),
             ""
+        );
+        assert_eq!(
+            space_warning_key("interrupted", Some("space-check-unavailable"), 0.0),
+            "Downloads.Disk Space Check Unavailable"
         );
     }
 

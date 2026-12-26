@@ -67,7 +67,8 @@
 //! Live progress merges in from the shell's `yt-dlp-download`
 //! events and an initial `ytdlp_download_list`, so a restored
 //! queue shows with current status instead of stale carrier
-//! rows. Watch
+//! rows, and a finished row's Add to queue writes its playable
+//! files into the `watchQueue` carrier. Watch
 //! fetches DeArrow branding and SponsorBlock segments from the
 //! app (see `sponsor_fetch`) and merges them into the watch info
 //! the player starts with; SponsorBlock community chapters fetch
@@ -82,7 +83,13 @@
 //! with sessions through `remote_cast_start`/`remote_cast_stop`.
 //! Watch also mounts the JS player bridge into `#player-bridge`
 //! (see `mount_player_bridge`); commands sent before the player
-//! attaches queue and flush in order. External media is one UI, not two:
+//! attaches queue and flush in order. Bridge player events also
+//! feed the watch-statistics tracker and the timestamp-note
+//! button under the player (`watch_extras_view`); both gather
+//! into pending state that persists directly on the plain web
+//! and merges into the data signal when the viewer leaves the
+//! video, so recording never remounts the player mid-playback.
+//! External media is one UI, not two:
 //! `ExternalMediaScreen` alone renders the route, and its
 //! `loadExternal` command is translated here to the bridge's
 //! `mountExternal` host command (embed iframe or direct stream in
@@ -237,12 +244,14 @@ use crate::screens::external_home::ExternalHomeScreen;
 use crate::screens::extra::{
     append_youtube_live_chat, apply_youtube_live_chat_removal, cast_control_args,
     cast_media_state_from_value, cast_protocols, channel_search_results_from_value,
-    community_page_from_value, date_key, downloads_from_value, normalize_hashtag,
-    normalize_timestamp_notes, normalize_trending_tab, select_dlna_source, stats_from_value,
-    videos_from_value, watch_cast_power_save, About, AboutInfo, CastControls, CastFormat,
-    CastMediaState, CastMenu, CastOption, CastProtocolState, ChannelCommunity, ChannelSearchPanel,
-    ChannelSearchResult, Download, Downloads, Hashtag, HashtagInfo, Popular, Post, PostInfo,
-    PostStatus, RemovedVideos, Stats, TimestampNotes, Trending, YoutubeLiveChat,
+    community_page_from_value, create_timestamp_note, date_key, downloads_from_value,
+    find_nearby_note, normalize_hashtag, normalize_timestamp_notes, normalize_trending_tab,
+    record_watch_seconds, select_dlna_source, stats_from_value, videos_from_value,
+    watch_cast_power_save, About, AboutInfo, CastControls, CastFormat, CastMediaState, CastMenu,
+    CastOption, CastProtocolState, ChannelCommunity, ChannelSearchPanel, ChannelSearchResult,
+    ChannelWatch, Download, Downloads, Hashtag, HashtagInfo, Popular, Post, PostInfo, PostStatus,
+    RemovedVideos, Stats, TimestampNote, TimestampNotes, Trending, YoutubeLiveChat,
+    TIMESTAMP_NOTES_MAX,
 };
 use crate::screens::home::{FeedStatus, Home, HomeRecommendations, Subscriptions};
 use crate::screens::library::{History, HistoryEntry, SubscribedChannels, UserPlaylists};
@@ -2547,6 +2556,418 @@ fn downloads_from_data(data: &AppData) -> Vec<Download> {
         .unwrap_or_default()
 }
 
+/// A locally unique id for a note or queue item: the JavaScript
+/// uses `crypto.randomUUID` / random hex, which the plain web
+/// build cannot assume (insecure contexts lack it), so a clock
+/// stamp plus a process counter stands in. Uniqueness within
+/// this tab's carrier is what the dedupe checks need.
+fn unique_local_id(prefix: &str, now_ms: i64) -> String {
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let count = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!("{prefix}-{now_ms}-{count}")
+}
+
+fn timestamp_note_value(note: &TimestampNote) -> Value {
+    json!({
+        "id": note.id,
+        "videoId": note.video_id,
+        "externalUrl": note.external_url,
+        "title": note.title,
+        "channelName": note.channel_name,
+        "thumbnail": note.thumbnail,
+        "seconds": note.seconds,
+        "text": note.text,
+        "createdAt": note.created_at_ms,
+        "updatedAt": note.updated_at_ms,
+    })
+}
+
+/// Why a drafted note was not added.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NoteAdd {
+    /// An empty note (a marker) already sits within two seconds
+    /// of this moment, as `findNearbyTimestampNote` guards.
+    MarkerExists(i64),
+    Invalid,
+    Full,
+}
+
+/// Validates one drafted note against the notes already kept
+/// (`createTimestampNote` plus the marker guard in
+/// `saveTimestampNote`/`addTimestampMarker`).
+fn prepare_timestamp_note(
+    existing: &[TimestampNote],
+    draft: TimestampNote,
+) -> Result<TimestampNote, NoteAdd> {
+    let note = create_timestamp_note(draft).ok_or(NoteAdd::Invalid)?;
+    if existing.len() >= TIMESTAMP_NOTES_MAX {
+        return Err(NoteAdd::Full);
+    }
+    if note.text.is_empty() {
+        if let Some(nearby) = find_nearby_note(
+            existing,
+            &note.video_id,
+            &note.external_url,
+            note.seconds,
+            2,
+        ) {
+            return Err(NoteAdd::MarkerExists(nearby.seconds));
+        }
+    }
+    if existing.iter().any(|kept| kept.id == note.id) {
+        return Err(NoteAdd::Invalid);
+    }
+    Ok(note)
+}
+
+/// Appends one prepared note to the `timestampNotes` carrier,
+/// normalizing what is already there the way
+/// `updateTimestampNotes` does. Answers whether it landed.
+fn append_timestamp_note(data: &mut AppData, note: &TimestampNote) -> bool {
+    let mut notes = data
+        .setting("timestampNotes")
+        .map(normalize_timestamp_notes)
+        .unwrap_or_default();
+    if notes.len() >= TIMESTAMP_NOTES_MAX || notes.iter().any(|kept| kept.id == note.id) {
+        return false;
+    }
+    notes.push(note.clone());
+    data.settings.insert(
+        "timestampNotes".to_owned(),
+        Value::Array(notes.iter().map(timestamp_note_value).collect()),
+    );
+    true
+}
+
+/// Records played seconds into the `watchSecondsByDate` /
+/// `watchChannelsByDate` carrier (`recordWatchTime`'s store
+/// shape), gated like `recordsWatchStats`: history and watch
+/// statistics both on. The save effect persists the carrier
+/// with the rest of the settings.
+fn record_watch_stats(
+    data: &mut AppData,
+    date: &str,
+    seconds: i64,
+    channel: Option<ChannelWatch>,
+) -> bool {
+    if !data.setting_bool("rememberHistory", true) || !data.setting_bool("enableWatchStats", true) {
+        return false;
+    }
+    let mut days = stats_days(data);
+    if !record_watch_seconds(&mut days, date, seconds, channel) {
+        return false;
+    }
+    let mut by_date = serde_json::Map::new();
+    let mut channels_by_date = serde_json::Map::new();
+    for day in &days {
+        by_date.insert(day.date.clone(), json!(day.seconds));
+        if !day.channels.is_empty() {
+            channels_by_date.insert(
+                day.date.clone(),
+                Value::Array(
+                    day.channels
+                        .iter()
+                        .map(|channel| {
+                            json!({
+                                "id": channel.id,
+                                "name": channel.name,
+                                "seconds": channel.seconds,
+                                "videos": channel.videos,
+                                "completed": channel.completed,
+                            })
+                        })
+                        .collect(),
+                ),
+            );
+        }
+    }
+    data.settings
+        .insert("watchSecondsByDate".to_owned(), Value::Object(by_date));
+    data.settings.insert(
+        "watchChannelsByDate".to_owned(),
+        Value::Object(channels_by_date),
+    );
+    true
+}
+
+/// Most watch-queue items the carrier keeps. The JavaScript
+/// queue is unbounded, but this one rides in `localStorage`
+/// next to the settings, so a runaway add stops here instead
+/// of evicting the whole document at save time.
+const WATCH_QUEUE_MAX: usize = 1_000;
+
+/// The downloads row's Add to queue (`queueDownload`): every
+/// playable file of the download joins the `watchQueue`
+/// carrier in file order, with the route that opens it. An
+/// external-media download queues only through a file video
+/// id here; the JavaScript knows it by its address, which the
+/// carrier row does not carry, so such a row honestly reports
+/// nothing to queue. Answers how many items landed.
+fn queue_download(data: &mut AppData, id: i64, queue_item_id: &str) -> Result<usize, String> {
+    let download = downloads_from_data(data)
+        .into_iter()
+        .find(|download| download.id == id)
+        .ok_or_else(|| "That download is no longer in the list.".to_owned())?;
+    if download.external_media {
+        // Its file ids are the extractor's, not YouTube's;
+        // queueing them as watch ids would open the wrong video.
+        return Err("This download has no file to queue.".to_owned());
+    }
+    let carrier = download_carrier_row(data, id)
+        .cloned()
+        .unwrap_or(Value::Null);
+    let text = |key: &str| {
+        carrier
+            .get(key)
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .chars()
+            .take(512)
+            .collect::<String>()
+    };
+    let videos: Vec<Value> = download
+        .files
+        .iter()
+        .filter(|file| file.available && !file.video_id.is_empty())
+        .enumerate()
+        .map(|(index, file)| {
+            json!({
+                "videoId": file.video_id,
+                "title": if file.title.is_empty() { download.title.clone() } else { file.title.clone() },
+                "author": if file.author.is_empty() { text("author") } else { file.author.clone() },
+                "authorId": text("authorId"),
+                "thumbnail": text("thumbnail"),
+                "route": {
+                    "path": format!("/watch/{}", file.video_id),
+                    "query": { "downloadId": id.to_string() },
+                },
+                "queueItemId": format!("{queue_item_id}-{index}"),
+            })
+        })
+        .collect();
+    if videos.is_empty() {
+        return Err("This download has no file to queue.".to_owned());
+    }
+    let mut queue = match data.setting("watchQueue") {
+        Some(Value::Array(items)) => items.clone(),
+        _ => Vec::new(),
+    };
+    if queue.len() + videos.len() > WATCH_QUEUE_MAX {
+        return Err("The watch queue is full.".to_owned());
+    }
+    let added = videos.len();
+    queue.extend(videos);
+    data.settings
+        .insert("watchQueue".to_owned(), Value::Array(queue));
+    Ok(added)
+}
+
+/// Played-time accumulation from bridge events, mirroring
+/// `createWatchTimeTracker`: timeupdate ticks while playing
+/// add their wall-clock gap (a gap over five seconds is a
+/// suspended timer, not playback), ten pending seconds flush,
+/// and pause/end flush the rest. The position rides along for
+/// the note button.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct WatchTimeTracker {
+    playing: bool,
+    last_tick_ms: Option<i64>,
+    pending_ms: i64,
+    position_secs: Option<f64>,
+    completed: bool,
+}
+
+impl WatchTimeTracker {
+    /// One bridge event; answers `(seconds, completed)` to
+    /// record when a flush is due. `completed` marks the video
+    /// finished, once, on `ended`.
+    fn on_event(
+        &mut self,
+        kind: &str,
+        current_time: Option<f64>,
+        now_ms: i64,
+    ) -> Option<(i64, bool)> {
+        let kind = kind.strip_prefix("video:").unwrap_or(kind);
+        if let Some(position) = current_time.filter(|position| position.is_finite()) {
+            if matches!(kind, "timeupdate" | "seeked" | "pause" | "ended") {
+                self.position_secs = Some(position.max(0.0));
+            }
+        }
+        match kind {
+            "play" | "playing" => {
+                self.playing = true;
+                self.last_tick_ms = None;
+                None
+            }
+            "timeupdate" => {
+                if !self.playing {
+                    self.last_tick_ms = None;
+                    return None;
+                }
+                if let Some(last) = self.last_tick_ms {
+                    let elapsed = now_ms - last;
+                    if elapsed > 0 && elapsed <= 5_000 {
+                        self.pending_ms = self.pending_ms.saturating_add(elapsed);
+                    }
+                }
+                self.last_tick_ms = Some(now_ms);
+                (self.pending_ms >= 10_000).then(|| (self.take_pending(), false))
+            }
+            "waiting" => {
+                self.playing = false;
+                self.last_tick_ms = None;
+                None
+            }
+            "pause" | "error" => {
+                self.playing = false;
+                self.last_tick_ms = None;
+                let seconds = self.take_pending();
+                (seconds > 0).then_some((seconds, false))
+            }
+            "ended" => {
+                self.playing = false;
+                self.last_tick_ms = None;
+                let seconds = self.take_pending();
+                let completed = !self.completed;
+                self.completed = true;
+                (seconds > 0 || completed).then_some((seconds, completed))
+            }
+            _ => None,
+        }
+    }
+
+    /// Whole pending seconds, keeping the sub-second remainder
+    /// for the next flush.
+    fn take_pending(&mut self) -> i64 {
+        let seconds = self.pending_ms / 1_000;
+        self.pending_ms -= seconds * 1_000;
+        seconds
+    }
+}
+
+/// Notes and played seconds gathered on the watch page but not
+/// yet merged into the data signal. Merging mid-playback would
+/// re-render the destination and remount the player from zero
+/// (the watch screen remounts on every state change), so they
+/// ride here, persist directly on the plain web, and merge
+/// when the viewer leaves the video.
+#[derive(Clone, Debug, Default)]
+struct PendingWatch {
+    video_id: String,
+    channel_id: String,
+    channel_name: String,
+    incognito: bool,
+    notes: Vec<TimestampNote>,
+    stats: Vec<(String, i64, Option<ChannelWatch>)>,
+}
+
+impl PendingWatch {
+    fn is_empty(&self) -> bool {
+        self.notes.is_empty() && self.stats.is_empty()
+    }
+}
+
+type PlaybackTap = std::rc::Rc<dyn Fn(&str, Option<f64>)>;
+
+thread_local! {
+    static PENDING_WATCH: std::cell::RefCell<PendingWatch> =
+        const { std::cell::RefCell::new(PendingWatch {
+            video_id: String::new(),
+            channel_id: String::new(),
+            channel_name: String::new(),
+            incognito: false,
+            notes: Vec::new(),
+            stats: Vec::new(),
+        }) };
+    static WATCH_TRACKER: std::cell::RefCell<(String, WatchTimeTracker)> =
+        const { std::cell::RefCell::new((String::new(), WatchTimeTracker {
+            playing: false,
+            last_tick_ms: None,
+            pending_ms: 0,
+            position_secs: None,
+            completed: false,
+        })) };
+    /// The watch page's bridge-event tap, registered by
+    /// `watch_extras_view`; `bridge_mount` forwards every player
+    /// event here beside `emitEvent`.
+    static PLAYBACK_TAP: std::cell::RefCell<Option<PlaybackTap>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Applies pending notes and stats to one data document.
+fn apply_pending_watch(data: &mut AppData, pending: &PendingWatch) -> bool {
+    let mut changed = false;
+    for note in &pending.notes {
+        changed |= append_timestamp_note(data, note);
+    }
+    if !pending.incognito {
+        for (date, seconds, channel) in &pending.stats {
+            changed |= record_watch_stats(data, date, *seconds, channel.clone());
+        }
+    }
+    changed
+}
+
+/// Persists pending watch extras without touching the data
+/// signal, so playback is not remounted by its own statistics.
+/// Only where the save effect would run (`persist_enabled`):
+/// a shell-owned document keeps its own persistence, and the
+/// pending merge on leaving the video is its write.
+fn persist_pending_watch(data: RwSignal<AppData>, persist_enabled: bool) {
+    if !persist_enabled {
+        return;
+    }
+    let pending = PENDING_WATCH.with(|slot| slot.borrow().clone());
+    if pending.is_empty() {
+        return;
+    }
+    let mut document = data.get_untracked();
+    if apply_pending_watch(&mut document, &pending) {
+        crate::persist::queue_save(move || document, |_| {});
+    }
+}
+
+/// Merges pending watch extras into the data signal when the
+/// viewer is no longer on their video, flushing the tracker's
+/// remaining whole seconds first. Runs before the destination
+/// snapshot, so the screen being entered already sees them;
+/// the pending slot clears before the signal write, so the
+/// re-render that write causes finds nothing to merge again.
+fn merge_pending_watch(data: RwSignal<AppData>, watch_video_id: Option<&str>) {
+    let pending = PENDING_WATCH.with(|slot| {
+        let mut pending = slot.borrow_mut();
+        if pending.is_empty() || watch_video_id == Some(pending.video_id.as_str()) {
+            return None;
+        }
+        let seconds = WATCH_TRACKER.with(|tracker| {
+            let mut tracker = tracker.borrow_mut();
+            if tracker.0 == pending.video_id {
+                tracker.1.take_pending()
+            } else {
+                0
+            }
+        });
+        if seconds > 0 && !pending.incognito {
+            let date = date_key((now_ms() + utc_offset_minutes() * 60_000).div_euclid(86_400_000));
+            let channel = (!pending.channel_id.is_empty()).then(|| ChannelWatch {
+                id: pending.channel_id.clone(),
+                name: pending.channel_name.clone(),
+                seconds,
+                videos: vec![pending.video_id.clone()],
+                completed: Vec::new(),
+            });
+            pending.stats.push((date, seconds, channel));
+        }
+        Some(std::mem::take(&mut *pending))
+    });
+    if let Some(pending) = pending {
+        PLAYBACK_TAP.with(|slot| *slot.borrow_mut() = None);
+        data.update(|data| {
+            apply_pending_watch(data, &pending);
+        });
+    }
+}
+
 /// Feed videos from one settings-carrier key (`homeVideos`,
 /// `subscriptionVideos`, `trendingVideos`, `popularVideos`):
 /// a video array or a `{videos: [...]}` document, parsed by
@@ -3107,9 +3528,10 @@ fn cast_states_from_data(data: &AppData) -> Vec<CastProtocolState> {
 /// shell has one. The rows are yt-dlp records (`ytDlpDownloads`),
 /// so they map to the `ytdlp_download_*` commands, never the
 /// native `download_*` registry whose ids are a different space.
-/// Retry restarts through `download_retry_args` and move edits
-/// the carrier; log, open, queue, and file removal have no shell
-/// command yet, so they return `None` and the caller says so.
+/// Retry restarts through `download_retry_args`, move edits
+/// the carrier, and queue writes the watch queue; log, open,
+/// and file removal have no shell command yet, so they return
+/// `None` and the caller says so.
 fn download_shell_command(action: &str, id: i64) -> Option<(&'static str, Value)> {
     match action {
         "cancel" | "stop" if id > 0 => Some(("ytdlp_download_cancel", json!({ "id": id }))),
@@ -5740,6 +6162,171 @@ fn sabr_mint_request_from(
 /// takes the inner request, so a runtime `Option` branches here
 /// instead of crossing as a value; omitting the prop is the
 /// `None` the loading/error shells rely on.
+/// The watch page's note button and playback tap. The tap
+/// hears every bridge player event (see `bridge_mount`) and
+/// feeds `WatchTimeTracker`; flushed seconds and saved notes
+/// gather in `PENDING_WATCH` instead of the data signal, so
+/// recording them never remounts the player mid-playback.
+/// They persist directly on the plain web and merge into the
+/// signal when the viewer leaves the video
+/// (`merge_pending_watch`). The note form shows only with
+/// timestamp notes enabled and a non-live video, like the
+/// player's own note controls; an empty text saves a marker.
+fn watch_extras_view(
+    data: RwSignal<AppData>,
+    info: &WatchInfo,
+    incognito: bool,
+    persist_enabled: bool,
+) -> AnyView {
+    let video_id = info.video_id.clone();
+    let channel_id = info.author_id.clone();
+    let channel_name = info.author.clone();
+    WATCH_TRACKER.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        if slot.0 != video_id {
+            *slot = (video_id.clone(), WatchTimeTracker::default());
+        }
+    });
+    PENDING_WATCH.with(|slot| {
+        let mut pending = slot.borrow_mut();
+        if pending.video_id != video_id {
+            pending.video_id = video_id.clone();
+            pending.notes.clear();
+            pending.stats.clear();
+        }
+        pending.channel_id = channel_id.clone();
+        pending.channel_name = channel_name.clone();
+        pending.incognito = incognito;
+    });
+    let tap_video = video_id.clone();
+    let tap_channel = channel_id.clone();
+    let tap_name = channel_name.clone();
+    PLAYBACK_TAP.with(|slot| {
+        *slot.borrow_mut() = Some(std::rc::Rc::new(move |kind: &str, current_time| {
+            let flushed = WATCH_TRACKER.with(|slot| {
+                let mut slot = slot.borrow_mut();
+                if slot.0 != tap_video {
+                    return None;
+                }
+                slot.1.on_event(kind, current_time, now_ms())
+            });
+            let Some((seconds, completed)) = flushed else {
+                return;
+            };
+            if incognito {
+                return;
+            }
+            let date = date_key((now_ms() + utc_offset_minutes() * 60_000).div_euclid(86_400_000));
+            let channel = (!tap_channel.is_empty()).then(|| ChannelWatch {
+                id: tap_channel.clone(),
+                name: tap_name.clone(),
+                seconds,
+                videos: vec![tap_video.clone()],
+                completed: if completed {
+                    vec![tap_video.clone()]
+                } else {
+                    Vec::new()
+                },
+            });
+            PENDING_WATCH.with(|slot| {
+                slot.borrow_mut().stats.push((date, seconds, channel));
+            });
+            persist_pending_watch(data, persist_enabled);
+        }));
+    });
+
+    let enabled = data
+        .get_untracked()
+        .setting_bool("enableTimestampNotes", true);
+    if !enabled || info.is_live || video_id.is_empty() {
+        return ().into_any();
+    }
+    let text = RwSignal::new(String::new());
+    let notice = RwSignal::new(String::new());
+    let title = info.title.clone();
+    let note_video = video_id.clone();
+    let note_channel = channel_name.clone();
+    let on_add = move |_| {
+        let position = WATCH_TRACKER.with(|slot| {
+            let slot = slot.borrow();
+            (slot.0 == note_video)
+                .then(|| slot.1.position_secs)
+                .flatten()
+        });
+        let Some(position) = position else {
+            notice.set(crate::i18n::tr(
+                "Timestamp Notes.Play First",
+                "Play the video first, then add a note at that moment.",
+            ));
+            return;
+        };
+        let now = now_ms();
+        let draft = TimestampNote {
+            id: unique_local_id("note", now),
+            video_id: note_video.clone(),
+            external_url: String::new(),
+            title: title.clone(),
+            channel_name: note_channel.clone(),
+            thumbnail: String::new(),
+            seconds: position.floor() as i64,
+            text: text.get_untracked(),
+            created_at_ms: now,
+            updated_at_ms: now,
+        };
+        let mut existing = data
+            .get_untracked()
+            .setting("timestampNotes")
+            .map(normalize_timestamp_notes)
+            .unwrap_or_default();
+        existing.extend(PENDING_WATCH.with(|slot| slot.borrow().notes.clone()));
+        match prepare_timestamp_note(&existing, draft) {
+            Ok(note) => {
+                let marker = note.text.is_empty();
+                PENDING_WATCH.with(|slot| slot.borrow_mut().notes.push(note));
+                persist_pending_watch(data, persist_enabled);
+                text.set(String::new());
+                notice.set(if marker {
+                    crate::i18n::tr("Timestamp Notes.Marker Added", "Marker added.")
+                } else {
+                    crate::i18n::tr("Timestamp Notes.Note Saved", "Note saved.")
+                });
+            }
+            Err(NoteAdd::MarkerExists(_)) => notice.set(crate::i18n::tr(
+                "Timestamp Notes.Marker Exists",
+                "This moment is already marked.",
+            )),
+            Err(NoteAdd::Full) => notice.set(crate::i18n::tr(
+                "Timestamp Notes.Full",
+                "Too many notes to add another.",
+            )),
+            Err(_) => notice.set(crate::i18n::tr(
+                "Timestamp Notes.Save Failed",
+                "The note could not be saved.",
+            )),
+        }
+    };
+    view! {
+        <div class="timestamp-note-add">
+            <label>
+                {crate::i18n::tr("Timestamp Notes.Add Note", "Add a note at the current moment")}
+                <input
+                    type="text"
+                    prop:value=move || text.get()
+                    on:input=move |event| text.set(event_target_value(&event))
+                />
+            </label>
+            <button type="button" on:click=on_add>
+                {crate::i18n::tr("Timestamp Notes.Add", "Add note")}
+            </button>
+            {move || {
+                let notice = notice.get();
+                (!notice.is_empty()).then(|| view! { <p role="status">{notice}</p> })
+            }}
+        </div>
+    }
+    .into_any()
+}
+
 fn watch_shell_with_sabr(
     info: WatchInfo,
     queue: Vec<VideoRow>,
@@ -6284,6 +6871,18 @@ mod bridge_mount {
             .unwrap_or_else(|| "./shaka-player.js".to_owned());
         let bridge_events = bridge.clone();
         let on_event = Closure::wrap(Box::new(move |kind: JsValue, detail: JsValue| {
+            // The watch page's tap (watch statistics, note
+            // position) hears the event beside the player's own
+            // sink; the detail's position snapshot rides along.
+            if let Some(kind) = kind.as_string() {
+                let current_time =
+                    promise::get(&detail, "currentTime").and_then(|value| value.as_f64());
+                super::PLAYBACK_TAP.with(|slot| {
+                    if let Some(tap) = slot.borrow().clone() {
+                        tap(&kind, current_time);
+                    }
+                });
+            }
             let _ = promise::call(&bridge_events, "emitEvent", &[kind, detail]);
         }) as Box<dyn FnMut(JsValue, JsValue)>)
         .into_js_value();
@@ -11729,7 +12328,15 @@ fn render_destination(
     sync_deletion: RwSignal<Option<SyncDeletionPrompt>>,
     trending_tab: RwSignal<String>,
     incognito: bool,
+    persist_enabled: bool,
 ) -> AnyView {
+    // Notes and played seconds from the video just left merge
+    // before the snapshot, so this screen already sees them.
+    let watch_video_id = match &destination {
+        Destination::Route(Route::Watch { id }) => Some(id.as_str()),
+        _ => None,
+    };
+    merge_pending_watch(data, watch_video_id);
     let snapshot = data.get();
     let go = Callback::new(move |route: Route| navigate.run(Destination::Route(route)));
     match destination {
@@ -11813,6 +12420,23 @@ fn render_destination(
                             notice.set("That download cannot move further.".to_owned());
                         }
                     }
+                    // Add to queue is a watch-queue write, not a
+                    // shell command: the download's playable
+                    // files join the `watchQueue` carrier.
+                    "queue" => {
+                        let queue_item_id = unique_local_id("queue", now_ms());
+                        let mut result = Err(String::new());
+                        data.update(|data| {
+                            result = queue_download(data, id, &queue_item_id);
+                        });
+                        notice.set(match result {
+                            Ok(_) => crate::i18n::tr(
+                                "Video.Added to Queue",
+                                "Video added to queue",
+                            ),
+                            Err(message) => message,
+                        });
+                    }
                     "retry" => start_download_retry(data, notice, id),
                     _ => match download_shell_command(&action, id) {
                         Some((command, args)) => {
@@ -11844,7 +12468,7 @@ fn render_destination(
                             );
                         }
                         // Log/open/remove-file are intercepted in
-                        // the downloads row; queue has no command.
+                        // the downloads row.
                         None => {
                             notice.set(format!("\"{action}\" is not available in this shell yet."))
                         }
@@ -13080,6 +13704,12 @@ fn render_destination(
                         // plain language above the player, whether a
                         // fallback stream plays or none can.
                         let ump_notice = plain_web_ump_notice_view(&info);
+                        // Note button plus the playback tap that
+                        // records watch statistics; both gather
+                        // into pending state instead of the data
+                        // signal, so neither remounts the player.
+                        let watch_extras =
+                            watch_extras_view(data, &info, incognito, persist_enabled);
                         // A failed attestation produce says so too,
                         // with its fixed code and bounded retry,
                         // instead of failing silently per video.
@@ -13136,6 +13766,7 @@ fn render_destination(
                                         go.run(Route::Watch { id: item.video_id });
                                     }),
                                 )}
+                                {watch_extras}
                                 // Mounted once with the signals
                                 // themselves: remounting on every
                                 // state/error change would wipe the
@@ -14617,6 +15248,7 @@ pub fn AppShell(#[prop(optional)] data: Option<AppData>) -> impl IntoView {
                             .iter()
                             .find(|tab| tab.id == active_tab.get())
                             .is_some_and(|tab| tab.incognito),
+                        persist_enabled,
                     )
                 }}
             </main>
@@ -18020,6 +18652,148 @@ mod tests {
         assert!(states
             .iter()
             .all(|state| !state.is_active() && !state.loading && state.options.is_empty()));
+    }
+
+    #[test]
+    fn queue_download_adds_playable_files_to_watch_queue() {
+        let mut data = AppData::default();
+        data.settings.insert(
+            "ytDlpDownloads".to_owned(),
+            json!({
+                "3": {
+                    "title": "Kept", "status": "completed", "mode": "video",
+                    "author": "Chan", "authorId": "chan1",
+                    "files": [
+                        { "videoId": "v1", "title": "One", "available": true },
+                        { "videoId": "gone", "available": false },
+                        { "videoId": "", "available": true }
+                    ]
+                },
+                "4": { "title": "No files", "status": "completed", "mode": "video", "files": [] },
+                "5": {
+                    "title": "External", "status": "completed", "mode": "video",
+                    "externalMedia": true,
+                    "files": [{ "videoId": "extractor-id", "available": true }]
+                }
+            }),
+        );
+        assert_eq!(queue_download(&mut data, 3, "queue-1"), Ok(1));
+        let queue = data.setting("watchQueue").unwrap().as_array().unwrap();
+        assert_eq!(queue.len(), 1);
+        assert_eq!(queue[0]["videoId"], "v1");
+        assert_eq!(queue[0]["title"], "One");
+        assert_eq!(queue[0]["author"], "Chan");
+        assert_eq!(queue[0]["route"]["query"]["downloadId"], "3");
+        assert_eq!(queue[0]["queueItemId"], "queue-1-0");
+        // Nothing playable, and a row that is gone, queue nothing.
+        assert!(queue_download(&mut data, 4, "queue-2").is_err());
+        assert!(queue_download(&mut data, 5, "queue-3").is_err());
+        assert!(queue_download(&mut data, 99, "queue-4").is_err());
+        assert_eq!(
+            data.setting("watchQueue")
+                .unwrap()
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn watch_time_tracker_flushes_played_seconds_and_completion() {
+        let mut tracker = WatchTimeTracker::default();
+        // Paused ticks record nothing.
+        assert_eq!(tracker.on_event("video:timeupdate", Some(1.0), 0), None);
+        assert_eq!(tracker.on_event("video:playing", None, 0), None);
+        // Ten one-second ticks flush ten seconds.
+        let mut flushed = None;
+        for tick in 0..=10 {
+            flushed = tracker.on_event("video:timeupdate", Some(tick as f64), tick * 1_000);
+        }
+        assert_eq!(flushed, Some((10, false)));
+        assert_eq!(tracker.position_secs, Some(10.0));
+        // A suspended timer's gap is not playback.
+        assert_eq!(
+            tracker.on_event("video:timeupdate", Some(11.0), 60_000),
+            None
+        );
+        assert_eq!(
+            tracker.on_event("video:timeupdate", Some(12.0), 61_000),
+            None
+        );
+        // Pause flushes the rest; ended marks completion once.
+        assert_eq!(
+            tracker.on_event("video:pause", Some(12.0), 61_500),
+            Some((1, false))
+        );
+        assert_eq!(
+            tracker.on_event("video:ended", Some(12.0), 62_000),
+            Some((0, true))
+        );
+        assert_eq!(tracker.on_event("video:ended", Some(12.0), 63_000), None);
+    }
+
+    #[test]
+    fn pending_watch_applies_notes_and_stats_to_carriers() {
+        let mut data = AppData::default();
+        let draft = TimestampNote {
+            id: "note-1".to_owned(),
+            video_id: "v1".to_owned(),
+            external_url: String::new(),
+            title: "Title".to_owned(),
+            channel_name: "Chan".to_owned(),
+            thumbnail: String::new(),
+            seconds: 42,
+            text: "  here  ".to_owned(),
+            created_at_ms: 1_000,
+            updated_at_ms: 1_000,
+        };
+        let note = prepare_timestamp_note(&[], draft).unwrap();
+        assert_eq!(note.text, "here");
+        // A marker beside an existing note is refused.
+        let marker = TimestampNote {
+            id: "note-2".to_owned(),
+            text: String::new(),
+            seconds: 43,
+            ..note.clone()
+        };
+        assert_eq!(
+            prepare_timestamp_note(std::slice::from_ref(&note), marker),
+            Err(NoteAdd::MarkerExists(42))
+        );
+        let pending = PendingWatch {
+            video_id: "v1".to_owned(),
+            channel_id: "chan1".to_owned(),
+            channel_name: "Chan".to_owned(),
+            incognito: false,
+            notes: vec![note],
+            stats: vec![(
+                "2026-12-26".to_owned(),
+                30,
+                Some(ChannelWatch {
+                    id: "chan1".to_owned(),
+                    name: "Chan".to_owned(),
+                    seconds: 30,
+                    videos: vec!["v1".to_owned()],
+                    completed: vec!["v1".to_owned()],
+                }),
+            )],
+        };
+        assert!(apply_pending_watch(&mut data, &pending));
+        // Applying again adds neither a duplicate note nor is
+        // it needed for the note to read back.
+        let notes = normalize_timestamp_notes(data.setting("timestampNotes").unwrap());
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].seconds, 42);
+        let days = stats_days(&data);
+        assert_eq!(days.len(), 1);
+        assert_eq!(days[0].seconds, 30);
+        assert_eq!(days[0].channels[0].completed, ["v1"]);
+        // Statistics off records nothing.
+        data.settings
+            .insert("enableWatchStats".to_owned(), json!(false));
+        assert!(!record_watch_stats(&mut data, "2026-12-26", 5, None));
+        assert_eq!(stats_days(&data)[0].seconds, 30);
     }
 
     #[test]
