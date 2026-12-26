@@ -39,9 +39,11 @@
 //! and comments. Settings
 //! loads the public instance list through the same web fetch when
 //! its Advanced panel first shows. The chosen
-//! locale's real YAML is fetched from
-//! `static/locales/` in the background at startup and again
-//! whenever `currentLocale` changes in Settings, and swapped in
+//! locale's real YAML (plus its `static/locales/ai/` completion
+//! catalog while `useAITranslationCompletions` is on) is fetched
+//! from `static/locales/` in the background at startup and again
+//! whenever `currentLocale` changes in Settings or the browser
+//! fires `languagechange` under the `system` setting, and swapped in
 //! when it arrives; until then the built-in tables render and a
 //! failed fetch falls back to `en-US`, so locale loading never
 //! blocks the first paint.
@@ -9856,7 +9858,21 @@ fn system_locale_candidates() -> Vec<String> {
     Vec::new()
 }
 
-fn locale_yaml_urls(code: &str) -> (String, Vec<String>) {
+/// YAML files to fetch for one resolved locale: English always,
+/// then the base-language and chosen human catalogs, then the
+/// AI-completion catalogs (`static/locales/ai/`) when the setting
+/// is on and a catalog exists for that code.
+#[derive(Debug, PartialEq, Eq)]
+struct LocaleYamlUrls {
+    resolved: String,
+    english: String,
+    base: Option<String>,
+    chosen: Option<String>,
+    ai_base: Option<String>,
+    ai_chosen: Option<String>,
+}
+
+fn locale_yaml_urls(code: &str, ai_completions: bool) -> LocaleYamlUrls {
     use crate::i18n::locale_load::{
         fallback_chain, locale_file_name, resolve_locale_code, resolve_system_locale,
     };
@@ -9871,19 +9887,30 @@ fn locale_yaml_urls(code: &str) -> (String, Vec<String>) {
     } else {
         resolve_locale_code(code, &available)
     };
-    let mut urls = vec![format!(
-        "static/locales/{}",
-        locale_file_name(crate::i18n::DEFAULT_LOCALE)
-    )];
-    if resolved != crate::i18n::DEFAULT_LOCALE {
-        if let Some(base) = fallback_chain(&resolved).into_iter().next() {
+    let human = |code: &str| format!("static/locales/{}", locale_file_name(code));
+    let ai = |code: &str| {
+        (ai_completions && crate::i18n::AI_LOCALES.contains(&code))
+            .then(|| format!("static/locales/ai/{}", locale_file_name(code)))
+    };
+    let mut urls = LocaleYamlUrls {
+        english: human(crate::i18n::DEFAULT_LOCALE),
+        base: None,
+        chosen: None,
+        ai_base: None,
+        ai_chosen: None,
+        resolved,
+    };
+    if urls.resolved != crate::i18n::DEFAULT_LOCALE {
+        if let Some(base) = fallback_chain(&urls.resolved).into_iter().next() {
             if base != crate::i18n::DEFAULT_LOCALE && available.contains(&base) {
-                urls.push(format!("static/locales/{}", locale_file_name(&base)));
+                urls.ai_base = ai(&base);
+                urls.base = Some(human(&base));
             }
         }
-        urls.push(format!("static/locales/{}", locale_file_name(&resolved)));
+        urls.ai_chosen = ai(&urls.resolved);
+        urls.chosen = Some(human(&urls.resolved));
     }
-    (resolved, urls)
+    urls
 }
 
 /// The `currentLocale` setting, defaulting to English when it is
@@ -9896,6 +9923,17 @@ fn current_locale_code(data: &AppData) -> String {
         .to_owned()
 }
 
+/// The `useAITranslationCompletions` setting. It defaults to on
+/// (`src/settingsDefaults.js`), and a profile that never stored it
+/// still gets the AI catalogs; only an explicit `false` turns
+/// them off.
+fn ai_completions_enabled(data: &AppData) -> bool {
+    !matches!(
+        data.settings.get("useAITranslationCompletions"),
+        Some(Value::Bool(false))
+    )
+}
+
 /// Built-in table for a code, English when the code has none;
 /// renders while the real YAML loads and after a failed fetch.
 fn builtin_locale(code: &str) -> crate::i18n::Locale {
@@ -9905,64 +9943,87 @@ fn builtin_locale(code: &str) -> crate::i18n::Locale {
 }
 
 /// Fetches the real locale YAML in the background and swaps it in
-/// with [`crate::i18n::set_locale`], recording the resolved code
-/// in `requested` so a fetch that finishes after the user picked
-/// another locale is dropped. A failed chosen-locale fetch still
-/// applies the real English file; a failed English fetch applies
-/// built-in `en-US`. Never blocks the first paint.
+/// with [`crate::i18n::set_locale`], recording the request key in
+/// `requested` so a fetch that finishes after the user picked
+/// another locale (or toggled AI completions) is dropped. A
+/// failed chosen/AI fetch still applies what arrived; a failed
+/// English fetch applies built-in `en-US`. Never blocks the
+/// first paint.
 #[cfg(target_arch = "wasm32")]
-fn load_locale_yaml(code: String, requested: RwSignal<Option<String>>) {
-    use crate::i18n::locale_load::{locale_after_fetch_with_base, locale_fetch_is_current};
-    let (resolved, mut urls) = locale_yaml_urls(&code);
-    requested.set(Some(resolved.clone()));
-    let english_url = urls.remove(0);
+fn load_locale_yaml(code: String, ai_completions: bool, requested: RwSignal<Option<String>>) {
+    use crate::i18n::locale_load::{locale_after_fetch_composed, locale_fetch_is_current};
+    let urls = locale_yaml_urls(&code, ai_completions);
+    let request_key = format!("{}\0{ai_completions}", urls.resolved);
+    requested.set(Some(request_key.clone()));
     // Promise callbacks run outside the reactive owner tree, so
     // capture it here for `set_locale`'s context lookup.
     let owner = Owner::current();
-    fetch_text(
-        english_url,
-        Box::new(move |english| {
-            let english = english.ok();
-            let has_english = english.is_some();
-            let apply = move |base: Option<String>, chosen: Option<String>| {
-                if !locale_fetch_is_current(requested.get_untracked().as_deref(), &resolved) {
-                    return;
-                }
-                let locale = locale_after_fetch_with_base(
-                    &resolved,
-                    english.as_deref(),
-                    base.as_deref(),
-                    chosen.as_deref(),
-                );
-                apply_locale_document(&locale.code);
-                match &owner {
-                    Some(owner) => owner.with(|| crate::i18n::set_locale(locale)),
-                    None => crate::i18n::set_locale(locale),
-                };
-            };
-            // Remaining URLs are [chosen] or [base, chosen].
-            match (has_english, urls.len()) {
-                (true, 2) => {
-                    let chosen_url = urls.remove(1);
-                    let base_url = urls.remove(0);
-                    fetch_text(
-                        base_url,
-                        Box::new(move |base| {
-                            fetch_text(
-                                chosen_url,
-                                Box::new(move |chosen| apply(base.ok(), chosen.ok())),
-                            );
-                        }),
-                    );
-                }
-                (true, 1) => {
-                    let chosen_url = urls.remove(0);
-                    fetch_text(chosen_url, Box::new(move |chosen| apply(None, chosen.ok())));
-                }
-                _ => apply(None, None),
+    let slots = [
+        urls.english,
+        urls.base.unwrap_or_default(),
+        urls.chosen.unwrap_or_default(),
+        urls.ai_base.unwrap_or_default(),
+        urls.ai_chosen.unwrap_or_default(),
+    ];
+    fetch_locale_texts(
+        slots.to_vec(),
+        Box::new(move |texts| {
+            if !locale_fetch_is_current(requested.get_untracked().as_deref(), &request_key) {
+                return;
             }
+            let [english, base, chosen, ai_base, ai_chosen] = texts
+                .try_into()
+                .unwrap_or_else(|_| [None, None, None, None, None]);
+            let locale = locale_after_fetch_composed(
+                &urls.resolved,
+                english.as_deref(),
+                base.as_deref(),
+                chosen.as_deref(),
+                ai_base.as_deref(),
+                ai_chosen.as_deref(),
+            );
+            apply_locale_document(&locale.code);
+            match &owner {
+                Some(owner) => owner.with(|| crate::i18n::set_locale(locale)),
+                None => crate::i18n::set_locale(locale),
+            };
         }),
     );
+}
+
+/// Fetches each non-empty URL in order as text; an empty slot or a
+/// failed fetch yields `None` in its place.
+#[cfg(target_arch = "wasm32")]
+fn fetch_locale_texts(urls: Vec<String>, done: Box<dyn FnOnce(Vec<Option<String>>)>) {
+    let mut urls = urls.into_iter();
+    match urls.next() {
+        None => done(Vec::new()),
+        Some(url) if url.is_empty() => {
+            fetch_locale_texts(
+                urls.collect(),
+                Box::new(move |mut tail| {
+                    let mut texts = vec![None];
+                    texts.append(&mut tail);
+                    done(texts);
+                }),
+            );
+        }
+        Some(url) => {
+            fetch_text(
+                url,
+                Box::new(move |result| {
+                    fetch_locale_texts(
+                        urls.collect(),
+                        Box::new(move |mut tail| {
+                            let mut texts = vec![result.ok()];
+                            texts.append(&mut tail);
+                            done(texts);
+                        }),
+                    );
+                }),
+            );
+        }
+    }
 }
 
 /// One local channel-playlist row's card props: id and title to open
@@ -11987,21 +12048,51 @@ pub fn AppShell(#[prop(optional)] data: Option<AppData>) -> impl IntoView {
     // Screen labels read through i18n. The built-in en/id tables
     // render first; the effect below loads the real locale YAML
     // in the background at startup and reloads it whenever
-    // `currentLocale` changes in Settings, swapping the built-in
-    // table in at once and the YAML in when it arrives. Deduping
-    // on the resolved code keeps unrelated data updates and
-    // same-locale edits (`id` to `id-ID`) from refetching.
+    // `currentLocale` or `useAITranslationCompletions` changes in
+    // Settings, swapping the built-in table in at once and the
+    // YAML in when it arrives. Deduping on the resolved code plus
+    // the AI flag keeps unrelated data updates and same-locale
+    // edits (`id` to `id-ID`) from refetching.
     crate::i18n::provide_locale(builtin_locale(
-        &locale_yaml_urls(&current_locale_code(&data.get_untracked())).0,
+        &locale_yaml_urls(&current_locale_code(&data.get_untracked()), true).resolved,
     ));
     let requested_locale = RwSignal::new(None::<String>);
+    // Bumped on `languagechange` so a `system` locale re-resolves
+    // against the browser's new preferred languages; a fixed
+    // locale resolves to the same key and does not refetch.
+    let language_epoch = RwSignal::new(0_u32);
+    #[cfg(target_arch = "wasm32")]
+    {
+        use wasm_bindgen::{JsCast, JsValue};
+        if let Some(window) = leptos::web_sys::window().map(JsValue::from) {
+            let on_language_change =
+                wasm_bindgen::closure::Closure::<dyn FnMut()>::new(move || {
+                    language_epoch.update(|epoch| *epoch = epoch.wrapping_add(1));
+                });
+            let _ = promise::call(
+                &window,
+                "addEventListener",
+                &[
+                    JsValue::from_str("languagechange"),
+                    on_language_change
+                        .as_ref()
+                        .unchecked_ref::<JsValue>()
+                        .clone(),
+                ],
+            );
+            on_language_change.forget();
+        }
+    }
     // The effect runs under its own owner; capture this one so
     // `set_locale` finds the locale context provided above.
     let owner = Owner::current();
     Effect::new(move |previous: Option<String>| {
-        let code = data.with(current_locale_code);
-        let resolved = locale_yaml_urls(&code).0;
-        if crate::i18n::locale_load::locale_reload_needed(previous.as_deref(), &resolved) {
+        let _ = language_epoch.get();
+        let (code, ai_completions) =
+            data.with(|data| (current_locale_code(data), ai_completions_enabled(data)));
+        let resolved = locale_yaml_urls(&code, ai_completions).resolved;
+        let request_key = format!("{resolved}\0{ai_completions}");
+        if crate::i18n::locale_load::locale_reload_needed(previous.as_deref(), &request_key) {
             let locale = builtin_locale(&resolved);
             apply_locale_document(&locale.code);
             match &owner {
@@ -12009,11 +12100,11 @@ pub fn AppShell(#[prop(optional)] data: Option<AppData>) -> impl IntoView {
                 None => crate::i18n::set_locale(locale),
             };
             #[cfg(target_arch = "wasm32")]
-            load_locale_yaml(code, requested_locale);
+            load_locale_yaml(code, ai_completions, requested_locale);
             #[cfg(not(target_arch = "wasm32"))]
-            let _ = (code, requested_locale);
+            let _ = (code, ai_completions, requested_locale);
         }
-        resolved
+        request_key
     });
     #[cfg(target_arch = "wasm32")]
     let initial = destination_from_hash(&current_hash());
@@ -16366,52 +16457,53 @@ mod tests {
 
     #[test]
     fn locale_yaml_urls_resolve_against_active_locales() {
+        let some = |url: &str| Some(url.to_owned());
         assert_eq!(
-            locale_yaml_urls("id-ID"),
-            (
-                "id".to_owned(),
-                vec![
-                    "static/locales/en-US.yaml".to_owned(),
-                    "static/locales/id.yaml".to_owned()
-                ]
-            )
+            locale_yaml_urls("id-ID", true),
+            LocaleYamlUrls {
+                resolved: "id".to_owned(),
+                english: "static/locales/en-US.yaml".to_owned(),
+                base: None,
+                chosen: some("static/locales/id.yaml"),
+                ai_base: None,
+                ai_chosen: some("static/locales/ai/id.yaml"),
+            }
         );
-        // Regional locales fetch their active base language too.
-        assert_eq!(
-            locale_yaml_urls("es-AR").1,
-            [
-                "static/locales/en-US.yaml".to_owned(),
-                "static/locales/es.yaml".to_owned(),
-                "static/locales/es-AR.yaml".to_owned()
-            ]
-        );
-        assert_eq!(
-            locale_yaml_urls("pt-BR").1,
-            [
-                "static/locales/en-US.yaml".to_owned(),
-                "static/locales/pt.yaml".to_owned(),
-                "static/locales/pt-BR.yaml".to_owned()
-            ]
-        );
-        // No active `fr` catalog, so fr-FR fetches no base file.
-        assert_eq!(
-            locale_yaml_urls("fr-FR").1,
-            [
-                "static/locales/en-US.yaml".to_owned(),
-                "static/locales/fr-FR.yaml".to_owned()
-            ]
-        );
+        // Regional locales fetch their active base language and
+        // both AI catalogs too.
+        let es_ar = locale_yaml_urls("es-AR", true);
+        assert_eq!(es_ar.base, some("static/locales/es.yaml"));
+        assert_eq!(es_ar.chosen, some("static/locales/es-AR.yaml"));
+        assert_eq!(es_ar.ai_base, some("static/locales/ai/es.yaml"));
+        assert_eq!(es_ar.ai_chosen, some("static/locales/ai/es-AR.yaml"));
+        // AI completions off: human catalogs only.
+        let pt_br = locale_yaml_urls("pt-BR", false);
+        assert_eq!(pt_br.base, some("static/locales/pt.yaml"));
+        assert_eq!(pt_br.chosen, some("static/locales/pt-BR.yaml"));
+        assert_eq!(pt_br.ai_base, None);
+        assert_eq!(pt_br.ai_chosen, None);
+        // No active `fr` catalog, so fr-FR fetches no base file;
+        // de-DE has no AI catalog (its human catalog is complete).
+        let fr = locale_yaml_urls("fr-FR", true);
+        assert_eq!(fr.base, None);
+        assert_eq!(fr.ai_chosen, some("static/locales/ai/fr-FR.yaml"));
+        assert_eq!(locale_yaml_urls("de-DE", true).ai_chosen, None);
         // system/unknown/English load the English file only.
         for code in ["system", "xx-YY", "en", "en-US", ""] {
-            assert_eq!(
-                locale_yaml_urls(code),
-                (
-                    "en-US".to_owned(),
-                    vec!["static/locales/en-US.yaml".to_owned()]
-                ),
-                "{code:?}"
-            );
+            let urls = locale_yaml_urls(code, true);
+            assert_eq!(urls.resolved, "en-US", "{code:?}");
+            assert_eq!(urls.chosen, None, "{code:?}");
+            assert_eq!(urls.ai_chosen, None, "{code:?}");
         }
+        // The AI setting defaults on; only explicit false is off.
+        let mut data = AppData::default();
+        assert!(ai_completions_enabled(&data));
+        data.settings
+            .insert("useAITranslationCompletions".into(), json!(false));
+        assert!(!ai_completions_enabled(&data));
+        data.settings
+            .insert("useAITranslationCompletions".into(), json!(true));
+        assert!(ai_completions_enabled(&data));
     }
 
     #[test]

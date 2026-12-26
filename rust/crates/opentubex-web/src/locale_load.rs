@@ -136,32 +136,54 @@ pub fn load_locale_with_base(
     base_yaml: Option<&str>,
     chosen_yaml: Option<&str>,
 ) -> Locale {
-    let base = base_yaml.filter(|text| !text.trim().is_empty());
-    let base_code = fallback_chain(code).into_iter().next();
-    // The chosen file failed but its base language arrived
-    // (`es-AR` missing, `es` present): the base catalog is the
-    // active locale, still falling back to English.
-    if chosen_yaml.is_none_or(|text| text.trim().is_empty()) {
-        if let (Some(text), Some(base_code)) = (base, base_code.as_deref()) {
-            if base_code != DEFAULT_LOCALE {
-                return Locale::from_yaml(base_code, text)
-                    .with_fallback(Locale::from_yaml(DEFAULT_LOCALE, english_yaml));
-            }
+    load_locale_composed(code, english_yaml, base_yaml, chosen_yaml, None, None)
+}
+
+/// [`load_locale_with_base`] plus the AI-completion catalogs from
+/// `static/locales/ai/`, composed like `composeLocaleMessages` in
+/// `src/localeComposition.js`: human chosen, human base, AI chosen,
+/// AI base, then English. Human text always wins over AI text, and
+/// a missing/blank text at any level is skipped, so a failed AI
+/// fetch degrades to the human chain instead of English. The AI
+/// levels carry the chosen/base code, so plural rules and document
+/// direction follow the language actually shown.
+pub fn load_locale_composed(
+    code: &str,
+    english_yaml: &str,
+    base_yaml: Option<&str>,
+    chosen_yaml: Option<&str>,
+    ai_base_yaml: Option<&str>,
+    ai_chosen_yaml: Option<&str>,
+) -> Locale {
+    let english = Locale::from_yaml(DEFAULT_LOCALE, english_yaml);
+    let code = code.trim();
+    if code.is_empty()
+        || code.eq_ignore_ascii_case("system")
+        || code.eq_ignore_ascii_case(DEFAULT_LOCALE)
+        || code.eq_ignore_ascii_case("en")
+    {
+        return english;
+    }
+    let base_code = fallback_chain(code)
+        .into_iter()
+        .next()
+        .filter(|base| base != DEFAULT_LOCALE);
+    let levels: [(&str, Option<&str>); 4] = [
+        (code, chosen_yaml),
+        (base_code.as_deref().unwrap_or_default(), base_yaml),
+        (code, ai_chosen_yaml),
+        (base_code.as_deref().unwrap_or_default(), ai_base_yaml),
+    ];
+    let mut locale = english;
+    for (level_code, text) in levels.into_iter().rev() {
+        if level_code.is_empty() {
+            continue;
+        }
+        if let Some(text) = text.filter(|text| !text.trim().is_empty()) {
+            locale = Locale::from_yaml(level_code, text).with_fallback(locale);
         }
     }
-    let locale = load_locale(code, english_yaml, chosen_yaml);
-    match (locale.fallback.is_some(), base, base_code) {
-        (true, Some(text), Some(base_code)) if base_code != DEFAULT_LOCALE => {
-            let english = locale.fallback.expect("checked above");
-            Locale {
-                fallback: Some(Box::new(
-                    Locale::from_yaml(&base_code, text).with_fallback(*english),
-                )),
-                ..locale
-            }
-        }
-        _ => locale,
-    }
+    locale
 }
 
 /// Whether a settings change needs a fresh YAML load: yes on the
@@ -231,6 +253,29 @@ pub fn locale_after_fetch_with_base(
 ) -> Locale {
     match english_yaml {
         Some(english) => load_locale_with_base(code, english, base_yaml, chosen_yaml),
+        None => Locale::builtin(DEFAULT_LOCALE).expect("en-US builtin"),
+    }
+}
+
+/// [`locale_after_fetch_with_base`] with AI-completion texts;
+/// see [`load_locale_composed`] for the priority order.
+pub fn locale_after_fetch_composed(
+    code: &str,
+    english_yaml: Option<&str>,
+    base_yaml: Option<&str>,
+    chosen_yaml: Option<&str>,
+    ai_base_yaml: Option<&str>,
+    ai_chosen_yaml: Option<&str>,
+) -> Locale {
+    match english_yaml {
+        Some(english) => load_locale_composed(
+            code,
+            english,
+            base_yaml,
+            chosen_yaml,
+            ai_base_yaml,
+            ai_chosen_yaml,
+        ),
         None => Locale::builtin(DEFAULT_LOCALE).expect("en-US builtin"),
     }
 }
@@ -426,5 +471,54 @@ History:
             locale.t("Global.Counts.View Count"),
             "1 view | {count} views"
         );
+    }
+
+    #[test]
+    fn ai_completions_fill_only_what_human_text_lacks() {
+        // es-AR human has one key, es human another, the AI
+        // catalogs fill the rest; human text wins over AI text
+        // at both levels, and English is the last resort.
+        let locale = load_locale_composed(
+            "es-AR",
+            EN,
+            Some("History:\n  History: Historial\n"),
+            Some("Locale Name: Espanol (AR)\n"),
+            Some("Color Picker:\n  Hue: Tono AI base\nHistory:\n  History: Historial AI base\n"),
+            Some("Color Picker:\n  Hue: Tono AI\nLocale Name: Nombre AI\n"),
+        );
+        assert_eq!(locale.code, "es-AR");
+        assert_eq!(locale.t("Locale Name"), "Espanol (AR)");
+        assert_eq!(locale.t("History.History"), "Historial");
+        assert_eq!(locale.t("Color Picker.Hue"), "Tono AI");
+        assert_eq!(
+            locale.t("Global.Counts.View Count"),
+            "1 view | {count} views"
+        );
+        // A failed AI fetch (None) keeps the human chain.
+        let locale = load_locale_composed("id", EN, None, Some(ID), None, None);
+        assert_eq!(locale.t("History.History"), "Riwayat");
+        assert_eq!(locale.t("Color Picker.Hue"), "Hue");
+        // Chosen human missing but its AI catalog arrived: the AI
+        // text is the active locale, still over English.
+        let locale = locale_after_fetch_composed(
+            "id",
+            Some(EN),
+            None,
+            None,
+            None,
+            Some("History:\n  History: Riwayat AI\n"),
+        );
+        assert_eq!(locale.code, "id");
+        assert_eq!(locale.t("History.History"), "Riwayat AI");
+        // English missing: built-in, AI text or not.
+        let locale = locale_after_fetch_composed(
+            "id",
+            None,
+            None,
+            Some(ID),
+            None,
+            Some("History:\n  History: Riwayat AI\n"),
+        );
+        assert_eq!(locale.code, "en-US");
     }
 }

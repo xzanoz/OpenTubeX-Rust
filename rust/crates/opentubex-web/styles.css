@@ -2366,3 +2366,34 @@ input:focus, select:focus, textarea:focus {
 @media (max-width: 720px) {
   .top-header { padding-top: calc(8px + env(safe-area-inset-top)); }
 }
+
+/* Forced colors (Windows contrast themes): the browser replaces
+   author colors with the user's palette and drops box-shadows,
+   so states shown only by a soft background or an inset shadow
+   need system-color edges to stay visible. System colors are
+   kept as written; everything else is left to the palette. */
+@media (forced-colors: active) {
+  :focus-visible,
+  input:focus, select:focus, textarea:focus {
+    outline: 2px solid Highlight;
+    outline-offset: 2px;
+  }
+  .skip-link { border: 1px solid CanvasText; }
+  button, .subscribe, .play-all { border: 1px solid ButtonText; }
+  input, select, textarea { border: 1px solid FieldText; }
+  button:disabled { color: GrayText; opacity: 1; }
+  .side-nav .active, .side-nav .current,
+  .nav-more-list .active,
+  .settings-panels .active, .settings-panels .current,
+  .profileList .openedProfile, .profileList .active,
+  .playlist-item.current, .playlist-item.active,
+  .chip-row button.selectedTab,
+  .castMenu li button[aria-pressed="true"],
+  .tab-bar button[aria-selected="true"] {
+    background: Highlight;
+    color: HighlightText;
+  }
+  .channel-tabs .selectedTab, .channel-tabs .active, .channel-tabs .current {
+    border-bottom: 3px solid Highlight;
+  }
+}

@@ -3310,7 +3310,7 @@ pub fn Downloads(
                 view! {
                     <p class="downloadShellNote" role="status">
                         {tr(
-                            "Downloads.File Actions Unavailable",
+                            "Downloads.File Actions Unavailable Note",
                             "Resume, Show log, Show in Folder and Remove file need the \
                              desktop app and are not available in the web build.",
                         )}
@@ -6444,7 +6444,7 @@ pub fn Post(
             {
                 "poll" => Some(tr("Channel.Posts.Poll", "Poll")),
                 "quiz" => Some(tr("Channel.Posts.Quiz", "Quiz")),
-                "playlist" => Some(tr("Playlists.Playlist", "Playlist")),
+                "playlist" => Some(tr("Playlist.Playlist", "Playlist")),
                 "sharedPost" => Some(tr(
                     "Channel.Posts.Original post unavailable",
                     "Original post unavailable",

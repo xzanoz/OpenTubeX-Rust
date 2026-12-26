@@ -28,6 +28,18 @@ pub const ACTIVE_LOCALES: &[&str] = &[
     "sk", "sl", "sr", "sv", "ta", "tr", "uk", "ur", "vi", "zh-CN", "zh-TW",
 ];
 
+/// Codes with an AI-completion catalog in `static/locales/ai/`
+/// (every active locale except `en-US` and `de-DE`, whose human
+/// catalogs are complete). The shell fetches these only when the
+/// `useAITranslationCompletions` setting is on, mirroring
+/// `AI_LOCALES` in `src/renderer/i18n/index.js`.
+pub const AI_LOCALES: &[&str] = &[
+    "af", "ar", "az", "be", "bg", "br", "ca", "cs", "cy", "da", "el", "en-GB", "eo", "es-AR",
+    "es-MX", "es", "et", "eu", "fa", "fi", "fr-FR", "gl", "he", "hr", "hu", "id", "is", "it", "ja",
+    "ko", "lt", "nb-NO", "nl", "nn", "pl", "pt-BR", "pt-PT", "pt", "ro", "ru", "sk", "sl", "sr",
+    "sv", "ta", "tr", "uk", "ur", "vi", "zh-CN", "zh-TW",
+];
+
 /// Navigation labels from `en-US.yaml`, keyed by the English label name.
 pub const NAV_LABELS_EN: &[(&str, &str)] = &[
     ("Home", "Home"),
@@ -964,13 +976,13 @@ Wrapped: 'first part
                 .unwrap_or_else(|e| panic!("read {code}.yaml: {e}"))
         };
         let en = Locale::from_yaml("en-US", &read("en-US"));
-        assert_eq!(en.messages.len(), 4728);
+        assert_eq!(en.messages.len(), 4834);
         assert_eq!(
             en.get("Global.Counts.View Count"),
             Some("1 view | {count} views")
         );
         let id = Locale::from_yaml("id", &read("id")).with_fallback(en.clone());
-        assert_eq!(id.messages.len(), 1024);
+        assert_eq!(id.messages.len(), 1130);
         assert_eq!(id.t("History.History"), "Riwayat");
         assert_eq!(id.t("Locale Name"), "Bahasa Indonesia");
         let de = Locale::from_yaml("de-DE", &read("de-DE"));
@@ -982,8 +994,38 @@ Wrapped: 'first part
             Some("{votes} g\u{142}os | {votes} g\u{142}osy | {votes} g\u{142}os\u{f3}w")
         );
         // af.yaml stores untranslated keys empty; they must fall back.
-        let af = Locale::from_yaml("af", &read("af")).with_fallback(en);
+        let af = Locale::from_yaml("af", &read("af")).with_fallback(en.clone());
         assert_eq!(af.t("Search Filters.Search Results"), "Search Results");
+        // The keys the screens ask for through `tr` live in the
+        // English catalog (and Indonesian), not only in the
+        // call-site fallback, so other locales can translate them.
+        for key in [
+            "Global.Storage Save Failed",
+            "Global.Skip to main content",
+            "Channel.Posts.Poll",
+            "Downloads.Log.Hide",
+            "External.Media player",
+            "Platforms.Other Platforms",
+            "Player.Plain Web Unavailable",
+            "Twitch Chat.Connected",
+            "Video.Player.Cast Empty",
+        ] {
+            assert!(en.get(key).is_some(), "en-US missing {key}");
+            assert!(id.messages.contains_key(key), "id missing {key}");
+        }
+        // Every AI-completion catalog the shell may fetch parses
+        // to a non-trivial catalog under its active code.
+        for code in AI_LOCALES {
+            assert!(ACTIVE_LOCALES.contains(code), "{code} not active");
+            let text = std::fs::read_to_string(format!("{dir}/ai/{code}.yaml"))
+                .unwrap_or_else(|e| panic!("read ai/{code}.yaml: {e}"));
+            let locale = Locale::from_yaml(code, &text);
+            assert!(
+                locale.messages.len() > 400,
+                "ai/{code}: {}",
+                locale.messages.len()
+            );
+        }
         // Every active locale file parses to a non-trivial catalog
         // with no leftover quote or block-scalar markers as values.
         for code in ACTIVE_LOCALES {

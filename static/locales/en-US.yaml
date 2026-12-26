@@ -179,6 +179,23 @@ Global:
   Retry: "Retry"
   Unknown date: "Unknown date"
   Yesterday: "Yesterday"
+  Cancel: "Cancel"
+  Close Tab: "Close tab {title}"
+  Main navigation: "Main"
+  More: "More"
+  Removed videos: "Removed videos"
+  Skip to main content: "Skip to main content"
+  Storage Changed In Another Tab: "This app changed in another tab. Reload to keep that state; changes here are not being saved."
+  Storage Full Minimal: "Storage is full: history and feed cache were dropped to save your settings."
+  Storage Full Trimmed: "Storage is full: older history was trimmed to save your settings."
+  Storage Save Failed: "Your changes could not be saved (storage full or blocked)."
+  Tab Channel: "Channel {id}"
+  Tab Playlist: "Playlist {id}"
+  Tab Post: "Post {id}"
+  Tab Search: "Search: {query}"
+  Tab Watch: "Watch {id}"
+  Untitled: "Untitled"
+  Views: "views"
 # Search Bar
 Search / Go to URL: Search / Go to URL
 Search: "Search"
@@ -546,6 +563,7 @@ Subscriptions:
     Follow Settings: Follow settings
     Play Live Streams Automatically: Play live streams automatically
     Play Live Streams Automatically Description: Plays them silently in a background tab while OpenTubeX runs, also from the tray, so your Twitch account keeps its watch streaks.
+  Short: "Subs"
 More: More
 Channels:
   Load More Channels: "Load more channels"
@@ -2700,6 +2718,7 @@ Settings:
     Invalid channel playback speeds file: No channel playback speeds were found in this file
     Channel playback speeds imported: 'Imported the playback speed of {count} channel | Imported the playback speeds of {count} channels'
     Channels not found: '{count} channel could not be found | {count} channels could not be found'
+    No Matching Channels: "No channels match your search"
   Sync Settings:
     Revoke Session Tabs Warning: "This device's synced tab sets will also be deleted."
     Revoke Session Partial Failure: "Synced tab sets were deleted, but revocation could not be confirmed. Retry to revoke access."
@@ -2902,6 +2921,7 @@ Settings:
     Newer Sync Data: Sync data was saved by a newer OpenTubeX version. Update OpenTubeX on this device to sync.
     Server Update Required: "Update this server to support encrypted live sync."
     Signed Out After Restore: Sync was signed out because this app data was restored from a backup or another device. Sign in again to sync this device.
+    Comparison Code Check: "Check that the other device shows the same comparison code. Approve only if it matches."
   Proxy Settings:
     Proxy Settings: Proxy
     Proxy Warning: OpenTubeX doesn't have a built-in proxy but can connect to an external proxy, such as one running on your machine like Tor or an external proxy such as a SOCKS5 proxy provided by some VPNs. If enabled, make sure your proxy/Tor is configured properly, or OpenTubeX won't be able to fetch any data.
@@ -3305,7 +3325,10 @@ Channel:
     Post Load Error: The post could not be loaded.
     Correct: "Correct"
     Incorrect: "Incorrect"
+    Poll: "Poll"
+    Quiz: "Quiz"
   Channel tabs: "Channel tabs"
+  Followers: "followers"
 Video:
   Video Title Unavailable: Video title unavailable
   Mark As Fully Watched: Mark As Fully Watched
@@ -3837,6 +3860,19 @@ Video:
       Cast: "Cast to an FCast receiver"
       No Devices: "No FCast receivers found"
       No Source: "No compatible stream for FCast"
+    Cast Empty: "No devices listed yet. Refresh to search your network."
+    Cast No Devices Found: "No devices found. Refresh to search again."
+    Cast Refresh Status: "Refresh cast status"
+    Cast Searching: "Searching for devices…"
+    Cast Starting: "Starting cast…"
+    Cast Unavailable: "Casting is not available in the web build. Use the desktop app to cast to a device on your network."
+    Mute: "Mute"
+    Pause: "Pause"
+    Play: "Play"
+    Seek Back: "Seek back 10 seconds"
+    Seek Forward: "Seek forward 10 seconds"
+    Unmute: "Unmute"
+    Volume: "Volume"
   Watch:
     'Remaining preroll-ad time: {remindingTimeSeconds}s': 'Remaining preroll-ad time: {remindingTimeSeconds}s'
     'Remaining SABR backoff time: {remindingTimeSeconds}s': 'Remaining SABR backoff time: {remindingTimeSeconds}s'
@@ -4804,6 +4840,7 @@ Downloads:
     Empty: yt-dlp has not printed anything yet.
     Unavailable: This log is no longer available. OpenTubeX keeps logs only until it closes.
     Copied: Log copied
+    Hide: "Hide log"
   Queued: Queued
   Queued Position: 'Queued, position {position}'
   Waiting for Unmetered Network: Waiting for an unmetered network
@@ -4842,6 +4879,17 @@ Downloads:
     Audio Best: Audio - Best Quality
     Audio Format: Audio - {format}
     Subtitles Format: Subtitles - {format}
+  File Actions Unavailable: "Not available in the web build; this needs the desktop app."
+  File Actions Unavailable Note: "Resume, Show log, Show in Folder and Remove file need the desktop app and are not available in the web build."
+  File Removed: "File removed."
+  Interrupted: "Interrupted"
+  No Such Download: "The shell has no download with that id."
+  Opened In Folder: "Opened in the file manager."
+  Remove File Confirm: "Remove the downloaded file from disk? This cannot be undone."
+  Resume Requested: "Resume requested. It continues when a download slot is free."
+  Still Interrupted: "The download is still interrupted."
+  Still Paused: "The download is still paused."
+  Working: "Working…"
 Theme Discovery:
   Discover Themes: "Discover themes"
   Refresh: "Refresh"
@@ -5058,6 +5106,22 @@ Platforms:
     Highlight: "Highlights"
     Upload: "Uploads"
   Anonymous: "Anonymous"
+  Episode Number: "Episode {number}"
+  Episodes: "Episodes"
+  Episodes Shown: "Showing {shown} of {total} episodes."
+  Home Empty: "No {platform} items came back."
+  Other Platforms: "Other platforms"
+  Resolved Permalink: "Resolved permalink: {page} (ID {id})"
+  Rumble Front Page Empty: "No Rumble front-page videos came back."
+  Rumble Front Page No Account: "Rumble front page. No account needed."
+  Rumble Session Error: "The Rumble session request failed."
+  Rumble Session Loading: "Loading Rumble through its session…"
+  Rumble Session Ready: "Rumble page loaded."
+  Search Empty: "No {platform} results for \"{query}\"."
+  Search Placeholder: "Search {platform}"
+  Short: "Platforms"
+  Trending Empty: "No trending {platform} items came back."
+  Trending No Account: "Trending on {platform}. No account needed."
 YouTube Account:
   "{author} replied to {commentAuthor}": "{author} replied to {commentAuthor}"
   Like: "Like"
@@ -5134,6 +5198,22 @@ Twitch Account:
   Redeem Failed: "Could not redeem the reward: {error}"
   Reward Redeemed: "Redeemed {reward}"
   Emote Unlocked: "Unlocked the emote {emote}"
+  Action Failed: "{action} failed. Try again."
+  Follow Local Note: "Signed out, following is saved in this app's list only."
+  Follow Not Wired: "Following channels is not wired up in this build yet."
+  Follow State Unknown: "Whether you follow this channel is not known yet."
+  Follow Working: "Updating follow…"
+  Loading Rewards: "Loading channel points…"
+  Redeeming: "Redeeming…"
+  Rewards Not Wired: "Channel points are not wired up in this build yet."
+  Saved Not Verified: "Twitch account saved in this build: {name}. It has not been verified live yet."
+  Send Not Wired: "Sending chat messages is not wired up in this build yet."
+  Sending: "Sending…"
+  Sign In Code: "Enter this code at {url} to finish signing in: {code}"
+  Sign In Not Wired: "Twitch sign-in is not wired up in this build yet."
+  Signed Out Note: "Watching and live chat reading need no account. Sending messages and channel points need a Twitch account."
+  Waiting For Approval: "Waiting for approval…"
+  Working: "Working…"
 Twitch Chat:
   Reply To: "Reply to {name}"
   Translate Your Messages: "Translate your messages"
@@ -5220,6 +5300,9 @@ Twitch Chat:
   Color Changed: "Your name color is now {color}."
   Color Failed: "Could not change your name color: {error}"
   Characters Left: "{count} character left | {count} characters left"
+  Connected: "Connected to live chat."
+  Connecting: "Connecting to chat…"
+  Reconnecting: "Chat disconnected. Reconnecting…"
 Twitch Page:
   Twitch: "Twitch"
   Search: "Search Twitch"
@@ -5228,6 +5311,10 @@ Twitch Page:
   Offline: "Offline"
   No Followed Channels: "You don't follow any Twitch channels yet."
   No Followed Channels Live: "None of the channels you follow are live right now."
+  Categories: "Categories"
+  No Live Streams: "No live streams right now."
+  Title: "Twitch"
+  Viewers: "viewers"
 Text Translation:
   Translating, please wait: Translating, please wait
   Translation failed: Translation failed
@@ -5264,3 +5351,24 @@ Player:
   SABR PO token re-mint scheduled: "PO token re-mint scheduled"
   SABR PO token mint retries exhausted: "PO token mint retries exhausted"
   SABR active: "SABR active"
+  Attestation Failed: "Playback attestation failed, so no PO-token mint is available for this video. Failure code:"
+  Attestation Retry Later: "Leave and reopen this video to try again."
+  Loop chapter: "Loop chapter"
+  Plain Web Fallback: "The plain web build cannot play this video's main stream, so a fallback stream is playing instead. The desktop app plays the main stream."
+  Plain Web Unavailable: "The plain web build cannot play this video's main stream, and it has no fallback stream, so it cannot play here. The desktop app can play it."
+  Play Now: "Play Now"
+  Playback Helper Fallback: "This build's playback helper is not working, so a fallback stream is playing instead of the main one."
+  Playback Helper Unavailable: "This build's playback helper is not working, and this video has no fallback stream, so it cannot play here. The desktop app can play it."
+  Playback failed: "Playback failed"
+  Playing without a PO token: "Playing without a PO token"
+  Previous chapter: "Previous chapter"
+  Restart chapter: "Restart chapter"
+
+External:
+  Media player: "Media player"
+  Media player on platform: "Media player on {platform}"
+  Open the original page: "Open the original page"
+  Playback not wired: "Playback is not wired up in this build yet."
+  Playback requested: "Playback requested."
+  Playback unavailable: "This media cannot be played in this build yet."
+  Stream could not be loaded: "The stream could not be loaded here."

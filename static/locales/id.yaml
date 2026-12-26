@@ -40,6 +40,23 @@ Global:
   Live: Siaran Langsung
   Shorts: Video Singkat
   Sort By: Urut Menurut
+  Cancel: "Batal"
+  Close Tab: "Tutup tab {title}"
+  Main navigation: "Utama"
+  More: "Lainnya"
+  Removed videos: "Video yang dihapus"
+  Skip to main content: "Lewati ke konten utama"
+  Storage Changed In Another Tab: "Aplikasi ini berubah di tab lain. Muat ulang untuk mempertahankan keadaan tersebut; perubahan di sini tidak disimpan."
+  Storage Full Minimal: "Penyimpanan penuh: riwayat dan cache feed dibuang untuk menyimpan pengaturan Anda."
+  Storage Full Trimmed: "Penyimpanan penuh: riwayat lama dipangkas untuk menyimpan pengaturan Anda."
+  Storage Save Failed: "Perubahan Anda tidak dapat disimpan (penyimpanan penuh atau terblokir)."
+  Tab Channel: "Kanal {id}"
+  Tab Playlist: "Daftar Putar {id}"
+  Tab Post: "Postingan {id}"
+  Tab Search: "Cari: {query}"
+  Tab Watch: "Tonton {id}"
+  Untitled: "Tanpa judul"
+  Views: "kali ditonton"
 Version {versionNumber} is now available!  Click for more details: 'Versi {versionNumber} sekarang tersedia! Klik untuk detail lebih lanjut'
 Download From Site: 'Unduh dari Situs'
 
@@ -106,6 +123,7 @@ Subscriptions:
   All Subscription Tabs Hidden: Semua tab langganan disembunyikan. Untuk melihat konten di sini, harap tampilkan beberapa tab di bagian "{subsection}" di "{settingsSection}".
   Posts:
     RSS Message: YouTube tidak menyediakan RSS feed untuk postingan. Nonaktifkan pengaturan "{rssSetting}" untuk melihat postingan atau aktifkan pengaturan "{hideSetting}" untuk menyembunyikan tab ini.
+  Short: "Langganan"
 Trending:
   Trending: 'Sedang Tren'
   Gaming: Bermain game
@@ -520,6 +538,7 @@ Settings:
     Unknown setting key: 'Kunci pengaturan tidak dikenal: {key}'
     Non-transferable setting key: 'Kunci pengaturan yang tidak dapat ditransfer: {key}'
     Playlists have been successfully imported: 1/{total} daftar putar telah berhasil diimpor | {count}/{total} daftar putar telah berhasil diimpor
+    No Matching Channels: "Tidak ada kanal yang cocok dengan pencarian Anda"
   Distraction Free Settings:
     Hide Comment Likes: Sembunyikan Jumlah Suka pada Komentar
     Hide Channel Subscribers: Sembunyikan Jumlah Pelanggan Kanal
@@ -643,6 +662,8 @@ Settings:
   Search Settings: Pengaturan Pencarian
   Settings found: 1 pengaturan ditemukan | {angka} pengaturan ditemukan
   No Matching Settings: Tidak ada pengaturan yang sesuai dengan pencarianmu.
+  Sync Settings:
+    Comparison Code Check: "Periksa bahwa perangkat lain menampilkan kode perbandingan yang sama. Setujui hanya jika cocok."
 About:
   #On About page
   About: 'Tentang'
@@ -755,6 +776,8 @@ Channel:
     votes: '{votes} memilih'
     View Full Post: Lihat Postingan Lengkap
     Viewing Posts Only Supported By Invidious: Melihat Postingan hanya didukung oleh Invidious. Buka tab komunitas saluran untuk melihat konten di sana tanpa Invidious.
+    Poll: "Jajak pendapat"
+    Quiz: "Kuis"
   Releases:
     Releases: Rilis
     This channel does not currently have any releases: Kanal ini belum memiliki rilis apa pun
@@ -777,6 +800,7 @@ Channel:
   Shows:
     Shows: Memperlihatkan
     This channel does not currently have any shows: Kanal ini belum memiliki pertunjukkan apa pun
+  Followers: "pengikut"
 Video:
   Mark As Watched: 'Tandai Sudah Ditonton'
   Remove From History: 'Hapus dari Riwayat'
@@ -885,6 +909,19 @@ Video:
     You appear to be offline: Anda tampaknya sedang offline.
     Playback will resume automatically when your connection comes back: Pemutaran ulang akan dilanjutkan secara otomatis ketika koneksi Anda kembali.
     Skipped segment: '{segmentCategory} dilewati'
+    Cast Empty: "Belum ada perangkat terdaftar. Segarkan untuk mencari di jaringan Anda."
+    Cast No Devices Found: "Tidak ada perangkat ditemukan. Segarkan untuk mencari lagi."
+    Cast Refresh Status: "Segarkan status cast"
+    Cast Searching: "Mencari perangkat…"
+    Cast Starting: "Memulai cast…"
+    Cast Unavailable: "Cast tidak tersedia di versi web. Gunakan aplikasi desktop untuk cast ke perangkat di jaringan Anda."
+    Mute: "Bisukan"
+    Pause: "Jeda"
+    Play: "Putar"
+    Seek Back: "Mundur 10 detik"
+    Seek Forward: "Maju 10 detik"
+    Unmute: "Bunyikan"
+    Volume: "Volume"
   More Options: Lebih Banyak Pilihan
   'Live Chat is unavailable for this stream. It may have been disabled by the uploader.': Obrolan Langsung tidak tersedia untuk streaming ini. Mungkin telah dinonaktifkan oleh pengunggah.
   Show Super Chat Comment: Tampilkan Komentar Super Chat
@@ -1167,3 +1204,88 @@ Screenshot Clipboard Success: Tangkapan layar telah disimpan ke papan klip
 Screenshot Clipboard Error: Gagal menyalin tangkapan layar ke papan klip
 SponsorBlock Disabled on Channel: SponsorBlock dimatikan di {kanal}
 SponsorBlock Enabled on Channel: SponsorBlock diaktifkan di {kanal}
+
+Downloads:
+  File Actions Unavailable: "Tidak tersedia di versi web; ini memerlukan aplikasi desktop."
+  File Actions Unavailable Note: "Lanjutkan, Tampilkan log, Tampilkan di Folder, dan Hapus file memerlukan aplikasi desktop dan tidak tersedia di versi web."
+  File Removed: "File dihapus."
+  Interrupted: "Terputus"
+  Log:
+    Hide: "Sembunyikan log"
+  No Such Download: "Tidak ada unduhan dengan id tersebut."
+  Opened In Folder: "Dibuka di pengelola file."
+  Remove File Confirm: "Hapus file unduhan dari disk? Tindakan ini tidak dapat dibatalkan."
+  Resume Requested: "Permintaan melanjutkan diterima. Unduhan berlanjut saat slot unduhan tersedia."
+  Still Interrupted: "Unduhan masih terputus."
+  Still Paused: "Unduhan masih dijeda."
+  Working: "Memproses…"
+
+External:
+  Media player: "Pemutar media"
+  Media player on platform: "Pemutar media di {platform}"
+  Open the original page: "Buka halaman aslinya"
+  Playback not wired: "Pemutaran belum terhubung di build ini."
+  Playback requested: "Pemutaran diminta."
+  Playback unavailable: "Media ini belum dapat diputar di build ini."
+  Stream could not be loaded: "Stream tidak dapat dimuat di sini."
+
+Platforms:
+  Episode Number: "Episode {number}"
+  Episodes: "Episode"
+  Episodes Shown: "Menampilkan {shown} dari {total} episode."
+  Home Empty: "Tidak ada item {platform} yang kembali."
+  Other Platforms: "Platform lain"
+  Resolved Permalink: "Permalink teratasi: {page} (ID {id})"
+  Rumble Front Page Empty: "Tidak ada video halaman depan Rumble yang kembali."
+  Rumble Front Page No Account: "Halaman depan Rumble. Tidak perlu akun."
+  Rumble Session Error: "Permintaan sesi Rumble gagal."
+  Rumble Session Loading: "Memuat Rumble melalui sesinya…"
+  Rumble Session Ready: "Halaman Rumble dimuat."
+  Search Empty: "Tidak ada hasil {platform} untuk \"{query}\"."
+  Search Placeholder: "Cari {platform}"
+  Short: "Platform"
+  Trending Empty: "Tidak ada item {platform} yang sedang tren yang kembali."
+  Trending No Account: "Sedang tren di {platform}. Tidak perlu akun."
+
+Player:
+  Attestation Failed: "Atestasi pemutaran gagal, jadi tidak ada pembuatan PO-token untuk video ini. Kode kegagalan:"
+  Attestation Retry Later: "Keluar dan buka lagi video ini untuk mencoba lagi."
+  Loop chapter: "Ulangi bab"
+  Plain Web Fallback: "Versi web biasa tidak dapat memutar stream utama video ini, jadi stream cadangan diputar sebagai gantinya. Aplikasi desktop memutar stream utama."
+  Plain Web Unavailable: "Versi web biasa tidak dapat memutar stream utama video ini, dan tidak ada stream cadangan, jadi video tidak dapat diputar di sini. Aplikasi desktop dapat memutarnya."
+  Play Now: "Putar Sekarang"
+  Playback Helper Fallback: "Pembantu pemutaran build ini tidak bekerja, jadi stream cadangan diputar menggantikan stream utama."
+  Playback Helper Unavailable: "Pembantu pemutaran build ini tidak bekerja, dan video ini tidak memiliki stream cadangan, jadi video tidak dapat diputar di sini. Aplikasi desktop dapat memutarnya."
+  Playback failed: "Pemutaran gagal"
+  Playing without a PO token: "Memutar tanpa PO token"
+  Previous chapter: "Bab sebelumnya"
+  Restart chapter: "Mulai ulang bab"
+
+Twitch Account:
+  Action Failed: "{action} gagal. Coba lagi."
+  Follow Local Note: "Belum masuk, ikuti hanya disimpan di daftar aplikasi ini."
+  Follow Not Wired: "Mengikuti kanal belum terhubung di build ini."
+  Follow State Unknown: "Belum diketahui apakah Anda mengikuti kanal ini."
+  Follow Working: "Memperbarui ikuti…"
+  Loading Rewards: "Memuat poin kanal…"
+  Redeeming: "Menukarkan…"
+  Rewards Not Wired: "Poin kanal belum terhubung di build ini."
+  Saved Not Verified: "Akun Twitch disimpan di build ini: {name}. Akun ini belum diverifikasi langsung."
+  Send Not Wired: "Mengirim pesan chat belum terhubung di build ini."
+  Sending: "Mengirim…"
+  Sign In Code: "Masukkan kode ini di {url} untuk menyelesaikan masuk: {code}"
+  Sign In Not Wired: "Masuk Twitch belum terhubung di build ini."
+  Signed Out Note: "Menonton dan membaca chat langsung tidak memerlukan akun. Mengirim pesan dan poin kanal memerlukan akun Twitch."
+  Waiting For Approval: "Menunggu persetujuan…"
+  Working: "Memproses…"
+
+Twitch Chat:
+  Connected: "Terhubung ke chat langsung."
+  Connecting: "Menghubungkan ke chat…"
+  Reconnecting: "Chat terputus. Menghubungkan ulang…"
+
+Twitch Page:
+  Categories: "Kategori"
+  No Live Streams: "Tidak ada siaran langsung saat ini."
+  Title: "Twitch"
+  Viewers: "penonton"
