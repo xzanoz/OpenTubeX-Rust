@@ -89,6 +89,26 @@ pub fn sanitize_default_invidious_instance(instance: &str) -> String {
         .collect();
 
     let bytes = cleaned.as_bytes();
+    // Protocol-relative `//user:pass@host`: no scheme, but the
+    // authority still carries credentials to split off.
+    if bytes.len() >= 2 && matches!(bytes[0], b'/' | b'\\') && matches!(bytes[1], b'/' | b'\\') {
+        let mut index = 0;
+        while index < bytes.len() && matches!(bytes[index], b'/' | b'\\') {
+            index += 1;
+        }
+        let mut at = None;
+        let mut scan = index;
+        while scan < bytes.len() && !matches!(bytes[scan], b'/' | b'\\' | b'?' | b'#') {
+            if bytes[scan] == b'@' {
+                at = Some(scan);
+            }
+            scan += 1;
+        }
+        return match at {
+            Some(at) => format!("{}{}", &cleaned[..index], &cleaned[at + 1..]),
+            None => cleaned,
+        };
+    }
     // Scheme: `[a-z]` then `[\w+.-]*`, case-insensitive, ASCII `\w`.
     if bytes.is_empty() || !bytes[0].is_ascii_alphabetic() {
         return cleaned;
@@ -222,6 +242,20 @@ mod tests {
         assert_eq!(
             sanitize_default_invidious_instance("HTTPS://user:pass@invidious.example"),
             "HTTPS://invidious.example"
+        );
+        // Protocol-relative authorities carry credentials too.
+        assert_eq!(
+            sanitize_default_invidious_instance("//user:pass@host.example/x"),
+            "//host.example/x"
+        );
+        assert_eq!(
+            sanitize_default_invidious_instance("\\\\user:pass@host.example"),
+            "\\\\host.example"
+        );
+        // A BOM prefix does not hide the scheme.
+        assert_eq!(
+            sanitize_default_invidious_instance("\u{feff}https://user:pass@host.example"),
+            "https://host.example"
         );
         // A non-string instance value passes through.
         let settings = vec![(

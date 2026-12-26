@@ -1820,43 +1820,9 @@ pub fn get_transferable_settings<'a>(
 /// them), then remove any `user:password@` credentials after the scheme,
 /// matching `/^([a-z][\w+.-]*:[/\\]*)[^/\\?#]*@/i`.
 fn strip_url_credentials(value: &str) -> String {
-    // URLs ignore tabs and line breaks.
-    let cleaned: String = value
-        .trim()
-        .chars()
-        .filter(|c| !matches!(c, '\t' | '\n' | '\r'))
-        .collect();
-    let bytes = cleaned.as_bytes();
-
-    // Scheme: a letter, then word characters, `+`, `.` or `-`, then `:`.
-    let mut i = 0;
-    if bytes.first().is_some_and(|b| b.is_ascii_alphabetic()) {
-        i = 1;
-        while bytes
-            .get(i)
-            .is_some_and(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'+' | b'.' | b'-'))
-        {
-            i += 1;
-        }
-    }
-    if bytes.get(i) != Some(&b':') {
-        return cleaned;
-    }
-    i += 1;
-    while bytes.get(i).is_some_and(|b| matches!(b, b'/' | b'\\')) {
-        i += 1;
-    }
-
-    // Credentials run up to the last `@` before the first `/`, `\`, `?` or
-    // `#`; the regex's `[^/\\?#]*@` is greedy, so it takes that last one.
-    let authority_end = bytes[i..]
-        .iter()
-        .position(|b| matches!(b, b'/' | b'\\' | b'?' | b'#'))
-        .map_or(bytes.len(), |end| i + end);
-    match bytes[i..authority_end].iter().rposition(|b| *b == b'@') {
-        Some(at) => format!("{}{}", &cleaned[..i], &cleaned[i + at + 1..]),
-        None => cleaned,
-    }
+    // One implementation, so BOM/protocol-relative handling
+    // cannot drift between the two export paths.
+    crate::non_transferable_settings::sanitize_default_invidious_instance(value)
 }
 
 #[cfg(test)]
