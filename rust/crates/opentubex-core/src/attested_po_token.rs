@@ -12,7 +12,9 @@ const MAX_ATTEMPTS: usize = 3;
 /// Whether a token is short enough to be attested. Length is counted in
 /// UTF-16 code units, as JavaScript's `token.length` counts.
 pub fn is_attested_po_token(token: &str) -> bool {
-    token.encode_utf16().count() <= MAX_ATTESTED_PO_TOKEN_LENGTH
+    // Empty/blank is no token at all, however short: treating
+    // it as attested would stop the retry loop on nothing.
+    !token.trim().is_empty() && token.encode_utf16().count() <= MAX_ATTESTED_PO_TOKEN_LENGTH
 }
 
 /// Mints a token, minting again while it is pending attestation, up to
@@ -54,6 +56,15 @@ mod tests {
         .unwrap();
         assert_eq!(token, attested());
         assert_eq!(mints, 1);
+    }
+
+    #[test]
+    fn an_empty_token_is_not_attested() {
+        assert!(!is_attested_po_token(""));
+        assert!(!is_attested_po_token("  "));
+        let mut tokens = vec![String::new(), attested()].into_iter();
+        let token = mint_attested_po_token(|| Ok::<_, String>(tokens.next().unwrap())).unwrap();
+        assert_eq!(token, attested());
     }
 
     #[test]

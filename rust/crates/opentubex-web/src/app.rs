@@ -198,6 +198,10 @@
 //! web intercepts nothing.
 
 use leptos::prelude::*;
+use opentubex_core::tab_session_store::{
+    sanitize_closed_tabs, sanitize_persisted_tab_state, sanitize_tab_session, RawPersistedTab,
+    MAX_CLOSED_TABS, MAX_SESSION_TABS,
+};
 use serde_json::{json, Value};
 
 #[cfg(any(target_arch = "wasm32", test))]
@@ -744,16 +748,8 @@ fn fresh_tab_id(tabs: &[TabState], closed: &[TabState]) -> String {
     }
 }
 
-/// Open tabs kept at once, matching the persisted session cap
-/// (`persist::MAX_TABS`): past it the tab bar DOM grows without
-/// bound and the session sanitizer silently truncates the
-/// overflow (active tab included) on save.
-const MAX_OPEN_TABS: usize = 200;
-/// Closed tabs kept for reopen, matching the shell's stack.
-const MAX_CLOSED_TABS: usize = 50;
-
 /// Opens `destination` as a new tab at the end and returns its
-/// id, or `None` at [`MAX_OPEN_TABS`] (the caller then stays
+/// id, or `None` at [`MAX_SESSION_TABS`] (the caller then stays
 /// on the current tab instead of opening one that cannot be
 /// shown or saved). The caller makes it active.
 fn open_tab(
@@ -762,7 +758,7 @@ fn open_tab(
     destination: Destination,
     incognito: bool,
 ) -> Option<String> {
-    if tabs.len() >= MAX_OPEN_TABS {
+    if tabs.len() >= MAX_SESSION_TABS {
         return None;
     }
     let id = fresh_tab_id(tabs, closed);
@@ -866,9 +862,9 @@ fn tabs_session_value(tabs: &[TabState], active: &str, closed: &[TabState]) -> O
     };
     // Cap here, keeping the active tab, instead of letting the
     // store truncate the tail (active tab included) silently.
-    if saved.len() > MAX_OPEN_TABS {
+    if saved.len() > MAX_SESSION_TABS {
         let active_tab = saved.iter().find(|tab| tab.id == active_id).copied();
-        saved.truncate(MAX_OPEN_TABS);
+        saved.truncate(MAX_SESSION_TABS);
         if let Some(active_tab) =
             active_tab.filter(|_| !saved.iter().any(|tab| tab.id == active_id))
         {
@@ -892,93 +888,97 @@ fn tabs_session_value(tabs: &[TabState], active: &str, closed: &[TabState]) -> O
     }))
 }
 
-/// Tabs from one session list (`tabs` or `closedTabs`):
-/// incognito tabs and urls no route matches (external links,
-/// junk) never restore, matching the shell's own sanitizer,
-/// and duplicate ids keep the first tab only.
-fn tabs_from_session_list(list: Option<&Value>, limit: usize) -> Vec<TabState> {
-    let mut tabs: Vec<TabState> = Vec::new();
-    for tab in list.and_then(Value::as_array).into_iter().flatten() {
-        if tabs.len() >= limit {
-            break;
-        }
-        let incognito = tab
-            .get("isIncognito")
-            .or_else(|| tab.get("incognito"))
+/// One session entry as core sanitizer input; entries without
+/// a string id and url are not tabs and drop here, the rest
+/// are sanitized by the core.
+fn raw_session_tab(value: &Value) -> Option<RawPersistedTab<'_>> {
+    Some(RawPersistedTab {
+        id: value.get("id")?.as_str()?,
+        url: value.get("url")?.as_str()?,
+        title: value
+            .get("title")
+            .and_then(Value::as_str)
+            .unwrap_or_default(),
+        is_pinned: value
+            .get("isPinned")
             .and_then(Value::as_bool)
-            .unwrap_or(false);
-        if incognito {
-            continue;
-        }
-        let (Some(id), Some(url)) = (
-            tab.get("id").and_then(Value::as_str),
-            tab.get("url").and_then(Value::as_str),
-        ) else {
-            continue;
-        };
-        // Same bounds as the persisted-session sanitizer: an
-        // overlong id or url is junk, not a tab to render.
-        if id.is_empty()
-            || id.len() > 128
-            || url.len() > 4096
-            || tabs.iter().any(|held| held.id == id)
-        {
-            continue;
-        }
-        if let destination @ Destination::Route(_)
-        | destination @ Destination::About
-        | destination @ Destination::Downloads
-        | destination @ Destination::Platform(_) = destination_from_hash(url)
-        {
-            // Same title rules as the persist sanitizer:
-            // control characters never reach the tab bar,
-            // and the label truncates instead of growing
-            // the session without bound. A title that is
-            // just the derived label drops, so the bar
-            // re-derives it in the current locale.
-            let title: String = tab
-                .get("title")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .chars()
-                .filter(|c| !c.is_control())
-                .take(500)
-                .collect();
-            let title = if title == tab_title(&destination) {
-                String::new()
-            } else {
-                title
-            };
-            tabs.push(TabState {
-                id: id.to_owned(),
-                destination,
-                incognito: false,
-                pinned: tab
-                    .get("isPinned")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false),
-                title,
-            });
-        }
+            .unwrap_or(false),
+        is_incognito: value
+            .get("isIncognito")
+            .or_else(|| value.get("incognito"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+    })
+}
+
+/// Whether a stored url restores as a tab at all: urls no
+/// route matches (external links, junk) never restore. The
+/// core sanitizer does not know routes, so this filter runs
+/// before it and unroutable entries eat no cap slot and
+/// block no later tab with the same id.
+fn restorable_url(url: &str) -> bool {
+    matches!(
+        destination_from_hash(url),
+        Destination::Route(_)
+            | Destination::About
+            | Destination::Downloads
+            | Destination::Platform(_)
+    )
+}
+
+/// A sanitized tab as renderer state. A title that is just
+/// the derived label drops, so the bar re-derives it in the
+/// current locale.
+fn tab_from_persisted(tab: crate::persist::PersistedTab) -> TabState {
+    let destination = destination_from_hash(&tab.url);
+    let title = if tab.title == tab_title(&destination) {
+        String::new()
+    } else {
+        tab.title
+    };
+    TabState {
+        id: tab.id,
+        destination,
+        incognito: false,
+        pinned: tab.is_pinned,
+        title,
     }
-    tabs
 }
 
 /// A saved session as renderer state: open tabs, the active
-/// tab id (the session's `activeTabId` when it names a
-/// restored tab, else the first tab), and the closed stack.
-/// `None` when no tab restores.
+/// tab id, and the closed stack, through the one core
+/// sanitizer the shell and the web persist layer also call
+/// (incognito and malformed tabs drop, duplicate ids keep
+/// the first open and newest closed entry, the caps keep
+/// the active tab and the newest closed entries, a closed
+/// id that is open again drops before the cap, and a stale
+/// active id falls back to the first tab). `None` when no
+/// tab restores. The stored closed stack is oldest first;
+/// the core takes it newest first.
 fn tabs_from_session(session: &Value) -> Option<(Vec<TabState>, String, Vec<TabState>)> {
-    let tabs = tabs_from_session_list(session.get("tabs"), MAX_OPEN_TABS);
-    let first = tabs.first()?;
-    let active = session
-        .get("activeTabId")
-        .and_then(Value::as_str)
-        .filter(|id| tabs.iter().any(|tab| tab.id == *id))
-        .unwrap_or(first.id.as_str())
-        .to_owned();
-    let closed = tabs_from_session_list(session.get("closedTabs"), MAX_CLOSED_TABS);
-    Some((tabs, active, closed))
+    let entries = |key: &str| {
+        session
+            .get(key)
+            .and_then(Value::as_array)
+            .map_or(&[][..], Vec::as_slice)
+    };
+    let (state, closed) = sanitize_tab_session(
+        entries("tabs")
+            .iter()
+            .filter_map(raw_session_tab)
+            .filter(|tab| restorable_url(tab.url)),
+        session.get("activeTabId").and_then(Value::as_str),
+        entries("closedTabs")
+            .iter()
+            .rev()
+            .filter_map(raw_session_tab)
+            .filter(|tab| restorable_url(tab.url)),
+    );
+    Some((
+        state.tabs.into_iter().map(tab_from_persisted).collect(),
+        state.active_tab_id?,
+        closed.into_iter().map(tab_from_persisted).collect(),
+    ))
 }
 
 /// One tab as the persisted web session stores it, pin and
@@ -1019,9 +1019,9 @@ fn persisted_tab_state(tabs: &[TabState], active: &str) -> crate::persist::Persi
     // Cap here, keeping the active tab: the persist sanitizer
     // truncates the tail, which would drop an active tab past
     // the cap and silently restore the first tab instead.
-    if tabs.len() > MAX_OPEN_TABS {
+    if tabs.len() > MAX_SESSION_TABS {
         let active_tab = tabs.iter().find(|tab| tab.id == active).cloned();
-        tabs.truncate(MAX_OPEN_TABS);
+        tabs.truncate(MAX_SESSION_TABS);
         if let Some(active_tab) = active_tab.filter(|_| !tabs.iter().any(|tab| tab.id == active)) {
             *tabs.last_mut().expect("capped list is not empty") = active_tab;
         }
@@ -1037,52 +1037,49 @@ fn persisted_tab_state(tabs: &[TabState], active: &str) -> crate::persist::Persi
     }
 }
 
-/// Persisted tabs as one session list, pin and title
-/// included, so open and closed tabs restore through the
-/// same sanitizer as the shell session.
-fn persisted_session_list(tabs: &[crate::persist::PersistedTab]) -> Value {
-    Value::Array(
-        tabs.iter()
-            .map(|tab| {
-                json!({
-                    "id": tab.id,
-                    "url": tab.url,
-                    "title": tab.title,
-                    "isPinned": tab.is_pinned,
-                    "isIncognito": tab.is_incognito,
-                })
-            })
-            .collect(),
-    )
-}
-
 /// The persisted web session as renderer state, through the
-/// same sanitizer as the shell session: incognito tabs and
-/// urls no route matches never restore. `None` when no tab
+/// same core sanitizer as the shell session: incognito and
+/// unroutable tabs never restore. `None` when no tab
 /// restores.
 fn tabs_from_persisted(
     state: &crate::persist::PersistedTabState,
 ) -> Option<(Vec<TabState>, String)> {
-    let session = json!({
-        "tabs": persisted_session_list(&state.tabs),
-        "activeTabId": state.active_tab_id,
-    });
-    tabs_from_session(&session).map(|(tabs, active, _closed)| (tabs, active))
+    let state = sanitize_persisted_tab_state(
+        state
+            .tabs
+            .iter()
+            .map(crate::persist::PersistedTab::raw)
+            .filter(|tab| restorable_url(tab.url)),
+        state.active_tab_id.as_deref(),
+    );
+    Some((
+        state.tabs.into_iter().map(tab_from_persisted).collect(),
+        state.active_tab_id?,
+    ))
 }
 
 /// The persisted closed stack as renderer state, through the
-/// same sanitizer: incognito and unroutable entries never
-/// restore, the stack caps at the newest entries, and an
-/// entry whose id is open again drops instead of reopening
-/// as a duplicate of the open tab.
+/// same core sanitizer: incognito and unroutable entries
+/// never restore, an entry whose id is open again drops
+/// before the cap instead of eating a slot, and the stack
+/// caps at the newest entries. The stored stack is oldest
+/// first; the core takes it newest first.
 fn closed_tabs_from_persisted(
     closed: &[crate::persist::PersistedTab],
     open: &[TabState],
 ) -> Vec<TabState> {
-    tabs_from_session_list(Some(&persisted_session_list(closed)), MAX_CLOSED_TABS)
-        .into_iter()
-        .filter(|tab| !open.iter().any(|held| held.id == tab.id))
-        .collect()
+    let open: Vec<crate::persist::PersistedTab> = open.iter().map(persisted_tab).collect();
+    sanitize_closed_tabs(
+        closed
+            .iter()
+            .rev()
+            .map(crate::persist::PersistedTab::raw)
+            .filter(|tab| restorable_url(tab.url)),
+        &open,
+    )
+    .into_iter()
+    .map(tab_from_persisted)
+    .collect()
 }
 
 /// Session tabs plus the tabs already open when the restore
@@ -1130,7 +1127,7 @@ fn merge_open_tabs(
     // Restored plus already-open can pass the cap even though
     // each side respected it: drop from the tail, never the
     // active tab.
-    while tabs.len() > MAX_OPEN_TABS {
+    while tabs.len() > MAX_SESSION_TABS {
         let Some(index) = tabs.iter().rposition(|tab| tab.id != active) else {
             break;
         };
@@ -17939,20 +17936,20 @@ mod tests {
         };
         // Opening stops at the cap instead of growing past what
         // the session can save.
-        let mut tabs: Vec<TabState> = (0..MAX_OPEN_TABS)
+        let mut tabs: Vec<TabState> = (0..MAX_SESSION_TABS)
             .map(|n| tab(format!("t{n}"), home.clone(), false))
             .collect();
         assert_eq!(open_tab(&mut tabs, &[], watch.clone(), false), None);
-        assert_eq!(tabs.len(), MAX_OPEN_TABS);
+        assert_eq!(tabs.len(), MAX_SESSION_TABS);
         // Saving caps at the same bound and keeps the active
         // tab even when it sits past the tail cut.
-        let last = format!("t{}", MAX_OPEN_TABS - 1);
+        let last = format!("t{}", MAX_SESSION_TABS - 1);
         let mut over = tabs.clone();
         over.push(tab("extra".into(), watch.clone(), false));
         let session = tabs_session_value(&over, "extra", &[]).expect("session");
         assert_eq!(
             session["tabs"].as_array().map(Vec::len),
-            Some(MAX_OPEN_TABS)
+            Some(MAX_SESSION_TABS)
         );
         assert_eq!(session["activeTabId"], "extra");
         assert!(session["tabs"]
@@ -17961,22 +17958,30 @@ mod tests {
             .iter()
             .any(|entry| entry["id"] == "extra"));
         let persisted = persisted_tab_state(&over, "extra");
-        assert_eq!(persisted.tabs.len(), MAX_OPEN_TABS);
+        assert_eq!(persisted.tabs.len(), MAX_SESSION_TABS);
         assert_eq!(persisted.active_tab_id.as_deref(), Some("extra"));
-        // Restoring caps open and closed lists and drops
-        // overlong ids/urls.
+        // Restoring caps open and closed lists through the
+        // core sanitizer: the active tab past the cap is
+        // kept, the closed stack keeps its newest entries
+        // (stored oldest first), and overlong ids drop.
         let session = json!({
-            "tabs": (0..MAX_OPEN_TABS + 5)
+            "tabs": (0..MAX_SESSION_TABS + 5)
                 .map(|n| json!({ "id": format!("t{n}"), "url": "#/trending" }))
                 .collect::<Vec<_>>(),
-            "activeTabId": "t0",
+            "activeTabId": format!("t{}", MAX_SESSION_TABS + 4),
             "closedTabs": (0..MAX_CLOSED_TABS + 5)
                 .map(|n| json!({ "id": format!("c{n}"), "url": "#/popular" }))
                 .collect::<Vec<_>>(),
         });
-        let (restored, _, restored_closed) = tabs_from_session(&session).expect("restored");
-        assert_eq!(restored.len(), MAX_OPEN_TABS);
+        let (restored, active, restored_closed) = tabs_from_session(&session).expect("restored");
+        assert_eq!(restored.len(), MAX_SESSION_TABS);
+        assert_eq!(active, format!("t{}", MAX_SESSION_TABS + 4));
         assert_eq!(restored_closed.len(), MAX_CLOSED_TABS);
+        assert_eq!(restored_closed[0].id, "c5");
+        assert_eq!(
+            restored_closed[MAX_CLOSED_TABS - 1].id,
+            format!("c{}", MAX_CLOSED_TABS + 4)
+        );
         let session = json!({
             "tabs": [
                 { "id": "x".repeat(129), "url": "#/trending" },
@@ -18009,11 +18014,11 @@ mod tests {
         );
         assert_eq!(landed.len(), 2);
         assert_eq!(active, "b");
-        let full: Vec<TabState> = (0..MAX_OPEN_TABS)
+        let full: Vec<TabState> = (0..MAX_SESSION_TABS)
             .map(|n| tab(format!("t{n}"), watch.clone(), false))
             .collect();
         let (landed, active) = landing_tabs(full, &[], &last, home.clone());
-        assert_eq!(landed.len(), MAX_OPEN_TABS);
+        assert_eq!(landed.len(), MAX_SESSION_TABS);
         assert_eq!(active, last);
         // History out of incognito lands on the matching normal
         // tab, else the first normal one, else nowhere.

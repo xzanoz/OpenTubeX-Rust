@@ -211,11 +211,14 @@ impl SearchRequest {
     pub fn body(&self, context: &ClientContext) -> Value {
         let mut body = Map::new();
         body.insert("context".into(), context.to_json());
-        if let Some(continuation) = &self.continuation {
+        // A blank or over-cap continuation is no continuation:
+        // sending `continuation: ""` asks for a page that does
+        // not exist instead of the query page. Same for params.
+        if let Some(continuation) = clean_token(self.continuation.as_deref()) {
             body.insert("continuation".into(), json!(continuation));
         } else {
             body.insert("query".into(), json!(self.query));
-            if let Some(params) = &self.params {
+            if let Some(params) = clean_token(self.params.as_deref()) {
                 body.insert("params".into(), json!(params));
             }
         }
@@ -395,6 +398,11 @@ const MAX_SEARCH_ITEMS: usize = 500;
 const MAX_SEARCH_DEPTH: usize = 64;
 const MAX_SEARCH_NODES: usize = 100_000;
 const MAX_TEXT_BYTES: usize = 16 * 1024;
+/// Longest single string field cloned out of a response. URLs,
+/// ciphers, descriptions and continuation tokens are all far
+/// under this; a longer value is dropped, not truncated, so a
+/// cut URL or token never poses as the real one.
+const MAX_FIELD_BYTES: usize = 64 * 1024;
 
 /// Real transport: one POST per request over [`crate::http::Transport`]
 /// (ureq native; a shell can supply its own). The session values stay
@@ -691,22 +699,53 @@ fn validate_base_url(base_url: &str) -> Result<()> {
         None => (false, base_url.strip_prefix("http://").ok_or_else(bad)?),
     };
     let authority = rest.split('/').next().unwrap_or_default();
-    if authority.is_empty()
-        || authority.contains('@')
-        || !authority.bytes().all(|byte| {
-            byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b':' | b'[' | b']')
-        })
-    {
+    if authority.is_empty() || authority.contains('@') {
         return Err(bad());
     }
-    if !https {
-        let host = authority
-            .strip_prefix('[')
-            .and_then(|rest| rest.split(']').next())
-            .unwrap_or_else(|| authority.split(':').next().unwrap_or_default());
-        if !matches!(host, "localhost" | "127.0.0.1" | "::1") {
-            return Err(bad());
+    // Host and optional port judged separately: `[::1]evil`, a
+    // non-numeric or out-of-range port, and empty DNS labels
+    // must not slip past on the strength of a loopback prefix.
+    let (host, port) = if let Some(bracketed) = authority.strip_prefix('[') {
+        let (host, tail) = bracketed.split_once(']').ok_or_else(bad)?;
+        let port = match tail {
+            "" => None,
+            _ => Some(tail.strip_prefix(':').ok_or_else(bad)?),
+        };
+        (host, port)
+    } else {
+        match authority.rsplit_once(':') {
+            Some((host, port)) => (host, Some(port)),
+            None => (authority, None),
         }
+    };
+    let host_ok = if host.contains(':') {
+        // Only a bracketed IPv6 literal reaches here with colons.
+        authority.starts_with('[')
+            && host
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit() || byte == b':')
+    } else {
+        !host.is_empty()
+            && host.split('.').all(|label| {
+                !label.is_empty()
+                    && label.len() <= 63
+                    && !label.starts_with('-')
+                    && !label.ends_with('-')
+                    && label
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+            })
+    };
+    let port_ok = port.is_none_or(|port| {
+        !port.is_empty()
+            && port.bytes().all(|byte| byte.is_ascii_digit())
+            && port.parse::<u32>().is_ok_and(|port| port <= 65_535)
+    });
+    if !host_ok || !port_ok {
+        return Err(bad());
+    }
+    if !https && !matches!(host, "localhost" | "127.0.0.1" | "::1") {
+        return Err(bad());
     }
     Ok(())
 }
@@ -1675,7 +1714,9 @@ fn str_field(value: &Value, field: &str) -> Option<String> {
     value
         .get(field)
         .and_then(Value::as_str)
-        .filter(|text| !text.is_empty())
+        // Blank is absent: a whitespace URL or id must not read
+        // as a direct stream or a real identifier downstream.
+        .filter(|text| !text.trim().is_empty() && text.len() <= MAX_FIELD_BYTES)
         .map(str::to_owned)
 }
 
@@ -1704,25 +1745,28 @@ fn u64_field(value: &Value, field: &str) -> Option<u64> {
 fn text_of(value: &Value) -> String {
     // Titles and labels, never descriptions: cap what one renderer
     // can clone into the page, on a char boundary.
+    // Copy only up to the cap: pushing a hostile megabyte run
+    // whole and truncating after would allocate it anyway.
+    fn push_capped(text: &mut String, part: &str) {
+        let room = MAX_TEXT_BYTES.saturating_sub(text.len());
+        let mut end = part.len().min(room);
+        while !part.is_char_boundary(end) {
+            end -= 1;
+        }
+        text.push_str(&part[..end]);
+    }
     let mut text = String::new();
     if let Some(simple) = value.get("simpleText").and_then(Value::as_str) {
-        text.push_str(simple);
+        push_capped(&mut text, simple);
     } else if let Some(runs) = value.get("runs").and_then(Value::as_array) {
         for run in runs.iter().take(256) {
             if text.len() >= MAX_TEXT_BYTES {
                 break;
             }
             if let Some(part) = run.get("text").and_then(Value::as_str) {
-                text.push_str(part);
+                push_capped(&mut text, part);
             }
         }
-    }
-    if text.len() > MAX_TEXT_BYTES {
-        let mut end = MAX_TEXT_BYTES;
-        while !text.is_char_boundary(end) {
-            end -= 1;
-        }
-        text.truncate(end);
     }
     text
 }
@@ -2589,6 +2633,42 @@ mod tests {
         let page =
             parse_search_response(&json!({"contents": vec![item; MAX_SEARCH_ITEMS + 5]})).unwrap();
         assert_eq!(page.items.len(), MAX_SEARCH_ITEMS);
+    }
+
+    #[test]
+    fn blank_and_oversized_fields_are_absent() {
+        // A whitespace format URL is not a direct stream, an
+        // over-cap title is dropped whole, and a blank search
+        // continuation falls back to the query page.
+        let raw = json!({
+            "playabilityStatus": {"status": "OK"},
+            "videoDetails": {"videoId": "x", "title": "t".repeat(MAX_FIELD_BYTES + 1)},
+            "streamingData": {"formats": [
+                {"itag": 18, "mimeType": "video/mp4", "url": "  "}
+            ]},
+        });
+        let info = parse_player_response(&raw).unwrap();
+        assert_eq!(info.formats[0].url_state(), FormatUrl::Absent);
+        assert_eq!(info.details.unwrap().title, "");
+        let mut request = SearchRequest::new("cats");
+        request.continuation = Some("  ".into());
+        request.params = Some(String::new());
+        let body = request.body(&context());
+        assert_eq!(body["query"], "cats");
+        assert!(body.get("continuation").is_none());
+        assert!(body.get("params").is_none());
+        // Bracket-suffix and bad-port authorities are refused;
+        // real loopback forms still pass.
+        for base in [
+            "http://[::1]evil/youtubei/v1",
+            "https://www.youtube.com:99999/youtubei/v1",
+            "https://www.youtube.com:abc/youtubei/v1",
+            "https://.youtube.com/youtubei/v1",
+        ] {
+            assert!(validate_base_url(base).is_err(), "{base}");
+        }
+        assert!(validate_base_url("http://[::1]:8080/youtubei/v1").is_ok());
+        assert!(validate_base_url("http://localhost:8080/youtubei/v1").is_ok());
     }
 
     #[test]

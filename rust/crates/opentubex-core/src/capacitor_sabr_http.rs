@@ -100,11 +100,23 @@ pub fn prepare_sabr_headers(headers: &[(String, String)]) -> Vec<(String, String
 /// base64-encoded so it can cross the Capacitor bridge, and the
 /// prepared headers. Response bytes never cross the bridge; they are
 /// streamed from [`sabr_stream_url`].
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct SabrPrepareRequest {
     pub url: String,
     pub body_base64: String,
     pub headers: Vec<(String, String)>,
+}
+
+/// Redacted: the URL query is session material and the body
+/// carries the PO token, so neither reaches a log via `{:?}`.
+impl std::fmt::Debug for SabrPrepareRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SabrPrepareRequest")
+            .field("url", &"<redacted>")
+            .field("body_base64_bytes", &self.body_base64.len())
+            .field("headers", &self.headers.len())
+            .finish()
+    }
 }
 
 pub fn sabr_prepare_request(
@@ -124,7 +136,15 @@ pub fn sabr_prepare_request(
 /// opaque URL origin, and the request id is percent-encoded as
 /// `encodeURIComponent` does.
 pub fn sabr_stream_url(request_id: &str) -> String {
-    format!("/_opentubex_sabr/{}", encode_uri_component(request_id))
+    // `encodeURIComponent` leaves dots bare, so a "." or ".."
+    // id would resolve as a path segment and escape the
+    // intercepted prefix when the WebView normalizes it.
+    let encoded = match request_id {
+        "." => "%2E".to_string(),
+        ".." => "%2E%2E".to_string(),
+        _ => encode_uri_component(request_id),
+    };
+    format!("/_opentubex_sabr/{encoded}")
 }
 
 /// What to do when a prepared request's stream fetch settles or is
@@ -302,6 +322,17 @@ mod tests {
             "/_opentubex_sabr/ios-request"
         );
         assert_eq!(sabr_stream_url("a/b c"), "/_opentubex_sabr/a%2Fb%20c");
+        assert_eq!(sabr_stream_url(".."), "/_opentubex_sabr/%2E%2E");
+        let shown = format!(
+            "{:?}",
+            sabr_prepare_request(
+                "https://rr.example/videoplayback?cpn=secret",
+                b"token-bytes",
+                &[]
+            )
+        );
+        assert!(!shown.contains("secret"), "{shown}");
+        assert!(!shown.contains("dG9rZW4"), "{shown}");
     }
 
     #[test]

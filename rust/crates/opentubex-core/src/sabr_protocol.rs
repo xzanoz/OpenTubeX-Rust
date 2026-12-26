@@ -286,22 +286,37 @@ pub fn parse_sabr_live_head(
     let safe_integer = sequence_number.is_finite()
         && sequence_number.fract() == 0.0
         && sequence_number.abs() <= 9_007_199_254_740_991.0;
-    if !safe_integer || sequence_number <= 0.0 || !time_ms.is_finite() {
+    // A negative or past-safe-integer time cannot round-trip
+    // through the JSON head or the player's arithmetic, and
+    // tick math can overflow to infinity on a tiny timescale:
+    // fall back to the head time instead of encoding "inf".
+    let usable_time =
+        |time: f64| time.is_finite() && (0.0..=9_007_199_254_740_991.0).contains(&time);
+    if !safe_integer
+        || sequence_number <= 0.0
+        || !usable_time(time_ms)
+        || time_ms <= 0.0
+        || !received_at_ms.is_finite()
+        || received_at_ms < 0.0
+    {
         return None;
     }
+    let seekable = |ticks: Option<&str>, timescale: Option<f64>| {
+        ticks_to_ms(ticks, timescale)
+            .filter(|time| usable_time(*time))
+            .unwrap_or(time_ms)
+    };
     Some(SabrLiveHead {
         sequence_number,
         time_ms,
-        min_seekable_time_ms: ticks_to_ms(
+        min_seekable_time_ms: seekable(
             live_metadata.min_seekable_time_ticks.as_deref(),
             live_metadata.min_seekable_timescale,
-        )
-        .unwrap_or(time_ms),
-        max_seekable_time_ms: ticks_to_ms(
+        ),
+        max_seekable_time_ms: seekable(
             live_metadata.max_seekable_time_ticks.as_deref(),
             live_metadata.max_seekable_timescale,
-        )
-        .unwrap_or(time_ms),
+        ),
         received_at_ms,
     })
 }
@@ -382,19 +397,37 @@ pub fn decode_sabr_live_head(data: &[u8]) -> Option<SabrLiveHead> {
             .collect();
         taken.parse::<f64>().ok()
     };
-    Some(SabrLiveHead {
+    let head = SabrLiveHead {
         sequence_number: field("sequenceNumber")?,
         time_ms: field("timeMs")?,
         min_seekable_time_ms: field("minSeekableTimeMs")?,
         max_seekable_time_ms: field("maxSeekableTimeMs")?,
         received_at_ms: field("receivedAtMs")?,
-    })
+    };
+    // `1e999` parses to infinity and a hand-built head can
+    // carry negative times: neither is a usable live head.
+    let usable = head.sequence_number > 0.0
+        && head.sequence_number.fract() == 0.0
+        && [
+            head.sequence_number,
+            head.time_ms,
+            head.min_seekable_time_ms,
+            head.max_seekable_time_ms,
+        ]
+        .iter()
+        .all(|time| time.is_finite() && (0.0..=9_007_199_254_740_991.0).contains(time))
+        && head.time_ms > 0.0
+        && head.received_at_ms.is_finite()
+        && head.received_at_ms >= 0.0;
+    usable.then_some(head)
 }
 
 /// `String(number)` for the finite values a head carries.
 fn js_number_string(value: f64) -> String {
     if value.is_finite() && value.fract() == 0.0 && value.abs() < 1e21 {
-        format!("{}", value as i64)
+        // Past i64::MAX an `as i64` cast saturates and would
+        // print a different number than the head carries.
+        format!("{value:.0}")
     } else {
         format!("{value}")
     }
@@ -406,7 +439,7 @@ pub fn get_sabr_live_target_duration(durations: &[Option<f64>]) -> Option<f64> {
     durations
         .iter()
         .filter_map(|duration| *duration)
-        .filter(|duration| *duration > 0.0)
+        .filter(|duration| duration.is_finite() && *duration > 0.0)
         .reduce(f64::max)
 }
 
@@ -451,13 +484,23 @@ pub fn parse_sabr_cuepoints(entries: &[Option<SabrCuepointEntry>]) -> Vec<SabrCu
             Some(timescale) if timescale != 0.0 => timescale,
             _ => 1000.0,
         };
+        let start_time_ms = ((time_range.start_ticks.unwrap_or(0.0) / timescale
+            - entry.playhead_time_sec.unwrap_or(0.0))
+            * 1000.0)
+            .floor();
+        let duration_ms = js_round(entry.total_duration_sec.unwrap_or(0.0) * 1000.0);
+        let identifier = entry.identifier.clone().unwrap_or_default();
+        // Non-finite or out-of-timeline values would cast to
+        // saturated i64 extremes naming a cuepoint at the end
+        // of time; the net parser skips them too.
+        let in_timeline = |value: f64| value.is_finite() && value.abs() <= 9_007_199_254_740_991.0;
+        if identifier.len() > 256 || !in_timeline(start_time_ms) || !in_timeline(duration_ms) {
+            continue;
+        }
         cuepoints.push(SabrCuepoint {
-            identifier: entry.identifier.clone().unwrap_or_default(),
-            start_time_ms: ((time_range.start_ticks.unwrap_or(0.0) / timescale
-                - entry.playhead_time_sec.unwrap_or(0.0))
-                * 1000.0)
-                .floor() as i64,
-            duration_ms: js_round(entry.total_duration_sec.unwrap_or(0.0) * 1000.0) as i64,
+            identifier,
+            start_time_ms: start_time_ms as i64,
+            duration_ms: duration_ms as i64,
         });
     }
     cuepoints
@@ -682,6 +725,18 @@ mod tests {
         assert_eq!(decode_sabr_live_head(&encoded), Some(head));
         assert_eq!(decode_sabr_live_head(b"not json"), None);
         assert_eq!(decode_sabr_live_head(b"{\"sequenceNumber\":1}"), None);
+        assert_eq!(
+            decode_sabr_live_head(
+                b"{\"sequenceNumber\":1,\"timeMs\":1e999,\"minSeekableTimeMs\":0,\"maxSeekableTimeMs\":0,\"receivedAtMs\":0}"
+            ),
+            None
+        );
+        let bad = SabrLiveMetadata {
+            head_sequence_number: Some("1".into()),
+            head_time_ms: Some("-5".into()),
+            ..SabrLiveMetadata::default()
+        };
+        assert_eq!(parse_sabr_live_head(&bad, 0.0), None);
     }
 
     #[test]
@@ -736,6 +791,20 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn cuepoints_skip_non_finite_times() {
+        let entries = vec![Some(SabrCuepointEntry {
+            identifier: Some("ad".into()),
+            playhead_time_sec: Some(0.0),
+            total_duration_sec: Some(f64::INFINITY),
+            time_range: Some(SabrCuepointTimeRange {
+                timescale: Some(1000.0),
+                start_ticks: Some(0.0),
+            }),
+        })];
+        assert!(parse_sabr_cuepoints(&entries).is_empty());
     }
 
     #[test]

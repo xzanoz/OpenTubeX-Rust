@@ -14,12 +14,25 @@ pub const PO_TOKEN_PLUGIN: &str = "PoToken";
 
 /// Options for `PoToken.generate`: the video id plus the three
 /// JSON-stringified payloads, under the original's field names.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct GeneratePoTokenOptions {
     pub video_id: String,
     pub session_context: String,
     pub initial_attestation_data: String,
     pub yt_config: String,
+}
+
+/// Redacted: the attestation data and session context are
+/// session material and must not reach a log through `{:?}`.
+impl std::fmt::Debug for GeneratePoTokenOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GeneratePoTokenOptions")
+            .field("video_id", &self.video_id)
+            .field("session_context", &"<redacted>")
+            .field("initial_attestation_data", &"<redacted>")
+            .field("yt_config", &"<redacted>")
+            .finish()
+    }
 }
 
 pub fn generate_po_token_options(
@@ -79,6 +92,8 @@ mod tests {
         assert_eq!(options.session_context, "{\"c\":1}");
         assert_eq!(options.initial_attestation_data, "{\"a\":2}");
         assert_eq!(options.yt_config, "{\"y\":3}");
+        let shown = format!("{options:?}");
+        assert!(shown.contains("<redacted>"), "{shown}");
     }
 
     #[test]

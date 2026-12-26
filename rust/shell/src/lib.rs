@@ -957,6 +957,9 @@ fn innertube_endpoint(endpoint: &str) -> Result<&'static str, String> {
         "browse" | "/browse" => Ok("/browse"),
         "next" | "/next" => Ok("/next"),
         "live_chat/get_live_chat" | "/live_chat/get_live_chat" => Ok("/live_chat/get_live_chat"),
+        "live_chat/get_live_chat_replay" | "/live_chat/get_live_chat_replay" => {
+            Ok("/live_chat/get_live_chat_replay")
+        }
         _ => Err("unsupported Innertube endpoint".to_string()),
     }
 }
@@ -983,6 +986,7 @@ fn validate_innertube_url(url: &str) -> Result<(), String> {
             | "youtubei/v1/browse"
             | "youtubei/v1/next"
             | "youtubei/v1/live_chat/get_live_chat"
+            | "youtubei/v1/live_chat/get_live_chat_replay"
     ) {
         Ok(())
     } else {
@@ -1004,9 +1008,9 @@ fn valid_innertube_token(token: &str) -> bool {
 /// malformed request fails here instead of upstream: a
 /// `continuation` on any endpoint must be a valid token, `/next`
 /// needs a usable `videoId` or `continuation` (the live-chat
-/// opener sends the former), and `/live_chat/get_live_chat` polls
-/// only a valid `continuation`. Other fields ride as they do for
-/// `player`/`search`/`browse`.
+/// opener sends the former), and the live-chat poll and replay
+/// endpoints poll only a valid `continuation`. Other fields
+/// ride as they do for `player`/`search`/`browse`.
 fn validate_innertube_body(endpoint: &str, body: &Value) -> Result<(), String> {
     let continuation = match body.get("continuation") {
         None => None,
@@ -1032,7 +1036,9 @@ fn validate_innertube_body(endpoint: &str, body: &Value) -> Result<(), String> {
                 Err("Innertube next body needs videoId or continuation".to_string())
             }
         }
-        "/live_chat/get_live_chat" if continuation.is_none() => {
+        "/live_chat/get_live_chat" | "/live_chat/get_live_chat_replay"
+            if continuation.is_none() =>
+        {
             Err("Innertube live chat body needs a continuation token".to_string())
         }
         _ => Ok(()),
@@ -1115,9 +1121,10 @@ impl HttpTransport for LimitedTransport {
 
 /// CORS-free Innertube POST for the renderer: `endpoint` is one of
 /// the allowlisted names (`player`, `search`, `browse`, `next`,
-/// `live_chat/get_live_chat`), `body` the JSON the web crate built
-/// (`innertube_player_request`/`innertube_search_request` and the
-/// live-chat planner), and the
+/// `live_chat/get_live_chat`, `live_chat/get_live_chat_replay`),
+/// `body` the JSON the web crate built
+/// (`innertube_player_request`/`innertube_search_request` and
+/// the live-chat planner), and the
 /// raw Innertube JSON comes back for the same crate to fold. The
 /// shell owns the host, the client version stamp, and the size caps;
 /// decipher, PO token, and SABR stay bridge work.
@@ -5658,18 +5665,26 @@ mod tests {
             innertube_endpoint("live_chat/get_live_chat").unwrap(),
             "/live_chat/get_live_chat"
         );
+        assert_eq!(
+            innertube_endpoint("/live_chat/get_live_chat_replay").unwrap(),
+            "/live_chat/get_live_chat_replay"
+        );
+        assert_eq!(
+            innertube_endpoint("live_chat/get_live_chat_replay").unwrap(),
+            "/live_chat/get_live_chat_replay"
+        );
         for bad in [
             "",
             "player/../search",
             "https://youtubei.googleapis.com/youtubei/v1/player",
-            // Padded/multi-slash spellings are caller bugs, and the
-            // replay endpoint stays off the allowlist for now.
+            // Padded/multi-slash spellings are caller bugs.
             " player",
             "//player",
             "next/",
             "live_chat",
-            "live_chat/get_live_chat_replay",
             "/live_chat//get_live_chat",
+            "/live_chat//get_live_chat_replay",
+            "live_chat/get_live_chat_replay/extra",
         ] {
             assert!(innertube_endpoint(bad).is_err(), "{bad}");
         }
@@ -5677,6 +5692,7 @@ mod tests {
             "https://youtubei.googleapis.com/youtubei/v1/player?prettyPrint=false&alt=json",
             "https://youtubei.googleapis.com/youtubei/v1/next?prettyPrint=false&alt=json",
             "https://youtubei.googleapis.com/youtubei/v1/live_chat/get_live_chat?alt=json",
+            "https://youtubei.googleapis.com/youtubei/v1/live_chat/get_live_chat_replay?alt=json",
         ] {
             assert!(validate_innertube_url(good).is_ok(), "{good}");
         }
@@ -5687,13 +5703,13 @@ mod tests {
             "https://youtubei.googleapis.com:8443/youtubei/v1/player",
             "https://www.youtube.com/youtubei/v1/player",
             "https://youtubei.googleapis.com/youtubei/v1/player/extra",
-            "https://youtubei.googleapis.com/youtubei/v1/live_chat/get_live_chat_replay",
             "https://youtubei.googleapis.com/youtubei/v1/live_chat/get_live_chat/extra",
+            "https://youtubei.googleapis.com/youtubei/v1/live_chat/get_live_chat_replay/extra",
         ] {
             assert!(validate_innertube_url(bad).is_err(), "{bad}");
         }
         // Body/token fields: next opens by video or continuation,
-        // live chat polls only a bounded token, and a malformed
+        // live chat and its replay poll only a bounded token, and a malformed
         // continuation is rejected on every endpoint.
         assert!(
             validate_innertube_body("/next", &serde_json::json!({"videoId": "abc123"})).is_ok()
@@ -5709,6 +5725,11 @@ mod tests {
             &serde_json::json!({"continuation": "tok-1_2"})
         )
         .is_ok());
+        assert!(validate_innertube_body(
+            "/live_chat/get_live_chat_replay",
+            &serde_json::json!({"continuation": "tok-1_2"})
+        )
+        .is_ok());
         for bad in [
             serde_json::json!({}),
             serde_json::json!({"continuation": ""}),
@@ -5718,6 +5739,10 @@ mod tests {
         ] {
             assert!(
                 validate_innertube_body("/live_chat/get_live_chat", &bad).is_err(),
+                "{bad}"
+            );
+            assert!(
+                validate_innertube_body("/live_chat/get_live_chat_replay", &bad).is_err(),
                 "{bad}"
             );
         }

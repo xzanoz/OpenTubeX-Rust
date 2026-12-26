@@ -6256,6 +6256,274 @@ pub fn apply_youtube_live_chat_removal(
     }
 }
 
+/// Whether the live-chat panel may open, mirroring Watch's
+/// `liveChatAvailable`: a replay answers to `hideLiveChatReplay`
+/// alone, a live or upcoming stream to `hideLiveChat`. Offline
+/// and pending-`/next` gates stay with the caller, which knows
+/// them; this is only the setting/state half, ready for the
+/// replay/upcoming wiring in `app.rs`.
+pub fn youtube_live_chat_available(
+    is_replay: bool,
+    is_live: bool,
+    is_upcoming: bool,
+    hide_live_chat: bool,
+    hide_live_chat_replay: bool,
+) -> bool {
+    if is_replay {
+        !hide_live_chat_replay
+    } else {
+        !hide_live_chat && (is_live || is_upcoming)
+    }
+}
+
+/// One replayed chat action and the player position it belongs
+/// to, in page order: a removal after an add at the same offset
+/// must land after it. Release due events with the core
+/// `take_due_replay_comments` over [`Self::offset_ms`], then fold
+/// adds/removals through `append_youtube_live_chat` /
+/// `apply_youtube_live_chat_removal` like a live page.
+#[derive(Clone, Debug, PartialEq)]
+pub enum YoutubeLiveChatReplayEvent {
+    Add {
+        offset_ms: f64,
+        comment: Box<opentubex_core::live_chat_message_text::ParsedLiveChatComment>,
+    },
+    Remove {
+        offset_ms: f64,
+        removal: opentubex_core::live_chat_removal::LiveChatRemoval,
+    },
+}
+
+impl YoutubeLiveChatReplayEvent {
+    pub fn offset_ms(&self) -> f64 {
+        match self {
+            Self::Add { offset_ms, .. } | Self::Remove { offset_ms, .. } => *offset_ms,
+        }
+    }
+}
+
+/// One parsed `live_chat/get_live_chat_replay` page: its events,
+/// the continuation that polls the next page (`None` at the end
+/// of the replay), and how far ahead of the player the page
+/// reached, for the core `should_prefetch_replay` check.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct YoutubeLiveChatReplayPage {
+    pub events: Vec<YoutubeLiveChatReplayEvent>,
+    pub continuation: Option<String>,
+    pub fetched_until_ms: f64,
+}
+
+/// Plain text from an Innertube text node: `simpleText`, or runs
+/// joined (an emoji run contributes its shortcut), as the live
+/// parser in `app.rs` reads them.
+fn youtube_live_chat_text(value: Option<&Value>) -> String {
+    let Some(value) = value else {
+        return String::new();
+    };
+    if let Some(text) = value.get("simpleText").and_then(Value::as_str) {
+        return text.to_owned();
+    }
+    value
+        .get("runs")
+        .and_then(Value::as_array)
+        .map(|runs| {
+            runs.iter()
+                .take(100)
+                .map(|run| {
+                    run.get("text")
+                        .and_then(Value::as_str)
+                        .or_else(|| {
+                            run.get("emoji")
+                                .and_then(|emoji| emoji.get("shortcuts"))
+                                .and_then(Value::as_array)
+                                .and_then(|shortcuts| shortcuts.first())
+                                .and_then(Value::as_str)
+                        })
+                        .unwrap_or_default()
+                })
+                .collect::<String>()
+        })
+        .unwrap_or_default()
+}
+
+/// One replay row from its renderer, the fields the panel shows
+/// plus owner/moderator/verified flags; badge and thumbnail stay
+/// empty, as `YoutubeLiveChat` renders neither. `None` without
+/// an id, which could neither key nor be removed. Length caps
+/// land in `append_youtube_live_chat`, as for live rows.
+fn youtube_live_chat_replay_comment(
+    renderer: &Value,
+    channel_id: &str,
+    super_chat: bool,
+) -> Option<opentubex_core::live_chat_message_text::ParsedLiveChatComment> {
+    use opentubex_core::live_chat_message_text::{
+        ParsedLiveChatAuthor, ParsedLiveChatComment, ParsedSuperChat,
+    };
+    let id = renderer.get("id").and_then(Value::as_str)?.to_owned();
+    if id.is_empty() {
+        return None;
+    }
+    let author_id = renderer
+        .get("authorExternalChannelId")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let icon_types: Vec<&str> = renderer
+        .get("authorBadges")
+        .and_then(Value::as_array)
+        .map(|rows| {
+            rows.iter()
+                .take(10)
+                .filter_map(|row| {
+                    row.get("liveChatAuthorBadgeRenderer")
+                        .and_then(|badge| badge.get("icon"))
+                        .and_then(|icon| icon.get("iconType"))
+                        .and_then(Value::as_str)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let message = youtube_live_chat_text(renderer.get("message"));
+    Some(ParsedLiveChatComment {
+        id,
+        timestamp_text: youtube_live_chat_text(renderer.get("timestampText")),
+        translatable: message.chars().any(|c| c.is_alphabetic()),
+        translation_text: message.clone(),
+        message,
+        author: ParsedLiveChatAuthor {
+            is_owner: !channel_id.is_empty() && author_id == channel_id,
+            is_moderator: icon_types.contains(&"MODERATOR"),
+            is_verified: icon_types.contains(&"VERIFIED"),
+            is_member: false,
+            id: author_id,
+            name: youtube_live_chat_text(renderer.get("authorName")),
+            thumbnail_url: String::new(),
+        },
+        badge: None,
+        super_chat: super_chat.then(|| ParsedSuperChat {
+            amount: youtube_live_chat_text(renderer.get("purchaseAmountText")),
+            color_class: String::new(),
+        }),
+    })
+}
+
+/// Parses one `live_chat/get_live_chat_replay` answer, ready for
+/// the wiring to poll: each `replayChatItemAction` stamps its
+/// inner adds (text and Super Chat) and moderator removals with
+/// the core replay offset, and the first bounded continuation
+/// (16 KiB, no whitespace or controls, the live poll's bound)
+/// hands on. `hideLiveChatReplay` is honoured here, not just at
+/// panel-open time: hidden means an empty page with no
+/// continuation, so a caller that polls what it is handed stops
+/// instead of fetching a replay nobody may see. Events cap at
+/// 500, the append helper's batch bound; a document without the
+/// continuation contents is an empty final page.
+pub fn parse_youtube_live_chat_replay(
+    doc: &Value,
+    channel_id: &str,
+    hide_live_chat_replay: bool,
+) -> YoutubeLiveChatReplayPage {
+    use opentubex_core::live_chat_removal::{get_live_chat_removal, LiveChatAction};
+    let mut page = YoutubeLiveChatReplayPage::default();
+    if hide_live_chat_replay {
+        return page;
+    }
+    let Some(continuation) = doc
+        .get("continuationContents")
+        .and_then(|contents| contents.get("liveChatContinuation"))
+    else {
+        return page;
+    };
+    if let Some(actions) = continuation.get("actions").and_then(Value::as_array) {
+        'actions: for action in actions.iter().take(500) {
+            let Some(replay) = action.get("replayChatItemAction") else {
+                continue;
+            };
+            let offset_ms = opentubex_core::live_chat_replay::parse_replay_offset_ms(
+                replay.get("videoOffsetTimeMsec").and_then(Value::as_str),
+            );
+            page.fetched_until_ms = page.fetched_until_ms.max(offset_ms);
+            let Some(inner) = replay.get("actions").and_then(Value::as_array) else {
+                continue;
+            };
+            for inner in inner.iter().take(500) {
+                if page.events.len() >= 500 {
+                    break 'actions;
+                }
+                if let Some(item) = inner
+                    .get("addChatItemAction")
+                    .and_then(|add| add.get("item"))
+                {
+                    let comment = item
+                        .get("liveChatTextMessageRenderer")
+                        .and_then(|renderer| {
+                            youtube_live_chat_replay_comment(renderer, channel_id, false)
+                        })
+                        .or_else(|| {
+                            item.get("liveChatPaidMessageRenderer")
+                                .and_then(|renderer| {
+                                    youtube_live_chat_replay_comment(renderer, channel_id, true)
+                                })
+                        });
+                    if let Some(comment) = comment {
+                        page.events.push(YoutubeLiveChatReplayEvent::Add {
+                            offset_ms,
+                            comment: Box::new(comment),
+                        });
+                    }
+                    continue;
+                }
+                let text_field = |action: &Value, key: &str| {
+                    action.get(key).and_then(Value::as_str).map(str::to_owned)
+                };
+                let removal_action = if let Some(mark) = inner.get("markChatItemAsDeletedAction") {
+                    Some(LiveChatAction::MarkChatItemAsDeleted {
+                        target_item_id: text_field(mark, "targetItemId"),
+                        deleted_message: youtube_live_chat_text(mark.get("deletedStateMessage")),
+                    })
+                } else if let Some(mark) = inner.get("markChatItemsByAuthorAsDeletedAction") {
+                    Some(LiveChatAction::MarkChatItemsByAuthorAsDeleted {
+                        external_channel_id: text_field(mark, "externalChannelId"),
+                        deleted_message: youtube_live_chat_text(mark.get("deletedStateMessage")),
+                    })
+                } else if let Some(remove) = inner.get("removeChatItemAction") {
+                    Some(LiveChatAction::RemoveChatItem {
+                        target_item_id: text_field(remove, "targetItemId"),
+                    })
+                } else {
+                    inner.get("removeChatItemByAuthorAction").map(|remove| {
+                        LiveChatAction::RemoveChatItemByAuthor {
+                            external_channel_id: text_field(remove, "externalChannelId"),
+                        }
+                    })
+                };
+                if let Some(removal) = removal_action.and_then(get_live_chat_removal) {
+                    page.events
+                        .push(YoutubeLiveChatReplayEvent::Remove { offset_ms, removal });
+                }
+            }
+        }
+    }
+    page.continuation = continuation
+        .get("continuations")
+        .and_then(Value::as_array)
+        .and_then(|rows| {
+            rows.iter().take(10).find_map(|entry| {
+                let token = entry
+                    .as_object()?
+                    .values()
+                    .next()?
+                    .get("continuation")?
+                    .as_str()?;
+                (!token.is_empty()
+                    && token.len() <= 16 * 1024
+                    && !token.chars().any(|c| c.is_whitespace() || c.is_control()))
+                .then(|| token.to_owned())
+            })
+        });
+    page
+}
+
 /// YouTube live chat rows: author, moment, Super Chat amount and
 /// text, keyed by comment id so an arrival mounts one row.
 /// Continuation fetching and the burst pacing behind
@@ -11546,6 +11814,115 @@ mod tests {
             opentubex_core::live_chat_burst::MAX_LIVE_CHAT_ROWS
         );
         assert_eq!(messages[0].id, "m50");
+    }
+
+    #[test]
+    fn youtube_live_chat_replay_parses_offsets_and_hides() {
+        // Availability: replay answers to hideLiveChatReplay
+        // alone, live/upcoming to hideLiveChat.
+        assert!(youtube_live_chat_available(true, false, false, true, false));
+        assert!(!youtube_live_chat_available(true, true, true, false, true));
+        assert!(youtube_live_chat_available(false, false, true, false, true));
+        assert!(youtube_live_chat_available(
+            false, true, false, false, false
+        ));
+        assert!(!youtube_live_chat_available(false, true, true, true, false));
+        assert!(!youtube_live_chat_available(
+            false, false, false, false, false
+        ));
+
+        let doc = json!({
+            "continuationContents": {"liveChatContinuation": {
+                "continuations": [{"liveChatReplayContinuationData": {
+                    "continuation": "tok-1_2", "timeUntilLastMessageMsec": 4000
+                }}],
+                "actions": [
+                    {"replayChatItemAction": {
+                        "videoOffsetTimeMsec": "1500",
+                        "actions": [{"addChatItemAction": {"item": {
+                            "liveChatTextMessageRenderer": {
+                                "id": "m1",
+                                "timestampText": {"simpleText": "0:01"},
+                                "authorName": {"simpleText": "ann"},
+                                "authorExternalChannelId": "chan",
+                                "message": {"runs": [{"text": "hi "},
+                                    {"emoji": {"shortcuts": [":wave:"]}}]}
+                            }
+                        }}}]
+                    }},
+                    {"replayChatItemAction": {
+                        "videoOffsetTimeMsec": "9000",
+                        "actions": [
+                            {"addChatItemAction": {"item": {
+                                "liveChatPaidMessageRenderer": {
+                                    "id": "m2",
+                                    "authorName": {"simpleText": "bob"},
+                                    "authorExternalChannelId": "other",
+                                    "authorBadges": [{"liveChatAuthorBadgeRenderer": {
+                                        "icon": {"iconType": "MODERATOR"}}}],
+                                    "purchaseAmountText": {"simpleText": "$5.00"},
+                                    "message": {"simpleText": "thanks"}
+                                }
+                            }}},
+                            {"removeChatItemAction": {"targetItemId": "m1"}},
+                            {"addChatItemAction": {"item": {
+                                "liveChatTextMessageRenderer": {"message": {"simpleText": "no id"}}
+                            }}}
+                        ]
+                    }},
+                    {"addChatItemAction": {"item": {}}}
+                ]
+            }}
+        });
+        let page = parse_youtube_live_chat_replay(&doc, "chan", false);
+        assert_eq!(page.continuation.as_deref(), Some("tok-1_2"));
+        assert_eq!(page.fetched_until_ms, 9000.0);
+        assert_eq!(page.events.len(), 3);
+        assert_eq!(page.events[0].offset_ms(), 1500.0);
+        match &page.events[0] {
+            YoutubeLiveChatReplayEvent::Add { comment, .. } => {
+                assert_eq!(comment.message, "hi :wave:");
+                assert_eq!(comment.timestamp_text, "0:01");
+                assert!(comment.author.is_owner);
+            }
+            other => panic!("expected add, got {other:?}"),
+        }
+        match &page.events[1] {
+            YoutubeLiveChatReplayEvent::Add { comment, .. } => {
+                assert!(comment.author.is_moderator);
+                assert_eq!(
+                    comment.super_chat.as_ref().map(|chat| chat.amount.as_str()),
+                    Some("$5.00")
+                );
+            }
+            other => panic!("expected add, got {other:?}"),
+        }
+        match &page.events[2] {
+            YoutubeLiveChatReplayEvent::Remove { offset_ms, removal } => {
+                assert_eq!(*offset_ms, 9000.0);
+                assert_eq!(removal.item_id.as_deref(), Some("m1"));
+            }
+            other => panic!("expected removal, got {other:?}"),
+        }
+
+        // hideLiveChatReplay: empty page, no continuation to poll.
+        let hidden = parse_youtube_live_chat_replay(&doc, "chan", true);
+        assert_eq!(hidden, YoutubeLiveChatReplayPage::default());
+
+        // A smuggled continuation and a shapeless document both
+        // end the replay instead of handing on a token.
+        let bad = json!({"continuationContents": {"liveChatContinuation": {
+            "continuations": [{"liveChatReplayContinuationData": {"continuation": "a b"}}],
+            "actions": []
+        }}});
+        assert_eq!(
+            parse_youtube_live_chat_replay(&bad, "chan", false).continuation,
+            None
+        );
+        assert_eq!(
+            parse_youtube_live_chat_replay(&json!({}), "chan", false),
+            YoutubeLiveChatReplayPage::default()
+        );
     }
 
     #[test]

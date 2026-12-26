@@ -68,6 +68,12 @@ pub fn caption_documents(data: &[u8]) -> Vec<&[u8]> {
             break;
         }
         if kind == b"mdat" && size > header {
+            // A segment of tiny boxes must not grow this list
+            // without bound; one segment carries a handful of
+            // caption documents, never thousands.
+            if documents.len() >= 4096 {
+                break;
+            }
             documents.push(&data[offset + header..offset + size]);
         }
         offset += size;
@@ -143,5 +149,7 @@ mod tests {
         assert!(caption_documents(&bad).is_empty());
         // A partial header is nothing.
         assert!(caption_documents(b"\x00\x00\x00").is_empty());
+        let many = box_of(b"mdat", b"x").repeat(5000);
+        assert_eq!(caption_documents(&many).len(), 4096);
     }
 }

@@ -172,8 +172,10 @@ pub fn storyboard_sheet(
 ) -> (String, u32, u32) {
     (
         format!("{columns}x{rows}"),
-        thumbnail_width * columns,
-        thumbnail_height * rows,
+        // Server-supplied geometry must not overflow-panic in
+        // debug or wrap to a tiny sheet in release.
+        thumbnail_width.saturating_mul(columns),
+        thumbnail_height.saturating_mul(rows),
     )
 }
 
@@ -738,7 +740,31 @@ fn stream_plan(
 /// descending, video by codec priority, variants are the audio-major
 /// cross product (audio only when video is disabled), then text,
 /// live-caption and image streams take the following ids.
+/// Input budgets for one manifest plan. Real manifests carry
+/// tens of formats and a handful of caption/storyboard streams;
+/// without caps the audio-by-video variant cross product and
+/// the storyboard reference lists allocate quadratically /
+/// unboundedly from server-shaped counts.
+const MAX_PLAN_FORMATS: usize = 1024;
+const MAX_PLAN_TEXT_STREAMS: usize = 1024;
+const MAX_PLAN_STORYBOARDS: usize = 64;
+const MAX_PLAN_STORYBOARD_REFERENCES: usize = 100_000;
+const MAX_PLAN_VARIANTS: usize = 100_000;
+
 pub fn plan_manifest(input: &SabrManifestInput, disable_video: bool) -> Option<ManifestPlan> {
+    if input.formats.len() > MAX_PLAN_FORMATS
+        || input.captions.len() > MAX_PLAN_TEXT_STREAMS
+        || input.live_captions.len() > MAX_PLAN_TEXT_STREAMS
+        || input.storyboards.len() > MAX_PLAN_STORYBOARDS
+        || input
+            .storyboards
+            .iter()
+            .map(|storyboard| storyboard.storyboard_count as usize)
+            .sum::<usize>()
+            > MAX_PLAN_STORYBOARD_REFERENCES
+    {
+        return None;
+    }
     let worst = worst_video_index(
         &input
             .formats
@@ -811,6 +837,15 @@ pub fn plan_manifest(input: &SabrManifestInput, disable_video: bool) -> Option<M
         video_streams.sort_by_key(|stream| codec_priority(&stream.codecs));
     }
 
+    // The cross product is judged before it is built.
+    let variant_count = if disable_video {
+        audio_streams.len()
+    } else {
+        audio_streams.len().saturating_mul(video_streams.len())
+    };
+    if variant_count > MAX_PLAN_VARIANTS {
+        return None;
+    }
     let mut variants = Vec::new();
     for audio in &audio_streams {
         if disable_video {
@@ -828,7 +863,7 @@ pub fn plan_manifest(input: &SabrManifestInput, disable_video: bool) -> Option<M
                     id: variants.len(),
                     audio_stream_id: audio.id,
                     video_stream_id: Some(video.id),
-                    bandwidth: audio.bandwidth + video.bandwidth,
+                    bandwidth: audio.bandwidth.saturating_add(video.bandwidth),
                     language: audio.language.clone(),
                     primary: audio.primary,
                 });
@@ -1043,6 +1078,12 @@ impl LiveWindow {
     }
 
     fn append(&mut self, first: i64, last: i64) -> Vec<LiveSegment> {
+        // A head far ahead of the window (or a seekable window
+        // reaching far back) must not allocate one segment per
+        // sequence number between them: keep only the newest
+        // window's worth, as the eviction below would anyway.
+        const MAX_LIVE_WINDOW_SEGMENTS: i64 = 100_000;
+        let first = first.max(last.saturating_sub(MAX_LIVE_WINDOW_SEGMENTS - 1));
         let mut added = Vec::new();
         for sequence_number in first..=last {
             let previous_end = self.segments.last().map(|segment| segment.end_time);
@@ -1055,6 +1096,16 @@ impl LiveWindow {
             );
             self.segments.push(segment);
             added.push(segment);
+        }
+        // Cumulative cap too: ticks that evict nothing (a NaN
+        // window start, a stalled player) must not grow the
+        // window without bound.
+        let excess = self
+            .segments
+            .len()
+            .saturating_sub(MAX_LIVE_WINDOW_SEGMENTS as usize);
+        if excess > 0 {
+            self.segments.drain(..excess);
         }
         added
     }
@@ -1080,7 +1131,7 @@ impl LiveWindow {
             .segments
             .last()
             .map_or(last_sequence, |segment| segment.sequence_number);
-        let added = self.append(previous_last + 1, last_sequence);
+        let added = self.append(previous_last.saturating_add(1), last_sequence);
         // A newer head can also move the start of the window. When no
         // segment ends after it, the JS findIndex is -1 and nothing is
         // evicted.
@@ -1132,9 +1183,10 @@ impl LiveWindow {
         let first = self.segments[0].sequence_number;
         let last = self.segments.last().unwrap().sequence_number;
         let start = start_ms / 1000.0;
-        let delivered_start = (sequence_number >= first)
-            .then(|| self.segments.get((sequence_number - first) as usize))
-            .flatten()
+        let delivered_start = sequence_number
+            .checked_sub(first)
+            .and_then(|index| usize::try_from(index).ok())
+            .and_then(|index| self.segments.get(index))
             .map(|segment| segment.start_time);
         if !start.is_finite()
             || retime_already_placed(delivered_start, start, self.target_duration)
@@ -1152,11 +1204,11 @@ impl LiveWindow {
             sequence_number,
             self.target_duration,
         );
-        let offset = sequence_number - window_sequence_number;
+        let offset = sequence_number.saturating_sub(window_sequence_number);
         for segment in &mut self.segments {
-            segment.sequence_number += offset;
+            segment.sequence_number = segment.sequence_number.saturating_add(offset);
             segment.start_time =
-                start + (segment.sequence_number - sequence_number) as f64 * duration;
+                start + segment.sequence_number.saturating_sub(sequence_number) as f64 * duration;
             segment.end_time = segment.start_time + duration;
             segment.request_time_ms =
                 ((segment.start_time + duration / 2.0) * 1000.0).round() as i64;
@@ -1392,6 +1444,21 @@ mod host_tests {
             .unwrap();
         assert_eq!(update.added.last().unwrap().sequence_number, 110);
         assert!(window.segments().first().unwrap().end_time > 520.0);
+    }
+
+    #[test]
+    fn plan_and_live_window_stay_bounded() {
+        // Storyboard references past the budget refuse the plan
+        // instead of allocating them.
+        let mut flooded = manifest();
+        flooded.storyboards[0].storyboard_count = u32::MAX;
+        assert!(plan_manifest(&flooded, false).is_none());
+        assert_eq!(storyboard_sheet(u32::MAX, 2, u32::MAX, 2).1, u32::MAX);
+        // A head a billion segments out keeps only the newest
+        // window instead of allocating every sequence between.
+        let window = LiveWindow::new(head(1_000_000_000.0, 0.0), 5.0);
+        assert_eq!(window.segments().len(), 100_000);
+        assert_eq!(window.segments().last().unwrap().sequence_number, 200_000);
     }
 
     #[test]

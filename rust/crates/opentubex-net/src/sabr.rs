@@ -1630,10 +1630,32 @@ pub(crate) fn post_segment_reporting_backup(
         || request
             .playback_rate
             .is_some_and(|rate| !rate.is_finite() || rate <= 0.0)
-        || request.sticky_resolution.is_some_and(|value| value < 0)
-        || request.viewport_width.is_some_and(|value| value < 0)
-        || request.viewport_height.is_some_and(|value| value < 0)
+        || request
+            .sticky_resolution
+            .is_some_and(|value| !(0..=16_384).contains(&value))
+        || request
+            .viewport_width
+            .is_some_and(|value| !(0..=16_384).contains(&value))
+        || request
+            .viewport_height
+            .is_some_and(|value| !(0..=16_384).contains(&value))
         || request.enabled_track_types_bitfield < 0
+        // A negative client-name id or context type encodes as a
+        // sign-extended varint naming no client/context; the UMP
+        // bridge parse already refuses the client-name shape.
+        || request
+            .client_info
+            .as_ref()
+            .and_then(|info| info.client_name)
+            .is_some_and(|name| name <= 0)
+        || request
+            .sabr_contexts
+            .iter()
+            .any(|context| context.context_type < 0)
+        || request
+            .unsent_sabr_context_types
+            .iter()
+            .any(|context_type| *context_type < 0)
         || request.buffered_ranges.iter().any(|range| {
             // The player-time timeline bound, not just its floor:
             // a start/duration past the safe-integer range names
@@ -5037,6 +5059,18 @@ mod tests {
             start_time_ms: -1,
             duration_ms: 60_000,
         }];
+        assert!(post_segment(&fake, &bad).is_err());
+        let mut bad = request();
+        bad.client_info = Some(ClientInfo {
+            client_name: Some(-1),
+            ..ClientInfo::default()
+        });
+        assert!(post_segment(&fake, &bad).is_err());
+        let mut bad = request();
+        bad.viewport_width = Some(100_000);
+        assert!(post_segment(&fake, &bad).is_err());
+        let mut bad = request();
+        bad.unsent_sabr_context_types = vec![-3];
         assert!(post_segment(&fake, &bad).is_err());
         assert!(fake.seen.borrow().is_empty());
     }

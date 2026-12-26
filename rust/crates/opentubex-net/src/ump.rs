@@ -184,12 +184,17 @@ impl UmpHostRequest {
     /// failure names the field, never its value.
     pub fn from_bridge_json(request: &Value) -> Result<Self, Error> {
         let sabr_data = request.get("sabrData");
+        // An empty string at the top level is absent, not a
+        // value: it must not shadow the nested `sabrData` copy
+        // of the token/config/url the bridge also forwards.
+        let usable =
+            |value: &Value| !value.is_null() && value.as_str().is_none_or(|text| !text.is_empty());
         let field = |name: &str| {
             request
                 .get(name)
-                .filter(|value| !value.is_null())
+                .filter(|value| usable(value))
                 .or_else(|| sabr_data.and_then(|data| data.get(name)))
-                .filter(|value| !value.is_null())
+                .filter(|value| usable(value))
         };
         let url = field("url")
             .and_then(Value::as_str)
@@ -267,8 +272,8 @@ impl UmpHostRequest {
                 .and_then(FormatId::parse),
             // The manifest URI carries `&drc` / `&vb` for those audio
             // formats; the bridge forwards the URI unchanged.
-            drc_enabled: uri.contains("&drc"),
-            enable_voice_boost: uri.contains("&vb"),
+            drc_enabled: uri_flag(uri, "drc"),
+            enable_voice_boost: uri_flag(uri, "vb"),
             po_token: decode_base64_field(field("poToken"), "poToken")?,
             ustreamer_config: decode_base64_field(field("ustreamerConfig"), "ustreamerConfig")?,
             client_info: parse_client_info(request, field("clientInfo")),
@@ -305,6 +310,26 @@ impl UmpHostRequest {
             },
         }
     }
+}
+
+/// A bare flag parameter (`&drc`, `?vb=1`) in a segment URI,
+/// matched as a whole key: `&drcfoo` or a value mentioning the
+/// flag must not enable it.
+fn uri_flag(uri: &str, flag: &str) -> bool {
+    let Some((_, query)) = uri.split_once('?') else {
+        return false;
+    };
+    query
+        .split('#')
+        .next()
+        .unwrap_or_default()
+        .split('&')
+        .any(|pair| {
+            pair == flag
+                || pair
+                    .strip_prefix(flag)
+                    .is_some_and(|rest| rest.starts_with('='))
+        })
 }
 
 /// `{ itag, lastModified, xtags }` (lastModified crosses JSON as a
@@ -1814,6 +1839,20 @@ mod tests {
         let segment = host.segment_request(&request).unwrap();
         assert_eq!(segment.request_number, u64::MAX);
         assert_eq!(host.session().unwrap().request_number, u64::MAX);
+    }
+
+    #[test]
+    fn empty_top_level_fields_fall_back_to_sabr_data() {
+        let mut json = bridge_request();
+        json["poToken"] = json!("");
+        json["ustreamerConfig"] = json!("");
+        json["uri"] = json!("sabr0:audio?formatId=140-1-&drcfoo&x=&vb");
+        let request = UmpHostRequest::from_bridge_json(&json).unwrap();
+        assert_eq!(request.po_token, b"token");
+        assert_eq!(request.ustreamer_config, b"config");
+        // `&drcfoo` is not the DRC flag; a bare `&vb` is.
+        assert!(!request.drc_enabled);
+        assert!(request.enable_voice_boost);
     }
 
     #[test]

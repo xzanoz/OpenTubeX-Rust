@@ -443,9 +443,11 @@ pub fn parse_segment_request(
     let live_window_generation = query_get(&params, "windowGeneration")
         .map_or(0.0, |value| value.parse::<f64>().unwrap_or(f64::NAN));
     // Number(param) || undefined: missing, NaN and 0 all mean no target.
+    // A negative or non-finite target paces nothing: it would
+    // retarget the player time backwards or to NaN-as-zero.
     let target_duration_ms = query_get(&params, "targetDurationMs")
         .and_then(|value| value.parse::<f64>().ok())
-        .filter(|value| *value != 0.0);
+        .filter(|value| value.is_finite() && *value > 0.0);
 
     let mut player_time_ms = if is_live_head {
         SABR_LIVE_HEAD_TIME_MS.to_string()
@@ -457,11 +459,14 @@ pub fn parse_segment_request(
     if let Some(target) = target_duration_ms {
         let continuation = previous.filter(|previous| {
             previous.live_window_generation == live_window_generation
-                && Some(previous.live_window_sequence_number + 1) == live_window_sequence_number
+                && previous
+                    .live_window_sequence_number
+                    .checked_add(1)
+                    .is_some_and(|next| Some(next) == live_window_sequence_number)
         });
         match continuation {
             Some(previous) => {
-                sequence_number = Some(previous.sequence_number + 1);
+                sequence_number = previous.sequence_number.checked_add(1);
                 if previous.start_ms.is_finite() {
                     player_time_ms =
                         format!("{}", (previous.start_ms + 1.5 * target).round() as i64);
@@ -577,6 +582,11 @@ pub fn create_buffered_range(
     references: &[ReferenceSpan],
     num_evicted: i64,
 ) -> Option<BufferedRangePlan> {
+    // No references and no delivered starts name no segment:
+    // the index math below would otherwise invent index 0/-1.
+    if references.is_empty() && delivered_starts_ms.is_empty() {
+        return None;
+    }
     let (start_segment_index, end_segment_index) = if is_live {
         let bounds = if delivered_starts_ms.is_empty() {
             buffered_live_segments_from_references(buffered.0, buffered.1, references, num_evicted)
@@ -594,6 +604,9 @@ pub fn create_buffered_range(
             find_reference(references, buffered.1).map(|index| index as i64),
             references.len() as i64,
         );
+        if end < start {
+            return None;
+        }
         (start, end)
     };
     let (start_time_ms, duration_ms) = buffered_range_times(buffered.0, buffered.1);
@@ -769,6 +782,9 @@ pub fn plan_abr_request(input: AbrRequestInput) -> AbrRequestPlan {
 /// `rn` request-number parameter, replacing any existing one like
 /// `URLSearchParams.set`.
 pub fn with_request_number(url: &str, request_number: u64) -> String {
+    // A fragment is never sent; `rn` appended after it would
+    // ride the fragment instead of the query.
+    let url = url.split('#').next().unwrap_or_default();
     let (base, query) = url.split_once('?').unwrap_or((url, ""));
     let mut params: Vec<String> = query
         .split('&')
@@ -1209,6 +1225,10 @@ mod host_tests {
             (range.start_segment_index, range.end_segment_index),
             (101, 102)
         );
+        // No references and no delivered starts: no range,
+        // not an invented index 0/-1 pair.
+        assert!(create_buffered_range("137", (0.0, 20.0), false, &[], &[], 0).is_none());
+        assert!(create_buffered_range("137", (0.0, 20.0), true, &[], &[], 0).is_none());
         let full = full_buffer_range("140");
         assert_eq!(full.duration_ms, MAX_INT32_VALUE);
         assert_eq!(full.time_range.unwrap().2, 1000);
@@ -1307,6 +1327,18 @@ mod host_tests {
             with_request_number("https://example.invalid/v", 0),
             "https://example.invalid/v?rn=0"
         );
+        // `rn` belongs in the query, never after a fragment.
+        assert_eq!(
+            with_request_number("https://example.invalid/v?x=1#frag", 4),
+            "https://example.invalid/v?x=1&rn=4"
+        );
+        // A non-finite target duration paces nothing.
+        let plan = parse_segment_request(
+            "sabr:video?formatId=137-1-&targetDurationMs=NaN&sq=102",
+            None,
+        );
+        assert_eq!(plan.target_duration_ms, None);
+        assert!(!plan.is_live_lookup);
     }
 
     #[test]
