@@ -4092,6 +4092,68 @@ pub fn append_twitch_chat_message(
     }
 }
 
+/// Applies a moderator removal (`CLEARMSG`/`CLEARCHAT`, which the
+/// `twitch.tv/commands` capability asks for): one message by id
+/// (a shared-chat copy carries the original as `source_id`), every
+/// message of a timed-out or banned login, or the whole chat.
+/// Without this a deleted message stays on screen until it falls
+/// off the row cap.
+pub fn apply_twitch_chat_removal(
+    messages: &mut Vec<TwitchChatMessage>,
+    removal: &opentubex_core::external_media_twitch_chat::ChatRemoval,
+) {
+    use opentubex_core::external_media_twitch_chat::ChatRemoval;
+    match removal {
+        ChatRemoval::Message(id) => messages
+            .retain(|shown| shown.id != *id && shown.source_id.as_deref() != Some(id.as_str())),
+        ChatRemoval::User { login, .. } => {
+            messages.retain(|shown| !shown.login.eq_ignore_ascii_case(login))
+        }
+        ChatRemoval::All => messages.clear(),
+    }
+}
+
+/// Whether an IRC line proves the join landed: our own `JOIN`, the
+/// `ROOMSTATE` Twitch sends right after it, or the end of the
+/// names list (`366`). A `PRIVMSG` whose text mentions a join is
+/// not proof; the command must sit in command position, for this
+/// channel. The socket is not `Live` before this line.
+pub fn twitch_chat_join_ack(line: &str, login: &str) -> bool {
+    let rest = match line.strip_prefix('@') {
+        Some(tagged) => match tagged.split_once(' ') {
+            Some((_, rest)) => rest,
+            None => return false,
+        },
+        None => line,
+    };
+    let mut parts = rest.split(' ');
+    if !parts.next().is_some_and(|prefix| prefix.starts_with(':')) {
+        return false;
+    }
+    let channel = format!("#{}", login.to_ascii_lowercase());
+    match parts.next() {
+        Some("JOIN" | "ROOMSTATE") => parts
+            .next()
+            .is_some_and(|target| target.eq_ignore_ascii_case(&channel)),
+        // `:tmi.twitch.tv 366 justinfan12345 #chan :End of /NAMES list`
+        Some("366") => {
+            parts.next().is_some()
+                && parts
+                    .next()
+                    .is_some_and(|target| target.eq_ignore_ascii_case(&channel))
+        }
+        _ => false,
+    }
+}
+
+/// Wait before reconnect attempt `attempt` (0-based): five seconds
+/// doubling to a one-minute ceiling, so a Twitch outage or a dead
+/// network is not retried at full rate forever. A landed join
+/// resets the attempt count.
+pub fn twitch_reconnect_delay_ms(attempt: u32) -> u64 {
+    (5_000u64 << attempt.min(4)).min(60_000)
+}
+
 /// A typed chat message as IRC can carry it (`toChatMessage`):
 /// line breaks become spaces, 500 characters at most, `None`
 /// when nothing is left.
@@ -4233,8 +4295,9 @@ pub fn twitch_chat_send_block(
 
 /// Live chat for one channel, read anonymously over Twitch's IRC
 /// WebSocket the way `TwitchChat.vue` reads it signed out: no
-/// account, messages as they arrive, reconnect after five
-/// seconds while the panel stays mounted. Sending is the
+/// account, messages as they arrive, moderator removals applied,
+/// reconnect with backoff while the panel stays mounted, and
+/// `Live` only once the join is acknowledged. Sending is the
 /// account's: signed out, without `on_send`, or while a send is
 /// unanswered the composer says so and stays disabled instead of
 /// pretending an anonymous nick can write. The draft survives a
@@ -4382,20 +4445,27 @@ pub fn TwitchChatPanel(
                 }.into_any(),
             }}
             <ul class="twitchChatMessages">
-                {move || messages.get().into_iter().map(|message| {
-                    let name_style = if message.color.is_empty() {
-                        String::new()
-                    } else {
-                        format!("color:{}", message.color)
-                    };
-                    view! {
-                        <li class="twitchChatMessage">
-                            <span class="twitchChatName" style=name_style>{message.name}</span>
-                            {": "}
-                            <span class="twitchChatText">{message.text}</span>
-                        </li>
+                // Keyed by message id (the append dedupes ids), so a
+                // new message mounts one row instead of rebuilding
+                // all 500 rows on every arrival.
+                <For
+                    each=move || messages.get()
+                    key=|message| message.id.clone()
+                    children=move |message: TwitchChatMessage| {
+                        let name_style = if message.color.is_empty() {
+                            String::new()
+                        } else {
+                            format!("color:{}", message.color)
+                        };
+                        view! {
+                            <li class="twitchChatMessage">
+                                <span class="twitchChatName" style=name_style>{message.name}</span>
+                                {": "}
+                                <span class="twitchChatText">{message.text}</span>
+                            </li>
+                        }
                     }
-                }).collect_view()}
+                />
             </ul>
             {twitch_action_error_view(send_action, Some(send))}
             {move || send_block().map(|block| view! {
@@ -4451,7 +4521,8 @@ pub fn TwitchChatPanel(
 mod twitch_chat_socket {
     use super::shell_fetch::{call, get};
     use super::{
-        append_twitch_chat_message, parse_twitch_chat_message, TwitchChatMessage, TwitchChatStatus,
+        append_twitch_chat_message, apply_twitch_chat_removal, parse_twitch_chat_message,
+        twitch_chat_join_ack, twitch_reconnect_delay_ms, TwitchChatMessage, TwitchChatStatus,
     };
     use leptos::prelude::*;
     use opentubex_core::external_twitch_models::{
@@ -4462,6 +4533,13 @@ mod twitch_chat_socket {
     use wasm_bindgen::closure::Closure;
     use wasm_bindgen::{JsCast, JsValue};
 
+    /// One line's effect on the message list, applied in wire
+    /// order within a single signal update per frame.
+    enum ChatChange {
+        Removal(opentubex_core::external_media_twitch_chat::ChatRemoval),
+        Message(TwitchChatMessage),
+    }
+
     pub struct Session {
         login: String,
         messages: RwSignal<Vec<TwitchChatMessage>>,
@@ -4470,6 +4548,15 @@ mod twitch_chat_socket {
         handlers: RefCell<Vec<Closure<dyn FnMut(JsValue)>>>,
         timer: Cell<Option<f64>>,
         alive: Cell<bool>,
+        /// Bumped on every `open` and on `close`; handlers and the
+        /// reconnect timer carry the generation they were made
+        /// for and ignore themselves once it is stale, so a late
+        /// event from a replaced socket cannot append messages,
+        /// flip the status, or schedule a second reconnect.
+        generation: Cell<u64>,
+        /// Consecutive failed connections since the last landed
+        /// join; drives the reconnect backoff.
+        attempts: Cell<u32>,
     }
 
     pub fn connect(
@@ -4485,6 +4572,8 @@ mod twitch_chat_socket {
             handlers: RefCell::new(Vec::new()),
             timer: Cell::new(None),
             alive: Cell::new(true),
+            generation: Cell::new(0),
+            attempts: Cell::new(0),
         });
         session.open();
         session
@@ -4493,6 +4582,7 @@ mod twitch_chat_socket {
     impl Session {
         pub fn close(&self) {
             self.alive.set(false);
+            self.generation.set(self.generation.get() + 1);
             if let (Some(window), Some(timer)) = (leptos::web_sys::window(), self.timer.take()) {
                 let window: JsValue = window.into();
                 let _ = call(&window, "clearTimeout", &[JsValue::from_f64(timer)]);
@@ -4503,7 +4593,13 @@ mod twitch_chat_socket {
             self.handlers.borrow_mut().clear();
         }
 
+        fn current(&self, generation: u64) -> bool {
+            self.alive.get() && self.generation.get() == generation
+        }
+
         fn open(self: &Rc<Self>) {
+            let generation = self.generation.get() + 1;
+            self.generation.set(generation);
             let Some(window) = leptos::web_sys::window() else {
                 self.set_status.set(TwitchChatStatus::Unavailable(
                     "Live chat is unavailable: no browser window.".to_owned(),
@@ -4529,13 +4625,31 @@ mod twitch_chat_socket {
                 let session = self.clone();
                 let socket = socket.clone();
                 Closure::wrap(Box::new(move |_: JsValue| {
+                    if !session.current(generation) {
+                        return;
+                    }
                     let suffix =
                         10_000 + (leptos::web_sys::js_sys::Math::random() * 90_000.0) as u32;
-                    if let Some(lines) = anonymous_chat_join_lines(&session.login, suffix) {
-                        for line in lines {
-                            let _ = call(&socket, "send", &[JsValue::from_str(&line)]);
+                    match anonymous_chat_join_lines(&session.login, suffix) {
+                        Some(lines) => {
+                            for line in lines {
+                                let _ = call(&socket, "send", &[JsValue::from_str(&line)]);
+                            }
+                            // Not Live yet: the join lines are only
+                            // sent. `on_message` flips to Live when
+                            // Twitch acknowledges the join.
                         }
-                        session.set_status.set(TwitchChatStatus::Live);
+                        None => {
+                            // An invalid login can never join; say
+                            // so instead of sitting on Connecting
+                            // with an open, silent socket. Closing
+                            // must not schedule a reconnect.
+                            session.alive.set(false);
+                            session.set_status.set(TwitchChatStatus::Unavailable(
+                                "Live chat is unavailable for this channel.".to_owned(),
+                            ));
+                            let _ = call(&socket, "close", &[]);
+                        }
                     }
                 }) as Box<dyn FnMut(JsValue)>)
             };
@@ -4543,29 +4657,70 @@ mod twitch_chat_socket {
                 let session = self.clone();
                 let socket = socket.clone();
                 Closure::wrap(Box::new(move |event: JsValue| {
+                    if !session.current(generation) {
+                        return;
+                    }
                     let Some(data) = get(&event, "data").and_then(|data| data.as_string()) else {
                         return;
                     };
+                    // One signal update per frame, however many
+                    // lines it carried: removals and appends apply
+                    // in wire order inside a single update.
+                    let mut joined = false;
+                    let mut changes: Vec<ChatChange> = Vec::new();
                     for line in data.split("\r\n") {
                         if let Some(pong) = chat_pong_line(line) {
                             let _ = call(&socket, "send", &[JsValue::from_str(&pong)]);
+                            continue;
+                        }
+                        if twitch_chat_join_ack(line, &session.login) {
+                            joined = true;
+                            continue;
+                        }
+                        if let Some(removal) =
+                            opentubex_core::external_media_twitch_chat::parse_chat_removal(
+                                line,
+                                leptos::web_sys::js_sys::Date::now() as i64,
+                            )
+                        {
+                            changes.push(ChatChange::Removal(removal));
                             continue;
                         }
                         if let Some(message) = parse_twitch_chat_message(
                             line,
                             leptos::web_sys::js_sys::Date::now() as i64,
                         ) {
-                            session
-                                .messages
-                                .update(|messages| append_twitch_chat_message(messages, message));
+                            changes.push(ChatChange::Message(message));
                         }
+                    }
+                    if joined {
+                        session.attempts.set(0);
+                        session.set_status.set(TwitchChatStatus::Live);
+                    }
+                    if !changes.is_empty() {
+                        session.messages.update(|messages| {
+                            for change in changes {
+                                match change {
+                                    ChatChange::Removal(removal) => {
+                                        apply_twitch_chat_removal(messages, &removal)
+                                    }
+                                    ChatChange::Message(message) => {
+                                        append_twitch_chat_message(messages, message)
+                                    }
+                                }
+                            }
+                        });
                     }
                 }) as Box<dyn FnMut(JsValue)>)
             };
             let on_close = {
                 let session = self.clone();
                 Closure::wrap(Box::new(move |_: JsValue| {
-                    if !session.alive.get() {
+                    // A stale socket closing must not schedule a
+                    // reconnect over its replacement. A second
+                    // close of the same socket replaces the pending
+                    // timer below instead of stacking a second one.
+                    if !session.current(generation) {
                         return;
                     }
                     session.set_status.set(TwitchChatStatus::Reconnecting);
@@ -4573,16 +4728,21 @@ mod twitch_chat_socket {
                         return;
                     };
                     let window: JsValue = window.into();
+                    if let Some(timer) = session.timer.take() {
+                        let _ = call(&window, "clearTimeout", &[JsValue::from_f64(timer)]);
+                    }
+                    let delay = twitch_reconnect_delay_ms(session.attempts.get());
+                    session.attempts.set(session.attempts.get() + 1);
                     let retry = session.clone();
                     let callback = Closure::once_into_js(move || {
-                        if retry.alive.get() {
+                        if retry.current(generation) {
                             retry.open();
                         }
                     });
                     if let Ok(timer) = call(
                         &window,
                         "setTimeout",
-                        &[callback, JsValue::from_f64(5000.0)],
+                        &[callback, JsValue::from_f64(delay as f64)],
                     ) {
                         session.timer.set(timer.as_f64());
                     }
@@ -6430,6 +6590,66 @@ mod tests {
         append_twitch_chat_message(&mut messages, message.clone());
         append_twitch_chat_message(&mut messages, message);
         assert_eq!(messages.len(), 1);
+
+        // Moderator removals reach the shown rows: by message id,
+        // by login, and all at once.
+        use opentubex_core::external_media_twitch_chat::{parse_chat_removal, ChatRemoval};
+        let bob = parse_twitch_chat_message(
+            "@display-name=Bob;id=m2 :bob!bob@bob.tmi.twitch.tv PRIVMSG #example_1 :spam",
+            99,
+        )
+        .unwrap();
+        append_twitch_chat_message(&mut messages, bob);
+        apply_twitch_chat_removal(
+            &mut messages,
+            &parse_chat_removal(
+                "@target-msg-id=m1 :tmi.twitch.tv CLEARMSG #example_1 :hello",
+                99,
+            )
+            .unwrap(),
+        );
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].login, "bob");
+        apply_twitch_chat_removal(
+            &mut messages,
+            &parse_chat_removal(
+                "@ban-duration=60 :tmi.twitch.tv CLEARCHAT #example_1 :Bob",
+                99,
+            )
+            .unwrap(),
+        );
+        assert!(messages.is_empty());
+        apply_twitch_chat_removal(&mut messages, &ChatRemoval::All);
+        assert!(messages.is_empty());
+
+        // Live only on a real join acknowledgement for this
+        // channel, never on chat text that mentions one.
+        assert!(twitch_chat_join_ack(
+            ":justinfan12345!justinfan12345@justinfan12345.tmi.twitch.tv JOIN #example_1",
+            "example_1"
+        ));
+        assert!(twitch_chat_join_ack(
+            "@emote-only=0 :tmi.twitch.tv ROOMSTATE #Example_1",
+            "example_1"
+        ));
+        assert!(twitch_chat_join_ack(
+            ":tmi.twitch.tv 366 justinfan12345 #example_1 :End of /NAMES list",
+            "example_1"
+        ));
+        assert!(!twitch_chat_join_ack(
+            ":ann!ann@ann.tmi.twitch.tv PRIVMSG #example_1 :JOIN #example_1",
+            "example_1"
+        ));
+        assert!(!twitch_chat_join_ack(
+            ":justinfan12345!justinfan12345@justinfan12345.tmi.twitch.tv JOIN #other",
+            "example_1"
+        ));
+
+        // Reconnect waits double to a one-minute ceiling.
+        assert_eq!(twitch_reconnect_delay_ms(0), 5_000);
+        assert_eq!(twitch_reconnect_delay_ms(1), 10_000);
+        assert_eq!(twitch_reconnect_delay_ms(4), 60_000);
+        assert_eq!(twitch_reconnect_delay_ms(99), 60_000);
 
         let reward = TwitchReward {
             kind: "custom".to_owned(),

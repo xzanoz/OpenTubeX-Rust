@@ -68,7 +68,7 @@ Status: `belum` belum disentuh, `jalan` sedang dikerjakan,
 | Shell pairing/single-instance/updater | antre | 26 Des 2026 | AES-GCM crate, pairing proxy fail-closed+socks5h, Busy panic-safe, wipe rata; single-instance thread-per-connection cap 16 deadline 2s antre pra-setup args_os lossy cap arg. Antre keputusan Zan: plugin vs token, updater hapus vs penuh, cancel DELETE, Retry-After |
 | Shell download/cast/tray | antre | 26 Des 2026 | cast stop saat Starting membatalkan start antar aksi SOAP, discovery DLNA satu ronde paralel budget 3s, SOAP budget pendek, http_request_timeout budget utuh, decode_xml_text linear window entity. Antre: tray quit cleanup, SSRF download keputusan Zan |
 | Shell yt-dlp/context menu | selesai | 26 Des 2026 | deny flag berbahaya, gerbang context menu renderer, cap 32GiB. Antre: simulate/dump family |
-| Live chat/Twitch/notes/stats | antre | 26 Des 2026 | live chat YouTube absen, Twitch reconnect tanpa backoff, notes markdown javascript: |
+| Live chat/Twitch/notes/stats | antre | 26 Des 2026 | Twitch CLEARMSG/CLEARCHAT diterapkan, Live hanya sesudah JOIN ack, login invalid Unavailable, reconnect backoff+generation, chat keyed For; notes URL http(s) aman, timestamp route encode; stats tanggal ketat+saturating. Antre: live chat YouTube, buat notes, catat stats |
 | CSS/layout mobile+desktop | selesai | 26 Des 2026 | `cbd42107` + `89473ed3`. Verifikasi visual browser masih perlu |
 | CI/build/deploy | selesai | 25 Des 2026 | CI hijau baseline; shell compile/test bergantung CI (rustc lokal tua) |
 

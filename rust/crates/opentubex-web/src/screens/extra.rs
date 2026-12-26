@@ -173,18 +173,38 @@ fn civil_from_days(days: i64) -> (i64, i64, i64) {
     (if month <= 2 { year + 1 } else { year }, month, day)
 }
 
-/// `2026-12-23` -> day count; anything else is `None`.
+/// `2026-12-23` -> day count; anything else is `None`. Strict:
+/// exactly `YYYY-MM-DD` with a real calendar day, so an imported
+/// `2026-02-31` does not silently become March 3, `2026-2-3` and
+/// `+2026-02-03` do not alias a canonical key, and a huge year
+/// cannot overflow the civil-date math. Watch stats cannot
+/// predate the app or run past 2200.
 pub fn parse_date_key(key: &str) -> Option<i64> {
-    let mut parts = key.split('-');
-    let (year, month, day) = (
-        parts.next()?.parse().ok()?,
-        parts.next()?.parse().ok()?,
-        parts.next()?.parse().ok()?,
-    );
-    if parts.next().is_some() || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+    let bytes = key.as_bytes();
+    if bytes.len() != 10 || bytes[4] != b'-' || bytes[7] != b'-' {
         return None;
     }
-    Some(days_from_civil(year, month, day))
+    let field = |range: std::ops::Range<usize>| -> Option<i64> {
+        let text = &key[range];
+        text.bytes()
+            .all(|byte| byte.is_ascii_digit())
+            .then(|| text.parse().ok())
+            .flatten()
+    };
+    let (year, month, day) = (field(0..4)?, field(5..7)?, field(8..10)?);
+    if !(1900..=2200).contains(&year) || !(1..=12).contains(&month) {
+        return None;
+    }
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let month_days = match month {
+        2 if leap => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    };
+    (1..=month_days)
+        .contains(&day)
+        .then(|| days_from_civil(year, month, day))
 }
 
 pub fn date_key(days: i64) -> String {
@@ -688,13 +708,16 @@ pub fn stat_summaries(days: &[WatchDay], today: &str) -> Vec<StatSummary> {
                 .max()
         })
         .unwrap_or(0);
+    // Saturating throughout: seconds arrive from imports and
+    // sync, and two absurd days must not overflow the totals.
     let seconds_on = |wanted: i64| {
         days.iter()
             .filter(|day| parse_date_key(&day.date) == Some(wanted))
-            .map(|day| day.seconds)
-            .sum::<i64>()
+            .fold(0i64, |sum, day| sum.saturating_add(day.seconds.max(0)))
     };
-    let total: i64 = days.iter().map(|day| day.seconds.max(0)).sum();
+    let total: i64 = days
+        .iter()
+        .fold(0i64, |sum, day| sum.saturating_add(day.seconds.max(0)));
     let first = days
         .iter()
         .filter_map(|day| parse_date_key(&day.date))
@@ -709,7 +732,9 @@ pub fn stat_summaries(days: &[WatchDay], today: &str) -> Vec<StatSummary> {
         },
         StatSummary {
             label: tr("Stats.This week", "This week"),
-            seconds: (0..7).map(|back| seconds_on(today - back)).sum(),
+            seconds: (0..7).fold(0i64, |sum, back| {
+                sum.saturating_add(seconds_on(today - back))
+            }),
             hint: tr("Stats.Last 7 days", "Last 7 days"),
         },
         StatSummary {
@@ -830,8 +855,7 @@ pub fn period_points(days: &[WatchDay], range: &str, today: &str) -> Vec<StatPoi
                                 let (dy, dm, _) = civil_from_days(**day);
                                 (dy, dm) == (y, m)
                             })
-                            .map(|(_, s)| *s)
-                            .sum();
+                            .fold(0i64, |sum, (_, s)| sum.saturating_add(*s));
                         (format!("{y:04}-{m:02}"), seconds)
                     })
                     .collect(),
@@ -857,9 +881,9 @@ pub fn weekly_points(days: &[WatchDay], today: &str) -> Vec<StatPoint> {
         (0..8)
             .map(|week| {
                 let end = today - (7 - week) * 7;
-                let seconds = (0..7)
-                    .map(|back| by_day.get(&(end - back)).copied().unwrap_or(0))
-                    .sum();
+                let seconds = (0..7).fold(0i64, |sum, back| {
+                    sum.saturating_add(by_day.get(&(end - back)).copied().unwrap_or(0))
+                });
                 (date_key(end - 6), seconds)
             })
             .collect(),
@@ -895,7 +919,7 @@ pub fn channel_breakdown(days: &[WatchDay], sort: &str) -> Vec<ChannelWatchSumma
             if !entry.name.is_empty() {
                 total.0 = entry.name.clone();
             }
-            total.1 += entry.seconds.max(0);
+            total.1 = total.1.saturating_add(entry.seconds.max(0));
             total.2.extend(entry.videos.iter().cloned());
             total.3.extend(entry.completed.iter().cloned());
         }
@@ -5563,8 +5587,43 @@ impl TimestampNote {
     }
 }
 
+/// An external note target that may leave the app (route query,
+/// shareable URL, Markdown export): credential-free http(s) only,
+/// the same bar `parse_external_target` sets for opening one.
+/// `javascript:`, `data:`, whitespace-smuggled schemes, and URLs
+/// carrying a password all fail; a protocol-relative address
+/// upgrades to https, as image URLs do.
+fn safe_external_note_url(raw: &str) -> Option<String> {
+    let url = safe_image_url(raw)?;
+    let authority = url
+        .split_once("://")
+        .map(|(_, rest)| rest.split(['/', '?', '#']).next().unwrap_or(rest))
+        .unwrap_or_default();
+    (!authority.is_empty() && !authority.contains('@')).then_some(url)
+}
+
+/// Percent-encodes one route path segment or query value, so a
+/// stored id or URL containing `&`, `#`, `?` or `/` cannot break
+/// out of its slot and swallow the timestamp beside it.
+fn encode_note_route_part(part: &str) -> String {
+    let mut encoded = String::with_capacity(part.len());
+    for byte in part.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                encoded.push(byte as char)
+            }
+            _ => encoded.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    encoded
+}
+
 /// `normalizeTimestampNotes`: drops entries that are not notes and
-/// duplicate ids, defaults the optional strings.
+/// duplicate ids, defaults the optional strings. Notes arrive
+/// from imports and sync, so the external target and thumbnail
+/// keep only safe http(s) addresses, a note needs a video or a
+/// safe external target to point at, and the moment stays within
+/// a year of seconds.
 pub fn normalize_timestamp_notes(doc: &Value) -> Vec<TimestampNote> {
     let mut seen = HashSet::new();
     doc.as_array()
@@ -5573,20 +5632,25 @@ pub fn normalize_timestamp_notes(doc: &Value) -> Vec<TimestampNote> {
                 .iter()
                 .filter_map(|item| {
                     let id = text(item, "id");
+                    let video_id = text(item, "videoId");
+                    let external_url =
+                        safe_external_note_url(&text(item, "externalUrl")).unwrap_or_default();
                     let valid = !id.is_empty()
                         && seen.insert(id.clone())
                         && item.get("videoId").is_some_and(Value::is_string)
                         && item.get("text").is_some_and(Value::is_string)
-                        && ["seconds", "createdAt", "updatedAt"]
+                        && (!video_id.is_empty() || !external_url.is_empty())
+                        && number(item, "seconds").is_some_and(|n| (0..=31_536_000).contains(&n))
+                        && ["createdAt", "updatedAt"]
                             .iter()
                             .all(|key| number(item, key).is_some_and(|n| n >= 0));
                     valid.then(|| TimestampNote {
                         id,
-                        video_id: text(item, "videoId"),
-                        external_url: text(item, "externalUrl"),
+                        video_id,
+                        external_url,
                         title: text(item, "title"),
                         channel_name: text(item, "channelName"),
-                        thumbnail: text(item, "thumbnail"),
+                        thumbnail: safe_image_url(&text(item, "thumbnail")).unwrap_or_default(),
                         seconds: number(item, "seconds").unwrap_or(0),
                         text: text(item, "text"),
                         created_at_ms: number(item, "createdAt").unwrap_or(0),
@@ -5706,29 +5770,42 @@ pub fn find_nearby_note<'a>(
     } else {
         format!("external:{external_url}")
     };
-    notes
-        .iter()
-        .find(|note| note.group_key() == key && (note.seconds - seconds).abs() <= tolerance_seconds)
+    notes.iter().find(|note| {
+        note.group_key() == key
+            && tolerance_seconds >= 0
+            && (note.seconds as i128 - seconds as i128).abs() <= tolerance_seconds as i128
+    })
 }
 
-/// Route opening the note's video at its moment.
+/// Route opening the note's video at its moment. Both slots are
+/// percent-encoded: an external URL's own `&`/`#` must not eat
+/// the `timestamp` parameter, and an id must not add a segment.
 pub fn timestamp_note_route(note: &TimestampNote) -> String {
-    if note.external_url.is_empty() {
-        format!("/watch/{}?timestamp={}", note.video_id, note.seconds)
-    } else {
-        format!(
+    match safe_external_note_url(&note.external_url) {
+        Some(url) => format!(
             "/external-media?url={}&timestamp={}",
-            note.external_url, note.seconds
-        )
+            encode_note_route_part(&url),
+            note.seconds
+        ),
+        None => format!(
+            "/watch/{}?timestamp={}",
+            encode_note_route_part(&note.video_id),
+            note.seconds
+        ),
     }
 }
 
-/// Shareable URL of the moment; `t=` is appended like `appendTimestamp`.
+/// Shareable URL of the moment; `t=` is appended like
+/// `appendTimestamp`. An external target that is not safe
+/// credential-free http(s) never reaches a share or a Markdown
+/// export: the note falls back to its YouTube address.
 pub fn timestamp_note_url(note: &TimestampNote) -> String {
-    let base = if note.external_url.is_empty() {
-        format!("https://youtu.be/{}", note.video_id)
-    } else {
-        note.external_url.clone()
+    let base = match safe_external_note_url(&note.external_url) {
+        Some(url) => url,
+        None => format!(
+            "https://youtu.be/{}",
+            encode_note_route_part(&note.video_id)
+        ),
     };
     let separator = if base.contains('?') { '&' } else { '?' };
     format!("{base}{separator}t={}", note.seconds)
@@ -5739,7 +5816,10 @@ pub fn format_timestamp_note(note: &TimestampNote) -> String {
     let target = timestamp_note_url(note)
         .replace('(', "%28")
         .replace(')', "%29")
-        .replace(' ', "%20");
+        .replace(' ', "%20")
+        .replace('<', "%3C")
+        .replace('>', "%3E")
+        .replace('"', "%22");
     let text = note.text.trim().replace('\n', "\n  ");
     if text.is_empty() {
         format!("- [{}]({target})", format_duration(note.seconds))
@@ -9183,6 +9263,31 @@ mod tests {
     }
 
     #[test]
+    fn stats_absurd_seconds_saturate_instead_of_overflowing() {
+        let days = stats_from_value(&json!({
+            "watchSecondsByDate": {"2026-12-22": i64::MAX, "2026-12-23": i64::MAX,
+                                   "2026-02-31": 500},
+            "watchChannelsByDate": {
+                "2026-12-22": [{"id": "c1", "name": "A", "seconds": i64::MAX,
+                                "videos": ["v1"], "completed": []}],
+                "2026-12-23": [{"id": "c1", "name": "A", "seconds": i64::MAX,
+                                "videos": ["v1"], "completed": []}]
+            }
+        }));
+        // The impossible date is dropped, the totals saturate.
+        assert_eq!(days.len(), 2);
+        let summaries = stat_summaries(&days, "2026-12-23");
+        assert_eq!(summaries[1].seconds, i64::MAX);
+        assert_eq!(summaries[2].seconds, i64::MAX);
+        assert_eq!(weekly_points(&days, "2026-12-23")[7].seconds, i64::MAX);
+        assert_eq!(
+            period_points(&days, "365", "2026-12-23")[11].seconds,
+            i64::MAX
+        );
+        assert_eq!(channel_breakdown(&days, "time")[0].seconds, i64::MAX);
+    }
+
+    #[test]
     fn channel_breakdown_dedupes_and_sorts() {
         let rows = channel_breakdown(&stats_days(), "time");
         assert_eq!(rows.len(), 1);
@@ -9207,6 +9312,15 @@ mod tests {
         );
         assert_eq!(parse_date_key("2026-13-01"), None);
         assert_eq!(parse_date_key("nope"), None);
+        // Strict shape and real calendar days: no rollover, no
+        // alias spellings, no overflowing year.
+        assert_eq!(parse_date_key("2026-02-31"), None);
+        assert_eq!(parse_date_key("2023-02-29"), None);
+        assert_eq!(parse_date_key("2026-04-31"), None);
+        assert_eq!(parse_date_key("2026-2-03"), None);
+        assert_eq!(parse_date_key("+2026-02-03"), None);
+        assert_eq!(parse_date_key("999999999-01-01"), None);
+        assert_eq!(parse_date_key("2026-12-23 "), None);
     }
 
     #[test]
@@ -10639,6 +10753,51 @@ mod tests {
         );
         item.external_url = "https://example.com/v?x=1".to_owned();
         assert_eq!(timestamp_note_url(&item), "https://example.com/v?x=1&t=90");
+        // The route encodes the target, so its own query cannot
+        // swallow the timestamp.
+        assert_eq!(
+            timestamp_note_route(&item),
+            "/external-media?url=https%3A%2F%2Fexample.com%2Fv%3Fx%3D1&timestamp=90"
+        );
+        // Unsafe external targets never reach a share or export.
+        for evil in [
+            "javascript:alert(1)",
+            "data:text/html;base64,PHNjcmlwdD4=",
+            "https://user:secret@example.com/v",
+            " java\tscript:alert(1)",
+        ] {
+            item.external_url = evil.to_owned();
+            assert_eq!(
+                timestamp_note_url(&item),
+                "https://youtu.be/abc?t=90",
+                "{evil}"
+            );
+            assert_eq!(
+                timestamp_note_route(&item),
+                "/watch/abc?timestamp=90",
+                "{evil}"
+            );
+            assert!(
+                !format_timestamp_note(&item).contains("javascript:"),
+                "{evil}"
+            );
+        }
+        // Normalizing clears them and drops notes pointing nowhere.
+        let notes = normalize_timestamp_notes(&json!([
+            {"id": "1", "videoId": "a", "externalUrl": "javascript:alert(1)",
+             "thumbnail": "javascript:alert(1)", "seconds": 5, "text": "x",
+             "createdAt": 1, "updatedAt": 1},
+            {"id": "2", "videoId": "", "externalUrl": "javascript:alert(1)",
+             "seconds": 5, "text": "x", "createdAt": 1, "updatedAt": 1},
+            {"id": "3", "videoId": "", "externalUrl": "https://example.com/v?a=1&b=2",
+             "seconds": 5, "text": "x", "createdAt": 1, "updatedAt": 1},
+            {"id": "4", "videoId": "a", "seconds": i64::MAX, "text": "x",
+             "createdAt": 1, "updatedAt": 1}
+        ]));
+        assert_eq!(notes.len(), 2);
+        assert_eq!(notes[0].external_url, "");
+        assert_eq!(notes[0].thumbnail, "");
+        assert_eq!(notes[1].external_url, "https://example.com/v?a=1&b=2");
     }
 
     #[test]
