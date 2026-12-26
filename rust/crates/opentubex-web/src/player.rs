@@ -118,6 +118,41 @@ fn flag(doc: &Value, key: &str) -> bool {
     doc.get(key).and_then(Value::as_bool).unwrap_or(false)
 }
 
+/// A playback error message with every URL in it blanked: Shaka and
+/// bridge errors echo the failing manifest/segment URL, whose query
+/// carries signatures and tokens, and the message lands in player
+/// state (shown, logged, screenshotted). The rest of the message
+/// (codes, reasons) stays, so the error is still diagnosable.
+pub fn redact_urls(message: &str) -> String {
+    const SCHEMES: [&str; 4] = ["https://", "http://", "data:", "blob:"];
+    let lower = message.to_ascii_lowercase();
+    let mut out = String::with_capacity(message.len());
+    let mut rest = message;
+    let mut rest_lower = lower.as_str();
+    loop {
+        let found = SCHEMES
+            .iter()
+            .filter_map(|scheme| rest_lower.find(scheme).map(|at| (at, scheme.len())))
+            .min_by_key(|(at, _)| *at);
+        let Some((at, scheme_len)) = found else {
+            out.push_str(rest);
+            return out;
+        };
+        out.push_str(&rest[..at]);
+        let url = &rest[at..];
+        let end = url
+            .find(|c: char| c.is_whitespace() || matches!(c, '<' | '>' | '"' | '\''))
+            .unwrap_or(url.len());
+        // Sentence punctuation after the URL is not part of it.
+        let trimmed = url[..end].trim_end_matches(['.', ',', ';', ':', '!', '?', ')', ']', '}']);
+        let keep = trimmed.len().max(scheme_len);
+        out.push_str("<redacted>");
+        out.push_str(&url[keep..end]);
+        rest = &rest[at + end..];
+        rest_lower = &rest_lower[at + end..];
+    }
+}
+
 fn finite(value: f64, fallback: f64) -> f64 {
     if value.is_finite() {
         value
@@ -2184,7 +2219,7 @@ impl BridgeEvent {
         // that is a bridge load failure, not a playback error.
         if text(doc, &["name"]) == "BridgeError" {
             let code = text(doc, &["code"]);
-            let message = text(doc, &["message"]);
+            let message = redact_urls(&text(doc, &["message"]));
             return Some(Self::BridgeFailed {
                 message: match (code.is_empty(), message.is_empty()) {
                     (false, false) => format!("{code}: {message}"),
@@ -2196,7 +2231,7 @@ impl BridgeEvent {
         Some(match text(doc, &["type"]).as_str() {
             "bridgeReady" | "bridge:ready" => Self::BridgeReady,
             "bridgeFailed" | "bridge:failed" => Self::BridgeFailed {
-                message: text_or_value(doc, &["message", "error"]),
+                message: redact_urls(&text_or_value(doc, &["message", "error"])),
             },
             "loaded" | "video:loadedmetadata" => Self::Loaded {
                 duration: number(doc, "duration")
@@ -2235,7 +2270,7 @@ impl BridgeEvent {
                     if message.is_empty() {
                         "playback error".to_owned()
                     } else {
-                        message
+                        redact_urls(&message)
                     }
                 },
             },
@@ -2334,7 +2369,7 @@ impl BridgeEvent {
                     let code = nested.and_then(|error| number(error, "code"));
                     let message = text(doc, &["message"]);
                     if !message.is_empty() {
-                        message
+                        redact_urls(&message)
                     } else if kind.is_empty() {
                         "SABR_ERROR".to_owned()
                     } else if let Some(code) = code {
@@ -3748,9 +3783,78 @@ fn innertube_fallback_source(
 /// a host, or the inline DASH manifest yt-dlp builds
 /// (`data:application/dash+xml;...`, the shape the playback cache
 /// accepts). Anything else (`javascript:`, relative, host-less) is
-/// refused rather than iframed or loaded.
+/// refused rather than iframed or loaded. An embed is stricter:
+/// the inline manifest is a direct source only, never an iframe
+/// `src` (a `data:` page is attacker-shaped UI in the player box).
 fn external_url_playable(url: &str) -> bool {
     url_host(url).is_some() || url.starts_with("data:application/dash+xml")
+}
+
+fn external_url_playable_for(url: &str, kind: ExternalKind) -> bool {
+    match kind {
+        ExternalKind::Embed => url_host(url).is_some(),
+        ExternalKind::Direct => external_url_playable(url),
+    }
+}
+
+/// The Shaka library URL with surrounding whitespace removed, or
+/// `None` when nothing is left: a shell/dist setting of
+/// `" ./shaka-player.js "` must load the library, not 404 on the
+/// spaces, and a blank setting is a load failure to report, not a
+/// script URL to hand the bridge.
+pub fn trimmed_shaka_url(url: &str) -> Option<&str> {
+    let url = url.trim();
+    (!url.is_empty()).then_some(url)
+}
+
+/// `(scheme, host, port)` of an `http(s)` URL or origin string,
+/// normalized the way origins compare: scheme/host lowercased,
+/// userinfo dropped, a trailing host dot dropped, and the scheme's
+/// default port folded to `None`.
+fn url_origin(url: &str) -> Option<(&str, String, Option<u16>)> {
+    let (scheme, rest) = url.trim().split_once("://")?;
+    let scheme = match scheme.to_ascii_lowercase().as_str() {
+        "https" => "https",
+        "http" => "http",
+        _ => return None,
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let authority = authority.rsplit('@').next().unwrap_or_default();
+    let (host, port) = if let Some(rest) = authority.strip_prefix('[') {
+        let (host, tail) = rest.split_once(']')?;
+        (host, tail.strip_prefix(':'))
+    } else {
+        match authority.rsplit_once(':') {
+            Some((host, port)) if !port.is_empty() => (host, Some(port)),
+            _ => (authority, None),
+        }
+    };
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    if host.is_empty() {
+        return None;
+    }
+    let port = match port {
+        Some(port) => {
+            let port: u16 = port.parse().ok()?;
+            let default = if scheme == "https" { 443 } else { 80 };
+            (port != default).then_some(port)
+        }
+        None => None,
+    };
+    Some((scheme, host, port))
+}
+
+/// Whether an embed URL is same-origin with the app (`origin` is
+/// `window.location.origin`): an instance-controlled `embedUrl`
+/// pointing back at the app would iframe a page that can script
+/// the parent, so the bridge refuses it instead of rendering it.
+/// Unparsable on either side is not same-origin; playability is
+/// checked separately.
+pub fn embed_url_same_origin(url: &str, origin: &str) -> bool {
+    match (url_origin(url), url_origin(origin)) {
+        (Some(url), Some(origin)) => url == origin,
+        _ => false,
+    }
 }
 
 /// The playback source for one external-media document: an explicit
@@ -3761,14 +3865,17 @@ fn external_url_playable(url: &str) -> bool {
 /// honest errors, never a guessed load.
 pub fn playback_source_from_external(doc: &Value) -> Result<PlaybackSource, String> {
     let external = |url: String, kind, mime_type| {
-        if external_url_playable(&url) {
+        if external_url_playable_for(&url, kind) {
             Ok(PlaybackSource::External {
                 url,
                 kind,
                 mime_type,
             })
         } else {
-            Err(format!("external source is not a playable URL: {url}"))
+            Err(format!(
+                "external source is not a playable URL: {}",
+                redact_urls(&url)
+            ))
         }
     };
     if let Some(url) = first_text(doc, &["embedUrl", "embed_url"]) {
@@ -4532,15 +4639,26 @@ impl Player {
         start_time: f64,
         autoplay: bool,
     ) -> Vec<BridgeCommand> {
-        if video_id.is_empty() {
+        if video_id.trim().is_empty() {
+            // Same honest error the document loaders report; a
+            // silent empty command list left the old state up.
+            self.source = None;
+            self.clear_sabr();
+            self.state = PlayerState::Error("no video id to load".to_owned());
+            self.sync_power_save();
             return Vec::new();
         }
-        if let PlaybackSource::External { url, .. } = &source {
-            if !external_url_playable(url) {
+        let mut source = source;
+        if let PlaybackSource::External { url, kind, .. } = &mut source {
+            *url = url.trim().to_owned();
+            if !external_url_playable_for(url, *kind) {
+                let error = format!(
+                    "external source is not a playable URL: {}",
+                    redact_urls(url)
+                );
                 self.source = None;
                 self.clear_sabr();
-                self.state =
-                    PlayerState::Error(format!("external source is not a playable URL: {url}"));
+                self.state = PlayerState::Error(error);
                 self.sync_power_save();
                 return Vec::new();
             }
@@ -6625,10 +6743,11 @@ pub fn skip_segments_url(base: &str, hash_prefix: &str, categories: &[&str]) -> 
 #[cfg(target_arch = "wasm32")]
 pub mod bridge {
     use super::{
-        po_token_from_value, po_token_mint_error, po_token_mint_route, po_token_status_from_value,
-        presentation_apply_error, sabr_ump_error, sabr_ump_response_from_value,
-        validate_sabr_ump_request, validate_sabr_ump_response_len, BridgeCommand, BridgeEvent,
-        PoTokenMintRequest, PoTokenMintRoute, PoTokenStatus, PresentationMode, SabrUmpHost,
+        embed_url_same_origin, po_token_from_value, po_token_mint_error, po_token_mint_route,
+        po_token_status_from_value, presentation_apply_error, sabr_ump_error,
+        sabr_ump_response_from_value, trimmed_shaka_url, url_host, validate_sabr_ump_request,
+        validate_sabr_ump_response_len, BridgeCommand, BridgeEvent, PoTokenMintRequest,
+        PoTokenMintRoute, PoTokenStatus, PresentationMode, SabrUmpHost,
     };
     use leptos::web_sys::js_sys::{ArrayBuffer, Function, Object, Reflect, Uint8Array, JSON};
     use wasm_bindgen::prelude::*;
@@ -6737,6 +6856,10 @@ pub mod bridge {
     /// message. False only when the call itself cannot start
     /// (bridge absent); loading failure arrives as the event.
     pub fn create_player(shaka_url: &str, video: &JsValue) -> bool {
+        let Some(shaka_url) = trimmed_shaka_url(shaka_url) else {
+            notify_bridge_failed("shakaUrl is empty");
+            return false;
+        };
         let on_event = Closure::wrap(Box::new(|kind: JsValue, detail: JsValue| {
             if let Some(kind) = kind.as_string() {
                 emit(&kind, &detail);
@@ -7240,6 +7363,33 @@ pub mod bridge {
     pub fn dispatch(command: &BridgeCommand) -> bool {
         if matches!(command, BridgeCommand::MintPoToken { .. }) {
             return false;
+        }
+        // The embed iframe is the one load that renders a page:
+        // refuse a non-http(s) `src` (a hand-built or JSON-relayed
+        // command bypasses the source loaders) and a same-origin
+        // one (the framed app page could script the parent).
+        // Reported as a playback error, never a silent drop.
+        if let BridgeCommand::LoadExternal {
+            url, embed: true, ..
+        } = command
+        {
+            let origin = leptos::web_sys::window()
+                .and_then(|window| {
+                    Reflect::get(&JsValue::from(window), &JsValue::from_str("location")).ok()
+                })
+                .and_then(|location| Reflect::get(&location, &JsValue::from_str("origin")).ok())
+                .and_then(|origin| origin.as_string())
+                .unwrap_or_default();
+            if url_host(url.trim()).is_none() || embed_url_same_origin(url, &origin) {
+                emit(
+                    "error",
+                    &detail(&[(
+                        "message",
+                        JsValue::from_str("external embed refused: not a cross-origin page"),
+                    )]),
+                );
+                return false;
+            }
         }
         send(&command.to_json().to_string()).is_ok()
     }
@@ -11154,6 +11304,70 @@ mod tests {
             "ext1",
             PlaybackSource::External {
                 url: "https:///hostless".into(),
+                kind: ExternalKind::Embed,
+                mime_type: None,
+            },
+            0.0,
+            true,
+        );
+        assert!(commands.is_empty());
+        assert!(matches!(player.state, PlayerState::Error(_)));
+    }
+
+    #[test]
+    fn playback_errors_redact_urls_and_embed_guards_hold() {
+        // Signed URLs never ride a playback error into state.
+        let event = BridgeEvent::from_json(&json!({
+            "type": "error",
+            "error": { "message": "failed https://cdn.example.test/v.mp4?sig=secret (403), retry data:application/dash+xml,%3CMPD%2F%3E." }
+        }))
+        .unwrap();
+        let BridgeEvent::Error { message } = event else {
+            panic!("{event:?}");
+        };
+        assert_eq!(message, "failed <redacted> (403), retry <redacted>.");
+        assert_eq!(redact_urls("plain failure"), "plain failure");
+        // The external refusal names no URL either.
+        let error = playback_source_from_external(&json!({
+            "directUrl": "https:///hostless?token=secret"
+        }))
+        .unwrap_err();
+        assert!(!error.contains("secret"), "{error}");
+        // A data: page is a direct manifest shape, never an embed.
+        assert!(playback_source_from_external(&json!({
+            "embedUrl": "data:text/html,<script>alert(1)</script>"
+        }))
+        .is_err());
+        // Same-origin embeds are refused however the origin is
+        // spelled; a different scheme/port/host is cross-origin.
+        assert!(embed_url_same_origin(
+            "HTTPS://user@App.Example.Test.:443/embed/1",
+            "https://app.example.test"
+        ));
+        assert!(!embed_url_same_origin(
+            "https://app.example.test:8443/embed/1",
+            "https://app.example.test"
+        ));
+        assert!(!embed_url_same_origin(
+            "http://app.example.test/embed/1",
+            "https://app.example.test"
+        ));
+        assert!(!embed_url_same_origin(
+            "https://player.example.test/embed/1",
+            "https://app.example.test"
+        ));
+        // The Shaka URL is trimmed, and blank is no URL at all.
+        assert_eq!(
+            trimmed_shaka_url("  ./shaka-player.js\n"),
+            Some("./shaka-player.js")
+        );
+        assert_eq!(trimmed_shaka_url("   "), None);
+        // An empty video id is an error state, not a silent no-op.
+        let mut player = Player::new();
+        let commands = player.load_source(
+            "  ",
+            PlaybackSource::External {
+                url: "https://player.example.test/embed/1".into(),
                 kind: ExternalKind::Embed,
                 mime_type: None,
             },

@@ -7663,6 +7663,15 @@ pub fn WatchShell(
     // asked once on mount; `None` until it lands, and on the
     // plain web where there is no shell to ask.
     let po_token_status = RwSignal::new(None::<crate::player::PoTokenStatus>);
+    // Whether the autoplay overlay currently holds the countdown
+    // for keyboard focus. `relatedTarget` alone cannot pair the
+    // holds: a focusout whose focusin never paused (focus was
+    // already inside when the overlay armed, or the overlay
+    // re-rendered under the focused button) would release the
+    // hover hold, and a repeated focusin would stack a hold no
+    // focusout releases. Only a focusin that took the hold may
+    // give it back.
+    let focus_held = StoredValue::new(false);
     let show_original_title = RwSignal::new(false);
     let current_id = info.video_id.clone();
     let queue_rows = StoredValue::new(queue.clone());
@@ -7846,7 +7855,15 @@ pub fn WatchShell(
     view! {
         <section class="watch">
             <div id="player-bridge" class="player-bridge" data-video-id=info.video_id.clone()></div>
-            {move || player.get().autoplay_countdown.clone().map(|countdown| {
+            {move || {
+                let countdown = player.get().autoplay_countdown.clone();
+                if countdown.is_none() {
+                    // The overlay is gone (cancelled, advanced,
+                    // expired): its focus hold went with it, so a
+                    // later overlay starts unheld.
+                    focus_held.set_value(false);
+                }
+                countdown.map(|countdown| {
                 let seconds = countdown.remaining_secs.ceil() as i64;
                 view! {
                     <div
@@ -7859,12 +7876,14 @@ pub fn WatchShell(
                             act.run(commands);
                         }
                         on:focusin=move |ev: leptos::ev::FocusEvent| {
-                            if !focus_stays_inside(&ev) {
+                            if !focus_stays_inside(&ev) && !focus_held.get_value() {
+                                focus_held.set_value(true);
                                 player.update(|p| { p.pause_autoplay_countdown(); });
                             }
                         }
                         on:focusout=move |ev: leptos::ev::FocusEvent| {
-                            if !focus_stays_inside(&ev) {
+                            if !focus_stays_inside(&ev) && focus_held.get_value() {
+                                focus_held.set_value(false);
                                 let mut commands = Vec::new();
                                 player.update(|p| commands = p.resume_autoplay_commands());
                                 act.run(commands);
@@ -7883,7 +7902,8 @@ pub fn WatchShell(
                         }>{tr("Global.Cancel", "Cancel")}</button>
                     </div>
                 }
-            })}
+                })
+            }}
             {move || {
                 let state = player.get();
                 let playing = matches!(

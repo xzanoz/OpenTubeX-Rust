@@ -89,6 +89,13 @@ struct AppState {
     /// running renderer; `deep_link_take` covers one that had
     /// not registered its listener yet (first launch, new window).
     pending_deep_links: Mutex<HashMap<String, String>>,
+    /// Sanitized sync-deletion review waiting for each window's
+    /// decision, keyed by window label like `pending_deep_links`.
+    /// `deliver_sync_deletion` fills it and emits `sync-deletion`;
+    /// `sync_deletion_resolve` takes the calling window's entry,
+    /// so a choice can only bind to a prompt this shell raised
+    /// for that window, never to a later merge.
+    pending_sync_deletions: Mutex<HashMap<String, Value>>,
     /// Window labels whose tab session this process owns (saved,
     /// cleared, or already loaded once). A non-`main` label's
     /// first load in a process discards the previous process's
@@ -4077,6 +4084,196 @@ fn deep_link_take(
     state.pending_deep_links.lock().ok()?.remove(window.label())
 }
 
+/// One display label from a sync-deletion prompt, cleaned like
+/// the renderer's `clean_display_text`: control and bidi
+/// characters dropped before the cap, trimmed, `None` when
+/// nothing is left. The shell cleans before emitting so the
+/// pending copy it records a decision against is the same text
+/// the user was shown.
+fn clean_sync_deletion_text(raw: &str, max_chars: usize) -> Option<String> {
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| {
+            !c.is_control()
+                && !matches!(
+                    c,
+                    '\u{202a}'..='\u{202e}'
+                        | '\u{2066}'..='\u{2069}'
+                        | '\u{200e}'
+                        | '\u{200f}'
+                        | '\u{feff}'
+                )
+        })
+        .take(max_chars)
+        .collect();
+    let cleaned = cleaned.trim().to_owned();
+    (!cleaned.is_empty()).then_some(cleaned)
+}
+
+/// Normalizes a sync-deletion review (`{collection, scopeName?,
+/// deleted, previous, items: [{id, name}]}`) for the renderer,
+/// mirroring its `sync_deletion_prompt_from_value` caps: counts
+/// capped, `previous` clamped up to `deleted`, at most 50 items
+/// deduplicated by id. `None` when the document names no
+/// collection or deletes nothing, so no empty review is raised.
+fn sanitize_sync_deletion_prompt(value: &Value) -> Option<Value> {
+    let collection = clean_sync_deletion_text(value.get("collection")?.as_str()?, 80)?;
+    let count = |key: &str| {
+        value
+            .get(key)
+            .and_then(Value::as_u64)
+            .map(|count| count.min(10_000_000))
+    };
+    let deleted = count("deleted").filter(|deleted| *deleted > 0)?;
+    let previous = count("previous").unwrap_or(deleted).max(deleted);
+    let mut items: Vec<Value> = Vec::new();
+    if let Some(rows) = value.get("items").and_then(Value::as_array) {
+        for row in rows.iter().take(200) {
+            if items.len() >= 50 {
+                break;
+            }
+            let Some(id) = row
+                .get("id")
+                .and_then(Value::as_str)
+                .and_then(|id| clean_sync_deletion_text(id, 200))
+            else {
+                continue;
+            };
+            if items.iter().any(|item| item["id"].as_str() == Some(&id)) {
+                continue;
+            }
+            let name = row
+                .get("name")
+                .and_then(Value::as_str)
+                .and_then(|name| clean_sync_deletion_text(name, 200))
+                .unwrap_or_else(|| id.clone());
+            items.push(serde_json::json!({ "id": id, "name": name }));
+        }
+    }
+    let mut prompt = serde_json::json!({
+        "collection": collection,
+        "deleted": deleted,
+        "previous": previous,
+        "items": items,
+    });
+    if let Some(scope_name) = value
+        .get("scopeName")
+        .and_then(Value::as_str)
+        .and_then(|name| clean_sync_deletion_text(name, 120))
+    {
+        prompt["scopeName"] = Value::String(scope_name);
+    }
+    Some(prompt)
+}
+
+/// Raises one sync-deletion review in one window: queues the
+/// sanitized prompt as that window's pending review and emits
+/// it as `sync-deletion`, the `app-menu`/`deep-link` convention
+/// of `emit_to` the owning label. Refuses (and emits nothing)
+/// for a non-renderer label, an invalid prompt, or a window
+/// already deciding one, so the items under review cannot swap
+/// mid-choice; the renderer applies the same rule. There is no
+/// sync merge in the shell yet, so nothing calls this: it is
+/// the seam that merge raises reviews through, and until then
+/// no prompt is ever shown and no decision can be recorded.
+#[allow(dead_code)] // no sync engine yet; the merge raises reviews through this
+fn deliver_sync_deletion(app: &tauri::AppHandle, label: &str, prompt: &Value) -> bool {
+    use tauri::{Emitter, Manager};
+    if !valid_window_label(label) || app.get_webview_window(label).is_none() {
+        // No such window: queueing would strand the pending
+        // review where no decision can ever reach it.
+        return false;
+    }
+    let Some(prompt) = sanitize_sync_deletion_prompt(prompt) else {
+        return false;
+    };
+    let Some(state) = app.try_state::<AppState>() else {
+        return false;
+    };
+    {
+        let Ok(mut pending) = state.pending_sync_deletions.lock() else {
+            return false;
+        };
+        if pending.contains_key(label) {
+            return false;
+        }
+        pending.insert(label.to_string(), prompt.clone());
+    }
+    let _ = app.emit_to(label, "sync-deletion", prompt);
+    true
+}
+
+/// The persisted record of one deletion-review decision, or
+/// `None` for a choice outside `keep`/`delete`/`dismiss` (the
+/// renderer's spellings). The prompt rides along so the sync
+/// merge, once it exists, can check the decision still names
+/// the deletion it is about to apply before acting on it.
+fn sync_deletion_decision(choice: &str, prompt: Value, decided_at: u64) -> Option<Value> {
+    if !matches!(choice, "keep" | "delete" | "dismiss") {
+        return None;
+    }
+    Some(serde_json::json!({
+        "choice": choice,
+        "decidedAt": decided_at,
+        "prompt": prompt,
+    }))
+}
+
+/// Records the calling window's deletion-review choice
+/// (`keep`/`delete`/`dismiss`). The choice must name the
+/// pending review this shell raised for that window: with none
+/// pending (never raised, already resolved, or raised before a
+/// restart) it refuses rather than recording a bare choice a
+/// later merge could mistake for consent to its own deletion.
+/// The last decision is kept at `sync-deletion-decision.json`
+/// in the data dir, write-then-rename like the tab session;
+/// nothing consumes it yet, because the shell has no sync
+/// merge to keep, delete, or stay paused. A dismiss clears the
+/// pending review the same way, so it may be raised again.
+#[tauri::command]
+fn sync_deletion_resolve(
+    window: tauri::WebviewWindow,
+    state: tauri::State<'_, AppState>,
+    choice: String,
+) -> Result<bool, String> {
+    require_renderer(&window)?;
+    // Validate before taking the pending review, so a malformed
+    // choice cannot consume the prompt the user is deciding.
+    if !matches!(choice.as_str(), "keep" | "delete" | "dismiss") {
+        return Err("unknown sync deletion choice".to_string());
+    }
+    let prompt = state
+        .pending_sync_deletions
+        .lock()
+        .map_err(|_| "sync deletion state unavailable".to_string())?
+        .remove(window.label())
+        .ok_or_else(|| "no sync deletion review pending".to_string())?;
+    let decided_at = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or(0);
+    let decision = sync_deletion_decision(&choice, prompt.clone(), decided_at)
+        .ok_or_else(|| "unknown sync deletion choice".to_string())?;
+    let path = state.data_dir.join("sync-deletion-decision.json");
+    // Per-window tmp name, like the tab session: two windows
+    // resolving at once do not rename each other's file.
+    let tmp = state.data_dir.join(format!(
+        "sync-deletion-decision-{}.json.tmp",
+        window.label()
+    ));
+    let written =
+        std::fs::write(&tmp, decision.to_string()).and_then(|()| std::fs::rename(&tmp, &path));
+    if let Err(error) = written {
+        // The decision did not land, so the review stays
+        // pending instead of being silently dropped.
+        if let Ok(mut pending) = state.pending_sync_deletions.lock() {
+            pending.insert(window.label().to_string(), prompt);
+        }
+        return Err(error.to_string());
+    }
+    Ok(true)
+}
+
 /// The published app handle plus handoffs queued before setup
 /// finished; one lock so publish and drain cannot race.
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -4245,6 +4442,7 @@ pub fn run() {
                 #[cfg(not(any(target_os = "android", target_os = "ios")))]
                 next_window_id: AtomicU64::new(0),
                 pending_deep_links: Mutex::new(HashMap::new()),
+                pending_sync_deletions: Mutex::new(HashMap::new()),
                 claimed_tab_sessions: Mutex::new(HashSet::new()),
                 #[cfg(not(any(target_os = "android", target_os = "ios")))]
                 pending_context_menu: Mutex::new(None),
@@ -4363,6 +4561,7 @@ pub fn run() {
             window_close,
             presentation_apply,
             deep_link_take,
+            sync_deletion_resolve,
             context_menu_open,
             ytdlp::ytdlp_download_start,
             ytdlp::ytdlp_download_list,
@@ -4731,6 +4930,54 @@ mod tests {
         assert_eq!(closed[MAX_CLOSED_TABS - 1]["id"], "c10");
         assert_eq!(closed[MAX_CLOSED_TABS - 1]["url"], "/newest");
         assert!(closed.iter().all(|tab| tab["id"] != "open"));
+    }
+
+    #[test]
+    fn sync_deletion_prompt_is_capped_and_decision_validated() {
+        // Counts cap and clamp like the renderer, items dedupe
+        // by id, control/bidi text is cleaned, and a nameless
+        // item falls back to its id.
+        let prompt = sanitize_sync_deletion_prompt(&serde_json::json!({
+            "collection": "history",
+            "scopeName": "Main\u{202e} profile",
+            "deleted": 20_000_000u64,
+            "previous": 3,
+            "items": [
+                {"id": "a", "name": "First"},
+                {"id": "a", "name": "Duplicate"},
+                {"id": "b"},
+                {"name": "No id"},
+            ],
+        }))
+        .expect("prompt");
+        assert_eq!(prompt["deleted"], 10_000_000);
+        assert_eq!(prompt["previous"], 10_000_000);
+        assert_eq!(prompt["scopeName"], "Main profile");
+        let items = prompt["items"].as_array().expect("items");
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[1]["name"], "b");
+
+        // Nothing to review raises nothing.
+        assert_eq!(
+            sanitize_sync_deletion_prompt(&serde_json::json!({
+                "collection": "history", "deleted": 0
+            })),
+            None
+        );
+        assert_eq!(
+            sanitize_sync_deletion_prompt(&serde_json::json!({ "deleted": 2 })),
+            None
+        );
+
+        // Only the renderer's three choices record a decision,
+        // and the prompt rides along for the merge to check.
+        for choice in ["keep", "delete", "dismiss"] {
+            let decision = sync_deletion_decision(choice, prompt.clone(), 42).expect("decision");
+            assert_eq!(decision["choice"], choice);
+            assert_eq!(decision["decidedAt"], 42);
+            assert_eq!(decision["prompt"], prompt);
+        }
+        assert_eq!(sync_deletion_decision("Keep", prompt, 42), None);
     }
 
     #[test]
@@ -5294,7 +5541,7 @@ mod command_gate_inventory {
         }
         assert_eq!(
             commands.len(),
-            79,
+            80,
             "command count changed; gate the new command on its window, then update this inventory"
         );
         for (name, body) in &commands {

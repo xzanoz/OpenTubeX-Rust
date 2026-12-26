@@ -208,13 +208,13 @@ use crate::data::{
     subscription_feed_document, subscription_feed_urls, FeedChannel,
 };
 use crate::data::{
-    channel_search_url, comments_next_page_url, continuation_from_document,
-    external_fetch_requests, external_home_next_requests, external_platforms,
-    feed_cache_after_response, feed_cache_revalidation, innertube_context_from_settings,
-    invidious_instance, merge_external_home_documents, merge_page_items, next_page_url, page_items,
-    paged_route_url, parse_route, playlist_document, route_backend_plan, trending_region, AppData,
-    Backend, ExternalRequest, ExternalTarget, FeedCache, FeedCacheError, FeedRevalidation,
-    InnertubeContext, Route,
+    channel_search_url, comment_replies_url, comments_next_continuation, comments_next_page_url,
+    continuation_from_document, external_fetch_requests, external_home_next_requests,
+    external_platforms, feed_cache_after_response, feed_cache_revalidation,
+    innertube_context_from_settings, invidious_instance, merge_external_home_documents,
+    merge_page_items, next_page_url, page_items, paged_route_url, parse_route, playlist_document,
+    route_backend_plan, trending_region, AppData, Backend, ExternalRequest, ExternalTarget,
+    FeedCache, FeedCacheError, FeedRevalidation, InnertubeContext, Route,
 };
 #[cfg(target_arch = "wasm32")]
 use crate::data::{innertube_search_document, innertube_search_request};
@@ -2563,6 +2563,31 @@ fn feed_state(state: FetchState) -> (Vec<crate::model::VideoItem>, FeedStatus) {
     }
 }
 
+/// One fetched document's `error` field as an error, mirroring
+/// the data layer's reader: a `null` or `false` error is the
+/// no-error spelling some answers carry beside their rows,
+/// never the message "null"; an empty message still fails,
+/// with words instead of a blank error state. The message is
+/// capped: it is shown to the user, and an instance's error
+/// body is not.
+fn document_error(doc: &Value) -> Option<String> {
+    let message = match doc.get("error") {
+        Some(Value::String(message)) if !message.trim().is_empty() => message.clone(),
+        Some(Value::String(_)) => "the instance returned an empty error".to_owned(),
+        Some(Value::Null | Value::Bool(false)) | None => return None,
+        Some(other) => other.to_string(),
+    };
+    Some(message.chars().take(1024).collect())
+}
+
+/// A fetched document, or its [`document_error`] as the failure.
+fn reject_error_document(doc: Value) -> Result<Value, String> {
+    match document_error(&doc) {
+        Some(message) => Err(message),
+        None => Ok(doc),
+    }
+}
+
 /// Banner lines for a feed document's per-channel `errors`,
 /// capped so hundreds of dead subscriptions do not bury the
 /// feed. `None` when the document carries no usable error
@@ -2573,11 +2598,14 @@ fn feed_document_errors(doc: &Value) -> Option<String> {
         .as_array()?
         .iter()
         .filter_map(|error| {
-            let message = error
-                .get("error")
-                .or_else(|| error.get("message"))
-                .and_then(Value::as_str)
-                .filter(|message| !message.is_empty())?;
+            // `error: null` beside a real `message` is no error
+            // spelling, not a reason to drop the line.
+            let message = ["error", "message"]
+                .iter()
+                .filter_map(|key| error.get(key).and_then(Value::as_str))
+                .find(|message| !message.trim().is_empty())?;
+            let message: String = message.chars().take(1024).collect();
+            let message = &message;
             Some(match error.get("channelId").and_then(Value::as_str) {
                 Some(channel) if !channel.is_empty() => format!("{channel}: {message}"),
                 _ => message.to_owned(),
@@ -3848,8 +3876,8 @@ fn remote_cast_start_args(
 /// `None` here.
 fn remote_cast_reply(reply: Result<Value, String>) -> Result<Option<String>, String> {
     let reply = reply?;
-    if let Some(error) = reply.get("error").and_then(Value::as_str) {
-        return Err(error.to_owned());
+    if let Some(error) = document_error(&reply) {
+        return Err(error);
     }
     Ok(reply
         .get("castId")
@@ -5810,11 +5838,7 @@ fn begin_load_more(page: &mut RoutePage) -> Option<NextPage> {
 /// document, records the message and keeps items and marker.
 fn apply_next_page(page: &mut RoutePage, route: &Route, result: Result<Value, String>) {
     page.loading_more = false;
-    let doc = match result.and_then(|doc| match doc.get("error") {
-        Some(Value::String(message)) => Err(message.clone()),
-        Some(other) => Err(other.to_string()),
-        None => Ok(doc),
-    }) {
+    let doc = match result.and_then(reject_error_document) {
         Ok(doc) => doc,
         Err(message) => {
             page.load_error = Some(message);
@@ -5846,8 +5870,13 @@ fn apply_next_page(page: &mut RoutePage, route: &Route, result: Result<Value, St
             .filter(|token| {
                 token != previous
                     && (matches!(route, Route::Search { .. })
-                        || next_page_api_url("", route, &NextPage::Continuation(token.clone()))
-                            .is_some())
+                        || next_page_api_url(
+                            "",
+                            route,
+                            &NextPage::Continuation(token.clone()),
+                            false,
+                        )
+                        .is_some())
             })
             .map(NextPage::Continuation),
         Some(NextPage::Page(number)) if fetched > 0 => {
@@ -5861,12 +5890,18 @@ fn apply_next_page(page: &mut RoutePage, route: &Route, result: Result<Value, St
 }
 
 /// The API URL of the next page, from the data layer's builders.
-/// Watch pages are its comments, top first (the JS default
-/// sortOrder), matching the first comments fetch.
-fn next_page_api_url(instance: &str, route: &Route, next: &NextPage) -> Option<String> {
+/// Watch pages are its comments; `sort_newest` must match the
+/// order the continuation token was issued for, so it is the
+/// same toggle the first comments fetch used.
+fn next_page_api_url(
+    instance: &str,
+    route: &Route,
+    next: &NextPage,
+    sort_newest: bool,
+) -> Option<String> {
     match (route, next) {
         (Route::Watch { id }, NextPage::Continuation(token)) => {
-            comments_next_page_url(instance, id, token, false)
+            comments_next_page_url(instance, id, token, sort_newest)
         }
         (_, NextPage::Continuation(token)) => next_page_url(instance, route, token),
         (_, NextPage::Page(number)) => paged_route_url(instance, route, *number),
@@ -5879,11 +5914,12 @@ fn first_page_urls(instance: &str, route: &Route) -> Vec<String> {
     route_api_urls(instance, route)
 }
 
-/// First comments page for a video, top first (JS default)
-/// (`invidiousGetComments` with an empty continuation).
+/// First comments page for a video (`invidiousGetComments`
+/// with an empty continuation), top first unless the sort
+/// toggle asks for newest.
 #[cfg(any(target_arch = "wasm32", test))]
-fn comments_first_url(instance: &str, video_id: &str) -> String {
-    comments_first_page_url(instance, video_id, false)
+fn comments_first_url(instance: &str, video_id: &str, sort_newest: bool) -> String {
+    comments_first_page_url(instance, video_id, sort_newest)
 }
 
 /// In-channel search page (`searchInvidiousChannel`).
@@ -5973,17 +6009,26 @@ fn route_fetch_base_key(
     base
 }
 
-fn comments_cache_key(instance: &str, video_id: &str) -> String {
-    format!("{instance}|comments:{video_id}")
+fn comments_cache_key(instance: &str, video_id: &str, sort_newest: bool) -> String {
+    // The sort joins the key: flipping the toggle is a different
+    // first page (and a different continuation family), never
+    // the other order's rows served from cache.
+    let sort = if sort_newest { "new" } else { "top" };
+    format!("{instance}|comments:{video_id}|sort:{sort}")
 }
 
 /// Base key of the cache entry Load more pages. A watch route's
 /// paginated entry is its comments (the video document itself has
 /// no next page), so it keys like [`comments_fetch`], not like
 /// the watch route fetch.
-fn load_more_cache_key(instance: &str, plan: &[Backend], route: &Route) -> String {
+fn load_more_cache_key(
+    instance: &str,
+    plan: &[Backend],
+    route: &Route,
+    sort_newest: bool,
+) -> String {
     match route {
-        Route::Watch { id } => comments_cache_key(instance, id),
+        Route::Watch { id } => comments_cache_key(instance, id, sort_newest),
         _ => route_cache_key(instance, plan, route),
     }
 }
@@ -6049,9 +6094,18 @@ fn route_fetch_tab(
 /// no-refetch rule as [`route_fetch`]; Load more reuses
 /// [`load_more`] with the watch route, whose next page is the
 /// comments continuation.
-fn comments_fetch(cache: RouteFetchCache, video_id: &str, snapshot: &AppData) -> FetchState {
+fn comments_fetch(
+    cache: RouteFetchCache,
+    video_id: &str,
+    snapshot: &AppData,
+    sort_newest: bool,
+) -> FetchState {
     let instance = invidious_instance(snapshot);
-    let base = comments_cache_key(instance.as_deref().unwrap_or_default(), video_id);
+    let base = comments_cache_key(
+        instance.as_deref().unwrap_or_default(),
+        video_id,
+        sort_newest,
+    );
     if let Some((cached_key, state)) = cache.get() {
         if fetch_key_matches(&cached_key, &base) {
             return state;
@@ -6067,15 +6121,21 @@ fn comments_fetch(cache: RouteFetchCache, video_id: &str, snapshot: &AppData) ->
         return state;
     };
     cache.set(Some((key.clone(), FetchState::Loading)));
-    start_comments_fetch(key, video_id.to_owned(), instance, cache);
+    start_comments_fetch(key, video_id.to_owned(), instance, sort_newest, cache);
     FetchState::Loading
 }
 
 #[cfg(target_arch = "wasm32")]
-fn start_comments_fetch(key: String, video_id: String, instance: String, cache: RouteFetchCache) {
+fn start_comments_fetch(
+    key: String,
+    video_id: String,
+    instance: String,
+    sort_newest: bool,
+    cache: RouteFetchCache,
+) {
     fetch_api_url(
         instance.clone(),
-        comments_first_url(&instance, &video_id),
+        comments_first_url(&instance, &video_id, sort_newest),
         Box::new(move |result| {
             if cache
                 .get_untracked()
@@ -6084,11 +6144,7 @@ fn start_comments_fetch(key: String, video_id: String, instance: String, cache: 
                 let route = Route::Watch { id: video_id };
                 cache.set(Some((
                     key,
-                    match result.and_then(|doc| match doc.get("error") {
-                        Some(Value::String(message)) => Err(message.clone()),
-                        Some(other) => Err(other.to_string()),
-                        None => Ok(doc),
-                    }) {
+                    match result.and_then(reject_error_document) {
                         Ok(doc) => FetchState::Ready(initial_page(&route, doc)),
                         Err(message) => FetchState::Error(message),
                     },
@@ -6099,7 +6155,13 @@ fn start_comments_fetch(key: String, video_id: String, instance: String, cache: 
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn start_comments_fetch(key: String, _video_id: String, _instance: String, cache: RouteFetchCache) {
+fn start_comments_fetch(
+    key: String,
+    _video_id: String,
+    _instance: String,
+    _sort_newest: bool,
+    cache: RouteFetchCache,
+) {
     cache.set(Some((
         key,
         FetchState::Error(
@@ -6107,6 +6169,318 @@ fn start_comments_fetch(key: String, _video_id: String, _instance: String, cache
                 .to_owned(),
         ),
     )));
+}
+
+/// One comment's loaded replies, shell-owned like the comments
+/// cache so expanding survives the watch screen remounting on
+/// every state change. `next` is the token the next replies
+/// fetch uses: the comment's `replies.continuation` before the
+/// first fetch, then each page's handed-on token
+/// ([`comments_next_continuation`]); a failed fetch keeps it,
+/// so the button retries the same page. `pending` is the token
+/// in flight, so a late answer only lands on its own attempt.
+#[derive(Clone, Debug, PartialEq)]
+struct CommentReplies {
+    key: String,
+    items: Vec<Value>,
+    next: Option<String>,
+    pending: Option<String>,
+    expanded: bool,
+    error: Option<String>,
+}
+
+type CommentRepliesCache = RwSignal<Vec<CommentReplies>>;
+
+/// Expanded threads kept across videos; the oldest goes first
+/// so browsing cannot grow the cache without bound. Its late
+/// answer, if any, finds no entry and is dropped.
+const COMMENT_REPLIES_CACHE_CAP: usize = 50;
+
+fn comment_replies_key(instance: &str, video_id: &str, comment_id: &str) -> String {
+    format!("{instance}|replies:{video_id}|{comment_id}")
+}
+
+/// Toggle one thread: collapse an expanded one (rows stay),
+/// expand a collapsed one, creating it on first sight. Returns
+/// the token to fetch when expanding needs rows it does not
+/// hold yet (first open, or a retry after a failed first page);
+/// a thread already loading or holding rows fetches nothing.
+fn begin_comment_replies(
+    entries: &mut Vec<CommentReplies>,
+    key: &str,
+    initial_token: &str,
+) -> Option<String> {
+    if let Some(entry) = entries.iter_mut().find(|entry| entry.key == key) {
+        entry.expanded = !entry.expanded;
+        if entry.expanded && entry.items.is_empty() && entry.pending.is_none() {
+            if let Some(token) = entry.next.clone() {
+                entry.pending = Some(token.clone());
+                entry.error = None;
+                return Some(token);
+            }
+        }
+        return None;
+    }
+    if entries.len() >= COMMENT_REPLIES_CACHE_CAP {
+        entries.remove(0);
+    }
+    entries.push(CommentReplies {
+        key: key.to_owned(),
+        items: Vec::new(),
+        next: Some(initial_token.to_owned()),
+        pending: Some(initial_token.to_owned()),
+        expanded: true,
+        error: None,
+    });
+    Some(initial_token.to_owned())
+}
+
+/// Show-more (or retry) on an expanded thread: the token to
+/// fetch, or `None` while one is in flight or the list ended.
+fn begin_more_comment_replies(entries: &mut [CommentReplies], key: &str) -> Option<String> {
+    let entry = entries.iter_mut().find(|entry| entry.key == key)?;
+    if entry.pending.is_some() {
+        return None;
+    }
+    let token = entry.next.clone()?;
+    entry.pending = Some(token.clone());
+    entry.error = None;
+    Some(token)
+}
+
+/// Folds one fetched replies page in, like [`apply_next_page`]:
+/// success merges without duplicates and hands on the next
+/// token (a repeated token or a page with nothing new ends the
+/// list instead of looping); failure records the message and
+/// keeps rows and token, so the button stays as the retry. An
+/// answer for a token no longer pending is dropped.
+fn apply_comment_replies_page(
+    entry: &mut CommentReplies,
+    used_token: &str,
+    result: Result<Value, String>,
+) {
+    if entry.pending.as_deref() != Some(used_token) {
+        return;
+    }
+    entry.pending = None;
+    match result.and_then(reject_error_document) {
+        Ok(doc) => {
+            entry.error = None;
+            let added = merge_page_items(&mut entry.items, page_items(&doc));
+            entry.next = (added > 0)
+                .then(|| comments_next_continuation(Some(used_token), &doc))
+                .flatten();
+        }
+        Err(message) => entry.error = Some(message),
+    }
+}
+
+fn finish_comment_replies(
+    cache: CommentRepliesCache,
+    key: String,
+    token: String,
+    result: Result<Value, String>,
+) {
+    cache.update(|entries| {
+        if let Some(entry) = entries.iter_mut().find(|entry| entry.key == key) {
+            apply_comment_replies_page(entry, &token, result);
+        }
+    });
+}
+
+/// One replies fetch through the same transport as the comments
+/// pages (`invidiousGetCommentReplies`: the reply token on the
+/// comments endpoint, no sort order).
+fn fetch_comment_replies(
+    cache: CommentRepliesCache,
+    key: String,
+    instance: String,
+    video_id: String,
+    token: String,
+) {
+    let Some(url) = comment_replies_url(&instance, &video_id, &token) else {
+        finish_comment_replies(
+            cache,
+            key,
+            token,
+            Err("This comment's replies have no address.".to_owned()),
+        );
+        return;
+    };
+    #[cfg(target_arch = "wasm32")]
+    fetch_api_url(
+        instance,
+        url,
+        Box::new(move |result| finish_comment_replies(cache, key, token, result)),
+    );
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = url;
+        finish_comment_replies(
+            cache,
+            key,
+            token,
+            Err(
+                "Fetching needs the browser or the Tauri shell; this host build has neither."
+                    .to_owned(),
+            ),
+        );
+    }
+}
+
+/// The replies toggle plus, while expanded, the loaded replies
+/// (each with its own toggle, so replies to replies nest), the
+/// loading/error note, and Show more while a token remains.
+/// Nothing for a comment with no reply token and no thread yet.
+fn comment_replies_view(
+    cache: CommentRepliesCache,
+    instance: String,
+    video_id: String,
+    post: &PostInfo,
+) -> AnyView {
+    let comment_id = if post.post_id.is_empty() {
+        post.reply_token.clone().unwrap_or_default()
+    } else {
+        post.post_id.clone()
+    };
+    let key = comment_replies_key(&instance, &video_id, &comment_id);
+    let entry = cache.get().into_iter().find(|entry| entry.key == key);
+    let Some(initial_token) = post.reply_token.clone().or_else(|| {
+        entry
+            .as_ref()
+            .and_then(|entry| entry.next.clone().or_else(|| entry.pending.clone()))
+    }) else {
+        return view! { <span></span> }.into_any();
+    };
+    let expanded = entry.as_ref().is_some_and(|entry| entry.expanded);
+    let count = post
+        .comment_count
+        .filter(|count| *count > 0)
+        .unwrap_or_else(|| entry.as_ref().map_or(0, |entry| entry.items.len() as i64));
+    // The locale templates name {replyCount}; tr_count fills
+    // {count}, so substitute both so neither leaks raw.
+    let label = if count > 0 {
+        let (key, fallback) = if expanded {
+            ("Comments.Hide {replyCount} replies", "Hide {count} replies")
+        } else {
+            ("Comments.View {replyCount} replies", "View {count} replies")
+        };
+        crate::i18n::tr_count(key, fallback, count, &count.to_string())
+            .replace("{replyCount}", &count.to_string())
+    } else if expanded {
+        crate::i18n::tr("Comments.Hide Replies", "Hide replies")
+    } else {
+        crate::i18n::tr("Comments.Show More Replies", "Show More Replies")
+    };
+    let toggle = {
+        let key = key.clone();
+        let instance = instance.clone();
+        let video_id = video_id.clone();
+        view! {
+            <button
+                type="button"
+                class="load-more"
+                aria-expanded=expanded.then_some("true").or(Some("false"))
+                on:click=move |_| {
+                    let mut token = None;
+                    cache.update(|entries| {
+                        token = begin_comment_replies(entries, &key, &initial_token);
+                    });
+                    if let Some(token) = token {
+                        fetch_comment_replies(
+                            cache,
+                            key.clone(),
+                            instance.clone(),
+                            video_id.clone(),
+                            token,
+                        );
+                    }
+                }
+            >
+                {label}
+            </button>
+        }
+    };
+    let body = entry.filter(|entry| entry.expanded).map(|entry| {
+        let replies: Vec<PostInfo> = entry.items.iter().map(PostInfo::from_value).collect();
+        let error = entry.error.clone();
+        let more = (entry.next.is_some() && entry.pending.is_none()).then(|| {
+            let label = if error.is_some() {
+                crate::i18n::tr("Global.Retry", "Retry")
+            } else {
+                crate::i18n::tr("Comments.Show More Replies", "Show More Replies")
+            };
+            let key = key.clone();
+            let instance = instance.clone();
+            let video_id = video_id.clone();
+            view! {
+                <button
+                    type="button"
+                    class="load-more"
+                    on:click=move |_| {
+                        let mut token = None;
+                        cache.update(|entries| {
+                            token = begin_more_comment_replies(entries, &key);
+                        });
+                        if let Some(token) = token {
+                            fetch_comment_replies(
+                                cache,
+                                key.clone(),
+                                instance.clone(),
+                                video_id.clone(),
+                                token,
+                            );
+                        }
+                    }
+                >
+                    {label}
+                </button>
+            }
+        });
+        view! {
+            <div style="margin-left:24px">
+                {replies
+                    .into_iter()
+                    .map(|reply| {
+                        let nested = comment_replies_view(
+                            cache,
+                            instance.clone(),
+                            video_id.clone(),
+                            &reply,
+                        );
+                        view! {
+                            <div>
+                                <Post post=reply hide_comments=true/>
+                                {nested}
+                            </div>
+                        }
+                    })
+                    .collect_view()}
+                {entry
+                    .pending
+                    .is_some()
+                    .then(|| {
+                        view! {
+                            <p role="status">
+                                {crate::i18n::tr(
+                                    "Comments.Getting comment replies, please wait",
+                                    "Getting comment replies, please wait",
+                                )}
+                            </p>
+                        }
+                    })}
+                {error.map(|message| error_note(&message))}
+                {more}
+            </div>
+        }
+    });
+    view! {
+        <div>
+            {toggle}
+            {body}
+        </div>
+    }
+    .into_any()
 }
 
 /// Fetches the public instance list into the Settings picker
@@ -6218,11 +6592,7 @@ fn run_channel_search(
                 cache.set(Some((
                     key,
                     query,
-                    match result.and_then(|doc| match doc.get("error") {
-                        Some(Value::String(message)) => Err(message.clone()),
-                        Some(other) => Err(other.to_string()),
-                        None => Ok(doc),
-                    }) {
+                    match result.and_then(reject_error_document) {
                         Ok(doc) => FetchState::Ready(channel_search_initial_page(doc)),
                         Err(message) => FetchState::Error(message),
                     },
@@ -6347,11 +6717,7 @@ fn external_row_count(doc: &Value) -> usize {
 /// the rows and marker, so Load more stays as the retry.
 fn apply_external_next(page: &mut RoutePage, previous: &str, result: Result<Value, String>) {
     page.loading_more = false;
-    let doc = match result.and_then(|doc| match doc.get("error") {
-        Some(Value::String(message)) => Err(message.clone()),
-        Some(other) => Err(other.to_string()),
-        None => Ok(doc),
-    }) {
+    let doc = match result.and_then(reject_error_document) {
         Ok(doc) => doc,
         Err(message) => {
             page.load_error = Some(message);
@@ -9238,8 +9604,9 @@ fn load_more(
     instance: String,
     plan: Vec<Backend>,
     context: Option<InnertubeContext>,
+    sort_newest: bool,
 ) {
-    let base = load_more_cache_key(&instance, &plan, &route);
+    let base = load_more_cache_key(&instance, &plan, &route, sort_newest);
     let mut attempt = None;
     cache.update(|cached| {
         if let Some((cached_key, FetchState::Ready(page))) = cached {
@@ -9269,7 +9636,7 @@ fn load_more(
         );
         return;
     }
-    let Some(url) = next_page_api_url(&instance, &route, &next) else {
+    let Some(url) = next_page_api_url(&instance, &route, &next, sort_newest) else {
         finish_load_more(
             cache,
             key,
@@ -9417,6 +9784,7 @@ fn load_more_view(
     route: Route,
     snapshot: &AppData,
     page: &RoutePage,
+    sort_newest: bool,
 ) -> AnyView {
     let instance = invidious_instance(snapshot).unwrap_or_default();
     let plan = route_backend_plan(snapshot, &route);
@@ -9455,6 +9823,7 @@ fn load_more_view(
                         instance.clone(),
                         plan.clone(),
                         context.clone(),
+                        sort_newest,
                     )
                 }
             >
@@ -9745,7 +10114,7 @@ fn fetch_json_timeout(url: String, timeout_ms: u32, done: promise::Done) {
         Box::new(move |result| {
             done(result.and_then(|(status, json)| {
                 promise::to_json(&json).and_then(|doc| {
-                    if (200..300).contains(&status) || doc.get("error").is_some() {
+                    if (200..300).contains(&status) || document_error(&doc).is_some() {
                         Ok(doc)
                     } else {
                         Err(format!("Invidious instance answered HTTP {status}"))
@@ -9829,7 +10198,9 @@ fn fetch_post_json(request: crate::data::InnertubeRequest, done: promise::Done) 
                             promise::finish(
                                 &done_body,
                                 promise::to_json(&body).and_then(|doc| {
-                                    if (200..300).contains(&status) || doc.get("error").is_some() {
+                                    if (200..300).contains(&status)
+                                        || document_error(&doc).is_some()
+                                    {
                                         Ok(doc)
                                     } else {
                                         Err(format!("Innertube answered HTTP {status}"))
@@ -10521,6 +10892,8 @@ fn render_destination(
     navigate: Callback<Destination>,
     fetch_cache: RouteFetchCache,
     comments_cache: RouteFetchCache,
+    comments_sort_newest: RwSignal<bool>,
+    comment_replies_cache: CommentRepliesCache,
     sponsor_cache: SponsorCache,
     attestation_cache: AttestationCache,
     channel_search_cache: ChannelSearchCache,
@@ -10963,7 +11336,7 @@ fn render_destination(
                                 },
                             )
                         />
-                        {load_more_view(fetch_cache, route.clone(), &snapshot, &page)}
+                        {load_more_view(fetch_cache, route.clone(), &snapshot, &page, false)}
                         </div>
                     }
                     .into_any(),
@@ -11053,6 +11426,7 @@ fn render_destination(
                                                 instance,
                                                 plan.clone(),
                                                 None,
+                                                false,
                                             );
                                         }
                                     })
@@ -11064,6 +11438,7 @@ fn render_destination(
                                                 instance,
                                                 retry_plan.clone(),
                                                 None,
+                                                false,
                                             );
                                         }
                                     })
@@ -11175,7 +11550,7 @@ fn render_destination(
                             if community || searching {
                                 view! { <span></span> }.into_any()
                             } else {
-                                load_more_view(fetch_cache, route.clone(), &snapshot, page)
+                                load_more_view(fetch_cache, route.clone(), &snapshot, page, false)
                             },
                         )
                     }
@@ -11288,7 +11663,7 @@ fn render_destination(
                                     }
                                     .into_any()
                                 }}
-                                {load_more_view(fetch_cache, route.clone(), &snapshot, &page)}
+                                {load_more_view(fetch_cache, route.clone(), &snapshot, &page, false)}
                             </div>
                         }
                         .into_any()
@@ -11391,10 +11766,43 @@ fn render_destination(
                             .map(|videos| videos.iter().take(50).map(VideoRow::from_value).collect())
                             .unwrap_or_default();
                         let hide_comments = snapshot.setting_bool("hideComments", false);
+                        let sort_newest = comments_sort_newest.get();
                         let comments = if hide_comments {
                             ().into_any()
                         } else {
-                            match comments_fetch(comments_cache, &id, &snapshot) {
+                            let sort_toggle = view! {
+                                <div class="chip-row" role="group" aria-label=crate::i18n::tr(
+                                    "Comments.Comments",
+                                    "Comments",
+                                )>
+                                    <button
+                                        type="button"
+                                        class:selectedTab=move || !comments_sort_newest.get()
+                                        aria-pressed=move || {
+                                            (!comments_sort_newest.get()).to_string()
+                                        }
+                                        on:click=move |_| comments_sort_newest.set(false)
+                                    >
+                                        {crate::i18n::tr("Comments.Top comments", "Top comments")}
+                                    </button>
+                                    <button
+                                        type="button"
+                                        class:selectedTab=move || comments_sort_newest.get()
+                                        aria-pressed=move || {
+                                            comments_sort_newest.get().to_string()
+                                        }
+                                        on:click=move |_| comments_sort_newest.set(true)
+                                    >
+                                        {crate::i18n::tr("Comments.Newest first", "Newest First")}
+                                    </button>
+                                </div>
+                            };
+                            let body = match comments_fetch(
+                                comments_cache,
+                                &id,
+                                &snapshot,
+                                sort_newest,
+                            ) {
                             FetchState::Loading => loading_note("comments").into_any(),
                             FetchState::Error(message) => view! {
                                 <div>
@@ -11425,8 +11833,18 @@ fn render_destination(
                                                     {posts
                                                         .into_iter()
                                                         .map(|post| {
+                                                            let replies = comment_replies_view(
+                                                                comment_replies_cache,
+                                                                invidious_instance(&snapshot)
+                                                                    .unwrap_or_default(),
+                                                                id.clone(),
+                                                                &post,
+                                                            );
                                                             view! {
-                                                                <Post post=post hide_comments=true/>
+                                                                <div>
+                                                                    <Post post=post hide_comments=true/>
+                                                                    {replies}
+                                                                </div>
                                                             }
                                                         })
                                                         .collect_view()}
@@ -11439,12 +11857,20 @@ fn render_destination(
                                             route.clone(),
                                             &snapshot,
                                             &comments,
+                                            sort_newest,
                                         )}
                                     </div>
                                 }
                                 .into_any()
                             }
+                            };
+                            view! {
+                                <div>
+                                    {sort_toggle}
+                                    {body}
+                                </div>
                             }
+                            .into_any()
                         };
                         let cast_states = RwSignal::new(cast_states_from_data(&snapshot));
                         let cast_error = RwSignal::new(String::new());
@@ -11935,6 +12361,7 @@ fn render_destination(
                                                 instance,
                                                 plan.clone(),
                                                 None,
+                                                false,
                                             );
                                         }
                                     })
@@ -12428,6 +12855,11 @@ pub fn AppShell(#[prop(optional)] data: Option<AppData>) -> impl IntoView {
     let closed_tabs = RwSignal::new(Vec::<TabState>::new());
     let fetch_cache: RouteFetchCache = RwSignal::new(None);
     let comments_cache: RouteFetchCache = RwSignal::new(None);
+    // The comments sort toggle (Top by default, the JS
+    // sortOrder) and expanded reply threads, shell-owned so
+    // both survive the watch screen remounting.
+    let comments_sort_newest = RwSignal::new(false);
+    let comment_replies_cache: CommentRepliesCache = RwSignal::new(Vec::new());
     let sponsor_cache: SponsorCache = RwSignal::new(None);
     let attestation_cache: AttestationCache = RwSignal::new(None);
     // A failed attestation produce belongs to the visit that
@@ -13287,6 +13719,8 @@ pub fn AppShell(#[prop(optional)] data: Option<AppData>) -> impl IntoView {
                         navigate,
                         fetch_cache,
                         comments_cache,
+                        comments_sort_newest,
+                        comment_replies_cache,
                         sponsor_cache,
                         attestation_cache,
                         channel_search_cache,
@@ -17118,8 +17552,12 @@ mod tests {
             ]
         );
         assert_eq!(
-            comments_first_url(instance, "v 1"),
+            comments_first_url(instance, "v 1", false),
             "https://inv.example/api/v1/comments/v%201?continuation=&sort_by=top"
+        );
+        assert_eq!(
+            comments_first_url(instance, "v 1", true),
+            "https://inv.example/api/v1/comments/v%201?continuation=&sort_by=new"
         );
         // Channel search encodes both segments.
         assert_eq!(
@@ -17437,8 +17875,13 @@ mod tests {
             id: "c1".into(),
             tab: Some("live".into()),
         };
-        let url = next_page_api_url(instance, &channel, &NextPage::Continuation("tok/1".into()))
-            .expect("channel continuation url");
+        let url = next_page_api_url(
+            instance,
+            &channel,
+            &NextPage::Continuation("tok/1".into()),
+            false,
+        )
+        .expect("channel continuation url");
         assert_eq!(
             url,
             "https://inv.example/api/v1/channels/c1/streams?continuation=tok%2F1"
@@ -17450,13 +17893,15 @@ mod tests {
         let search = Route::Search {
             query: "a b".into(),
         };
-        let url = next_page_api_url(instance, &search, &NextPage::Page(2)).expect("search url");
+        let url =
+            next_page_api_url(instance, &search, &NextPage::Page(2), false).expect("search url");
         assert_eq!(
             shell_path_for_api_url(instance, &url).as_deref(),
             Some("search/?q=a%20b&page=2")
         );
         let playlist = Route::Playlist { id: "p1".into() };
-        let url = next_page_api_url(instance, &playlist, &NextPage::Page(3)).expect("playlist url");
+        let url = next_page_api_url(instance, &playlist, &NextPage::Page(3), false)
+            .expect("playlist url");
         assert_eq!(
             shell_path_for_api_url(instance, &url).as_deref(),
             Some("playlists/p1?page=3")
@@ -17469,7 +17914,7 @@ mod tests {
         // comments continuation (newest first, like page one).
         let hashtag = Route::Hashtag { tag: "a b".into() };
         assert_eq!(
-            next_page_api_url(instance, &hashtag, &NextPage::Page(2)).as_deref(),
+            next_page_api_url(instance, &hashtag, &NextPage::Page(2), false).as_deref(),
             Some("https://inv.example/api/v1/hashtag/a%20b?page=2")
         );
         let community = Route::Channel {
@@ -17480,15 +17925,33 @@ mod tests {
             next_page_api_url(
                 instance,
                 &community,
-                &NextPage::Continuation("tok/1".into())
+                &NextPage::Continuation("tok/1".into()),
+                false
             )
             .as_deref(),
             Some("https://inv.example/api/v1/channels/c1/community?continuation=tok%2F1")
         );
         let watch = Route::Watch { id: "v1".into() };
         assert_eq!(
-            next_page_api_url(instance, &watch, &NextPage::Continuation("tok/1".into())).as_deref(),
+            next_page_api_url(
+                instance,
+                &watch,
+                &NextPage::Continuation("tok/1".into()),
+                false
+            )
+            .as_deref(),
             Some("https://inv.example/api/v1/comments/v1?continuation=tok%2F1&sort_by=top")
+        );
+        // The continuation pages in the sort it was issued for.
+        assert_eq!(
+            next_page_api_url(
+                instance,
+                &watch,
+                &NextPage::Continuation("tok/1".into()),
+                true
+            )
+            .as_deref(),
+            Some("https://inv.example/api/v1/comments/v1?continuation=tok%2F1&sort_by=new")
         );
     }
 
@@ -17766,6 +18229,140 @@ mod tests {
     }
 
     #[test]
+    fn error_null_or_false_is_not_an_error_anywhere() {
+        // The no-error spelling beside rows: null/false pass,
+        // an empty message fails with words, a long one caps.
+        assert_eq!(document_error(&json!({"error": null})), None);
+        assert_eq!(document_error(&json!({"error": false})), None);
+        assert_eq!(document_error(&json!({"comments": []})), None);
+        assert!(document_error(&json!({"error": ""})).is_some_and(|m| !m.is_empty()));
+        assert!(document_error(&json!({"error": "  "})).is_some_and(|m| !m.is_empty()));
+        let huge = "x".repeat(5000);
+        assert_eq!(
+            document_error(&json!({"error": huge})).map(|m| m.chars().count()),
+            Some(1024)
+        );
+        // apply_next_page / apply_external_next merge an
+        // error:null page instead of failing it as "null".
+        let search = Route::Search { query: "q".into() };
+        let mut page = initial_page(&search, json!([{"videoId": "v1"}]));
+        begin_load_more(&mut page);
+        apply_next_page(
+            &mut page,
+            &search,
+            Ok(json!({"error": null, "results": [{"videoId": "v2"}]})),
+        );
+        assert_eq!(page.load_error, None);
+        assert_eq!(page.items.len(), 2);
+        let mut external = RoutePage {
+            doc: json!({"cards": [{"id": "a"}], "continuation": "tok1"}),
+            items: Vec::new(),
+            next: Some(NextPage::Continuation("tok1".into())),
+            loading_more: true,
+            load_error: None,
+        };
+        apply_external_next(
+            &mut external,
+            "tok1",
+            Ok(json!({"error": false, "cards": [{"id": "b"}]})),
+        );
+        assert_eq!(external.load_error, None);
+        assert_eq!(external_row_count(&external.doc), 2);
+        // An empty error still fails, with words, in both.
+        let mut page = initial_page(&search, json!([{"videoId": "v1"}]));
+        begin_load_more(&mut page);
+        apply_next_page(&mut page, &search, Ok(json!({"error": ""})));
+        assert!(page.load_error.is_some_and(|m| !m.is_empty()));
+        assert_eq!(page.items.len(), 1);
+    }
+
+    #[test]
+    fn comment_replies_toggle_fetch_merge_and_end() {
+        let key = comment_replies_key("https://inv.example", "v1", "k1");
+        let mut entries: Vec<CommentReplies> = Vec::new();
+        // First open fetches the comment's reply token; a second
+        // toggle while loading collapses without a new fetch,
+        // and reopening still fetches nothing.
+        assert_eq!(
+            begin_comment_replies(&mut entries, &key, "rtok1"),
+            Some("rtok1".to_owned())
+        );
+        assert_eq!(begin_comment_replies(&mut entries, &key, "rtok1"), None);
+        assert!(!entries[0].expanded);
+        assert_eq!(begin_comment_replies(&mut entries, &key, "rtok1"), None);
+        assert!(entries[0].expanded);
+        // A stale answer for another token is dropped.
+        apply_comment_replies_page(
+            &mut entries[0],
+            "other",
+            Ok(json!({"comments": [{"commentId": "r0"}]})),
+        );
+        assert!(entries[0].items.is_empty());
+        // The page merges and hands on its token; error:null is
+        // not an error.
+        apply_comment_replies_page(
+            &mut entries[0],
+            "rtok1",
+            Ok(json!({
+                "error": null,
+                "comments": [{"commentId": "r1"}, {"commentId": "r2"}],
+                "continuation": "rtok2"
+            })),
+        );
+        assert_eq!(entries[0].items.len(), 2);
+        assert_eq!(entries[0].next.as_deref(), Some("rtok2"));
+        assert_eq!(entries[0].error, None);
+        // Show more fetches the handed-on token once; a repeated
+        // token in the answer ends the list.
+        assert_eq!(
+            begin_more_comment_replies(&mut entries, &key),
+            Some("rtok2".to_owned())
+        );
+        assert_eq!(begin_more_comment_replies(&mut entries, &key), None);
+        apply_comment_replies_page(
+            &mut entries[0],
+            "rtok2",
+            Ok(json!({
+                "comments": [{"commentId": "r2"}, {"commentId": "r3"}],
+                "continuation": "rtok2"
+            })),
+        );
+        assert_eq!(entries[0].items.len(), 3);
+        assert_eq!(entries[0].next, None);
+        assert_eq!(begin_more_comment_replies(&mut entries, &key), None);
+        // Collapse/reopen keeps rows and fetches nothing.
+        assert_eq!(begin_comment_replies(&mut entries, &key, "rtok1"), None);
+        assert_eq!(begin_comment_replies(&mut entries, &key, "rtok1"), None);
+        assert_eq!(entries[0].items.len(), 3);
+    }
+
+    #[test]
+    fn comment_replies_failure_keeps_token_for_retry() {
+        let key = comment_replies_key("https://inv.example", "v1", "k1");
+        let mut entries: Vec<CommentReplies> = Vec::new();
+        assert_eq!(
+            begin_comment_replies(&mut entries, &key, "rtok1"),
+            Some("rtok1".to_owned())
+        );
+        apply_comment_replies_page(&mut entries[0], "rtok1", Ok(json!({"error": "quota"})));
+        assert_eq!(entries[0].error.as_deref(), Some("quota"));
+        assert_eq!(entries[0].next.as_deref(), Some("rtok1"));
+        // Retry fetches the same token; success clears the error.
+        assert_eq!(
+            begin_more_comment_replies(&mut entries, &key),
+            Some("rtok1".to_owned())
+        );
+        apply_comment_replies_page(
+            &mut entries[0],
+            "rtok1",
+            Ok(json!({"comments": [{"commentId": "r1"}]})),
+        );
+        assert_eq!(entries[0].error, None);
+        assert_eq!(entries[0].items.len(), 1);
+        assert_eq!(entries[0].next, None);
+    }
+
+    #[test]
     fn stamped_fetch_keys_drop_stale_attempts_and_page_comments() {
         // A re-fetch of the same route (Retry, A to B back to A,
         // the same channel search again) stamps a new key, so the
@@ -17796,16 +18393,26 @@ mod tests {
         // the watch route entry, or the button pages nothing.
         let watch = Route::Watch { id: "v1".into() };
         assert_eq!(
-            load_more_cache_key("https://inv.example", &[Backend::Local], &watch),
-            comments_cache_key("https://inv.example", "v1")
+            load_more_cache_key("https://inv.example", &[Backend::Local], &watch, false),
+            comments_cache_key("https://inv.example", "v1", false)
         );
         assert_ne!(
-            load_more_cache_key("https://inv.example", &[Backend::Local], &watch),
+            load_more_cache_key("https://inv.example", &[Backend::Local], &watch, false),
             route_cache_key("https://inv.example", &[Backend::Local], &watch)
+        );
+        // Flipping the sort toggle is a different comments entry,
+        // so it refetches instead of serving the other order.
+        assert_ne!(
+            comments_cache_key("https://inv.example", "v1", false),
+            comments_cache_key("https://inv.example", "v1", true)
+        );
+        assert_eq!(
+            load_more_cache_key("https://inv.example", &[Backend::Local], &watch, true),
+            comments_cache_key("https://inv.example", "v1", true)
         );
         let search = Route::Search { query: "q".into() };
         assert_eq!(
-            load_more_cache_key("https://inv.example", &[Backend::Invidious], &search),
+            load_more_cache_key("https://inv.example", &[Backend::Invidious], &search, false),
             route_cache_key("https://inv.example", &[Backend::Invidious], &search)
         );
         // A different backend plan is a different entry, so
