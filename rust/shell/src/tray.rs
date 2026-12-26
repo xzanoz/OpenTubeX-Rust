@@ -995,7 +995,8 @@ fn with_inner<T>(app: &tauri::AppHandle, fallback: T, f: impl FnOnce(&mut TrayIn
     let Some(state) = app.try_state::<TrayState>() else {
         return fallback;
     };
-    f(&mut lock_inner(&state))
+    let mut inner = lock_inner(&state);
+    f(&mut inner)
 }
 
 /// `with_inner` for callers that must not silently do nothing:
