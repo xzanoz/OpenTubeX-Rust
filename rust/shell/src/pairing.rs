@@ -1405,6 +1405,7 @@ impl<T: PairingTransport> PairingClient<T> {
     /// key itself is never sent or echoed.
     pub fn verify_privacy_key(&mut self, privacy_key: &str) -> Result<(), PairingExchangeError> {
         if self.account_token.is_none()
+            || privacy_key.len() != (AES_256_KEY_BYTES + 2) / 3 * 4
             || canonical_base64_to_bytes(privacy_key, Some(AES_256_KEY_BYTES)).is_err()
         {
             return Err(PairingExchangeError::InvalidInput);
@@ -2450,9 +2451,17 @@ fn pairing_action_with<T: PairingTransport>(
             {
                 return Err("This pairing code is for a different sync server.".to_owned());
             }
+            // Encoded lengths first: the core validators
+            // decode the whole string before checking its
+            // decoded length, so an oversized renderer
+            // string must refuse here instead of making
+            // the shell allocate its decode and re-encode.
             let approving_device_id = device_id
                 .map(str::trim)
-                .filter(|id| is_canonical_base64_url(id, DEVICE_ID_BYTES))
+                .filter(|id| {
+                    id.len() == (DEVICE_ID_BYTES * 8).div_ceil(6)
+                        && is_canonical_base64_url(id, DEVICE_ID_BYTES)
+                })
                 .ok_or_else(|| {
                     "Approving a pairing code needs this device's sync device ID.".to_owned()
                 })?;
@@ -2464,12 +2473,13 @@ fn pairing_action_with<T: PairingTransport>(
                 .account_token
                 .map(str::trim)
                 .filter(|token| is_valid_token(token));
-            let privacy_key = approver
-                .privacy_key
-                .map(str::trim)
-                .filter(|key| standard_base64_to_base64_url(key, Some(AES_256_KEY_BYTES)).is_ok());
+            let privacy_key = approver.privacy_key.map(str::trim).filter(|key| {
+                key.len() == (AES_256_KEY_BYTES + 2) / 3 * 4
+                    && standard_base64_to_base64_url(key, Some(AES_256_KEY_BYTES)).is_ok()
+            });
             let privacy_salt = approver.privacy_salt.map(str::trim).filter(|salt| {
-                standard_base64_to_base64_url(salt, Some(PRIVACY_SALT_BYTES)).is_ok()
+                salt.len() == (PRIVACY_SALT_BYTES + 2) / 3 * 4
+                    && standard_base64_to_base64_url(salt, Some(PRIVACY_SALT_BYTES)).is_ok()
             });
             let username = approver
                 .username
@@ -2801,6 +2811,15 @@ fn pairing_status_at<T: PairingTransport>(
         }
         // Approved without a claiming account is not a
         // shape the source produces; never consume it.
+        // The invite fallback above must not rescue it:
+        // binding to the inviting account here would
+        // consume an approval no account claimed, under a
+        // record the server could swap in after the real
+        // claim. Terminal like any changed record.
+        if session.account_id.is_none() {
+            changed = true;
+            return Err("The pairing request changed on the sync server.".to_owned());
+        }
         let bound = match bound_account.and_then(|account_id| {
             bind_pairing_request_to_account(flow.request.clone(), account_id)
         }) {
@@ -5629,6 +5648,29 @@ mod tests {
         assert!(flow_status(&state, &fake)
             .expect_err("flow cleared")
             .contains("No pairing session"));
+
+        // The invite recipient is the same shape, not an
+        // exception: its inviting account must not stand
+        // in for the missing claim and let the poll
+        // consume an approval no account made.
+        let state = PairingFlowState::default();
+        let fake = FlowTransport::default();
+        register_recipient(&state, &fake);
+        fake.queue(vec![
+            FlowResponse::Session(None, true),
+            FlowResponse::Fixed(200, "{}".to_owned()),
+        ]);
+        let refused = flow_status(&state, &fake).expect_err("invite approved unclaimed");
+        assert!(refused.contains("changed on the sync server"), "{refused}");
+        let methods: Vec<&str> = fake
+            .requests()
+            .iter()
+            .map(|(method, _)| method.as_str())
+            .collect();
+        assert_eq!(methods, ["GET", "POST", "GET", "DELETE"]);
+        assert!(flow_status(&state, &fake)
+            .expect_err("flow cleared")
+            .contains("No pairing session"));
     }
 
     /// Registers this device as a receiver showing its
@@ -6195,6 +6237,9 @@ mod tests {
         let fake = FlowTransport::default();
         let code = qr_code();
         let full = approver_inputs();
+        // Oversized credentials refuse on encoded length,
+        // before the core decoder allocates for them.
+        let huge = "A".repeat(100_000);
         // Each missing or malformed credential refuses by
         // name, before any request.
         for approver in [
@@ -6212,6 +6257,14 @@ mod tests {
             },
             ApproverInputs {
                 privacy_key: Some("not-base64!!"),
+                ..full
+            },
+            ApproverInputs {
+                privacy_key: Some(&huge),
+                ..full
+            },
+            ApproverInputs {
+                privacy_salt: Some(&huge),
                 ..full
             },
             ApproverInputs {

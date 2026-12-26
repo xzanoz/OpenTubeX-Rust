@@ -133,8 +133,9 @@
 //! dead), selectable/monochrome tray icons (`SET_TRAY_ICON`
 //! needs a registered command plus the icon cache), and
 //! translated labels (English until the shell reads the
-//! locale setting). Quit exits immediately; Electron routes
-//! it through the renderer's quit confirmation.
+//! locale setting). Quit stops the power-save inhibitor,
+//! then exits; Electron routes it through the renderer's
+//! quit confirmation.
 
 #[cfg(any(test, not(any(target_os = "android", target_os = "ios"))))]
 use std::collections::HashSet;
@@ -720,6 +721,30 @@ fn percent_decode(value: &str) -> String {
     String::from_utf8_lossy(&decoded).into_owned()
 }
 
+/// Carries stored proxy credentials into a renderer-sent
+/// proxy URL that carries none, but only for the same
+/// endpoint they were stored for: a URL naming another host,
+/// port, or protocol must not receive them, or the renderer
+/// could aim the stored password at a proxy it chose.
+#[cfg(any(test, not(any(target_os = "android", target_os = "ios"))))]
+fn carry_proxy_credentials(settings: &mut ProxySettings, stored: Option<ProxySettings>) {
+    if settings.username.is_some() {
+        return;
+    }
+    let Some(stored) = stored else {
+        return;
+    };
+    let (protocol, hostname, port) = settings.resolved();
+    let (stored_protocol, stored_hostname, stored_port) = stored.resolved();
+    if protocol == stored_protocol
+        && hostname.eq_ignore_ascii_case(&stored_hostname)
+        && port == stored_port
+    {
+        settings.username = stored.username;
+        settings.password = stored.password;
+    }
+}
+
 /// The proxy state the renderer reads back. Never carries the
 /// username or password, only whether credentials are set.
 fn proxy_state_value(settings: Option<&ProxySettings>) -> serde_json::Value {
@@ -908,6 +933,10 @@ struct TrayInner {
     closing: ClosingWindows,
     power_holders: PowerSaveHolders,
     inhibitor: Option<Inhibitor>,
+    /// Tray Quit has run its cleanup: a power-save acquire
+    /// queued behind it must not retake the inhibitor the
+    /// cleanup just stopped.
+    quitting: bool,
     /// The session proxy in force, Electron's `proxyUrl`
     /// variable: set at startup from the settings and by the
     /// renderer's enable/disable, read when a window is
@@ -1317,8 +1346,9 @@ pub fn proxy_state(
 /// Electron's `enable-proxy` IPC: the settings page sends
 /// `protocol://hostname:port` on every proxy edit while the
 /// proxy is on. Stored settings keep their credentials when
-/// the URL carries none, because Electron answers the auth
-/// challenge from the datastore separately; here they have
+/// the URL carries none for the same endpoint, because
+/// Electron answers the auth challenge from the datastore
+/// separately; here they have
 /// to ride in the stored settings to reach new windows.
 /// Applies to windows created after the call only; open
 /// windows keep their build-time proxy. Returns the state in
@@ -1336,13 +1366,8 @@ pub fn proxy_enable(
     {
         let mut settings = ProxySettings::from_url(&url)?;
         ensure_state(&app);
-        if settings.username.is_none() {
-            let stored = with_inner(&app, None, |inner| inner.proxy.clone());
-            if let Some(stored) = stored {
-                settings.username = stored.username;
-                settings.password = stored.password;
-            }
-        }
+        let stored = with_inner(&app, None, |inner| inner.proxy.clone());
+        carry_proxy_credentials(&mut settings, stored);
         configure_proxy(&app, settings)?;
         proxy_state(app, window)
     }
@@ -1722,7 +1747,23 @@ fn show_window(app: &tauri::AppHandle, window: &WebviewWindow) {
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn apply(app: &tauri::AppHandle, action: TrayAction) {
     match action {
-        TrayAction::Quit => app.exit(0),
+        TrayAction::Quit => {
+            // Stop the inhibitor before exiting: the Linux
+            // `systemd-inhibit` child (and its `sleep
+            // infinity`) would otherwise outlive the app and
+            // hold the idle inhibitor for good. Holders go
+            // with it, and `quitting` keeps a queued acquire
+            // from retaking it during shutdown.
+            let inhibitor = with_inner(app, None, |inner| {
+                inner.quitting = true;
+                inner.power_holders.labels.clear();
+                inner.inhibitor.take()
+            });
+            if let Some(inhibitor) = inhibitor {
+                stop_inhibitor(inhibitor);
+            }
+            app.exit(0)
+        }
         // Electron's Show/Hide All iterate every window and
         // skip the ones already in the target state.
         TrayAction::ShowAll | TrayAction::HideAll => {
@@ -1835,6 +1876,9 @@ pub fn power_save_acquire(app: &tauri::AppHandle, label: &str) -> Result<PowerSa
     {
         ensure_state(app);
         try_with_inner(app, |inner| {
+            if inner.quitting {
+                return Err("app is quitting".to_string());
+            }
             let active = inhibitor_is_active(&mut inner.inhibitor);
             let outcome = inner.power_holders.acquire(label, active);
             if outcome.needs_inhibitor {
@@ -1951,6 +1995,47 @@ pub const REMOTE_CAST_POWER_SAVE_HOLDER: &str = "cast:remote";
 #[allow(dead_code)]
 pub const DLNA_CAST_POWER_SAVE_HOLDER: &str = "cast:dlna";
 
+/// One main-thread cast sync against its caller's deadline:
+/// still queued, already applying, or cancelled by the
+/// deadline before it could apply. The caller and the
+/// closure settle this under one lock, so a sync the caller
+/// gave up on can never apply afterwards and leave a hold
+/// no later sync knows to release.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MainThreadSync {
+    Pending,
+    Applying,
+    Cancelled,
+}
+
+impl MainThreadSync {
+    /// The closure starting: false when the deadline already
+    /// cancelled it, so it must not touch the inhibitor.
+    fn begin(&mut self) -> bool {
+        if *self == Self::Pending {
+            *self = Self::Applying;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// The deadline firing: true when the closure had not
+    /// started and now never will; false when it is already
+    /// applying, so the caller waits for its result instead
+    /// of recording a transition that did not happen.
+    fn cancel(&mut self) -> bool {
+        match self {
+            Self::Pending => {
+                *self = Self::Cancelled;
+                true
+            }
+            Self::Applying => false,
+            Self::Cancelled => true,
+        }
+    }
+}
+
 /// Brings one cast holder in line with `wanted`: acquire
 /// while the cast plays, release on stop, destroy, or
 /// error. Idempotent both ways, like the acquire/release
@@ -1963,9 +2048,12 @@ pub const DLNA_CAST_POWER_SAVE_HOLDER: &str = "cast:dlna";
 /// thread and releasing on another would leave the first
 /// thread's state set. The transition therefore runs on
 /// the main thread, the same thread the renderer power
-/// save commands use, and this blocks until it has run.
-/// Never call it from the main thread itself; it would
-/// wait for a closure that cannot run.
+/// save commands use. This waits at most five seconds for
+/// it to start; a transition still queued then is cancelled
+/// so it cannot apply after a later sync, and one already
+/// applying is waited out. Never call it from the main
+/// thread itself; it would wait for a closure that cannot
+/// run.
 pub fn cast_power_save_sync(
     app: &tauri::AppHandle,
     holder: &str,
@@ -1973,9 +2061,17 @@ pub fn cast_power_save_sync(
 ) -> Result<PowerSaveStatus, String> {
     let holder = power_save_label(holder)?.to_string();
     let (sender, receiver) = std::sync::mpsc::channel();
+    let gate = std::sync::Arc::new(std::sync::Mutex::new(MainThreadSync::Pending));
+    let closure_gate = gate.clone();
     let handle = app.clone();
     app.run_on_main_thread(move || {
-        let result = if wanted {
+        let begin = closure_gate
+            .lock()
+            .map(|mut gate| gate.begin())
+            .unwrap_or(false);
+        let result = if !begin {
+            Err("cast power save sync did not run".to_string())
+        } else if wanted {
             power_save_acquire(&handle, &holder)
         } else {
             power_save_release(&handle, &holder)
@@ -1983,9 +2079,29 @@ pub fn cast_power_save_sync(
         let _ = sender.send(result);
     })
     .map_err(|error| error.to_string())?;
-    receiver
-        .recv_timeout(std::time::Duration::from_secs(5))
-        .map_err(|_| "cast power save sync did not run".to_string())?
+    match receiver.recv_timeout(std::time::Duration::from_secs(5)) {
+        Ok(result) => result,
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            let cancelled = gate.lock().map(|mut gate| gate.cancel()).unwrap_or(false);
+            if cancelled {
+                // The closure will skip the transition when
+                // the main thread reaches it, so reporting
+                // failure here cannot strand a hold the
+                // caller's next sync thinks was never taken.
+                Err("cast power save sync did not run".to_string())
+            } else {
+                // Already applying: a spawn or an FFI call
+                // under the tray lock, never a wait, so its
+                // result is the honest one to record.
+                receiver
+                    .recv()
+                    .map_err(|_| "cast power save sync did not run".to_string())?
+            }
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            Err("cast power save sync did not run".to_string())
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -2528,6 +2644,21 @@ mod tests {
     }
 
     #[test]
+    fn cast_sync_deadline_cancels_only_before_applying() {
+        // Deadline first: the queued closure must not apply
+        // the transition when the main thread reaches it, or
+        // a hold taken after a later stop would leak.
+        let mut gate = MainThreadSync::Pending;
+        assert!(gate.cancel());
+        assert!(!gate.begin());
+        // Closure first: the deadline cannot cancel it, so
+        // the caller waits and records what really applied.
+        let mut gate = MainThreadSync::Pending;
+        assert!(gate.begin());
+        assert!(!gate.cancel());
+    }
+
+    #[test]
     fn renderer_commands_only_come_from_shell_windows() {
         assert!(renderer_window("main"));
         assert!(renderer_window("window-1"));
@@ -2721,6 +2852,42 @@ mod tests {
         assert!(ProxySettings::from_url("https://proxy.example:8443").is_err());
         assert!(ProxySettings::from_url("socks5://").is_err());
         assert!(ProxySettings::from_url("not a url").is_err());
+    }
+
+    #[test]
+    fn proxy_credentials_carry_only_to_the_same_endpoint() {
+        let stored = ProxySettings {
+            use_proxy: true,
+            protocol: Some("http".to_string()),
+            hostname: Some("proxy.example".to_string()),
+            port: Some("8080".to_string()),
+            username: Some("user".to_string()),
+            password: Some("secret".to_string()),
+        };
+        // Same endpoint, no credentials in the URL: carried,
+        // like the settings page re-sending its own proxy.
+        let mut settings = ProxySettings::from_url("http://PROXY.example:8080").unwrap();
+        carry_proxy_credentials(&mut settings, Some(stored.clone()));
+        assert_eq!(settings.username.as_deref(), Some("user"));
+        assert_eq!(settings.password.as_deref(), Some("secret"));
+        // Another host, port, or protocol gets nothing: the
+        // stored password must not follow a renderer-chosen
+        // endpoint.
+        for url in [
+            "http://evil.example:8080",
+            "http://proxy.example:3128",
+            "socks5://proxy.example:8080",
+        ] {
+            let mut settings = ProxySettings::from_url(url).unwrap();
+            carry_proxy_credentials(&mut settings, Some(stored.clone()));
+            assert_eq!(settings.username, None, "{url}");
+            assert_eq!(settings.password, None, "{url}");
+        }
+        // Credentials the URL itself carries are left alone.
+        let mut settings = ProxySettings::from_url("http://other:pass@proxy.example:8080").unwrap();
+        carry_proxy_credentials(&mut settings, Some(stored));
+        assert_eq!(settings.username.as_deref(), Some("other"));
+        assert_eq!(settings.password.as_deref(), Some("pass"));
     }
 
     #[test]

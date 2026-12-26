@@ -2325,17 +2325,23 @@ fn sanitize_session_tab(value: &Value) -> Option<Value> {
     let url = object.get("url")?.as_str()?;
     if id.is_empty()
         || id.len() > 128
+        || id.chars().any(|c| c.is_control() || c.is_whitespace())
         || url.is_empty()
         || url.len() > 4096
         || url.chars().any(char::is_control)
     {
         return None;
     }
+    // Titles lose control characters before truncating, like
+    // the web sanitizer: a stored title is shown in the tab
+    // strip, where a newline or escape only spoofs the label,
+    // and controls must not eat the length budget.
     let title: String = object
         .get("title")
         .and_then(Value::as_str)
         .unwrap_or_default()
         .chars()
+        .filter(|c| !c.is_control())
         .take(500)
         .collect();
     Some(serde_json::json!({
@@ -2346,20 +2352,60 @@ fn sanitize_session_tab(value: &Value) -> Option<Value> {
     }))
 }
 
-fn sanitize_session_tabs(value: Option<&Value>, cap: usize) -> Vec<Value> {
+/// Open tabs, duplicate ids keeping the first, capped at
+/// `cap` but keeping the active tab even past the cap (it
+/// replaces the last kept tab), like the web sanitizer:
+/// truncating the tail would silently restore the first tab
+/// instead of the one that was active.
+fn sanitize_session_tabs(value: Option<&Value>, cap: usize, active_id: Option<&str>) -> Vec<Value> {
     let mut tabs = Vec::new();
     let mut seen: Vec<String> = Vec::new();
+    let mut active_overflow: Option<Value> = None;
     for entry in value.and_then(Value::as_array).into_iter().flatten() {
+        let Some(tab) = sanitize_session_tab(entry) else {
+            continue;
+        };
+        let id = tab["id"].as_str().unwrap_or_default().to_string();
+        if seen.contains(&id) {
+            continue;
+        }
         if tabs.len() >= cap {
-            break;
-        }
-        if let Some(tab) = sanitize_session_tab(entry) {
-            let id = tab["id"].as_str().unwrap_or_default().to_string();
-            if !seen.contains(&id) {
-                seen.push(id);
-                tabs.push(tab);
+            if Some(id.as_str()) == active_id {
+                active_overflow = Some(tab);
             }
+            continue;
         }
+        seen.push(id);
+        tabs.push(tab);
+    }
+    if let Some(active) = active_overflow {
+        if let Some(last) = tabs.last_mut() {
+            *last = active;
+        }
+    }
+    tabs
+}
+
+/// Closed tabs are a reopen stack popped from the end, so the
+/// newest entries win, like the web sanitizer: a repeated id
+/// keeps its last entry and the cap keeps the last
+/// [`MAX_CLOSED_TABS`], forgetting the oldest closes first.
+fn sanitize_closed_tabs(value: Option<&Value>, open: &[Value]) -> Vec<Value> {
+    let mut tabs: Vec<Value> = Vec::new();
+    for entry in value.and_then(Value::as_array).into_iter().flatten() {
+        let Some(tab) = sanitize_session_tab(entry) else {
+            continue;
+        };
+        // An id open again is not a closed tab; skipping it
+        // here keeps it from eating a cap slot.
+        if open.iter().any(|held| held["id"] == tab["id"]) {
+            continue;
+        }
+        tabs.retain(|seen| seen["id"] != tab["id"]);
+        tabs.push(tab);
+    }
+    if tabs.len() > MAX_CLOSED_TABS {
+        tabs.drain(..tabs.len() - MAX_CLOSED_TABS);
     }
     tabs
 }
@@ -2370,17 +2416,16 @@ fn sanitize_session_tabs(value: Option<&Value>, cap: usize) -> Vec<Value> {
 /// the first tab instead of pointing at a dropped incognito tab.
 fn sanitize_tab_session(value: &Value) -> Option<Value> {
     let object = value.as_object()?;
-    let tabs = sanitize_session_tabs(object.get("tabs"), MAX_SESSION_TABS);
+    let active_id = object.get("activeTabId").and_then(Value::as_str);
+    let tabs = sanitize_session_tabs(object.get("tabs"), MAX_SESSION_TABS, active_id);
     if tabs.is_empty() {
         return None;
     }
-    let active = object
-        .get("activeTabId")
-        .and_then(Value::as_str)
+    let active = active_id
         .filter(|id| tabs.iter().any(|tab| tab["id"].as_str() == Some(id)))
         .unwrap_or_else(|| tabs[0]["id"].as_str().unwrap_or_default())
         .to_string();
-    let closed = sanitize_session_tabs(object.get("closedTabs"), MAX_CLOSED_TABS);
+    let closed = sanitize_closed_tabs(object.get("closedTabs"), &tabs);
     Some(serde_json::json!({
         "tabs": tabs,
         "activeTabId": active,
@@ -4630,6 +4675,54 @@ mod tests {
             session["tabs"].as_array().map(Vec::len),
             Some(MAX_SESSION_TABS)
         );
+    }
+
+    #[test]
+    fn tab_session_cap_keeps_active_and_newest_closed() {
+        // Active tab past the open cap survives instead of the
+        // session silently restoring the first tab.
+        let tabs: Vec<Value> = (0..MAX_SESSION_TABS + 5)
+            .map(|n| serde_json::json!({"id": n.to_string(), "url": "/x"}))
+            .collect();
+        let active = (MAX_SESSION_TABS + 4).to_string();
+        let session = sanitize_tab_session(&serde_json::json!({
+            "tabs": tabs,
+            "activeTabId": active,
+        }))
+        .expect("session");
+        assert_eq!(session["activeTabId"], active);
+        assert!(session["tabs"]
+            .as_array()
+            .expect("tabs")
+            .iter()
+            .any(|tab| tab["id"].as_str() == Some(active.as_str())));
+
+        // Closed cap keeps the newest closes, a repeated id
+        // keeps its last entry, an id open again drops out,
+        // control characters leave the title, and an id with
+        // whitespace is not a tab.
+        let mut closed: Vec<Value> = (0..MAX_CLOSED_TABS + 5)
+            .map(|n| serde_json::json!({"id": format!("c{n}"), "url": "/x"}))
+            .collect();
+        closed.push(serde_json::json!({"id": "c10", "url": "/newest"}));
+        closed.push(serde_json::json!({"id": "open", "url": "/dup"}));
+        let session = sanitize_tab_session(&serde_json::json!({
+            "tabs": [
+                {"id": "open", "url": "/x", "title": "a\nb\u{1b}[31mc"},
+                {"id": "has space", "url": "/x"}
+            ],
+            "activeTabId": "open",
+            "closedTabs": closed,
+        }))
+        .expect("session");
+        assert_eq!(session["tabs"].as_array().map(Vec::len), Some(1));
+        assert_eq!(session["tabs"][0]["title"], "ab[31mc");
+        let closed = session["closedTabs"].as_array().expect("closed");
+        assert_eq!(closed.len(), MAX_CLOSED_TABS);
+        assert_eq!(closed[0]["id"], "c5");
+        assert_eq!(closed[MAX_CLOSED_TABS - 1]["id"], "c10");
+        assert_eq!(closed[MAX_CLOSED_TABS - 1]["url"], "/newest");
+        assert!(closed.iter().all(|tab| tab["id"] != "open"));
     }
 
     #[test]
