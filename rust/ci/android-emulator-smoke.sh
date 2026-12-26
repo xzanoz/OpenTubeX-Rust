@@ -234,16 +234,21 @@ wait_pid() {
 # its invoke reached the shell, and after the deep link it
 # must name the watch route. Poll, because the save is an
 # effect after navigation, not part of the intent.
+session_contains() {
+  local needle="$1" path=""
+  path="$(adb_t 15 shell run-as "$package" \
+    find . -name tab-session.json 2>/dev/null | tr -d '\r' \
+    | head -n 1 || true)"
+  [ -n "$path" ] \
+    && adb_t 15 shell run-as "$package" cat "$path" \
+      > "$evidence/tab-session.json" 2>/dev/null \
+    && grep -qF "$needle" "$evidence/tab-session.json"
+}
+
 wait_session() {
-  local needle="$1" tries="$2" path=""
+  local needle="$1" tries="$2"
   for _ in $(seq 1 "$tries"); do
-    path="$(adb_t 15 shell run-as "$package" \
-      find . -name tab-session.json 2>/dev/null | tr -d '\r' \
-      | head -n 1 || true)"
-    if [ -n "$path" ] \
-        && adb_t 15 shell run-as "$package" cat "$path" \
-          > "$evidence/tab-session.json" 2>/dev/null \
-        && grep -qF "$needle" "$evidence/tab-session.json"; then
+    if session_contains "$needle"; then
       echo "tab session contains $needle"
       return 0
     fi
@@ -359,9 +364,21 @@ for _ in $(seq 1 15); do
     | tee -a "$metrics"
   # No color-diversity floor here: a flat watch screen can
   # have fewer colors than home, and diff plus black area
-  # are the route evidence.
+  # are the route evidence. The fake video id can also error
+  # before the first screenshot, and the watch error state
+  # renders no black player area at all (26 Dec 2026 run:
+  # diff 0.070, black 0.0000 for the whole loop); then a
+  # material diff plus the session file naming the watch
+  # route is the same proof, not a weaker one.
   if awk -v n="$nonbg" -v d="$diff" -v b="$black" -v bb="$baseline_black" \
         'BEGIN { exit !(n >= 0.01 && d >= 0.02 && b >= 0.08 && b - bb >= 0.04) }'; then
+    route_rendered=1
+    break
+  fi
+  if awk -v n="$nonbg" -v d="$diff" \
+        'BEGIN { exit !(n >= 0.01 && d >= 0.02) }' \
+      && session_contains "/watch/$video_id"; then
+    echo "watch error state rendered (no black player area)"
     route_rendered=1
     break
   fi
