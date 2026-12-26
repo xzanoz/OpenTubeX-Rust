@@ -1461,7 +1461,11 @@ pub fn setting_visible(key: &str, defs: &[SettingDef]) -> bool {
         | "syncServerSettingsExcluded"
         | "syncServerWatchStatsReset"
         | "syncServerScopedWatchStatsResets"
-        | "syncServerActivityClearedThrough" => false,
+        | "syncServerActivityClearedThrough"
+        // Account credentials: never generic rows either.
+        | "invidiousInstanceCredentials"
+        | "youTubeAccount"
+        | "twitchAccount" => false,
         // Platform-only in Vue.
         "capacitorLayoutMode"
         | "customTitleBar"
@@ -7865,6 +7869,9 @@ mod tests {
             "syncServerToken",
             "syncServerPrivacyKey",
             "syncServerSnapshot",
+            "invidiousInstanceCredentials",
+            "youTubeAccount",
+            "twitchAccount",
         ] {
             assert!(!setting_visible(key, &[]), "{key}");
         }

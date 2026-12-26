@@ -176,22 +176,47 @@ fn spread(base: &Value, over: &Value) -> Value {
 
 /// A JS `Map` keyed by string, in insertion order. Setting an existing
 /// key keeps its position unless `move_to_end` (the source's
-/// `delete` + `set`).
-fn map_set(map: &mut Vec<(String, Value)>, key: String, value: Value, move_to_end: bool) {
-    if let Some(index) = map.iter().position(|(seen, _)| *seen == key) {
-        if move_to_end {
-            map.remove(index);
-            map.push((key, value));
-        } else {
-            map[index].1 = value;
-        }
-    } else {
-        map.push((key, value));
-    }
+/// `delete` + `set`, which leaves a hole the values skip). Indexed, as
+/// scanning every saved record for each imported one is quadratic on
+/// histories with tens of thousands of entries.
+#[derive(Default)]
+struct OrderedMap {
+    entries: Vec<Option<(String, Value)>>,
+    index: HashMap<String, usize>,
 }
 
-fn map_values(map: Vec<(String, Value)>) -> Vec<Value> {
-    map.into_iter().map(|(_, value)| value).collect()
+impl OrderedMap {
+    fn set(&mut self, key: String, value: Value, move_to_end: bool) {
+        match self.index.get(&key).copied() {
+            Some(at) if !move_to_end => {
+                self.entries[at].as_mut().unwrap().1 = value;
+            }
+            Some(at) => {
+                self.entries[at] = None;
+                self.index.insert(key.clone(), self.entries.len());
+                self.entries.push(Some((key, value)));
+            }
+            None => {
+                self.index.insert(key.clone(), self.entries.len());
+                self.entries.push(Some((key, value)));
+            }
+        }
+    }
+
+    fn get(&self, key: &str) -> Option<&Value> {
+        self.index
+            .get(key)
+            .and_then(|at| self.entries[*at].as_ref())
+            .map(|(_, value)| value)
+    }
+
+    fn values(self) -> Vec<Value> {
+        self.entries
+            .into_iter()
+            .flatten()
+            .map(|(_, value)| value)
+            .collect()
+    }
 }
 
 /// Canonical map key for a JSON value used as a JS `Map`/`Set` key.
@@ -685,18 +710,18 @@ pub fn merge_backup_profile(current: Option<&Value>, imported: &Value) -> Value 
     let Some(current) = current else {
         return with_profile_separation(imported, None);
     };
-    let mut subscriptions: Vec<(String, Value)> = Vec::new();
+    let mut subscriptions = OrderedMap::default();
     for channel in subscriptions_of(current)
         .into_iter()
         .chain(subscriptions_of(imported))
     {
         let key = value_key(get(&channel, "id").unwrap_or(&Value::Null));
-        map_set(&mut subscriptions, key, channel, false);
+        subscriptions.set(key, channel, false);
     }
     let mut merged = spread(current, imported);
     merged.as_object_mut().unwrap().insert(
         "subscriptions".to_owned(),
-        Value::Array(map_values(subscriptions)),
+        Value::Array(subscriptions.values()),
     );
     with_profile_separation(&merged, Some(current))
 }
@@ -1438,7 +1463,7 @@ const OPTIONAL_HISTORY_KEYS: [&str; 8] = [
 /// The watch history export. Each record's latest row wins; only the
 /// keys history saves are kept.
 pub fn convert_freetube_watch_history(rows: &[Value]) -> ImportResult {
-    let mut history_items: Vec<(String, Value)> = Vec::new();
+    let mut history_items = OrderedMap::default();
     let mut unknown_keys: Vec<String> = Vec::new();
     let mut skipped = 0;
     for row in rows {
@@ -1468,14 +1493,9 @@ pub fn convert_freetube_watch_history(rows: &[Value]) -> ImportResult {
             history_object.insert("description".to_owned(), json!(""));
         }
         let key = value_key(history_object.get("videoId").unwrap());
-        map_set(
-            &mut history_items,
-            key,
-            Value::Object(history_object),
-            false,
-        );
+        history_items.set(key, Value::Object(history_object), false);
     }
-    import_result(map_values(history_items), skipped, unknown_keys)
+    import_result(history_items.values(), skipped, unknown_keys)
 }
 
 /// The search history export (`parseExportedSearchHistoryEntry` per row).
@@ -1536,7 +1556,7 @@ pub fn convert_invidious_watch_history(data: &Value, now: i64) -> ImportResult {
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
-    let mut records: Vec<(String, Value)> = Vec::new();
+    let mut records = OrderedMap::default();
     let mut skipped = 0;
     // Invidious has no watch times; spacing them keeps the newest last
     // entry on top.
@@ -1546,8 +1566,7 @@ pub fn convert_invidious_watch_history(data: &Value, now: i64) -> ImportResult {
             continue;
         }
         let video_id = video_id.as_str().unwrap();
-        map_set(
-            &mut records,
+        records.set(
             video_id.to_owned(),
             history_record(
                 video_id,
@@ -1557,7 +1576,7 @@ pub fn convert_invidious_watch_history(data: &Value, now: i64) -> ImportResult {
             true,
         );
     }
-    import_result(map_values(records), skipped, Vec::new())
+    import_result(records.values(), skipped, Vec::new())
 }
 
 pub fn convert_invidious_playlists(data: &Value, now: i64) -> ImportResult {
@@ -1803,7 +1822,7 @@ pub fn convert_libretube_watch_history(data: &Value, now: i64) -> ImportResult {
         .unwrap_or_default();
     // LibreTube backs up its history oldest first and has no watch
     // times, so spaced times keep its newest entry on top.
-    let mut history_items: Vec<(String, Value)> = Vec::new();
+    let mut history_items = OrderedMap::default();
     let mut skipped = 0;
     for (index, item) in watch_history.iter().enumerate() {
         let Some(video_id) = get(item, "videoId").and_then(Value::as_str) else {
@@ -1832,8 +1851,7 @@ pub fn convert_libretube_watch_history(data: &Value, now: i64) -> ImportResult {
         let time_watched = spaced_time(watch_history.len(), now, index);
         let title = get(item, "title").cloned().unwrap_or(json!(""));
         let author = get(item, "uploader").cloned().unwrap_or(json!(""));
-        map_set(
-            &mut history_items,
+        history_items.set(
             video_id.to_owned(),
             history_record(
                 video_id,
@@ -1867,7 +1885,7 @@ pub fn convert_libretube_watch_history(data: &Value, now: i64) -> ImportResult {
             false,
         );
     }
-    import_result(map_values(history_items), skipped, Vec::new())
+    import_result(history_items.values(), skipped, Vec::new())
 }
 
 fn with_add_times(videos: Vec<Value>, now: i64) -> Vec<Value> {
@@ -1995,7 +2013,7 @@ pub fn convert_libretube_search_history(data: &Value, now: i64) -> ImportResult 
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
-    let mut queries: Vec<(String, Value)> = Vec::new();
+    let mut queries = OrderedMap::default();
     let mut skipped = 0;
     for (index, item) in search_history.iter().enumerate() {
         let query = if is_record(item) {
@@ -2010,8 +2028,7 @@ pub fn convert_libretube_search_history(data: &Value, now: i64) -> ImportResult 
             skipped += 1;
             continue;
         }
-        map_set(
-            &mut queries,
+        queries.set(
             query.to_owned(),
             object(vec![
                 ("_id", json!(query)),
@@ -2024,7 +2041,7 @@ pub fn convert_libretube_search_history(data: &Value, now: i64) -> ImportResult 
             true,
         );
     }
-    import_result(map_values(queries), skipped, Vec::new())
+    import_result(queries.values(), skipped, Vec::new())
 }
 
 // Google Takeout (`takeout.js`)
@@ -2071,7 +2088,7 @@ fn parse_date_ms(text: &str) -> Option<i64> {
     let mut rest = &text[16..];
     if let Some(seconds) = rest.strip_prefix(':') {
         let second: i64 = seconds.get(..2)?.parse().ok()?;
-        if second > 60 {
+        if second > 59 {
             return None;
         }
         millis += second * 1000;
@@ -2099,12 +2116,20 @@ fn parse_date_ms(text: &str) -> Option<i64> {
         Some(offset) => (1, offset),
         None => (-1, rest.strip_prefix('-')?),
     };
-    let offset = offset.replace(':', "");
-    if offset.len() != 4 || !offset.bytes().all(|byte| byte.is_ascii_digit()) {
+    // `+hh:mm` or `+hhmm`, within a day, as `Date.parse` accepts.
+    let offset = match offset.as_bytes() {
+        [_, _, b':', _, _] | [_, _, _, _] => offset.replace(':', ""),
+        _ => return None,
+    };
+    if !offset.bytes().all(|byte| byte.is_ascii_digit()) {
         return None;
     }
-    let offset_ms =
-        (offset[..2].parse::<i64>().ok()? * 3600 + offset[2..].parse::<i64>().ok()? * 60) * 1000;
+    let offset_hour: i64 = offset[..2].parse().ok()?;
+    let offset_minute: i64 = offset[2..].parse().ok()?;
+    if offset_hour > 23 || offset_minute > 59 {
+        return None;
+    }
+    let offset_ms = (offset_hour * 3600 + offset_minute * 60) * 1000;
     Some(millis - sign * offset_ms)
 }
 
@@ -2473,13 +2498,21 @@ fn parse_opml_feeds(content: &str) -> Vec<(String, Option<String>, Vec<String>)>
     }
     markup.push_str(rest);
     let lower = markup.to_ascii_lowercase();
-    let Some(body) = lower.find("<body").filter(|index| {
-        lower[index + 5..]
+    // The first `<body` that opens the body, not e.g. a `<bodyx>` before it.
+    let mut search_from = 0;
+    let body = loop {
+        let Some(found) = lower[search_from..].find("<body") else {
+            return Vec::new();
+        };
+        let index = search_from + found;
+        if lower[index + 5..]
             .chars()
             .next()
             .is_some_and(|next| next.is_whitespace() || next == '>')
-    }) else {
-        return Vec::new();
+        {
+            break index;
+        }
+        search_from = index + 5;
     };
     let markup = &markup[body..];
     let lower = markup.to_ascii_lowercase();
@@ -2511,7 +2544,8 @@ fn parse_opml_feeds(content: &str) -> Vec<(String, Option<String>, Vec<String>)>
         let tag = &markup[start..start + tag_end + 1];
         position = start + tag_end + 1;
         let boundary = after.chars().next();
-        if !matches!(boundary, Some(c) if c.is_whitespace() || c == '/' || c == '>') {
+        // The source's `\b` after "outline": not a word character.
+        if !boundary.is_some_and(|c| !(c.is_ascii_alphanumeric() || c == '_')) {
             continue;
         }
         // Attribute name="value" / name='value' pairs.
@@ -2877,26 +2911,30 @@ pub fn convert_newpipe_watch_history(tables: &Map<String, Value>) -> Vec<Value> 
             )
         })
         .collect();
-    let mut last_watched: Vec<(String, f64)> = Vec::new();
+    let mut last_watched: HashMap<String, f64> = HashMap::new();
+    let mut watched_order: Vec<String> = Vec::new();
     for entry in table_rows(tables, "stream_history") {
         let stream_id = row_key(get(entry, "stream_id"));
         if let Some(access_date) = finite_num(get(entry, "access_date")) {
             if streams.contains_key(&stream_id) {
-                match last_watched.iter_mut().find(|(seen, _)| *seen == stream_id) {
-                    Some((_, seen)) if access_date > *seen => *seen = access_date,
+                match last_watched.get_mut(&stream_id) {
+                    Some(seen) if access_date > *seen => *seen = access_date,
                     Some(_) => {}
-                    None => last_watched.push((stream_id, access_date)),
+                    None => {
+                        watched_order.push(stream_id.clone());
+                        last_watched.insert(stream_id, access_date);
+                    }
                 }
             }
         }
     }
-    let mut records: Vec<(String, Value)> = Vec::new();
-    for (stream_id, time_watched) in last_watched {
+    let mut records = OrderedMap::default();
+    for stream_id in watched_order {
+        let time_watched = last_watched[&stream_id];
         let stream = &streams[&stream_id];
         let seen_time = records
-            .iter()
-            .find(|(seen, _)| *seen == stream.video_id)
-            .and_then(|(_, record)| finite_num(get(record, "timeWatched")));
+            .get(&stream.video_id)
+            .and_then(|record| finite_num(get(record, "timeWatched")));
         if seen_time.is_some_and(|seen| seen > time_watched) {
             continue;
         }
@@ -2910,8 +2948,7 @@ pub fn convert_newpipe_watch_history(tables: &Map<String, Value>) -> Vec<Value> 
         } else {
             stream.length_seconds.unwrap_or(0.0)
         };
-        map_set(
-            &mut records,
+        records.set(
             stream.video_id.clone(),
             history_record(
                 &stream.video_id,
@@ -2943,7 +2980,7 @@ pub fn convert_newpipe_watch_history(tables: &Map<String, Value>) -> Vec<Value> 
             false,
         );
     }
-    map_values(records)
+    records.values()
 }
 
 /// Local playlists with their YouTube videos in NewPipe's order.
@@ -3009,7 +3046,8 @@ pub fn convert_newpipe_playlists(tables: &Map<String, Value>, now: i64) -> Vec<V
 
 /// Each YouTube search once, with its latest time.
 pub fn convert_newpipe_search_history(tables: &Map<String, Value>) -> Vec<Value> {
-    let mut searches: Vec<(String, f64)> = Vec::new();
+    let mut searches: HashMap<String, f64> = HashMap::new();
+    let mut search_order: Vec<String> = Vec::new();
     for entry in table_rows(tables, "search_history") {
         let query = if finite_num(get(entry, "service_id")) == Some(YOUTUBE_SERVICE_ID) {
             text_field(entry, "search").trim().to_owned()
@@ -3018,17 +3056,21 @@ pub fn convert_newpipe_search_history(tables: &Map<String, Value>) -> Vec<Value>
         };
         if let Some(creation_date) = finite_num(get(entry, "creation_date")) {
             if !query.is_empty() {
-                match searches.iter_mut().find(|(seen, _)| *seen == query) {
-                    Some((_, seen)) if creation_date > *seen => *seen = creation_date,
+                match searches.get_mut(&query) {
+                    Some(seen) if creation_date > *seen => *seen = creation_date,
                     Some(_) => {}
-                    None => searches.push((query, creation_date)),
+                    None => {
+                        search_order.push(query.clone());
+                        searches.insert(query, creation_date);
+                    }
                 }
             }
         }
     }
-    searches
+    search_order
         .into_iter()
-        .map(|(query, last_updated_at)| {
+        .map(|query| {
+            let last_updated_at = searches[&query];
             object(vec![
                 ("_id", json!(query.clone())),
                 ("query", json!(query)),
@@ -3778,6 +3820,29 @@ mod tests {
             parse_takeout_subscriptions("subscriptions.json", &json_export).unwrap();
         assert_eq!(subscriptions[0]["thumbnail"], "a.png");
         assert!(parse_takeout_subscriptions("subscriptions.json", "[{}]").is_err());
+    }
+
+    #[test]
+    fn takeout_rejects_times_date_parse_rejects_and_finds_the_real_body() {
+        // `Date.parse` rejects these, so the records are skipped, not
+        // imported with a shifted watch time.
+        for time in ["2025-01-01T10:00:00+99:99", "2025-01-01T10:00:60Z"] {
+            let history = parse_takeout_watch_history(&[json!({
+                "title": "Watched First",
+                "titleUrl": "https://www.youtube.com/watch?v=aaaaaaaaaaa",
+                "time": time, "products": ["YouTube"]
+            })]);
+            assert_eq!(history.records.len(), 0, "{time}");
+            assert_eq!(history.skipped, 1, "{time}");
+        }
+        // A `<bodyx>` before the body does not hide the subscriptions.
+        let opml = "<opml><bodyx>junk</bodyx><body>\
+            <outline text=\"Channel A\" type=\"rss\" \
+              xmlUrl=\"https://www.youtube.com/feeds/videos.xml?channel_id=UCaaaaaaaaaaaaaaaaaaaaaa\"/>\
+            </body></opml>";
+        let subscriptions = parse_takeout_subscriptions("subscriptions.opml", opml).unwrap();
+        assert_eq!(subscriptions.len(), 1);
+        assert_eq!(subscriptions[0]["name"], "Channel A");
     }
 
     #[test]
