@@ -126,12 +126,16 @@ impl UmpState {
 }
 
 /// The one cast slot. `Starting` reserves it while the proxy starts
-/// and the SOAP actions run, so a second start or a stop cannot
-/// interleave with a half-started cast; `Active` owns the media
+/// and the SOAP actions run, so a second start cannot interleave
+/// with a half-started cast; a stop during `Starting` sets the
+/// cancel flag instead, and the start checks it between SOAP
+/// actions (sending Stop itself if the device already holds the
+/// URI) before it may become `Active`. `Active` owns the media
 /// proxy, which stops with the cast.
 enum CastSlot {
     Starting {
         device_id: String,
+        cancel: Arc<AtomicBool>,
     },
     Active {
         device_id: String,
@@ -1007,6 +1011,15 @@ fn download_start_inner(
     file_name: Option<String>,
 ) -> Result<Value, String> {
     use tauri::Manager;
+    // Bound the strings the job remembers and echoes back in
+    // every snapshot; signed media URLs fit far under this.
+    if url.chars().count() > 16_384
+        || file_name
+            .as_deref()
+            .is_some_and(|name| name.chars().count() > 4_096)
+    {
+        return Err("download request is too large".to_string());
+    }
     let parsed = native_media::parse_http_url(&url)?;
     let dir = app
         .path()
@@ -1250,9 +1263,21 @@ async fn cast_discover(
     let cast_devices = Arc::clone(&state.cast_devices);
     let selected_cast_device = Arc::clone(&state.selected_cast_device);
     let active_cast = Arc::clone(&state.active_cast);
-    let devices = tauri::async_runtime::spawn_blocking(discover_dlna_devices)
-        .await
-        .map_err(|e| e.to_string())??;
+    // One discovery round at a time, like the mDNS browse in
+    // `cast_discovery`: each round sends an SSDP search and
+    // fetches up to 32 device descriptions, so overlapping
+    // rounds multiply LAN traffic and description fetches for
+    // the same picker list. The guard rides into the blocking
+    // thread, so it is held until the round really ends.
+    let Some(guard) = DlnaDiscoveryGuard::try_acquire() else {
+        return Err("cast discovery already in progress".to_string());
+    };
+    let devices = tauri::async_runtime::spawn_blocking(move || {
+        let _guard = guard;
+        discover_dlna_devices()
+    })
+    .await
+    .map_err(|e| e.to_string())??;
     let list = devices
         .iter()
         .map(|device| {
@@ -1272,9 +1297,8 @@ async fn cast_discover(
     // even if it missed this round or its address moved since.
     let active_id = match active_cast.lock() {
         Ok(active) => match &*active {
-            Some(CastSlot::Starting { device_id }) | Some(CastSlot::Active { device_id, .. }) => {
-                Some(device_id.clone())
-            }
+            Some(CastSlot::Starting { device_id, .. })
+            | Some(CastSlot::Active { device_id, .. }) => Some(device_id.clone()),
             None => None,
         },
         Err(_) => None,
@@ -1296,6 +1320,25 @@ async fn cast_discover(
         }
     }
     Ok(list)
+}
+
+/// The one running DLNA discovery round; see `cast_discover`.
+struct DlnaDiscoveryGuard(&'static AtomicBool);
+
+impl DlnaDiscoveryGuard {
+    fn try_acquire() -> Option<Self> {
+        static RUNNING: AtomicBool = AtomicBool::new(false);
+        RUNNING
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok()
+            .map(|_| Self(&RUNNING))
+    }
+}
+
+impl Drop for DlnaDiscoveryGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
 }
 
 fn discover_dlna_devices() -> Result<Vec<DlnaDevice>, String> {
@@ -1337,20 +1380,42 @@ fn discover_dlna_devices() -> Result<Vec<DlnaDevice>, String> {
             Err(_) => break,
         }
     }
+    // Fetch the descriptions in parallel under one short
+    // budget each: sequentially, 32 locations that accept and
+    // then trickle (or never answer) held discovery for the
+    // generic 60-second read timeout apiece. Parallel with a
+    // 3-second whole-exchange budget, the fetch phase costs
+    // about one budget however many locations answered.
+    let locations: Vec<(String, String)> = locations.into_iter().collect();
     let mut devices = Vec::new();
-    for (location, sender_ip) in locations {
-        let Ok((status, body)) = native_media::http_request("GET", &location, &[], None, 256_000)
-        else {
-            continue;
-        };
-        if !(200..300).contains(&status) {
-            continue;
+    std::thread::scope(|scope| {
+        let fetches: Vec<_> = locations
+            .iter()
+            .map(|(location, sender_ip)| {
+                scope.spawn(move || {
+                    let (status, body) = native_media::http_request_timeout(
+                        "GET",
+                        location,
+                        &[],
+                        None,
+                        256_000,
+                        Duration::from_secs(3),
+                    )
+                    .ok()?;
+                    if !(200..300).contains(&status) {
+                        return None;
+                    }
+                    let description = String::from_utf8_lossy(&body);
+                    native_media::parse_dlna_device(&description, location, sender_ip)
+                })
+            })
+            .collect();
+        for fetch in fetches {
+            if let Ok(Some(device)) = fetch.join() {
+                devices.push(device);
+            }
         }
-        let description = String::from_utf8_lossy(&body);
-        if let Some(device) = native_media::parse_dlna_device(&description, &location, &sender_ip) {
-            devices.push(device);
-        }
-    }
+    });
     devices.sort_by(|a, b| a.name.cmp(&b.name));
     Ok(devices)
 }
@@ -1427,6 +1492,13 @@ async fn cast_start(
     }
     let cast_devices = Arc::clone(&state.cast_devices);
     let active_cast = Arc::clone(&state.active_cast);
+    if media_url.chars().count() > 16_384
+        || audio_url
+            .as_deref()
+            .is_some_and(|url| url.chars().count() > 16_384)
+    {
+        return Err("cast media URL is too long".to_string());
+    }
     native_media::parse_http_url(&media_url)?;
     if let Some(audio_url) = &audio_url {
         native_media::parse_http_url(audio_url)?;
@@ -1457,6 +1529,7 @@ async fn cast_start(
                 .to_string()
         })?
     };
+    let cancel = Arc::new(AtomicBool::new(false));
     {
         let mut active = active_cast.lock().map_err(|e| e.to_string())?;
         if active.is_some() {
@@ -1464,6 +1537,7 @@ async fn cast_start(
         }
         *active = Some(CastSlot::Starting {
             device_id: device.id.clone(),
+            cancel: Arc::clone(&cancel),
         });
     }
     let started = start_cast(
@@ -1475,9 +1549,28 @@ async fn cast_start(
         start_seconds.unwrap_or(0.0),
         duration_seconds.unwrap_or(0.0),
         &title,
+        &cancel,
     )
     .await;
     match started {
+        Ok(proxy) if cancel.load(Ordering::Relaxed) => {
+            // A stop landed after the last in-start check but
+            // before the slot could become Active. The slot
+            // stays Starting while Stop runs, so the waiting
+            // stop (and any new start) cannot race it; then
+            // the slot frees and this start reports cancelled.
+            proxy.stop();
+            let stop_device = device.clone();
+            let _ = tauri::async_runtime::spawn_blocking(move || {
+                avtransport(&stop_device, "Stop", &[("InstanceID", "0")])
+            })
+            .await;
+            if let Ok(mut active) = active_cast.lock() {
+                *active = None;
+            }
+            let _ = tray::cast_power_save_sync(&app, tray::DLNA_CAST_POWER_SAVE_HOLDER, false);
+            Err("cast start cancelled".to_string())
+        }
         Ok(proxy) => {
             let Ok(mut active) = active_cast.lock() else {
                 // Poisoned lock: dropping the proxy stops it rather
@@ -1519,6 +1612,7 @@ async fn start_cast(
     start_seconds: f64,
     duration_seconds: f64,
     title: &str,
+    cancel: &Arc<AtomicBool>,
 ) -> Result<CastMediaProxy, String> {
     let proxy = native_media::start_cast_media_proxy(
         Some(CastStream {
@@ -1537,7 +1631,13 @@ async fn start_cast(
     let proxy_url = proxy.url.clone();
     let cast_device = device.clone();
     let title = title.to_string();
+    // Share the caller's flag, not a snapshot of it: a stop
+    // during the SOAP actions must be seen between them.
+    let cancel = Arc::clone(cancel);
     let result = tauri::async_runtime::spawn_blocking(move || {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("cast start cancelled".to_string());
+        }
         let metadata = native_media::dlna_metadata(&title, &proxy_url);
         avtransport(
             &cast_device,
@@ -1548,11 +1648,22 @@ async fn start_cast(
                 ("CurrentURIMetaData", &metadata),
             ],
         )?;
+        // From here the device holds the URI, so a cancelled
+        // start sends Stop itself instead of leaving the
+        // device pointed at a proxy that is about to die.
+        if cancel.load(Ordering::Relaxed) {
+            let _ = avtransport(&cast_device, "Stop", &[("InstanceID", "0")]);
+            return Err("cast start cancelled".to_string());
+        }
         if let Err(error) =
             avtransport(&cast_device, "Play", &[("InstanceID", "0"), ("Speed", "1")])
         {
             let _ = avtransport(&cast_device, "Stop", &[("InstanceID", "0")]);
             return Err(error);
+        }
+        if cancel.load(Ordering::Relaxed) {
+            let _ = avtransport(&cast_device, "Stop", &[("InstanceID", "0")]);
+            return Err("cast start cancelled".to_string());
         }
         Ok::<(), String>(())
     })
@@ -1582,6 +1693,69 @@ async fn cast_stop(
     }
     let cast_devices = Arc::clone(&state.cast_devices);
     let active_cast = Arc::clone(&state.active_cast);
+    // A stop during Starting cancels the start and waits for
+    // it to unwind (its SOAP actions are budget-bounded, so
+    // this ends): the start sends Stop itself once the device
+    // holds the URI, then frees the slot. If the start wins
+    // the race and becomes Active first, fall through to the
+    // normal stop below.
+    loop {
+        let starting = {
+            let active = active_cast.lock().map_err(|e| e.to_string())?;
+            match &*active {
+                Some(CastSlot::Starting { device_id, cancel }) => {
+                    cancel.store(true, Ordering::Relaxed);
+                    Some(device_id.clone())
+                }
+                _ => None,
+            }
+        };
+        let Some(device_id) = starting else { break };
+        let wait_cast = Arc::clone(&active_cast);
+        let settled = tauri::async_runtime::spawn_blocking(move || {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            loop {
+                match wait_cast.lock() {
+                    Ok(active) if matches!(&*active, Some(CastSlot::Starting { .. })) => {}
+                    Ok(_) => return true,
+                    Err(_) => return false,
+                }
+                if Instant::now() >= deadline {
+                    return false;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+        if !settled {
+            return Err(
+                "cast is still starting; the stop was recorded and takes effect as it unwinds"
+                    .to_string(),
+            );
+        }
+        let still_active = {
+            let active = active_cast.lock().map_err(|e| e.to_string())?;
+            // Only this start becoming Active falls through;
+            // a different cast that somehow started since is
+            // not this stop's to kill.
+            matches!(
+                &*active,
+                Some(CastSlot::Active { device_id: active_id, .. }) if *active_id == device_id
+            )
+        };
+        if !still_active {
+            let _ = tray::cast_power_save_sync(&app, tray::DLNA_CAST_POWER_SAVE_HOLDER, false);
+            let device = {
+                let known = cast_devices.lock().map_err(|e| e.to_string())?;
+                known.get(&device_id).cloned()
+            };
+            return Ok(serde_json::json!({
+                "deviceId": device_id,
+                "deviceName": device.map(|device| device.name).unwrap_or_default(),
+            }));
+        }
+    }
     let slot = {
         let mut active = active_cast.lock().map_err(|e| e.to_string())?;
         match &*active {
@@ -1623,7 +1797,10 @@ async fn cast_stop(
 fn avtransport(device: &DlnaDevice, action: &str, fields: &[(&str, &str)]) -> Result<(), String> {
     let body = native_media::avtransport_body(&device.service_type, action, fields);
     let soap_action = format!("\"{}#{action}\"", device.service_type);
-    let (status, _) = native_media::http_request(
+    // One SOAP action, one short whole-exchange budget: a
+    // device that accepts and trickles must not hold a start
+    // or stop for the generic 60-second read timeout.
+    let (status, _) = native_media::http_request_timeout(
         "POST",
         &device.control_url,
         &[
@@ -1632,6 +1809,7 @@ fn avtransport(device: &DlnaDevice, action: &str, fields: &[(&str, &str)]) -> Re
         ],
         Some(body.as_bytes()),
         256_000,
+        Duration::from_secs(5),
     )?;
     if (200..300).contains(&status) {
         Ok(())

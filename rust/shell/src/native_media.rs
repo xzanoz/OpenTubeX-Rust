@@ -561,6 +561,22 @@ pub fn http_request(
     http_request_deadline(method, url, headers, body, max_body, READ_TIMEOUT)
 }
 
+/// `http_request` with a caller-chosen budget for the whole
+/// exchange (connect, request, response head, and body), for
+/// callers fanning out to many LAN devices or driving one
+/// device action: a peer that trickles or never answers must
+/// not hold the caller for the generic read timeout.
+pub fn http_request_timeout(
+    method: &str,
+    url: &str,
+    headers: &[(&str, &str)],
+    body: Option<&[u8]>,
+    max_body: usize,
+    timeout: Duration,
+) -> Result<(u16, Vec<u8>), String> {
+    http_request_deadline(method, url, headers, body, max_body, timeout)
+}
+
 fn http_request_deadline(
     method: &str,
     url: &str,
@@ -573,21 +589,33 @@ fn http_request_deadline(
     if parsed.is_https() {
         return Err("device URLs must be plain http on the local network".to_string());
     }
-    let mut response = open_http(&parsed, method, headers, body, None)?;
-    // Device bodies are small (a description or a SOAP reply), so
-    // the whole body gets one budget: trickling bytes must not
-    // hold the caller past it.
+    // One budget for the whole exchange: connect, response
+    // head, and body. Device bodies are small (a description
+    // or a SOAP reply), and a peer trickling bytes in any
+    // phase must not hold the caller past the budget.
     let deadline = Instant::now() + budget;
+    let mut response = open_http_deadline(&parsed, method, headers, body, None, Some(deadline))?;
     let mut out = Vec::new();
     let mut buffer = [0u8; 16 * 1024];
     loop {
-        if Instant::now() >= deadline {
+        let Some(left) = deadline.checked_duration_since(Instant::now()) else {
             return Err("device response timed out".to_string());
+        };
+        // Shrink the socket wait to what is left, so a body
+        // read started just before the deadline cannot block
+        // for the timeout set when the exchange opened.
+        if let Some(socket) = &response.socket {
+            let _ = socket.set_read_timeout(Some(left));
         }
-        let read = response
-            .body
-            .read(&mut buffer)
-            .map_err(|e| format!("device response interrupted: {e}"))?;
+        let read = response.body.read(&mut buffer).map_err(|e| {
+            // The shrunk socket timeout firing is the budget
+            // ending, not an interruption.
+            if Instant::now() >= deadline {
+                "device response timed out".to_string()
+            } else {
+                format!("device response interrupted: {e}")
+            }
+        })?;
         if read == 0 {
             break;
         }
@@ -3254,6 +3282,10 @@ struct HttpResponse {
     status: u16,
     headers: HashMap<String, String>,
     body: Box<dyn Read + Send>,
+    /// Clone of the plain-HTTP socket, so a caller with an
+    /// overall budget can shrink the read timeout as the
+    /// budget runs down. `None` for HTTPS (ureq owns it).
+    socket: Option<TcpStream>,
 }
 
 impl HttpResponse {
@@ -3279,6 +3311,32 @@ fn open_http(
     body: Option<&[u8]>,
     pinned: Option<&[SocketAddr]>,
 ) -> Result<HttpResponse, String> {
+    open_http_deadline(url, method, headers, body, pinned, None)
+}
+
+/// `open_http` bounded by an overall `deadline` when given:
+/// each connect attempt, the socket timeouts, and the
+/// response-head budget all shrink to what is left of it, so
+/// no phase can stretch the exchange past the deadline by
+/// more than the one socket wait already in flight.
+fn open_http_deadline(
+    url: &ParsedUrl,
+    method: &str,
+    headers: &[(&str, &str)],
+    body: Option<&[u8]>,
+    pinned: Option<&[SocketAddr]>,
+    deadline: Option<Instant>,
+) -> Result<HttpResponse, String> {
+    let remaining = |cap: Duration| -> Result<Duration, String> {
+        match deadline {
+            None => Ok(cap),
+            Some(deadline) => deadline
+                .checked_duration_since(Instant::now())
+                .filter(|left| !left.is_zero())
+                .map(|left| left.min(cap))
+                .ok_or_else(|| "device response timed out".to_string()),
+        }
+    };
     let token = |text: &str| {
         !text.is_empty()
             && text.bytes().all(|b| {
@@ -3326,7 +3384,7 @@ fn open_http(
     let mut last_error = String::new();
     let mut stream = None;
     for address in addresses {
-        match TcpStream::connect_timeout(address, CONNECT_TIMEOUT) {
+        match TcpStream::connect_timeout(address, remaining(CONNECT_TIMEOUT)?) {
             Ok(connected) => {
                 stream = Some(connected);
                 break;
@@ -3337,8 +3395,10 @@ fn open_http(
     let mut stream =
         stream.ok_or_else(|| format!("cannot connect to {}: {last_error}", url.host))?;
     stream
-        .set_read_timeout(Some(READ_TIMEOUT))
-        .and_then(|()| stream.set_write_timeout(Some(CONNECT_TIMEOUT)))
+        .set_read_timeout(Some(remaining(READ_TIMEOUT)?))
+        .map_err(|e| e.to_string())?;
+    stream
+        .set_write_timeout(Some(remaining(CONNECT_TIMEOUT)?))
         .map_err(|e| e.to_string())?;
     // Identity encoding, like the HTTPS client: a gzipped body
     // saved or relayed as-is would corrupt the media file.
@@ -3361,11 +3421,16 @@ fn open_http(
         })
         .map_err(|e| format!("cannot send request: {e}"))?;
 
+    let socket = stream.try_clone().ok();
     let mut reader = BufReader::new(stream);
     // The whole head within READ_TIMEOUT: the per-read socket
     // timeout alone lets a peer trickle one byte at a time and
     // hold a download or proxy handler open indefinitely.
-    let (status, response_headers) = read_headers(&mut reader, Instant::now() + READ_TIMEOUT)?;
+    let head_deadline = match deadline {
+        Some(deadline) => deadline.min(Instant::now() + READ_TIMEOUT),
+        None => Instant::now() + READ_TIMEOUT,
+    };
+    let (status, response_headers) = read_headers(&mut reader, head_deadline)?;
     let chunked = response_headers
         .get("transfer-encoding")
         .is_some_and(|value| value.to_ascii_lowercase().contains("chunked"));
@@ -3383,6 +3448,7 @@ fn open_http(
         status,
         headers: response_headers,
         body,
+        socket,
     })
 }
 
@@ -3477,6 +3543,7 @@ fn open_https(
         status,
         headers,
         body: Box::new(body.into_reader()),
+        socket: None,
     })
 }
 
@@ -3849,10 +3916,33 @@ fn decode_xml_text(text: &str) -> String {
     let mut rest = text;
     while let Some(index) = rest.find('&') {
         out.push_str(&rest[..index]);
-        let Some(end) = rest[index..].find(';') else {
-            break;
+        // A real entity is short (`&quot;`, `&#x10FFFF;`, even
+        // with leading zeros), so only look for the `;` in a
+        // bounded window: work per `&` stays bounded however
+        // the description is shaped, and no `;` within the
+        // bound means this `&` is literal text.
+        let Some(end) = rest.as_bytes()[index..]
+            .iter()
+            .take(33)
+            .position(|byte| *byte == b';')
+        else {
+            out.push('&');
+            rest = &rest[index + 1..];
+            continue;
         };
         let entity = &rest[index + 1..index + end];
+        if entity.is_empty()
+            || !entity
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'#')
+        {
+            // Not entity-shaped (a bare `&` in text, with some
+            // later `;`): literal, and the later entity still
+            // gets its own decode.
+            out.push('&');
+            rest = &rest[index + 1..];
+            continue;
+        }
         let decoded = match entity {
             "amp" => Some('&'),
             "lt" => Some('<'),
@@ -8813,6 +8903,21 @@ mod tests {
     }
 
     #[test]
+    fn xml_text_decoding_is_bounded_and_keeps_unknown_entities() {
+        assert_eq!(decode_xml_text("a &amp; b &#x41; &#66;"), "a & b A B");
+        // Unknown entities stay literal, and a bare `&` with no
+        // nearby `;` is literal too instead of swallowing the
+        // rest of the text into one unknown entity.
+        assert_eq!(decode_xml_text("a &bogus; b"), "a &bogus; b");
+        assert_eq!(
+            decode_xml_text("fish & chips &amp; peas"),
+            "fish & chips & peas"
+        );
+        let flood = "&".repeat(100_000);
+        assert_eq!(decode_xml_text(&flood), flood);
+    }
+
+    #[test]
     fn soap_bodies_escape_values() {
         let body = avtransport_body(
             "urn:schemas-upnp-org:service:AVTransport:1",
@@ -8861,6 +8966,32 @@ mod tests {
         )
         .unwrap_err();
         assert!(error.contains("timed out"), "{error}");
+    }
+
+    #[test]
+    fn http_request_timeout_bounds_the_response_head() {
+        // A peer that accepts and then never sends the head
+        // must hit the caller's budget, not the generic
+        // 60-second read timeout.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            if let Ok((stream, _)) = listener.accept() {
+                std::thread::sleep(Duration::from_millis(500));
+                drop(stream);
+            }
+        });
+        let started = Instant::now();
+        let error = http_request_timeout(
+            "GET",
+            &format!("http://127.0.0.1:{port}/d"),
+            &[],
+            None,
+            64,
+            Duration::from_millis(50),
+        )
+        .unwrap_err();
+        assert!(started.elapsed() < Duration::from_millis(400), "{error}");
     }
 
     #[test]
