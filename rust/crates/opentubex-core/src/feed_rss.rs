@@ -71,6 +71,21 @@ struct Node {
     text: String,
 }
 
+/// Bounds for untrusted feed XML: a real channel feed nests
+/// about six elements and carries 15 entries, so these only
+/// stop abuse.
+const MAX_RSS_DEPTH: usize = 32;
+const MAX_RSS_ENTRIES: usize = 1000;
+const MAX_RSS_TAG_LENGTH: usize = 64 * 1024;
+const MAX_RSS_TEXT_LENGTH: usize = 16 * 1024;
+
+/// The only elements whose text is read; other text
+/// (descriptions and the like) is dropped instead of
+/// accumulated.
+fn keeps_text(local: &str) -> bool {
+    matches!(local, "videoId" | "title" | "published" | "name")
+}
+
 /// Parse feed entries without DOM access or network enrichment.
 pub fn parse_subscription_rss(rss: &str, channel_id: &str) -> Result<RssFeed, RssError> {
     let mut stack: Vec<Node> = Vec::new();
@@ -89,7 +104,12 @@ pub fn parse_subscription_rss(rss: &str, channel_id: &str) -> Result<RssFeed, Rs
             if let Some(cdata) = after.strip_prefix("![CDATA[") {
                 let end = cdata.find("]]>").ok_or(RssError::Malformed)?;
                 if let Some(top) = stack.last_mut() {
-                    top.text.push_str(&cdata[..end]);
+                    if keeps_text(&top.local) {
+                        if top.text.len() + end > MAX_RSS_TEXT_LENGTH {
+                            return Err(RssError::Malformed);
+                        }
+                        top.text.push_str(&cdata[..end]);
+                    }
                 }
                 rest = &cdata[end + 3..];
                 continue;
@@ -101,6 +121,9 @@ pub fn parse_subscription_rss(rss: &str, channel_id: &str) -> Result<RssFeed, Rs
                 continue;
             }
             let end = find_tag_end(after).ok_or(RssError::Malformed)?;
+            if end > MAX_RSS_TAG_LENGTH {
+                return Err(RssError::Malformed);
+            }
             let tag = &after[..end];
             rest = &after[end + 1..];
             if let Some(close) = tag.strip_prefix('/') {
@@ -145,6 +168,9 @@ pub fn parse_subscription_rss(rss: &str, channel_id: &str) -> Result<RssFeed, Rs
             let tag = tag.strip_suffix('/').unwrap_or(tag);
             let (raw_name, attributes) = split_tag(tag);
             let local = local_name(raw_name);
+            if stack.len() >= MAX_RSS_DEPTH {
+                return Err(RssError::Malformed);
+            }
             stack.push(Node {
                 local: local.clone(),
                 text: String::new(),
@@ -156,6 +182,9 @@ pub fn parse_subscription_rss(rss: &str, channel_id: &str) -> Result<RssFeed, Rs
                 feed = true;
             }
             if local == "entry" && stack.len() == 2 {
+                if videos.len() >= MAX_RSS_ENTRIES {
+                    return Err(RssError::Malformed);
+                }
                 entry = Some(Entry::default());
             }
             if let Some(current) = entry.as_mut() {
@@ -192,7 +221,13 @@ pub fn parse_subscription_rss(rss: &str, channel_id: &str) -> Result<RssFeed, Rs
         } else {
             let end = rest.find('<').unwrap_or(rest.len());
             if let Some(top) = stack.last_mut() {
-                top.text.push_str(&decode_entities(&rest[..end]));
+                if keeps_text(&top.local) {
+                    let chunk = decode_entities(&rest[..end]);
+                    if top.text.len() + chunk.len() > MAX_RSS_TEXT_LENGTH {
+                        return Err(RssError::Malformed);
+                    }
+                    top.text.push_str(&chunk);
+                }
             }
             rest = &rest[end..];
         }
@@ -491,6 +526,38 @@ pub fn is_rss_upcoming_premiere_candidate(view_count: ViewCount) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn oversized_feeds_are_rejected_but_long_descriptions_are_not() {
+        let deep = format!("<feed>{}</feed>", "<x>".repeat(64));
+        assert_eq!(
+            parse_subscription_rss(&deep, "UC"),
+            Err(RssError::Malformed)
+        );
+        let entry = "<entry><yt:videoId>v</yt:videoId><title>T</title>\
+                     <published>2026-01-01T00:00:00Z</published></entry>";
+        let many = format!(
+            "<feed><author><name>C</name></author>{}</feed>",
+            entry.repeat(MAX_RSS_ENTRIES + 1)
+        );
+        assert_eq!(
+            parse_subscription_rss(&many, "UC"),
+            Err(RssError::Malformed)
+        );
+        let long_description = format!(
+            "<feed><author><name>C</name></author><entry><yt:videoId>v</yt:videoId>\
+             <title>T</title><published>2026-01-01T00:00:00Z</published>\
+             <media:description>{}</media:description></entry></feed>",
+            "x".repeat(1024 * 1024)
+        );
+        assert_eq!(
+            parse_subscription_rss(&long_description, "UC")
+                .unwrap()
+                .videos
+                .len(),
+            1
+        );
+    }
 
     fn channel_feed(entries: &[(&str, &str, &str)]) -> String {
         let mut feed = String::from(
