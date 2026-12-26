@@ -296,6 +296,45 @@ fn wipe_string(secret: &mut String) {
     wipe(unsafe { secret.as_mut_vec() });
 }
 
+/// Wipes every string in a parsed JSON value, keys
+/// included: a decrypted sync document and its envelope
+/// carry user data and ciphertext in nested strings, and
+/// the parsed copies must not outlive the check that
+/// read them.
+fn wipe_json_value(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::String(text) => wipe_string(text),
+        serde_json::Value::Array(items) => items.iter_mut().for_each(wipe_json_value),
+        serde_json::Value::Object(map) => {
+            for (mut key, mut item) in std::mem::take(map) {
+                wipe_string(&mut key);
+                wipe_json_value(&mut item);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Wipes an invite's secret fields; the type has no
+/// wiping drop of its own, so a copy that dies here
+/// (a refused step, a replaced flow) goes through this.
+fn wipe_invite(invite: &mut PairingInvite) {
+    wipe_string(&mut invite.pairing_secret);
+    wipe_string(&mut invite.recipient_token);
+}
+
+/// Wipes a recipient's secret fields; the private key
+/// wipes itself on drop.
+fn wipe_recipient<K>(recipient: &mut PairingRecipient<K>) {
+    wipe_string(&mut recipient.pairing_secret);
+    wipe_string(&mut recipient.recipient_token);
+}
+
+/// Wipes a request's pairing secret.
+fn wipe_request(request: &mut PairingQrRequest) {
+    wipe_string(&mut request.pairing_secret);
+}
+
 fn is_all_zero(bytes: &[u8]) -> bool {
     bytes.iter().all(|byte| *byte == 0)
 }
@@ -742,14 +781,27 @@ impl PairingTransport for UreqPairingTransport {
         request: &PairingHttpRequest,
     ) -> Result<PairingHttpResponse, PairingExchangeError> {
         use std::io::Read as _;
+        // No caller sends a body with GET or DELETE, and
+        // the builders below would drop one silently: a
+        // body here is a caller bug (it can carry a sealed
+        // payload), so refuse it instead of sending a
+        // different request than the caller built.
+        if matches!(request.method, "GET" | "DELETE") && request.body.is_some() {
+            return Err(PairingExchangeError::InvalidInput);
+        }
         if self.proxy_unusable {
             return Err(PairingExchangeError::Transport);
         }
         let proxy = match &self.proxy {
-            Some(url) => Some(
-                ureq::Proxy::new(&ureq_proxy_url(url))
-                    .map_err(|_| PairingExchangeError::Transport)?,
-            ),
+            Some(url) => {
+                // The rewritten copy carries the proxy
+                // credentials; wipe it once `ureq` has
+                // taken its own.
+                let mut proxy_url = ureq_proxy_url(url);
+                let proxy = ureq::Proxy::new(&proxy_url);
+                wipe_string(&mut proxy_url);
+                Some(proxy.map_err(|_| PairingExchangeError::Transport)?)
+            }
             None => None,
         };
         let config = ureq::Agent::config_builder()
@@ -2262,7 +2314,8 @@ fn approver_device_info(
 /// inflated here (the shell has no gzip decoder), so its
 /// document shape stays the first real sync's to check,
 /// exactly as a corrupt document under the right key
-/// would surface there. Plaintext and key bytes are
+/// would surface there. Plaintext, key bytes, the
+/// parsed envelope, and the decrypted document are
 /// wiped; nothing secret reaches an error or a log.
 fn verify_sync_payload(
     payload: &str,
@@ -2270,9 +2323,20 @@ fn verify_sync_payload(
     context: &str,
     allow_legacy_document: bool,
 ) -> bool {
-    let Ok(envelope) = serde_json::from_str::<serde_json::Value>(payload) else {
+    let Ok(mut envelope) = serde_json::from_str::<serde_json::Value>(payload) else {
         return false;
     };
+    let verified = verify_sync_envelope(&envelope, privacy_key, context, allow_legacy_document);
+    wipe_json_value(&mut envelope);
+    verified
+}
+
+fn verify_sync_envelope(
+    envelope: &serde_json::Value,
+    privacy_key: &str,
+    context: &str,
+    allow_legacy_document: bool,
+) -> bool {
     let version = envelope.get("version").and_then(serde_json::Value::as_u64);
     let kdf = envelope.get("kdf");
     let cipher = envelope.get("cipher");
@@ -2352,31 +2416,36 @@ fn verify_sync_payload(
     // with spaces; parse it as the source does.
     let document = serde_json::from_slice::<serde_json::Value>(&plaintext);
     wipe(&mut plaintext);
-    let Ok(document) = document else {
+    let Ok(mut document) = document else {
         return false;
     };
-    if document.get("version").and_then(serde_json::Value::as_u64) != version {
-        return false;
-    }
-    if document.get("data").is_some() {
-        return true;
-    }
-    allow_legacy_document
-        && version == Some(1)
-        && [
-            "subscriptions",
-            "playlists",
-            "playlistBookmarks",
-            "history",
-            "subscriptionGroups",
-            "playbackSpeeds",
-        ]
-        .iter()
-        .any(|collection| {
-            document
-                .get(collection)
-                .is_some_and(serde_json::Value::is_array)
-        })
+    // The decrypted document is the account's sync data;
+    // read the verdict out, then wipe the parsed copy
+    // instead of dropping it.
+    let verified = if document.get("version").and_then(serde_json::Value::as_u64) != version {
+        false
+    } else if document.get("data").is_some() {
+        true
+    } else {
+        allow_legacy_document
+            && version == Some(1)
+            && [
+                "subscriptions",
+                "playlists",
+                "playlistBookmarks",
+                "history",
+                "subscriptionGroups",
+                "playbackSpeeds",
+            ]
+            .iter()
+            .any(|collection| {
+                document
+                    .get(collection)
+                    .is_some_and(serde_json::Value::is_array)
+            })
+    };
+    wipe_json_value(&mut document);
+    verified
 }
 
 /// Registers a recipient session with the sync server
@@ -2395,19 +2464,31 @@ fn verify_sync_payload(
 /// sealed transfer instead.
 fn register_recipient<T: PairingTransport>(
     state: &PairingFlowState,
-    recipient: PairingRecipient<PairingPrivateKey>,
+    mut recipient: PairingRecipient<PairingPrivateKey>,
     origin: String,
     account_id: Option<String>,
     receiver_qr: bool,
     make_transport: &mut impl FnMut(&str) -> T,
 ) -> Result<serde_json::Value, String> {
-    let request = create_pairing_request(&recipient, &origin)
+    let mut request = create_pairing_request(&recipient, &origin)
         .ok_or_else(|| INVALID_PAIRING_CODE_MESSAGE.to_owned())?;
-    let qr_code = create_pairing_qr_payload(&request)
+    let mut qr_code = create_pairing_qr_payload(&request)
         .ok_or_else(|| INVALID_PAIRING_CODE_MESSAGE.to_owned())?;
-    let comparison_code =
+    let mut comparison_code =
         pairing_comparison_code(&request).ok_or_else(|| INVALID_PAIRING_CODE_MESSAGE.to_owned())?;
-    let replaced = state.begin()?;
+    // A busy refusal drops the just-minted recipient,
+    // request, and codes here; wipe their secrets
+    // instead of dropping the copies.
+    let replaced = match state.begin() {
+        Ok(replaced) => replaced,
+        Err(error) => {
+            wipe_recipient(&mut recipient);
+            wipe_request(&mut request);
+            wipe_string(&mut qr_code);
+            wipe_string(&mut comparison_code);
+            return Err(error);
+        }
+    };
     cancel_replaced(replaced, None, make_transport);
     let registered = (|| {
         let mut client = PairingClient::with_transport(&origin, None, make_transport(&origin))
@@ -2540,13 +2621,23 @@ fn pairing_action_with<T: PairingTransport>(
                 .filter(|origin| !origin.is_empty())
                 .zip(account_id.map(str::trim).filter(|id| !id.is_empty()))
                 .and_then(|(origin, account_id)| create_invite(origin, account_id));
-            let Some((invite, code)) = minted else {
+            let Some((mut invite, mut code)) = minted else {
                 return Err(
                     "Pairing needs a sync account: set the sync server URL and sign in first."
                         .to_owned(),
                 );
             };
-            let replaced = state.begin()?;
+            // A busy refusal drops the just-minted invite
+            // and its code here; wipe both instead of
+            // dropping the copies.
+            let replaced = match state.begin() {
+                Ok(replaced) => replaced,
+                Err(error) => {
+                    wipe_invite(&mut invite);
+                    wipe_string(&mut code);
+                    return Err(error);
+                }
+            };
             cancel_replaced(replaced, None, &mut make_transport);
             state.finish(Some(PairingFlow::Inviter {
                 invite,
@@ -2735,7 +2826,7 @@ fn pairing_action_with<T: PairingTransport>(
             }
         }
         "usePairingCode" if invite == Some(true) => {
-            let invite = code
+            let mut invite = code
                 .and_then(|code| parse_pairing_invite_payload(code.trim()))
                 .ok_or_else(|| INVALID_PAIRING_CODE_MESSAGE.to_owned())?;
             // The invite carries the origin and account;
@@ -2748,13 +2839,21 @@ fn pairing_action_with<T: PairingTransport>(
                 device_name.trim(),
                 device_id,
                 Some(&invite),
-            )
-            .ok_or_else(|| "A device name is required to pair this device.".to_owned())?;
+            );
+            // The recipient carries the invite's secret
+            // and token from here; wipe this copy whatever
+            // happens next, a busy refusal in
+            // `register_recipient` included.
+            let origin = std::mem::take(&mut invite.origin);
+            let account_id = std::mem::take(&mut invite.account_id);
+            wipe_invite(&mut invite);
+            let recipient = recipient
+                .ok_or_else(|| "A device name is required to pair this device.".to_owned())?;
             register_recipient(
                 state,
                 recipient,
-                invite.origin,
-                Some(invite.account_id),
+                origin,
+                Some(account_id),
                 false,
                 &mut make_transport,
             )
@@ -2771,7 +2870,7 @@ fn pairing_action_with<T: PairingTransport>(
             // Every input is validated before
             // the active flow is touched or anything is sent,
             // so a refused approval destroys nothing.
-            let request = code
+            let mut request = code
                 .and_then(|code| parse_pairing_qr_payload(code.trim()))
                 .ok_or_else(|| INVALID_PAIRING_CODE_MESSAGE.to_owned())?;
             // The renderer must name this device's sync
@@ -2835,7 +2934,7 @@ fn pairing_action_with<T: PairingTransport>(
             else {
                 return Err(PAIRING_UNAVAILABLE.to_owned());
             };
-            let comparison_code = pairing_comparison_code(&request)
+            let mut comparison_code = pairing_comparison_code(&request)
                 .ok_or_else(|| INVALID_PAIRING_CODE_MESSAGE.to_owned())?;
             let encrypted_device_info = approver_device_info(
                 &request.recipient_device_name,
@@ -2855,7 +2954,7 @@ fn pairing_action_with<T: PairingTransport>(
             // touched, so an entropy failure refuses
             // without destroying a waiting session; a retry
             // keeps the code its kept claim already chose.
-            let random_code = random_pairing_verification_code(&mut OsEntropy)
+            let mut random_code = random_pairing_verification_code(&mut OsEntropy)
                 .ok_or_else(|| "The pairing approval could not be prepared.".to_owned())?;
 
             // A retry of the same code after a failed seal
@@ -2864,7 +2963,18 @@ fn pairing_action_with<T: PairingTransport>(
             // claiming again would be refused and the other
             // device would wait on a session nobody can
             // approve. Anything else replaces the old flow.
-            let replaced = state.begin()?;
+            // A busy refusal drops the parsed request and
+            // the codes drawn for it here; wipe them
+            // instead of dropping the copies.
+            let replaced = match state.begin() {
+                Ok(replaced) => replaced,
+                Err(error) => {
+                    wipe_request(&mut request);
+                    wipe_string(&mut comparison_code);
+                    wipe_string(&mut random_code);
+                    return Err(error);
+                }
+            };
             let (mut approval, invite_account_id, had_uncertain) = match replaced {
                 Some(PairingFlow::Approver(flow))
                     if flow.bound.request == request
@@ -7838,6 +7948,90 @@ mod tests {
             invalid.send(&request).expect_err("invalid proxy"),
             PairingExchangeError::Transport
         );
+        // A body on GET or DELETE is refused, never
+        // silently dropped: no caller sends one, and the
+        // builders would send a different request than
+        // the caller built.
+        for method in ["GET", "DELETE"] {
+            let mut transport = UreqPairingTransport::default();
+            let request = PairingHttpRequest {
+                method,
+                url: format!("{ORIGIN}/health"),
+                headers: Vec::new(),
+                body: Some("{}".to_owned()),
+                max_response_bytes: 16,
+                timeout_secs: 5,
+            };
+            assert_eq!(
+                transport.send(&request).expect_err("body refused"),
+                PairingExchangeError::InvalidInput
+            );
+        }
+    }
+
+    #[test]
+    fn wipe_json_value_zeroes_nested_strings() {
+        let mut value = serde_json::json!({
+            "ciphertext": "secret",
+            "nested": ["abc", {"key": "value"}],
+            "count": 1,
+        });
+        wipe_json_value(&mut value);
+        assert_eq!(value["ciphertext"], "\0\0\0\0\0\0");
+        assert_eq!(value["nested"][0], "\0\0\0");
+        // Keys are wiped and dropped with their values.
+        assert!(value["nested"][1].as_object().expect("object").is_empty());
+        assert_eq!(value["count"], 1);
+    }
+
+    #[test]
+    fn busy_refusal_sends_nothing_for_new_recipient_or_approver() {
+        // While a step runs, minting a recipient (from an
+        // invite or as a receiver) and approving a scanned
+        // code refuse before anything is sent; the minted
+        // secrets are wiped on that path instead of
+        // dropped, and the running step keeps its slot.
+        let state = PairingFlowState::default();
+        let fake = FlowTransport::default();
+        *state.inner.lock().expect("state") = Some(PairingFlow::Busy);
+        let (_, invite_code) = create_invite(ORIGIN, ACCOUNT_ID).expect("invite");
+        for refused in [
+            flow_action(
+                &state,
+                &fake,
+                "createReceiverPairingCode",
+                None,
+                Some(ORIGIN),
+                None,
+                None,
+            ),
+            flow_action(
+                &state,
+                &fake,
+                "usePairingCode",
+                Some(&invite_code),
+                None,
+                Some(true),
+                None,
+            ),
+            flow_action_approver(
+                &state,
+                &fake,
+                "usePairingCode",
+                Some(&qr_code()),
+                Some(ORIGIN),
+                Some(false),
+                Some(ACCOUNT_ID),
+                approver_inputs(),
+            ),
+        ] {
+            assert!(
+                refused.expect_err("busy").contains("already in progress"),
+                "busy refusal"
+            );
+        }
+        assert!(fake.requests().is_empty());
+        assert!(matches!(&*state.lock(), Some(PairingFlow::Busy)));
     }
 
     #[test]

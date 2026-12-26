@@ -73,7 +73,11 @@ pub fn history_options(history_length: usize, history_index: usize) -> Vec<Histo
         .rev()
         .map(|index| HistoryOption {
             index,
-            value: index as i64 - history_index as i64,
+            // i128 keeps the exact difference when both indexes pass
+            // i64::MAX; a far-off history_index saturates instead of
+            // overflowing the i64 subtraction.
+            value: (index as i128 - history_index as i128).clamp(i64::MIN as i128, i64::MAX as i128)
+                as i64,
             active: index == history_index,
         })
         .collect()
@@ -143,7 +147,9 @@ pub fn clamped_history_index(history_index: i64, kept_length: usize) -> usize {
     if kept_length == 0 {
         return 0;
     }
-    history_index.clamp(0, kept_length as i64 - 1) as usize
+    // Cap the bound at i64::MAX: casting a kept_length past it to i64
+    // wraps negative and clamp would panic on min > max.
+    history_index.clamp(0, (kept_length - 1).min(i64::MAX as usize) as i64) as usize
 }
 
 pub fn kept_history_start(history_length: usize) -> usize {
@@ -241,8 +247,11 @@ pub fn next_tab_index(tab_count: usize, current: Option<usize>) -> Option<usize>
     if tab_count <= 1 {
         return None;
     }
+    // i128: casting an index or count past i64::MAX to i64 wraps, and
+    // the +/- 1 could then overflow.
     Some(
-        (current.map(|index| index as i64).unwrap_or(-1) + 1).rem_euclid(tab_count as i64) as usize,
+        (current.map(|index| index as i128).unwrap_or(-1) + 1).rem_euclid(tab_count as i128)
+            as usize,
     )
 }
 
@@ -251,7 +260,8 @@ pub fn previous_tab_index(tab_count: usize, current: Option<usize>) -> Option<us
         return None;
     }
     Some(
-        (current.map(|index| index as i64).unwrap_or(-1) - 1).rem_euclid(tab_count as i64) as usize,
+        (current.map(|index| index as i128).unwrap_or(-1) - 1).rem_euclid(tab_count as i128)
+            as usize,
     )
 }
 
@@ -312,6 +322,43 @@ mod tests {
         assert_eq!(clamped_history_index(99, 3), 2);
         assert_eq!(clamped_history_index(-1, 3), 0);
         assert_eq!(kept_history_start(150), 50);
+    }
+
+    // On 32-bit targets usize cannot pass i64::MAX, so there is no
+    // extreme case to exercise.
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn extreme_indexes_saturate_instead_of_overflowing() {
+        // history_index just past i64::MAX: exact negative value, no panic.
+        let options = history_options(5, i64::MAX as usize + 1);
+        assert_eq!(options[0].index, 4);
+        assert_eq!(options[0].value, i64::MIN + 4);
+        // Far past the end the value saturates at i64::MIN.
+        let options = history_options(5, usize::MAX);
+        assert!(options.iter().all(|option| option.value == i64::MIN));
+        // Both indexes past i64::MAX but close: exact small difference.
+        let options = history_options(usize::MAX, usize::MAX - 1);
+        assert_eq!(options[0].index, usize::MAX - 1);
+        assert_eq!(options[0].value, 0);
+        assert!(options[0].active);
+        assert_eq!(options.last().map(|option| option.value), Some(-14));
+        // kept_length past i64::MAX must not wrap the clamp bound.
+        assert_eq!(clamped_history_index(5, i64::MAX as usize + 1), 5);
+        assert_eq!(
+            clamped_history_index(i64::MAX, usize::MAX),
+            i64::MAX as usize
+        );
+        // Tab wrap with indexes/counts past i64::MAX.
+        assert_eq!(next_tab_index(3, Some(usize::MAX)), Some(1));
+        assert_eq!(previous_tab_index(3, Some(usize::MAX)), Some(2));
+        assert_eq!(
+            next_tab_index(usize::MAX, Some(i64::MAX as usize)),
+            Some(i64::MAX as usize + 1)
+        );
+        assert_eq!(
+            previous_tab_index(usize::MAX, Some(0)),
+            Some(usize::MAX - 1)
+        );
     }
 
     #[test]

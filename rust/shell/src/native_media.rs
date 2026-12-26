@@ -3940,6 +3940,74 @@ pub fn parse_dlna_device(xml: &str, location: &str, sender_ip: &str) -> Option<D
     })
 }
 
+/// Fetches the descriptions for `(location, sender_ip)` pairs in
+/// parallel, one thread per location under a three-second
+/// whole-exchange budget each: sequentially, locations that
+/// accept and then trickle (or never answer) would hold
+/// discovery for the generic read timeout apiece. A location
+/// whose fetch fails or does not parse as a renderer is
+/// dropped, as before; a thread that cannot be spawned at all
+/// is an error naming the failure, not a panic the caller
+/// surfaces as an opaque join error. Threads already started
+/// are joined before that error returns, so no fetch outlives
+/// the discovery round.
+pub fn fetch_dlna_devices(locations: &[(String, String)]) -> Result<Vec<DlnaDevice>, String> {
+    fetch_dlna_devices_with(
+        locations,
+        |location, sender_ip| {
+            let (status, body) =
+                http_request_timeout("GET", location, &[], None, 256_000, Duration::from_secs(3))
+                    .ok()?;
+            if !(200..300).contains(&status) {
+                return None;
+            }
+            let description = String::from_utf8_lossy(&body);
+            parse_dlna_device(&description, location, sender_ip)
+        },
+        |job| std::thread::Builder::new().spawn(job),
+    )
+}
+
+fn fetch_dlna_devices_with(
+    locations: &[(String, String)],
+    fetch: impl Fn(&str, &str) -> Option<DlnaDevice> + Send + Sync + 'static,
+    mut spawn: impl FnMut(
+        Box<dyn FnOnce() -> Option<DlnaDevice> + Send>,
+    ) -> std::io::Result<std::thread::JoinHandle<Option<DlnaDevice>>>,
+) -> Result<Vec<DlnaDevice>, String> {
+    let fetch = Arc::new(fetch);
+    let mut fetches = Vec::with_capacity(locations.len());
+    let mut spawn_error = None;
+    for (location, sender_ip) in locations {
+        let fetch = Arc::clone(&fetch);
+        let location = location.clone();
+        let sender_ip = sender_ip.clone();
+        // `Builder::spawn` reports a failed thread creation
+        // where `thread::scope`'s spawn panics on it. Stop
+        // spawning more once creation fails; the threads
+        // already running are joined below either way.
+        match spawn(Box::new(move || fetch(&location, &sender_ip))) {
+            Ok(fetch) => fetches.push(fetch),
+            Err(error) => {
+                spawn_error = Some(error);
+                break;
+            }
+        }
+    }
+    let mut devices = Vec::new();
+    for fetch in fetches {
+        if let Ok(Some(device)) = fetch.join() {
+            devices.push(device);
+        }
+    }
+    match spawn_error {
+        Some(error) => Err(format!(
+            "cannot start a DLNA discovery fetch thread: {error}"
+        )),
+        None => Ok(devices),
+    }
+}
+
 pub fn escape_xml(value: &str) -> String {
     value
         .replace('&', "&amp;")
@@ -9114,6 +9182,69 @@ mod tests {
         );
         let foreign = DESCRIPTION.replace("/avt/control", "http://10.0.0.1/avt");
         assert_eq!(parse_dlna_device(&foreign, location, "192.168.1.5"), None);
+    }
+
+    #[test]
+    fn dlna_description_fetches_drop_failures_and_report_spawn_errors() {
+        let locations = vec![
+            (
+                "http://192.168.1.5:8080/desc.xml".to_string(),
+                "192.168.1.5".to_string(),
+            ),
+            (
+                "http://192.168.1.6:8080/desc.xml".to_string(),
+                "192.168.1.6".to_string(),
+            ),
+        ];
+        let device = |location: &str, sender_ip: &str| DlnaDevice {
+            id: location.to_string(),
+            name: sender_ip.to_string(),
+            address: sender_ip.to_string(),
+            control_url: format!("http://{sender_ip}/avt/control"),
+            service_type: "urn:schemas-upnp-org:service:AVTransport:1".to_string(),
+        };
+        // Success keeps location order and drops a location
+        // whose description does not parse, as the scoped
+        // fetches did.
+        let devices = fetch_dlna_devices_with(
+            &locations,
+            move |location, sender_ip| {
+                (sender_ip == "192.168.1.5").then(|| device(location, sender_ip))
+            },
+            |job| std::thread::Builder::new().spawn(job),
+        )
+        .unwrap();
+        assert_eq!(devices.len(), 1);
+        assert_eq!(devices[0].address, "192.168.1.5");
+
+        // A spawn failure is a named error, not a panic, and
+        // the fetch already started is joined before it
+        // returns instead of running past the round.
+        let fetched = Arc::new(AtomicBool::new(false));
+        let fetch_flag = Arc::clone(&fetched);
+        let mut spawns = 0;
+        let error = fetch_dlna_devices_with(
+            &locations,
+            move |location, sender_ip| {
+                fetch_flag.store(true, Ordering::Relaxed);
+                Some(device(location, sender_ip))
+            },
+            move |job| {
+                spawns += 1;
+                if spawns == 1 {
+                    std::thread::Builder::new().spawn(job)
+                } else {
+                    Err(std::io::Error::other("no threads left"))
+                }
+            },
+        )
+        .unwrap_err();
+        assert!(
+            error.contains("cannot start a DLNA discovery fetch thread"),
+            "{error}"
+        );
+        assert!(error.contains("no threads left"), "{error}");
+        assert!(fetched.load(Ordering::Relaxed));
     }
 
     #[test]

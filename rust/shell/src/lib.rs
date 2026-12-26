@@ -1737,35 +1737,7 @@ fn discover_dlna_devices() -> Result<Vec<DlnaDevice>, String> {
     // 3-second whole-exchange budget, the fetch phase costs
     // about one budget however many locations answered.
     let locations: Vec<(String, String)> = locations.into_iter().collect();
-    let mut devices = Vec::new();
-    std::thread::scope(|scope| {
-        let fetches: Vec<_> = locations
-            .iter()
-            .map(|(location, sender_ip)| {
-                scope.spawn(move || {
-                    let (status, body) = native_media::http_request_timeout(
-                        "GET",
-                        location,
-                        &[],
-                        None,
-                        256_000,
-                        Duration::from_secs(3),
-                    )
-                    .ok()?;
-                    if !(200..300).contains(&status) {
-                        return None;
-                    }
-                    let description = String::from_utf8_lossy(&body);
-                    native_media::parse_dlna_device(&description, location, sender_ip)
-                })
-            })
-            .collect();
-        for fetch in fetches {
-            if let Ok(Some(device)) = fetch.join() {
-                devices.push(device);
-            }
-        }
-    });
+    let mut devices = native_media::fetch_dlna_devices(&locations)?;
     devices.sort_by(|a, b| a.name.cmp(&b.name));
     Ok(devices)
 }
