@@ -1032,7 +1032,16 @@ pub struct TwitchChatMessage {
 /// when the line carries no timestamp.
 pub fn parse_twitch_chat_message(line: &str, now_ms: i64) -> Option<TwitchChatMessage> {
     use opentubex_core::external_media_twitch_chat as chat;
+    // One IRC line, tags included, is a few KiB from Twitch; a
+    // frame-sized line is not a message, and parsing it would
+    // copy it into every field below.
+    if line.len() > 16_384 {
+        return None;
+    }
     let (tags, login, text, action) = chat::parse_irc_message(line)?;
+    let cap = |value: String, max: usize| value.chars().take(max).collect::<String>();
+    let text = cap(text, 2000);
+    let login = cap(login, 64);
     let tag = |key: &str| chat::tag_value(&tags, key);
     let name = {
         let display = chat::unescape_tag(tag("display-name"));
@@ -1050,34 +1059,50 @@ pub fn parse_twitch_chat_message(line: &str, now_ms: i64) -> Option<TwitchChatMe
     };
     let color = tag("color").unwrap_or_default();
     Some(TwitchChatMessage {
-        id: chat::sender_id(&tags, &name, &text),
+        id: cap(chat::sender_id(&tags, &name, &text), 512),
         login,
-        name,
+        name: cap(name, 200),
         text,
         action,
-        reply: chat::parse_reply(&tags),
+        reply: chat::parse_reply(&tags).map(|mut reply| {
+            reply.id = cap(reply.id, 512);
+            reply.login = cap(reply.login, 64);
+            reply.name = cap(reply.name, 200);
+            reply.text = cap(reply.text, 2000);
+            reply.thread_id = cap(reply.thread_id, 512);
+            reply
+        }),
         color: if chat::is_chat_color(color) {
             color.to_owned()
         } else {
             String::new()
         },
-        timestamp: chat::sender_timestamp(&tags, now_ms),
-        emotes: opentubex_core::twitch_emotes::parse_twitch_emotes_tag(tag("emotes")),
+        // A stamp outside the calendar stats accept (before the
+        // epoch, past 2200) is a broken tag, not a date.
+        timestamp: chat::sender_timestamp(&tags, now_ms).clamp(0, 7_258_118_400_000),
+        emotes: opentubex_core::twitch_emotes::parse_twitch_emotes_tag(tag("emotes"))
+            .into_iter()
+            .take(100)
+            .collect(),
         badges: opentubex_core::twitch_badges::parse_twitch_badges_tag(if foreign {
             tag("source-badges")
         } else {
             tag("badges")
-        }),
+        })
+        .into_iter()
+        .take(20)
+        .map(|badge| cap(badge, 128))
+        .collect(),
         subscriber_months: badge_info.and_then(chat::subscriber_months),
         source_id: foreign
             .then(|| tag("source-id").filter(|id| !id.is_empty()))
             .flatten()
-            .map(str::to_owned),
+            .map(|id| cap(id.to_owned(), 512)),
         source_room_id,
         first: tag("first-msg") == Some("1"),
         highlighted: tag("msg-id") == Some("highlighted-message"),
         gigantified: tag("msg-id") == Some("gigantified-emote-message"),
-        reward_id: chat::parse_reward_id(&tags),
+        reward_id: chat::parse_reward_id(&tags).map(|id| cap(id, 512)),
         bits: chat::parse_bits(&tags),
     })
 }
@@ -4113,7 +4138,7 @@ pub fn append_twitch_chat_message(
     messages: &mut Vec<TwitchChatMessage>,
     message: TwitchChatMessage,
 ) {
-    if messages.iter().any(|shown| shown.id == message.id) {
+    if message.id.is_empty() || messages.iter().any(|shown| shown.id == message.id) {
         return;
     }
     messages.push(message);
@@ -4156,7 +4181,7 @@ pub fn twitch_chat_join_ack(line: &str, login: &str) -> bool {
         },
         None => line,
     };
-    let mut parts = rest.split(' ');
+    let mut parts = rest.split_whitespace();
     if !parts.next().is_some_and(|prefix| prefix.starts_with(':')) {
         return false;
     }
@@ -4185,13 +4210,16 @@ pub fn twitch_reconnect_delay_ms(attempt: u32) -> u64 {
 }
 
 /// A typed chat message as IRC can carry it (`toChatMessage`):
-/// line breaks become spaces, 500 characters at most, `None`
-/// when nothing is left.
+/// line breaks and other controls become spaces, 500
+/// characters at most, `None` when nothing is left.
 pub fn twitch_chat_draft(text: &str) -> Option<String> {
     let mut flattened = String::with_capacity(text.len());
     let mut in_break = false;
     for c in text.chars() {
-        if c == '\r' || c == '\n' {
+        // Line breaks and every other control (NUL, CTCP's
+        // \x01, bidi overrides) become one space: none of them
+        // may ride into the IRC line the shell sends.
+        if c.is_control() || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}') {
             if !in_break {
                 flattened.push(' ');
             }
@@ -4698,7 +4726,19 @@ mod twitch_chat_socket {
                     // in wire order inside a single update.
                     let mut joined = false;
                     let mut changes: Vec<ChatChange> = Vec::new();
-                    for line in data.split("\r\n") {
+                    // One frame is a burst, not a backlog: past
+                    // these caps the rest waits for no one and
+                    // drops, instead of one frame building an
+                    // unbounded change list (each append and
+                    // removal rescans the shown rows).
+                    for line in data
+                        .split('\n')
+                        .map(|line| line.strip_suffix('\r').unwrap_or(line))
+                        .take(500)
+                    {
+                        if changes.len() >= 500 {
+                            break;
+                        }
                         if let Some(pong) = chat_pong_line(line) {
                             let _ = call(&socket, "send", &[JsValue::from_str(&pong)]);
                             continue;
@@ -6709,6 +6749,29 @@ mod tests {
         ));
         assert!(!twitch_chat_join_ack(
             ":justinfan12345!justinfan12345@justinfan12345.tmi.twitch.tv JOIN #other",
+            "example_1"
+        ));
+
+        // Controls never ride into a sent line, an oversized
+        // line is not a message, and a broken stamp clamps into
+        // the calendar instead of landing before the epoch.
+        assert_eq!(
+            twitch_chat_draft("hi\u{0}\u{1}there\u{202e}").as_deref(),
+            Some("hi there")
+        );
+        let huge = format!(
+            ":ann!ann@ann.tmi.twitch.tv PRIVMSG #example_1 :{}",
+            "x".repeat(20_000)
+        );
+        assert_eq!(parse_twitch_chat_message(&huge, 99), None);
+        let broken = parse_twitch_chat_message(
+            "@id=m9;tmi-sent-ts=-5000 :ann!ann@ann.tmi.twitch.tv PRIVMSG #example_1 :hi",
+            99,
+        )
+        .unwrap();
+        assert_eq!(broken.timestamp, 0);
+        assert!(twitch_chat_join_ack(
+            ":tmi.twitch.tv  ROOMSTATE  #example_1",
             "example_1"
         ));
 

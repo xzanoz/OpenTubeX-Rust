@@ -90,9 +90,14 @@ pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
 pub const MAX_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The per-request budget actually used: the caller's, the
-/// default when none, never past [`MAX_TIMEOUT`].
+/// default when none or zero (a zero budget would fail every
+/// request instantly, as the Innertube and SABR transports also
+/// treat it), never past [`MAX_TIMEOUT`].
 fn bounded_timeout(timeout: Option<Duration>) -> Duration {
-    timeout.unwrap_or(DEFAULT_TIMEOUT).min(MAX_TIMEOUT)
+    match timeout {
+        Some(timeout) if !timeout.is_zero() => timeout.min(MAX_TIMEOUT),
+        _ => DEFAULT_TIMEOUT,
+    }
 }
 
 /// Longest watch page accepted. Real pages are one to two
@@ -1517,6 +1522,9 @@ mod tests {
             transport.seen.borrow()[0].timeout,
             Some(Duration::from_secs(5))
         );
+        // Zero is the default, not an instant failure.
+        assert_eq!(bounded_timeout(Some(Duration::ZERO)), DEFAULT_TIMEOUT);
+        assert_eq!(bounded_timeout(None), DEFAULT_TIMEOUT);
     }
 
     #[test]

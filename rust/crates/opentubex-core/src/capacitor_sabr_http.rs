@@ -51,15 +51,45 @@ pub fn check_sabr_request(
     Ok(())
 }
 
-/// Prepares the headers for the native fetch: a copy of the caller's
-/// headers (the caller's own stay unchanged) with lowercased names, as
-/// `Headers` normalizes them, plus the desktop user agent when the
-/// caller did not set one. An explicit user agent is preserved.
+/// The only headers a SABR POST carries, the same allowlist the
+/// net transport sends (`SABR_HEADERS` in `opentubex-net`) plus
+/// the user agent this module owns. Anything else the caller
+/// passes (`Cookie`, `Authorization`, a smuggled name with spaces
+/// or CRLF) never reaches the native fetch: the stream request
+/// is anonymous by construction.
+const SABR_HEADER_ALLOWLIST: [&str; 4] =
+    ["content-type", "accept-encoding", "accept", "user-agent"];
+
+/// Longest header value kept. The real values are short tokens
+/// and one user-agent string; the cap stops a caller value from
+/// crossing the Capacitor bridge unbounded.
+const MAX_SABR_HEADER_VALUE_BYTES: usize = 2048;
+
+/// Prepares the headers for the native fetch: the allowlisted
+/// caller headers (the caller's own stay unchanged) with
+/// lowercased names, as `Headers` normalizes them, plus the
+/// desktop user agent when the caller did not set a usable one.
+/// An explicit user agent is preserved. The first usable value
+/// of a name wins (a duplicate would merge into an invalid
+/// `content-type` under `Headers`); blank, over-cap, or
+/// control/CRLF-bearing values are dropped, so an empty
+/// user-agent falls back to the desktop one instead of sending
+/// no identity at all.
 pub fn prepare_sabr_headers(headers: &[(String, String)]) -> Vec<(String, String)> {
-    let mut prepared: Vec<(String, String)> = headers
-        .iter()
-        .map(|(name, value)| (name.to_ascii_lowercase(), value.clone()))
-        .collect();
+    let mut prepared: Vec<(String, String)> = Vec::new();
+    for (name, value) in headers {
+        let name = name.to_ascii_lowercase();
+        let value = value.trim();
+        if !SABR_HEADER_ALLOWLIST.contains(&name.as_str())
+            || value.is_empty()
+            || value.len() > MAX_SABR_HEADER_VALUE_BYTES
+            || value.bytes().any(|byte| byte < 0x20 || byte == 0x7f)
+            || prepared.iter().any(|(kept, _)| *kept == name)
+        {
+            continue;
+        }
+        prepared.push((name, value.to_owned()));
+    }
     if !prepared.iter().any(|(name, _)| name == "user-agent") {
         prepared.push(("user-agent".to_owned(), DESKTOP_USER_AGENT.to_owned()));
     }
@@ -222,6 +252,33 @@ mod tests {
         // Mirrors capacitor-sabr-http.test.mjs.
         let prepared = prepare_sabr_headers(&headers(&[("User-Agent", "explicit-client")]));
         assert_eq!(prepared, headers(&[("user-agent", "explicit-client")]));
+    }
+
+    #[test]
+    fn credential_and_smuggled_headers_never_reach_the_native_fetch() {
+        let prepared = prepare_sabr_headers(&headers(&[
+            ("content-type", "application/x-protobuf"),
+            ("Content-Type", "text/html"),
+            ("cookie", "session=secret"),
+            ("Authorization", "Bearer secret"),
+            ("user-agent ", "smuggled"),
+            ("accept", "application/vnd.yt-ump\r\nx-injected: 1"),
+            ("accept-encoding", "identity"),
+            ("user-agent", ""),
+        ]));
+        assert_eq!(
+            prepared,
+            headers(&[
+                ("content-type", "application/x-protobuf"),
+                ("accept-encoding", "identity"),
+                ("user-agent", DESKTOP_USER_AGENT),
+            ])
+        );
+        // An over-cap value is dropped, not truncated into a
+        // different identity.
+        let long_ua = "u".repeat(MAX_SABR_HEADER_VALUE_BYTES + 1);
+        let prepared = prepare_sabr_headers(&[("user-agent".to_owned(), long_ua)]);
+        assert_eq!(prepared, headers(&[("user-agent", DESKTOP_USER_AGENT)]));
     }
 
     #[test]

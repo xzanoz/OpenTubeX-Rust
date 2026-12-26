@@ -634,24 +634,73 @@ pub struct WatchDay {
     pub channels: Vec<ChannelWatch>,
 }
 
+/// One entry per channel id: later names win, seconds sum
+/// (saturating), video keys union under the same cap.
+fn merge_channel_watch(entries: Vec<ChannelWatch>) -> Vec<ChannelWatch> {
+    let mut merged: Vec<ChannelWatch> = Vec::new();
+    let mut index: BTreeMap<String, usize> = BTreeMap::new();
+    for entry in entries {
+        match index.get(&entry.id).map(|at| &mut merged[*at]) {
+            Some(kept) => {
+                if !entry.name.is_empty() {
+                    kept.name = entry.name;
+                }
+                kept.seconds = kept.seconds.saturating_add(entry.seconds);
+                for (slot, extra) in [
+                    (&mut kept.videos, entry.videos),
+                    (&mut kept.completed, entry.completed),
+                ] {
+                    for key in extra {
+                        if slot.len() < 1000 && !slot.contains(&key) {
+                            slot.push(key);
+                        }
+                    }
+                }
+            }
+            None => {
+                index.insert(entry.id.clone(), merged.len());
+                merged.push(entry);
+            }
+        }
+    }
+    merged
+}
+
 /// Reads `{watchSecondsByDate: {date: seconds}, watchChannelsByDate:
 /// {date: [channel]}}` (the store shape) or `{days: [{date, seconds,
 /// channels}]}`. Days come back sorted, seconds clamped at zero.
 pub fn stats_from_value(doc: &Value) -> Vec<WatchDay> {
     let mut by_date: BTreeMap<String, WatchDay> = BTreeMap::new();
-    let channel = |item: &Value| ChannelWatch {
-        id: text(item, "id"),
-        name: text(item, "name"),
-        seconds: number(item, "seconds").unwrap_or(0).max(0),
-        videos: array(item, "videos")
+    // `normalizeChannelWatchTimes`: an entry needs a usable id and
+    // non-negative seconds, names cap at 512 chars, video keys
+    // dedupe. Counts cap too: stats arrive from imports and sync,
+    // and one day naming a million channels or videos is not a
+    // day anyone watched.
+    fn keys(item: &Value, key: &str) -> Vec<String> {
+        let mut seen = HashSet::new();
+        array(item, key)
             .iter()
-            .filter_map(|v| v.as_str().map(str::to_owned))
-            .collect(),
-        completed: array(item, "completed")
-            .iter()
-            .filter_map(|v| v.as_str().map(str::to_owned))
-            .collect(),
-    };
+            .filter_map(Value::as_str)
+            .filter(|key| !key.is_empty() && key.chars().count() <= 2048)
+            .filter(|key| seen.insert((*key).to_owned()))
+            .take(1000)
+            .map(str::to_owned)
+            .collect()
+    }
+    fn channel(item: &Value) -> Option<ChannelWatch> {
+        let id = text(item, "id");
+        let seconds = number(item, "seconds").filter(|seconds| *seconds >= 0)?;
+        (!id.is_empty() && id.chars().count() <= 2048).then(|| ChannelWatch {
+            id,
+            name: text(item, "name").chars().take(512).collect(),
+            seconds,
+            videos: keys(item, "videos"),
+            completed: keys(item, "completed"),
+        })
+    }
+    fn channels(items: &[Value]) -> Vec<ChannelWatch> {
+        merge_channel_watch(items.iter().take(1000).filter_map(channel).collect())
+    }
     if let Some(map) = doc.get("watchSecondsByDate").and_then(Value::as_object) {
         for (date, seconds) in map {
             if parse_date_key(date).is_some() {
@@ -661,15 +710,15 @@ pub fn stats_from_value(doc: &Value) -> Vec<WatchDay> {
         }
     }
     if let Some(map) = doc.get("watchChannelsByDate").and_then(Value::as_object) {
-        for (date, channels) in map {
+        for (date, entries) in map {
             if parse_date_key(date).is_some() {
                 let day = by_date.entry(date.clone()).or_insert_with(|| WatchDay {
                     date: date.clone(),
                     ..Default::default()
                 });
-                day.channels = channels
+                day.channels = entries
                     .as_array()
-                    .map(|items| items.iter().map(&channel).collect())
+                    .map(|items| channels(items))
                     .unwrap_or_default();
             }
         }
@@ -677,17 +726,84 @@ pub fn stats_from_value(doc: &Value) -> Vec<WatchDay> {
     for item in array(doc, "days") {
         let date = text(item, "date");
         if parse_date_key(&date).is_some() {
-            by_date.insert(
-                date.clone(),
-                WatchDay {
-                    date,
-                    seconds: number(item, "seconds").unwrap_or(0).max(0),
-                    channels: array(item, "channels").iter().map(&channel).collect(),
-                },
-            );
+            // The same day in both shapes, or twice in `days`, is
+            // one day reported twice: keep the larger total and
+            // merge the channels instead of the later copy
+            // silently replacing the earlier one.
+            let day = by_date.entry(date.clone()).or_insert_with(|| WatchDay {
+                date: date.clone(),
+                ..Default::default()
+            });
+            day.seconds = day.seconds.max(number(item, "seconds").unwrap_or(0).max(0));
+            let extra = channels(array(item, "channels"));
+            if !extra.is_empty() {
+                let mut all = std::mem::take(&mut day.channels);
+                all.extend(extra);
+                day.channels = merge_channel_watch(all);
+            }
         }
     }
     by_date.into_values().collect()
+}
+
+/// Records watched seconds on a day (`recordWatchTime` plus the
+/// `addWatchTime` mutation): a strict date key, non-negative
+/// seconds, and zero seconds never start a day, they only mark a
+/// video completed on a day that already exists. The channel
+/// entry merges under the same caps `stats_from_value` reads
+/// with, days stay sorted, and totals saturate instead of
+/// wrapping. Answers whether anything was recorded; persisting
+/// the result stays with the caller.
+pub fn record_watch_seconds(
+    days: &mut Vec<WatchDay>,
+    date: &str,
+    seconds: i64,
+    channel: Option<ChannelWatch>,
+) -> bool {
+    if parse_date_key(date).is_none() || seconds < 0 {
+        return false;
+    }
+    let channel = channel.filter(|entry| {
+        !entry.id.is_empty()
+            && entry.id.chars().count() <= 2048
+            && entry.seconds >= 0
+            && (seconds > 0 || !entry.completed.is_empty())
+    });
+    if seconds == 0 && channel.is_none() {
+        return false;
+    }
+    let at = match days.binary_search_by(|day| day.date.as_str().cmp(date)) {
+        Ok(at) => at,
+        Err(at) => {
+            if seconds == 0 {
+                return false;
+            }
+            days.insert(
+                at,
+                WatchDay {
+                    date: date.to_owned(),
+                    ..Default::default()
+                },
+            );
+            at
+        }
+    };
+    let day = &mut days[at];
+    day.seconds = day.seconds.max(0).saturating_add(seconds);
+    if let Some(mut entry) = channel {
+        entry.name = entry.name.chars().take(512).collect();
+        for slot in [&mut entry.videos, &mut entry.completed] {
+            let mut seen = HashSet::new();
+            slot.retain(|key| {
+                !key.is_empty() && key.chars().count() <= 2048 && seen.insert(key.clone())
+            });
+            slot.truncate(1000);
+        }
+        let mut all = std::mem::take(&mut day.channels);
+        all.push(entry);
+        day.channels = merge_channel_watch(all);
+    }
+    true
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -809,10 +925,15 @@ pub fn period_points(days: &[WatchDay], range: &str, today: &str) -> Vec<StatPoi
                 .max()
         })
         .unwrap_or(0);
-    let by_day: BTreeMap<i64, i64> = days
-        .iter()
-        .filter_map(|day| parse_date_key(&day.date).map(|key| (key, day.seconds.max(0))))
-        .collect();
+    // Duplicate dates sum, as `stat_summaries` counts them; a
+    // plain collect would keep only the last copy.
+    let mut by_day: BTreeMap<i64, i64> = BTreeMap::new();
+    for day in days {
+        if let Some(key) = parse_date_key(&day.date) {
+            let slot = by_day.entry(key).or_insert(0);
+            *slot = slot.saturating_add(day.seconds.max(0));
+        }
+    }
     match range {
         "7" | "14" | "30" | "90" => {
             let span: i64 = range.parse().unwrap_or(14);
@@ -845,18 +966,22 @@ pub fn period_points(days: &[WatchDay], range: &str, today: &str) -> Vec<StatPoi
                 seen.dedup();
                 seen
             };
+            // One pass into month buckets; scanning every day
+            // per month is quadratic on a long all-time history.
+            let mut by_month: BTreeMap<(i64, i64), i64> = BTreeMap::new();
+            for (day, seconds) in &by_day {
+                let (y, m, _) = civil_from_days(*day);
+                let slot = by_month.entry((y, m)).or_insert(0);
+                *slot = slot.saturating_add(*seconds);
+            }
             points(
                 months
                     .into_iter()
                     .map(|(y, m)| {
-                        let seconds = by_day
-                            .iter()
-                            .filter(|(day, _)| {
-                                let (dy, dm, _) = civil_from_days(**day);
-                                (dy, dm) == (y, m)
-                            })
-                            .fold(0i64, |sum, (_, s)| sum.saturating_add(*s));
-                        (format!("{y:04}-{m:02}"), seconds)
+                        (
+                            format!("{y:04}-{m:02}"),
+                            by_month.get(&(y, m)).copied().unwrap_or(0),
+                        )
                     })
                     .collect(),
             )
@@ -873,10 +998,15 @@ pub fn weekly_points(days: &[WatchDay], today: &str) -> Vec<StatPoint> {
                 .max()
         })
         .unwrap_or(0);
-    let by_day: BTreeMap<i64, i64> = days
-        .iter()
-        .filter_map(|day| parse_date_key(&day.date).map(|key| (key, day.seconds.max(0))))
-        .collect();
+    // Duplicate dates sum, as `stat_summaries` counts them; a
+    // plain collect would keep only the last copy.
+    let mut by_day: BTreeMap<i64, i64> = BTreeMap::new();
+    for day in days {
+        if let Some(key) = parse_date_key(&day.date) {
+            let slot = by_day.entry(key).or_insert(0);
+            *slot = slot.saturating_add(day.seconds.max(0));
+        }
+    }
     points(
         (0..8)
             .map(|week| {
@@ -915,6 +1045,11 @@ pub fn channel_breakdown(days: &[WatchDay], sort: &str) -> Vec<ChannelWatchSumma
     sorted.sort_by(|a, b| a.date.cmp(&b.date));
     for day in sorted {
         for entry in &day.channels {
+            // No id, no channel: unrelated entries must not merge
+            // into one anonymous row.
+            if entry.id.is_empty() {
+                continue;
+            }
             let total = by_id.entry(entry.id.clone()).or_default();
             if !entry.name.is_empty() {
                 total.0 = entry.name.clone();
@@ -5659,35 +5794,53 @@ fn encode_note_route_part(part: &str) -> String {
 /// keep only safe http(s) addresses, a note needs a video or a
 /// safe external target to point at, and the moment stays within
 /// a year of seconds.
+/// Longest note text, as `TIMESTAMP_NOTE_MAX_LENGTH` in the
+/// source; the prompt enforces it and imports are cut to it.
+pub const TIMESTAMP_NOTE_MAX_CHARS: usize = 5000;
+/// Notes one document may carry in; past this the rest is not a
+/// library anyone wrote, it is a sync or import gone wrong.
+pub const TIMESTAMP_NOTES_MAX: usize = 10_000;
+/// Latest stamp a note may carry (2200-01-01), the same horizon
+/// `parse_date_key` sets for stats: a stamp at `i64::MAX` would
+/// pin its group first forever and collide with the empty-group
+/// sentinel.
+const NOTE_MAX_STAMP_MS: i64 = 7_258_118_400_000;
+
 pub fn normalize_timestamp_notes(doc: &Value) -> Vec<TimestampNote> {
     let mut seen = HashSet::new();
     doc.as_array()
         .map(|items| {
             items
                 .iter()
+                .take(TIMESTAMP_NOTES_MAX)
                 .filter_map(|item| {
                     let id = text(item, "id");
                     let video_id = text(item, "videoId");
                     let external_url =
                         safe_external_note_url(&text(item, "externalUrl")).unwrap_or_default();
                     let valid = !id.is_empty()
+                        && id.chars().count() <= 512
+                        && video_id.chars().count() <= 512
                         && seen.insert(id.clone())
                         && item.get("videoId").is_some_and(Value::is_string)
                         && item.get("text").is_some_and(Value::is_string)
                         && (!video_id.is_empty() || !external_url.is_empty())
                         && number(item, "seconds").is_some_and(|n| (0..=31_536_000).contains(&n))
-                        && ["createdAt", "updatedAt"]
-                            .iter()
-                            .all(|key| number(item, key).is_some_and(|n| n >= 0));
+                        && ["createdAt", "updatedAt"].iter().all(|key| {
+                            number(item, key).is_some_and(|n| (0..=NOTE_MAX_STAMP_MS).contains(&n))
+                        });
                     valid.then(|| TimestampNote {
                         id,
                         video_id,
                         external_url,
-                        title: text(item, "title"),
-                        channel_name: text(item, "channelName"),
+                        title: text(item, "title").chars().take(512).collect(),
+                        channel_name: text(item, "channelName").chars().take(512).collect(),
                         thumbnail: safe_image_url(&text(item, "thumbnail")).unwrap_or_default(),
                         seconds: number(item, "seconds").unwrap_or(0),
-                        text: text(item, "text"),
+                        text: text(item, "text")
+                            .chars()
+                            .take(TIMESTAMP_NOTE_MAX_CHARS)
+                            .collect(),
                         created_at_ms: number(item, "createdAt").unwrap_or(0),
                         updated_at_ms: number(item, "updatedAt").unwrap_or(0),
                     })
@@ -5695,6 +5848,41 @@ pub fn normalize_timestamp_notes(doc: &Value) -> Vec<TimestampNote> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+/// Builds one note (`createTimestampNote`) from the caller's
+/// draft, id (a UUID there) and clock included: the text trims and caps
+/// at the prompt's limit, the moment clamps into the range
+/// `normalize_timestamp_notes` reads back, and only a safe
+/// external target keeps its thumbnail. `None` when the note
+/// would point nowhere or carry no id, so a created note always
+/// survives a normalize round trip.
+pub fn create_timestamp_note(mut note: TimestampNote) -> Option<TimestampNote> {
+    note.external_url = safe_external_note_url(&note.external_url).unwrap_or_default();
+    if note.id.is_empty()
+        || note.id.chars().count() > 512
+        || note.video_id.chars().count() > 512
+        || (note.video_id.is_empty() && note.external_url.is_empty())
+    {
+        return None;
+    }
+    if note.external_url.is_empty() {
+        note.thumbnail.clear();
+    } else {
+        note.thumbnail = safe_image_url(&note.thumbnail).unwrap_or_default();
+    }
+    note.title = note.title.chars().take(512).collect();
+    note.channel_name = note.channel_name.chars().take(512).collect();
+    note.seconds = note.seconds.clamp(0, 31_536_000);
+    note.text = note
+        .text
+        .trim()
+        .chars()
+        .take(TIMESTAMP_NOTE_MAX_CHARS)
+        .collect();
+    note.created_at_ms = note.created_at_ms.clamp(0, NOTE_MAX_STAMP_MS);
+    note.updated_at_ms = note.created_at_ms;
+    Some(note)
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -5722,6 +5910,10 @@ pub fn group_timestamp_notes(
     kind: &str,
     sort: &str,
 ) -> Vec<TimestampNoteGroup> {
+    // A pasted megabyte is not a search; cap what every note is
+    // matched against.
+    let query: String = query.chars().take(512).collect();
+    let query = query.as_str();
     let mut groups: BTreeMap<String, TimestampNoteGroup> = BTreeMap::new();
     let mut metadata_at: BTreeMap<String, [i64; 3]> = BTreeMap::new();
     for note in notes {
@@ -5820,12 +6012,12 @@ pub fn timestamp_note_route(note: &TimestampNote) -> String {
         Some(url) => format!(
             "/external-media?url={}&timestamp={}",
             encode_note_route_part(&url),
-            note.seconds
+            note.seconds.max(0)
         ),
         None => format!(
             "/watch/{}?timestamp={}",
             encode_note_route_part(&note.video_id),
-            note.seconds
+            note.seconds.max(0)
         ),
     }
 }
@@ -5842,8 +6034,26 @@ pub fn timestamp_note_url(note: &TimestampNote) -> String {
             encode_note_route_part(&note.video_id)
         ),
     };
-    let separator = if base.contains('?') { '&' } else { '?' };
-    format!("{base}{separator}t={}", note.seconds)
+    // `appendTimestamp`: `t=` lands in the query, before any
+    // fragment (appended after `#` it would be fragment text and
+    // the moment would be lost), and an existing `t=` is
+    // replaced instead of doubled.
+    let (head, fragment) = match base.split_once('#') {
+        Some((head, fragment)) => (head.to_owned(), format!("#{fragment}")),
+        None => (base, String::new()),
+    };
+    let seconds = note.seconds.max(0);
+    let (path, query) = match head.split_once('?') {
+        Some((path, query)) => (path.to_owned(), query.to_owned()),
+        None => (head, String::new()),
+    };
+    let mut parts: Vec<String> = query
+        .split('&')
+        .filter(|part| !part.is_empty() && !part.starts_with("t=") && *part != "t")
+        .map(str::to_owned)
+        .collect();
+    parts.push(format!("t={seconds}"));
+    format!("{path}?{}{fragment}", parts.join("&"))
 }
 
 /// `formatTimestampNote`: one Markdown list item linking the moment.
@@ -5877,6 +6087,7 @@ pub fn TimestampNotes(
     let (sort, set_sort) = signal("newest".to_owned());
     let (selected, set_selected) = signal(Vec::<String>::new());
     let total = notes.len();
+    let note_ids: Vec<String> = notes.iter().map(|note| note.id.clone()).collect();
     view! {
         <section class="timestampNotesPage">
             <h2 class="page-title">{tr("Timestamp Notes.Notes", "Notes")}</h2>
@@ -5915,8 +6126,19 @@ pub fn TimestampNotes(
                     }}
                 </span>
                 <button on:click=move |_| {
-                    if let Some(on_delete) = on_delete {
-                        on_delete.run(selected.get());
+                    // Only ids still on the page, once each: a
+                    // selection outliving its notes (deleted or
+                    // reloaded under it) must not delete by stale
+                    // or duplicated id, and an empty selection
+                    // deletes nothing.
+                    let ids: Vec<String> = selected
+                        .get()
+                        .into_iter()
+                        .filter(|id| note_ids.contains(id))
+                        .collect();
+                    if let (Some(on_delete), false) = (on_delete, ids.is_empty()) {
+                        on_delete.run(ids);
+                        set_selected.set(Vec::new());
                     }
                 }>
                     {tr("Profile.Delete Selected", "Delete selected")}
@@ -5973,7 +6195,9 @@ pub fn TimestampNotes(
                                                                     set_selected
                                                                         .update(|ids| {
                                                                             if checked {
-                                                                                ids.push(id.clone());
+                                                                                if !ids.contains(&id) {
+                                                                                    ids.push(id.clone());
+                                                                                }
                                                                             } else {
                                                                                 ids.retain(|kept| kept != &id);
                                                                             }
@@ -6001,6 +6225,124 @@ pub fn TimestampNotes(
                 }
                     .into_any()
             }}
+        </section>
+    }
+}
+
+// ------------------------------------------------------- YouTube live chat
+
+/// Appends parsed live-chat comments the way the burst list
+/// keeps them: at most `MAX_LIVE_CHAT_ROWS` rows with the oldest
+/// dropping off, a repeat of a shown id ignored (a reconnect or
+/// a replay overlap replays), and no row without an id, which
+/// could neither key nor be removed. Field lengths cap here
+/// because comments arrive from the network: one message is not
+/// a megabyte of text. Fetching continuations stays with the
+/// caller, which hands each batch in.
+pub fn append_youtube_live_chat(
+    messages: &mut Vec<opentubex_core::live_chat_message_text::ParsedLiveChatComment>,
+    incoming: Vec<opentubex_core::live_chat_message_text::ParsedLiveChatComment>,
+) {
+    for mut comment in incoming.into_iter().take(500) {
+        if comment.id.is_empty()
+            || comment.id.chars().count() > 512
+            || messages.iter().any(|shown| shown.id == comment.id)
+        {
+            continue;
+        }
+        comment.author.name = comment.author.name.chars().take(200).collect();
+        comment.message = comment.message.chars().take(2000).collect();
+        comment.translation_text = comment.translation_text.chars().take(2000).collect();
+        comment.timestamp_text = comment.timestamp_text.chars().take(64).collect();
+        if let Some(super_chat) = &mut comment.super_chat {
+            super_chat.amount = super_chat.amount.chars().take(64).collect();
+        }
+        messages.push(comment);
+    }
+    let cap = opentubex_core::live_chat_burst::MAX_LIVE_CHAT_ROWS;
+    if messages.len() > cap {
+        messages.drain(..messages.len() - cap);
+    }
+}
+
+/// Applies a moderator removal to shown comments: a removal
+/// carrying a deleted-state message replaces the text in place
+/// (the row stays, what it said does not), one without removes
+/// the row. Matching is the core rule, by item or by author.
+pub fn apply_youtube_live_chat_removal(
+    messages: &mut Vec<opentubex_core::live_chat_message_text::ParsedLiveChatComment>,
+    removal: &opentubex_core::live_chat_removal::LiveChatRemoval,
+) {
+    use opentubex_core::live_chat_removal::{removes_live_chat_comment, LiveChatComment};
+    match &removal.deleted_message {
+        Some(deleted) => {
+            let deleted: String = deleted.chars().take(2000).collect();
+            for comment in messages.iter_mut() {
+                let probe = LiveChatComment {
+                    id: comment.id.clone(),
+                    author_id: Some(comment.author.id.clone()),
+                };
+                if removes_live_chat_comment(removal, &probe) {
+                    comment.message = deleted.clone();
+                    comment.translation_text.clear();
+                    comment.translatable = false;
+                    comment.super_chat = None;
+                }
+            }
+        }
+        None => messages.retain(|comment| {
+            !removes_live_chat_comment(
+                removal,
+                &LiveChatComment {
+                    id: comment.id.clone(),
+                    author_id: Some(comment.author.id.clone()),
+                },
+            )
+        }),
+    }
+}
+
+/// YouTube live chat rows: author, moment, Super Chat amount and
+/// text, keyed by comment id so an arrival mounts one row.
+/// Continuation fetching and the burst pacing behind
+/// `append_youtube_live_chat` stay with the caller.
+#[component]
+pub fn YoutubeLiveChat(
+    #[prop(default = Vec::new())] messages: Vec<
+        opentubex_core::live_chat_message_text::ParsedLiveChatComment,
+    >,
+) -> impl IntoView {
+    view! {
+        <section class="youtubeLiveChat" aria-label=tr("Video.Live Chat", "Live chat")>
+            <h3>{tr("Video.Live Chat", "Live chat")}</h3>
+            {messages.is_empty().then(|| view! {
+                <p class="empty" role="status">
+                    {tr("Live Chat.Empty", "No chat messages yet")}
+                </p>
+            })}
+            <ul class="youtubeLiveChatMessages">
+                <For
+                    each=move || messages.clone()
+                    key=|comment| comment.id.clone()
+                    children=move |comment: opentubex_core::live_chat_message_text::ParsedLiveChatComment| {
+                        view! {
+                            <li class="youtubeLiveChatMessage">
+                                {(!comment.timestamp_text.is_empty()).then(|| view! {
+                                    <span class="youtubeLiveChatTime">{comment.timestamp_text}</span>
+                                    {" "}
+                                })}
+                                <span class="youtubeLiveChatName">{comment.author.name}</span>
+                                {comment.super_chat.map(|super_chat| view! {
+                                    {" "}
+                                    <span class="youtubeLiveChatSuperChat">{super_chat.amount}</span>
+                                })}
+                                {": "}
+                                <span class="youtubeLiveChatText">{comment.message}</span>
+                            </li>
+                        }
+                    }
+                />
+            </ul>
         </section>
     }
 }
@@ -9434,6 +9776,77 @@ mod tests {
     }
 
     #[test]
+    fn stats_channels_cap_merge_and_record() {
+        // Duplicate channel entries merge, unusable ones drop,
+        // keys dedupe, and the same day in `days` merges instead
+        // of replacing the store copy.
+        let days = stats_from_value(&json!({
+            "watchSecondsByDate": {"2026-12-23": 100},
+            "watchChannelsByDate": {"2026-12-23": [
+                {"id": "c1", "name": "Old", "seconds": 60,
+                 "videos": ["v1", "v1", ""], "completed": []},
+                {"id": "c1", "name": "New", "seconds": 40,
+                 "videos": ["v2"], "completed": ["v1"]},
+                {"id": "", "name": "Nobody", "seconds": 999,
+                 "videos": ["vx"], "completed": []},
+                {"id": "c2", "name": "Negative", "seconds": -5,
+                 "videos": [], "completed": []}
+            ]},
+            "days": [{"date": "2026-12-23", "seconds": 50, "channels": [
+                {"id": "c3", "name": "Other", "seconds": 50,
+                 "videos": ["v3"], "completed": []}
+            ]}]
+        }));
+        assert_eq!(days.len(), 1);
+        assert_eq!(days[0].seconds, 100);
+        assert_eq!(days[0].channels.len(), 2);
+        assert_eq!(days[0].channels[0].name, "New");
+        assert_eq!(days[0].channels[0].seconds, 100);
+        assert_eq!(days[0].channels[0].videos, ["v1", "v2"]);
+        assert_eq!(days[0].channels[0].completed, ["v1"]);
+
+        // Recording: zero never starts a day, a completed mark
+        // lands on an existing day, bad dates and negative
+        // seconds record nothing, days stay sorted.
+        let mut days = days;
+        let done = ChannelWatch {
+            id: "c1".to_owned(),
+            completed: vec!["v2".to_owned()],
+            ..Default::default()
+        };
+        assert!(!record_watch_seconds(
+            &mut days,
+            "2026-12-24",
+            0,
+            Some(done.clone())
+        ));
+        assert!(!record_watch_seconds(&mut days, "2026-02-31", 60, None));
+        assert!(!record_watch_seconds(&mut days, "2026-12-24", -1, None));
+        assert!(record_watch_seconds(&mut days, "2026-12-23", 0, Some(done)));
+        assert_eq!(days[0].channels[0].completed, ["v1", "v2"]);
+        assert!(record_watch_seconds(&mut days, "2026-12-22", 30, None));
+        assert_eq!(days[0].date, "2026-12-22");
+        assert_eq!(days[1].seconds, 100);
+
+        // Duplicate dates in a hand-built list sum in the chart,
+        // as they do in the summaries.
+        let dup = vec![
+            WatchDay {
+                date: "2026-12-23".to_owned(),
+                seconds: 10,
+                channels: vec![],
+            },
+            WatchDay {
+                date: "2026-12-23".to_owned(),
+                seconds: 5,
+                channels: vec![],
+            },
+        ];
+        assert_eq!(period_points(&dup, "7", "2026-12-23")[6].seconds, 15);
+        assert_eq!(weekly_points(&dup, "2026-12-23")[7].seconds, 15);
+    }
+
+    #[test]
     fn channel_breakdown_dedupes_and_sorts() {
         let rows = channel_breakdown(&stats_days(), "time");
         assert_eq!(rows.len(), 1);
@@ -10990,6 +11403,126 @@ mod tests {
         assert_eq!(notes[0].external_url, "");
         assert_eq!(notes[0].thumbnail, "");
         assert_eq!(notes[1].external_url, "https://example.com/v?a=1&b=2");
+    }
+
+    #[test]
+    fn notes_create_caps_and_fragment_url() {
+        // A created note round-trips through normalize, text
+        // trims and caps, and a note pointing nowhere is refused.
+        let created = create_timestamp_note(TimestampNote {
+            id: "n1".to_owned(),
+            video_id: "abc".to_owned(),
+            title: "Title".to_owned(),
+            channel_name: "Chan".to_owned(),
+            thumbnail: "https://img/x.jpg".to_owned(),
+            seconds: -5,
+            text: "  hello  ".to_owned(),
+            created_at_ms: 1_700_000_000_000,
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(created.seconds, 0);
+        assert_eq!(created.text, "hello");
+        assert_eq!(created.thumbnail, "");
+        assert!(create_timestamp_note(TimestampNote {
+            id: "n2".to_owned(),
+            external_url: "javascript:alert(1)".to_owned(),
+            ..Default::default()
+        })
+        .is_none());
+        assert!(create_timestamp_note(TimestampNote {
+            video_id: "abc".to_owned(),
+            ..Default::default()
+        })
+        .is_none());
+
+        // Import caps: overlong text cuts to the prompt limit, a
+        // stamp past the horizon drops the note.
+        let notes = normalize_timestamp_notes(&json!([
+            {"id": "1", "videoId": "a", "seconds": 5,
+             "text": "x".repeat(6000), "createdAt": 1, "updatedAt": 1},
+            {"id": "2", "videoId": "a", "seconds": 5, "text": "future",
+             "createdAt": i64::MAX, "updatedAt": 1}
+        ]));
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].text.chars().count(), TIMESTAMP_NOTE_MAX_CHARS);
+
+        // `t=` lands in the query before the fragment and
+        // replaces an existing one instead of doubling it.
+        let mut item = note("1", "abc", 90, "x", 1);
+        item.external_url = "https://example.com/v?t=3&x=1#part".to_owned();
+        assert_eq!(
+            timestamp_note_url(&item),
+            "https://example.com/v?x=1&t=90#part"
+        );
+        item.external_url = "https://example.com/v#part".to_owned();
+        assert_eq!(timestamp_note_url(&item), "https://example.com/v?t=90#part");
+    }
+
+    #[test]
+    fn youtube_live_chat_appends_caps_and_removes() {
+        use opentubex_core::live_chat_message_text::{ParsedLiveChatAuthor, ParsedLiveChatComment};
+        use opentubex_core::live_chat_removal::LiveChatRemoval;
+        let comment = |id: &str, author: &str, text: &str| ParsedLiveChatComment {
+            id: id.to_owned(),
+            timestamp_text: String::new(),
+            message: text.to_owned(),
+            translation_text: String::new(),
+            translatable: false,
+            author: ParsedLiveChatAuthor {
+                id: author.to_owned(),
+                name: author.to_owned(),
+                thumbnail_url: String::new(),
+                is_owner: false,
+                is_moderator: false,
+                is_verified: false,
+                is_member: false,
+            },
+            badge: None,
+            super_chat: None,
+        };
+        let mut messages = Vec::new();
+        append_youtube_live_chat(
+            &mut messages,
+            vec![
+                comment("1", "ann", "hi"),
+                comment("1", "ann", "replay"),
+                comment("", "ann", "no id"),
+                comment("2", "bob", "spam"),
+                comment("3", "bob", "more spam"),
+            ],
+        );
+        assert_eq!(messages.len(), 3);
+        // Deleted-state removal replaces the text in place.
+        apply_youtube_live_chat_removal(
+            &mut messages,
+            &LiveChatRemoval {
+                item_id: Some("2".to_owned()),
+                author_id: None,
+                deleted_message: Some("[message deleted]".to_owned()),
+            },
+        );
+        assert_eq!(messages[1].message, "[message deleted]");
+        // Plain removal by author takes the row out.
+        apply_youtube_live_chat_removal(
+            &mut messages,
+            &LiveChatRemoval {
+                item_id: None,
+                author_id: Some("bob".to_owned()),
+                deleted_message: None,
+            },
+        );
+        assert_eq!(messages.len(), 1);
+        // The row cap drops the oldest.
+        let many: Vec<_> = (0..200)
+            .map(|n| comment(&format!("m{n}"), "ann", "x"))
+            .collect();
+        append_youtube_live_chat(&mut messages, many);
+        assert_eq!(
+            messages.len(),
+            opentubex_core::live_chat_burst::MAX_LIVE_CHAT_ROWS
+        );
+        assert_eq!(messages[0].id, "m50");
     }
 
     #[test]

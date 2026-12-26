@@ -577,11 +577,20 @@ pub fn ureq_client(
     )
 }
 
-/// A bridge value worth sending: present and not blank. Tokens are
-/// opaque, so only surrounding whitespace (a copy/paste artifact) is
-/// trimmed; the inside is never touched.
+/// Longest bridge token worth sending. Real PO tokens and visitor
+/// data are a few hundred bytes; the cap stops a broken bridge
+/// value from being copied into every stream/manifest/caption URL
+/// (the request-body cap alone does not bound those).
+const MAX_TOKEN_BYTES: usize = 16 * 1024;
+
+/// A bridge value worth sending: present, not blank, and within
+/// [`MAX_TOKEN_BYTES`]. Tokens are opaque, so only surrounding
+/// whitespace (a copy/paste artifact) is trimmed; the inside is
+/// never touched.
 fn clean_token(value: Option<&str>) -> Option<&str> {
-    value.map(str::trim).filter(|text| !text.is_empty())
+    value
+        .map(str::trim)
+        .filter(|text| !text.is_empty() && text.len() <= MAX_TOKEN_BYTES)
 }
 
 /// Set or remove query parameters on a stream/caption/manifest URL,
@@ -2666,6 +2675,15 @@ mod tests {
             request.body(&context())["serviceIntegrityDimensions"]["poToken"],
             "token-1"
         );
+        // An over-cap token is no token, in the body or a URL.
+        let huge = "t".repeat(MAX_TOKEN_BYTES + 1);
+        let request = PlayerRequest::new("jNQXAC9IVRw").with_po_token(Some(huge.clone()));
+        assert!(!request.has_po_token());
+        assert!(request
+            .body(&context())
+            .get("serviceIntegrityDimensions")
+            .is_none());
+        assert_eq!(clean_token(Some(&huge)), None);
     }
 
     #[test]

@@ -7,7 +7,8 @@ renders its home screen (non-blank, settled screenshot),
 writes its tab session through the Tauri IPC bridge, and
 renders the watch route for an opentubex:// deep link in
 the same process (screenshot gains the black 16:9 player
-area; the session file names the watch route). Screenshots,
+area, or the watch error state for the fake id; either way
+the session file names the watch route). Screenshots,
 the session file, and the simulator log land in
 SMOKE_EVIDENCE_DIR (default rust/ci/smoke-evidence/ios) for
 the workflow to upload. It is not a device build, signing,
@@ -281,9 +282,12 @@ def analysis_copy(path, name):
     frame is analyzed instead of a stale copy.
     """
     small = EVIDENCE / name
-    resized = subprocess.run(
-        ["sips", "-Z", "480", str(path), "--out", str(small)],
-        text=True, capture_output=True, timeout=60)
+    try:
+        resized = subprocess.run(
+            ["sips", "-Z", "480", str(path), "--out", str(small)],
+            text=True, capture_output=True, timeout=60)
+    except (subprocess.TimeoutExpired, OSError):
+        return path
     if resized.returncode == 0 and small.is_file() \
             and small.stat().st_size > 0:
         return small
@@ -311,6 +315,25 @@ def nonblank(colors, nonbg):
     return colors >= 8 and nonbg >= 0.01
 
 
+_CONTAINER = {}
+
+
+def session_contains(udid, needle):
+    # Container path is fixed for the install; look it up
+    # once instead of on every poll.
+    if udid not in _CONTAINER:
+        _CONTAINER[udid] = run(
+            "xcrun", "simctl", "get_app_container",
+            udid, BUNDLE_ID, "data").strip()
+    container = _CONTAINER[udid]
+    for found in Path(container).rglob("tab-session.json"):
+        text = found.read_text(errors="replace")
+        (EVIDENCE / "tab-session.json").write_text(text)
+        if needle in text:
+            return True
+    return False
+
+
 def wait_session(udid, needle, tries):
     """Poll the app container for the renderer's tab session.
 
@@ -321,15 +344,10 @@ def wait_session(udid, needle, tries):
     its invoke reached the shell, and after the deep link
     it must name the watch route.
     """
-    container = run("xcrun", "simctl", "get_app_container",
-                    udid, BUNDLE_ID, "data").strip()
     for _ in range(tries):
-        for found in Path(container).rglob("tab-session.json"):
-            text = found.read_text(errors="replace")
-            (EVIDENCE / "tab-session.json").write_text(text)
-            if needle in text:
-                print(f"tab session contains {needle}")
-                return
+        if session_contains(udid, needle):
+            print(f"tab session contains {needle}")
+            return
         time.sleep(2)
     sys.exit(f"tab session never contained {needle} "
              "(bridge or route dead)")
@@ -432,9 +450,20 @@ def main():
              f"(baseline {baseline_black:.4f})")
         # No color-diversity floor here: a flat watch screen
         # can have fewer colors than home, and diff plus
-        # black area are the route evidence.
+        # black area are the route evidence. The fake video
+        # id can also error before the first screenshot, and
+        # the watch error state renders no black player area
+        # at all (26 Dec 2026 Android runs: diff 0.070, black
+        # 0.0000 for the whole loop); then a material diff
+        # plus the session file naming the watch route is
+        # the same proof, not a weaker one.
         if nonbg >= 0.01 and diff >= 0.02 \
                 and black >= 0.08 and black - baseline_black >= 0.04:
+            break
+        if nonbg >= 0.01 and diff >= 0.02 \
+                and session_contains(udid, f"/watch/{VIDEO_ID}"):
+            print("watch error state rendered "
+                  "(no black player area)")
             break
     else:
         sys.exit("watch route never rendered after deep link")
@@ -443,17 +472,24 @@ def main():
     wait_session(udid, f"/watch/{VIDEO_ID}", 15)
 
     # Give the player bridge module and Shaka a few seconds to
-    # either load or fail, then re-check the frame still shows
-    # the player area and the same process. simctl offers no
-    # UI-text dump, so unlike Android the bridge failure text
-    # cannot be read back here; the session file above plus
-    # this frame and the log below are the iOS gate, and the
-    # workflow summary says so.
+    # either load or fail, then re-check the frame and the
+    # same process. simctl offers no UI-text dump, so unlike
+    # Android the bridge failure text cannot be read back
+    # here; the session file plus this frame and the log
+    # below are the iOS gate, and the workflow summary says
+    # so. No black floor here: the fake video id errors, and
+    # the watch error state deliberately renders no dead
+    # black player area, so black falls to zero within
+    # seconds (26 Dec 2026 Android runs) while the route is
+    # still shown. Route proof is the diff above plus the
+    # session file still holding the watch route after the
+    # wait; this only checks the frame did not go blank.
     time.sleep(5)
     colors, nonbg, black, _ = shot(udid, watch)
-    if nonbg < 0.01 or black < 0.08:
-        sys.exit(f"watch route vanished before bridge check "
-                 f"(black={black:.4f})")
+    if nonbg < 0.01:
+        sys.exit(f"watch frame blank before bridge check "
+                 f"(nonbg={nonbg:.4f} black={black:.4f})")
+    wait_session(udid, f"/watch/{VIDEO_ID}", 5)
     if running_pid(udid, pid) != pid:
         sys.exit(f"app restarted or died after deep link (pid {pid})")
 

@@ -49,12 +49,23 @@ pub fn mint_po_token_options(video_id: impl Into<String>) -> MintPoTokenOptions 
     }
 }
 
+/// Longest minted token worth keeping. Real PO tokens are a few
+/// hundred bytes; the cap matches the attestation transport's
+/// token bound and stops a broken native result from being copied
+/// into every SABR request and stream URL.
+const MAX_MINTED_TOKEN_BYTES: usize = 16 * 1024;
+
 /// Normalizes a `PoToken.mint` result: a missing token (`undefined` or
 /// `null` in the original, both `None` here) means there is no valid,
-/// attested BotGuard run. An empty string is a token and passes through,
-/// as `??` only replaces nullish values.
+/// attested BotGuard run. An empty or blank string is no token either,
+/// whatever `??` does in the original: sending `poToken: ""` would
+/// claim attestation the request does not have (the Innertube
+/// transport judges it the same way). Surrounding whitespace is a
+/// copy artifact and is trimmed; an over-cap value is dropped.
 pub fn minted_token(token: Option<String>) -> Option<String> {
     token
+        .map(|token| token.trim().to_owned())
+        .filter(|token| !token.is_empty() && token.len() <= MAX_MINTED_TOKEN_BYTES)
 }
 
 #[cfg(test)]
@@ -76,12 +87,17 @@ mod tests {
     }
 
     #[test]
-    fn missing_minted_token_stays_none_and_empty_string_passes() {
+    fn missing_or_blank_minted_token_is_no_token() {
         assert_eq!(minted_token(None), None);
-        assert_eq!(minted_token(Some(String::new())), Some(String::new()));
+        assert_eq!(minted_token(Some(String::new())), None);
+        assert_eq!(minted_token(Some("  \t".to_owned())), None);
         assert_eq!(
-            minted_token(Some("token".to_owned())),
+            minted_token(Some(" token ".to_owned())),
             Some("token".to_owned())
+        );
+        assert_eq!(
+            minted_token(Some("t".repeat(MAX_MINTED_TOKEN_BYTES + 1))),
+            None
         );
     }
 }
