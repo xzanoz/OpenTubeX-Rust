@@ -245,9 +245,16 @@ impl twitch_account::FollowedChannelsStore for SettingsFollowStore {
                     .map_err(|e| e.to_string())?
                 {
                     None => Ok(Value::Null),
-                    Some(doc) => serde_json::from_str::<Value>(&doc.data)
-                        .map(|parsed| parsed.get("value").cloned().unwrap_or(Value::Null))
-                        .map_err(|e| format!("stored {key} is corrupt: {e}")),
+                    // A document without a `value` is corrupt the
+                    // same way: reading it as empty would silently
+                    // overwrite whatever it held.
+                    Some(doc) => match serde_json::from_str::<Value>(&doc.data) {
+                        Ok(parsed) => parsed
+                            .get("value")
+                            .cloned()
+                            .ok_or_else(|| format!("stored {key} is corrupt: no value")),
+                        Err(e) => Err(format!("stored {key} is corrupt: {e}")),
+                    },
                 }
             };
             for (key, next) in [
@@ -328,17 +335,83 @@ fn doc_id(value: &Value) -> Result<DocId, String> {
     }
 }
 
+/// One seen mark's ID cap in bytes, matching the shell's
+/// Innertube `videoId` bound. Real video IDs are 11 bytes and
+/// post IDs a few dozen, so this only drops IDs no feed issued.
+const MAX_SEEN_MARK_ID_BYTES: usize = 256;
+/// Serialized cap for one seen-marks setting value, matching
+/// the web settings cap (`MAX_SETTING_BYTES` in
+/// `rust/crates/opentubex-web/src/persist.rs`). A full core list
+/// of 10,000 real marks serializes to well under 1 MiB, so this
+/// only bounds a runaway or corrupt value; the count and ID
+/// caps bound what normalization can hand back.
+const MAX_SEEN_MARKS_BYTES: usize = 4 * 1024 * 1024;
+
+/// Whether a mark ID may stay when a list normalizes: within
+/// the byte cap and free of characters JSON must escape, so a
+/// normalized list's bytes stay bounded by the count and ID
+/// caps together. Real IDs are plain ASCII tokens.
+fn seen_mark_id_fits(id: &str) -> bool {
+    id.len() <= MAX_SEEN_MARK_ID_BYTES
+        && !id
+            .bytes()
+            .any(|byte| byte == b'"' || byte == b'\\' || byte < 0x20)
+}
+
+/// Whether `value` serializes past [`MAX_SEEN_MARKS_BYTES`],
+/// accumulating an escaped-length estimate in `total` and
+/// stopping as soon as it crosses, so checking a giant value
+/// allocates nothing.
+fn json_over_bytes(value: &Value, total: &mut usize) -> bool {
+    fn escaped_len(text: &str) -> usize {
+        text.bytes()
+            .map(|byte| match byte {
+                b'"' | b'\\' | 0x08 | 0x09 | 0x0a | 0x0c | 0x0d => 2,
+                0x00..=0x1f => 6,
+                _ => 1,
+            })
+            .sum()
+    }
+    match value {
+        Value::Array(items) => {
+            *total = total.saturating_add(2);
+            items.iter().any(|item| json_over_bytes(item, total)) || *total > MAX_SEEN_MARKS_BYTES
+        }
+        Value::Object(map) => {
+            *total = total.saturating_add(2);
+            map.iter().any(|(key, item)| {
+                *total = total.saturating_add(escaped_len(key) + 4);
+                json_over_bytes(item, total)
+            }) || *total > MAX_SEEN_MARKS_BYTES
+        }
+        Value::String(text) => {
+            *total = total.saturating_add(escaped_len(text) + 2);
+            *total > MAX_SEEN_MARKS_BYTES
+        }
+        _ => {
+            *total = total.saturating_add(32);
+            *total > MAX_SEEN_MARKS_BYTES
+        }
+    }
+}
+
 /// Caps one settings document's seen marks at the core merge's
 /// limit (newest kept), for the shared and per-profile scoped
 /// `subscriptionSeenVideos`/`subscriptionSeenPosts` settings.
 /// The renderer merges through the same core functions, but a
 /// direct `datastore_upsert` (or a document stored before the
 /// cap) could otherwise grow the list without bound and every
-/// load would hand it all back. At or under the cap the stored
-/// value is left byte-for-byte alone; over it, the core merge
-/// also drops invalid and duplicate marks, exactly as a
-/// renderer merge would. A value that is not a JSON array is
-/// left alone: the renderer already reads it as no marks.
+/// load would hand it all back. The count cap alone does not
+/// bound the bytes: one mark with a giant ID, extra fields, or
+/// a giant malformed string under the count would be stored
+/// and handed back whole, so those normalize through the core
+/// merge too (giant IDs dropped, extra fields shed). At or
+/// under every cap the stored value is left byte-for-byte
+/// alone; over one, the core merge also drops invalid and
+/// duplicate marks, exactly as a renderer merge would. A small
+/// value that is not a JSON array is left alone: the renderer
+/// already reads it as no marks. A giant one becomes `[]`,
+/// which it reads the same way.
 fn cap_seen_marks_doc(name: &str, doc: &mut Value) {
     if name != "settings" {
         return;
@@ -357,20 +430,44 @@ fn cap_seen_marks_doc(name: &str, doc: &mut Value) {
     let Some(value) = doc.get_mut("value") else {
         return;
     };
-    let (entries, was_string) = match &*value {
+    let (entries, was_string): (std::borrow::Cow<'_, [Value]>, bool) = match &*value {
         Value::String(text) => match serde_json::from_str::<Value>(text) {
-            Ok(Value::Array(entries)) => (entries, true),
-            _ => return,
+            Ok(Value::Array(entries)) => (entries.into(), true),
+            _ => {
+                if text.len() > MAX_SEEN_MARKS_BYTES {
+                    *value = Value::String("[]".to_string());
+                }
+                return;
+            }
         },
-        Value::Array(entries) => (entries.clone(), false),
-        _ => return,
+        Value::Array(entries) => (entries.as_slice().into(), false),
+        other => {
+            if json_over_bytes(other, &mut 0) {
+                *value = Value::String("[]".to_string());
+            }
+            return;
+        }
     };
-    let cap = if kind == 0 {
-        MAX_SUBSCRIPTION_SEEN_VIDEOS
+    let (cap, id_key) = if kind == 0 {
+        (MAX_SUBSCRIPTION_SEEN_VIDEOS, "videoId")
     } else {
-        MAX_SUBSCRIPTION_SEEN_POSTS
+        (MAX_SUBSCRIPTION_SEEN_POSTS, "postId")
     };
-    if entries.len() <= cap {
+    let oversize = entries.len() > cap
+        || entries.iter().any(|entry| {
+            entry
+                .get(id_key)
+                .and_then(Value::as_str)
+                .is_some_and(|id| id.len() > MAX_SEEN_MARK_ID_BYTES)
+        })
+        || {
+            let mut total = 2;
+            entries
+                .iter()
+                .any(|entry| json_over_bytes(entry, &mut total))
+                || total > MAX_SEEN_MARKS_BYTES
+        };
+    if !oversize {
         return;
     }
     let capped: Vec<Value> = if kind == 0 {
@@ -380,6 +477,7 @@ fn cap_seen_marks_doc(name: &str, doc: &mut Value) {
                 video_id: entry
                     .get("videoId")
                     .and_then(Value::as_str)
+                    .filter(|id| seen_mark_id_fits(id))
                     .map(str::to_string),
                 seen_at: entry.get("seenAt").and_then(Value::as_f64),
                 unseen_at: entry.get("unseenAt").and_then(Value::as_f64),
@@ -407,6 +505,7 @@ fn cap_seen_marks_doc(name: &str, doc: &mut Value) {
                 post_id: entry
                     .get("postId")
                     .and_then(Value::as_str)
+                    .filter(|id| seen_mark_id_fits(id))
                     .map(str::to_string),
                 seen_at: entry.get("seenAt").and_then(Value::as_f64),
             })
@@ -4243,7 +4342,12 @@ fn apply_tray_preferences(app: &tauri::AppHandle, update: tray::TrayPreferences)
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {
         let handle = app.clone();
-        let _ = app.run_on_main_thread(move || tray::configure(&handle, update));
+        // The document is already stored, so a failed dispatch
+        // cannot fail the command; report it instead of letting
+        // the tray silently keep the old preference.
+        if let Err(error) = app.run_on_main_thread(move || tray::configure(&handle, update)) {
+            eprintln!("OpenTubeX: tray preference not applied: {error}");
+        }
     }
     #[cfg(any(target_os = "android", target_os = "ios"))]
     let _ = (app, update);
@@ -5338,6 +5442,58 @@ mod tests {
         });
         cap_seen_marks_doc("settings", &mut doc);
         assert_eq!(doc["value"], "not json");
+
+        // Under the count cap, a giant mark ID still does not
+        // pass: it drops out, the valid mark stays. An ID at
+        // the byte cap is left byte-for-byte alone.
+        let mut doc = serde_json::json!({
+            "_id": "subscriptionSeenPosts",
+            "value": [
+                {"postId": "x".repeat(MAX_SEEN_MARK_ID_BYTES + 1), "seenAt": 2},
+                {"postId": "p", "seenAt": 1},
+            ],
+        });
+        cap_seen_marks_doc("settings", &mut doc);
+        assert_eq!(
+            doc["value"],
+            serde_json::json!([{"postId": "p", "seenAt": 1.0}])
+        );
+        let at_cap = serde_json::json!({
+            "_id": "subscriptionSeenPosts",
+            "value": [{"postId": "x".repeat(MAX_SEEN_MARK_ID_BYTES), "seenAt": 1}],
+        });
+        let mut doc = at_cap.clone();
+        cap_seen_marks_doc("settings", &mut doc);
+        assert_eq!(doc, at_cap);
+
+        // A giant malformed string, a giant non-array value,
+        // and a giant extra field do not pass either; the
+        // first two read as no marks, the mark itself stays.
+        let giant = "x".repeat(MAX_SEEN_MARKS_BYTES + 1);
+        let mut doc = serde_json::json!({
+            "_id": "subscriptionSeenVideos",
+            "value": giant.clone(),
+        });
+        cap_seen_marks_doc("settings", &mut doc);
+        assert_eq!(doc["value"], "[]");
+        let mut doc = serde_json::json!({
+            "_id": "subscriptionSeenVideos",
+            "value": {"junk": giant.clone()},
+        });
+        cap_seen_marks_doc("settings", &mut doc);
+        assert_eq!(doc["value"], "[]");
+        let mut doc = serde_json::json!({
+            "_id": "subscriptionSeenVideos",
+            "value": [
+                {"videoId": "v", "seenAt": 1, "junk": giant},
+                {"videoId": "a\"b", "seenAt": 2},
+            ],
+        });
+        cap_seen_marks_doc("settings", &mut doc);
+        assert_eq!(
+            doc["value"],
+            serde_json::json!([{"videoId": "v", "seenAt": 1.0, "isMembersOnly": false}])
+        );
     }
 
     #[test]

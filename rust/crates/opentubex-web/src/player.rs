@@ -2516,6 +2516,7 @@ pub struct PlayerControls {
     pub ab_repeat: bool,
     pub loop_video: bool,
     pub picture_in_picture: bool,
+    pub fullscreen: bool,
 }
 
 impl PlaybackSource {
@@ -4015,6 +4016,14 @@ pub struct Player {
     /// Active layout; see [`PresentationMode`]. Kept across loads
     /// (theatre/fullscreen/miniplayer survive the next video, as
     /// in Watch.js), reset by [`Player::stop`].
+    /// Browser support probed by the host
+    /// (`document.pictureInPictureEnabled` /
+    /// `document.fullscreenEnabled`); `true` until probed, which
+    /// is also the shell's answer (its window applies both).
+    /// Unsupported entry is refused and the control hidden;
+    /// leaving an active mode is always offered.
+    pub picture_in_picture_supported: bool,
+    pub fullscreen_supported: bool,
     pub presentation: PresentationMode,
     /// Layout to return to when fullscreen/PiP/miniplayer leaves:
     /// the inline mode (default or theatre) it was entered from.
@@ -4090,6 +4099,8 @@ impl Default for Player {
             ab_repeat_enabled: false,
             ab_repeat_disabled: false,
             loop_video: false,
+            picture_in_picture_supported: true,
+            fullscreen_supported: true,
             presentation: PresentationMode::Default,
             presentation_return: PresentationMode::Default,
             default_viewing_mode: DefaultViewingMode::Default,
@@ -4697,6 +4708,30 @@ impl Player {
         }
         match playback_source_from_innertube(doc, ump_host) {
             Ok(source) => {
+                // The SABR live-caption tracks ride in the
+                // manifest; surface them (URL-less) as the
+                // pickable caption list for a live stream.
+                let live_captions: Vec<CaptionTrack> = match &source {
+                    PlaybackSource::Sabr(sabr) => sabr
+                        .manifest
+                        .get("liveCaptions")
+                        .and_then(Value::as_array)
+                        .map(|tracks| {
+                            tracks
+                                .iter()
+                                .map(|track| CaptionTrack {
+                                    label: text(track, &["label"]),
+                                    language: text(track, &["language"]),
+                                    url: String::new(),
+                                })
+                                .filter(|track| {
+                                    !track.label.is_empty() || !track.language.is_empty()
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default(),
+                    _ => Vec::new(),
+                };
                 let commands = self.load_source(video_id, source, start_time, autoplay);
                 let streaming = doc
                     .get("streamingData")
@@ -4712,6 +4747,9 @@ impl Player {
                         .get("videoDetails")
                         .is_some_and(|details| flag(details, "isLive"))
                     || first_number(doc, &["liveTargetDurationSec"]).is_some_and(|secs| secs > 0.0);
+                if self.is_live && !live_captions.is_empty() {
+                    self.set_captions(live_captions);
+                }
                 Ok(commands)
             }
             Err(error) => {
@@ -4792,6 +4830,7 @@ impl Player {
                 ab_repeat: false,
                 loop_video: false,
                 picture_in_picture: false,
+                fullscreen: false,
             };
         }
         let external_direct = self
@@ -4806,12 +4845,29 @@ impl Player {
             // A single direct URL has no alternate quality to pick;
             // supplied legacy formats are the pickable ones.
             quality: !external_direct || self.formats.len() > 1,
-            captions: !external_direct || !self.captions.is_empty(),
+            // Live: external caption files cannot be added to a
+            // live presentation (Shaka), only in-manifest tracks
+            // (no URL, the SABR live captions) are pickable.
+            captions: (!external_direct || !self.captions.is_empty())
+                && (!self.is_live
+                    || self
+                        .captions
+                        .iter()
+                        .any(|track| track.url.trim().is_empty())),
             chapters: true,
             ab_repeat: !self.ab_repeat_disabled && !self.is_live,
             loop_video: true,
-            picture_in_picture: true,
+            picture_in_picture: self.picture_in_picture_supported
+                || self.is_in_picture_in_picture(),
+            fullscreen: self.fullscreen_supported || self.is_fullscreen(),
         }
+    }
+
+    /// Records the host's browser-support probe; see the
+    /// `picture_in_picture_supported` field.
+    pub fn set_presentation_support(&mut self, picture_in_picture: bool, fullscreen: bool) {
+        self.picture_in_picture_supported = picture_in_picture;
+        self.fullscreen_supported = fullscreen;
     }
 
     pub fn play(&mut self) -> Vec<BridgeCommand> {
@@ -5133,6 +5189,10 @@ impl Player {
                 }]
             }
             Some(index) => match self.captions.get(index) {
+                // A live pick of an external file would ask the
+                // bridge to add a text track Shaka refuses on
+                // live; refuse here, selection unchanged.
+                Some(track) if self.is_live && !track.url.trim().is_empty() => Vec::new(),
                 Some(track) => {
                     self.selected_caption = Some(index);
                     vec![BridgeCommand::SetCaption {
@@ -5674,7 +5734,7 @@ impl Player {
     pub fn toggle_fullscreen(&mut self) -> bool {
         if self.presentation == PresentationMode::Fullscreen {
             self.leave_presentation()
-        } else if self.state == PlayerState::Idle {
+        } else if self.state == PlayerState::Idle || !self.fullscreen_supported {
             false
         } else {
             self.enter_presentation(PresentationMode::Fullscreen)
@@ -5688,7 +5748,7 @@ impl Player {
         }
         if self.presentation == PresentationMode::PictureInPicture {
             self.leave_presentation()
-        } else if self.state == PlayerState::Idle {
+        } else if self.state == PlayerState::Idle || !self.picture_in_picture_supported {
             false
         } else {
             self.enter_presentation(PresentationMode::PictureInPicture)
@@ -7224,6 +7284,36 @@ pub mod bridge {
         }
     }
 
+    /// Browser support for the PiP/fullscreen controls, probed
+    /// from `document`: `(picture_in_picture, fullscreen)`.
+    /// Absent flags (Firefox PiP, iPhone Safari fullscreen,
+    /// a permissions-policy block) read as unsupported, so the
+    /// controls hide instead of issuing a request the bridge
+    /// can only refuse. In the Tauri shell the webview reports
+    /// both and the shell window applies the mode natively.
+    pub fn presentation_support() -> (bool, bool) {
+        // The shell applies both modes to its window natively
+        // (`presentation_apply`); a webview flag must not hide
+        // controls the shell can honour.
+        if tauri_core().is_some() {
+            return (true, true);
+        }
+        let Some(window) = leptos::web_sys::window() else {
+            return (false, false);
+        };
+        let Ok(document) = Reflect::get(&JsValue::from(window), &JsValue::from_str("document"))
+        else {
+            return (false, false);
+        };
+        let flag = |name: &str| {
+            Reflect::get(&document, &JsValue::from_str(name))
+                .ok()
+                .and_then(|value| value.as_bool())
+                .unwrap_or(false)
+        };
+        (flag("pictureInPictureEnabled"), flag("fullscreenEnabled"))
+    }
+
     /// Raw UMP bytes out of a host hook resolution: a `Uint8Array`
     /// (the shell injection script's answer), an `ArrayBuffer`, the
     /// bridge's `{data}` wrapper around either, or a plain byte
@@ -8601,7 +8691,9 @@ mod tests {
         player.seek_range = Some((100.0, 400.0));
         assert_eq!(player.seek(10.0), [BridgeCommand::Seek { seconds: 100.0 }]);
         assert_eq!(player.seek(999.0), [BridgeCommand::Seek { seconds: 400.0 }]);
-        // Caption pick carries the file URL for the bridge to add.
+        // Caption pick carries the file URL for the bridge to add
+        // (VOD: a live pick of an external file is refused).
+        player.is_live = false;
         player.set_captions(vec![CaptionTrack {
             label: "English".into(),
             language: "en".into(),
@@ -10966,6 +11058,70 @@ mod tests {
         assert_eq!(player.presentation, PresentationMode::Theatre);
         player.set_theatre_possible(false, false);
         assert!(!player.toggle_theatre());
+    }
+
+    #[test]
+    fn unsupported_pip_fullscreen_hidden_and_refused_but_exit_offered() {
+        let mut player = Player::new();
+        player.load("a", None, 0.0, true);
+        player.set_presentation_support(false, false);
+        let controls = player.controls();
+        assert!(!controls.picture_in_picture && !controls.fullscreen);
+        assert!(player.toggle_picture_in_picture_commands().is_empty());
+        assert!(player.toggle_fullscreen_commands().is_empty());
+        assert_eq!(player.presentation, PresentationMode::Default);
+        // Already in PiP (browser entered it): exit stays offered
+        // even though entry is unsupported here.
+        player.apply_event(BridgeEvent::PictureInPictureChanged {
+            in_picture_in_picture: true,
+        });
+        assert!(player.controls().picture_in_picture);
+        assert_eq!(
+            player.toggle_picture_in_picture_commands(),
+            [BridgeCommand::TogglePictureInPicture]
+        );
+        assert!(!player.is_in_picture_in_picture());
+    }
+
+    #[test]
+    fn live_caption_menu_only_in_manifest_tracks() {
+        let mut player = Player::new();
+        player.load("a", None, 0.0, true);
+        player.is_live = true;
+        // Timedtext files only: no honest live menu, no pick.
+        player.set_captions(vec![CaptionTrack {
+            label: "English".to_owned(),
+            language: "en".to_owned(),
+            url: "https://www.youtube.com/api/timedtext?v=a&lang=en".to_owned(),
+        }]);
+        assert!(!player.controls().captions);
+        assert!(player.select_caption(Some(0)).is_empty());
+        assert_eq!(player.selected_caption, None);
+        // An in-manifest live track (no URL) is pickable; the
+        // external file beside it still is not.
+        player.set_captions(vec![
+            CaptionTrack {
+                label: "English (live)".to_owned(),
+                language: "en".to_owned(),
+                url: String::new(),
+            },
+            CaptionTrack {
+                label: "English".to_owned(),
+                language: "en".to_owned(),
+                url: "https://www.youtube.com/api/timedtext?v=a&lang=en".to_owned(),
+            },
+        ]);
+        assert!(player.controls().captions);
+        assert!(player.select_caption(Some(1)).is_empty());
+        assert_eq!(player.selected_caption, None);
+        assert_eq!(
+            player.select_caption(Some(0)),
+            [BridgeCommand::SetCaption {
+                label: Some("English (live)".to_owned()),
+                language: Some("en".to_owned()),
+                url: None,
+            }]
+        );
     }
 
     #[test]

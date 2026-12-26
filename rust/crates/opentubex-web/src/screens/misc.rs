@@ -7566,7 +7566,13 @@ pub fn watch_player(
         Vec::new()
     };
     player.set_formats(info.formats.clone());
-    player.set_captions(info.captions.clone());
+    // A live SABR load already filled the caption list with its
+    // in-manifest live tracks; the document's timedtext files
+    // cannot be added to a live presentation, so they must not
+    // replace that list (nor pose as a live caption menu).
+    if !player.is_live || player.captions.is_empty() {
+        player.set_captions(info.captions.clone());
+    }
     player.set_segments(
         info.segments.clone(),
         info.sponsor_skip_policy.clone().unwrap_or_default(),
@@ -7678,6 +7684,13 @@ pub fn WatchShell(
     #[cfg(not(target_arch = "wasm32"))]
     let ump_host = crate::player::SabrUmpHost::Absent;
     let (mut initial_player, initial_commands) = watch_player(&info, &queue, ump_host);
+    // PiP/fullscreen buttons only where the browser API exists;
+    // probed once per mount, before first render.
+    #[cfg(target_arch = "wasm32")]
+    {
+        let (pip, fullscreen) = crate::player::bridge::presentation_support();
+        initial_player.set_presentation_support(pip, fullscreen);
+    }
     initial_player.autoplay_next = autoplay_next;
     initial_player.autoplay_interval_secs = autoplay_interval_secs;
     let player = RwSignal::new(initial_player);
@@ -7960,8 +7973,23 @@ pub fn WatchShell(
                     .and_then(|index| state.formats.get(index))
                     .map(|format| format.quality_label.clone())
                     .unwrap_or_else(|| "auto".to_owned());
-                let caption_options: Vec<String> =
-                    state.captions.iter().map(|track| track.label.clone()).collect();
+                let controls = state.controls();
+                // Live menus list only in-manifest tracks (no
+                // URL); external files cannot join a live
+                // presentation. Indices stay the player's.
+                let caption_options: Vec<(usize, String)> = if controls.captions {
+                    state
+                        .captions
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, track)| {
+                            !state.is_live || track.url.trim().is_empty()
+                        })
+                        .map(|(index, track)| (index, track.label.clone()))
+                        .collect()
+                } else {
+                    Vec::new()
+                };
                 let selected_caption = state
                     .selected_caption
                     .map(|index| index.to_string())
@@ -8156,7 +8184,6 @@ pub fn WatchShell(
                                             </option>
                                             {caption_options
                                                 .into_iter()
-                                                .enumerate()
                                                 .map(|(index, label)| {
                                                     view! {
                                                         <option value=index.to_string()>
@@ -8297,6 +8324,45 @@ pub fn WatchShell(
                                     </nav>
                                 }
                             })}
+                        {controls.picture_in_picture.then(|| {
+                            let active = state.is_in_picture_in_picture();
+                            view! {
+                                <button
+                                    type="button"
+                                    class="player-pip"
+                                    aria-pressed=active.to_string()
+                                    on:click=move |_| {
+                                        let mut commands = Vec::new();
+                                        player.update(|player| {
+                                            commands =
+                                                player.toggle_picture_in_picture_commands()
+                                        });
+                                        act.run(commands);
+                                    }
+                                >
+                                    {tr("Player.Picture in Picture", "Picture in Picture")}
+                                </button>
+                            }
+                        })}
+                        {controls.fullscreen.then(|| {
+                            let active = state.is_fullscreen();
+                            view! {
+                                <button
+                                    type="button"
+                                    class="player-fullscreen"
+                                    aria-pressed=active.to_string()
+                                    on:click=move |_| {
+                                        let mut commands = Vec::new();
+                                        player.update(|player| {
+                                            commands = player.toggle_fullscreen_commands()
+                                        });
+                                        act.run(commands);
+                                    }
+                                >
+                                    {tr("Player.Fullscreen", "Fullscreen")}
+                                </button>
+                            }
+                        })}
                     </div>
                 }
             }}

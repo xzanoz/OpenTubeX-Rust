@@ -651,9 +651,8 @@ struct TabState {
     /// tab session, never reopened from the closed stack,
     /// and watching in one records no history.
     incognito: bool,
-    /// Pinned flag as the session stores it (`isPinned`): the
-    /// renderer has no pin toggle yet, but a restored pinned
-    /// tab must not silently unpin on the next save.
+    /// Pinned flag as the session stores it (`isPinned`),
+    /// flipped from the tab bar by [`toggle_tab_pinned`].
     pinned: bool,
     /// Title as the session stores it; empty means derive it
     /// from the destination ([`tab_title`]). Navigating the
@@ -818,6 +817,24 @@ fn cycle_tab<'a>(tabs: &'a [TabState], active: &str, forward: bool) -> Option<&'
         (index + tabs.len() - 1) % tabs.len()
     };
     Some(&tabs[next])
+}
+
+/// Flips tab `id`'s pinned flag (`setTabPinned`): the tab
+/// moves to the pinned block's edge, so pinned tabs stay
+/// first in strip order (pinning lands it after the tabs
+/// already pinned, unpinning before the first unpinned
+/// one). Answers whether a tab matched; the caller saves
+/// through the usual session effect. An incognito tab
+/// toggles in memory only, since it never persists.
+fn toggle_tab_pinned(tabs: &mut Vec<TabState>, id: &str) -> bool {
+    let Some(index) = tabs.iter().position(|tab| tab.id == id) else {
+        return false;
+    };
+    let mut tab = tabs.remove(index);
+    tab.pinned = !tab.pinned;
+    let edge = tabs.iter().filter(|other| other.pinned).count();
+    tabs.insert(edge, tab);
+    true
 }
 
 /// One tab as the shell session stores it.
@@ -2829,6 +2846,56 @@ fn remove_watch_queue_item(data: &mut AppData, queue_item_id: &str, video_id: &s
     true
 }
 
+/// Moves one queued item one step (`moveVideoInWatchQueue`
+/// with the neighboring row as target): by `queueItemId`
+/// when given, else the first row with that video id, like
+/// [`remove_watch_queue_item`]. Answers whether it moved;
+/// at either end, or when the row is gone, nothing changes.
+/// Rows the playable view drops still count as neighbors,
+/// so a step can land behind one; they never render or
+/// play, and the next step passes them.
+fn move_watch_queue_item(
+    data: &mut AppData,
+    queue_item_id: &str,
+    video_id: &str,
+    offset: isize,
+) -> bool {
+    let Some(Value::Array(items)) = data.setting("watchQueue").cloned() else {
+        return false;
+    };
+    let mut items = items;
+    let Some(index) = items.iter().position(|item| {
+        if queue_item_id.is_empty() {
+            item.get("videoId").and_then(Value::as_str) == Some(video_id)
+        } else {
+            item.get("queueItemId").and_then(Value::as_str) == Some(queue_item_id)
+        }
+    }) else {
+        return false;
+    };
+    let Some(target) = index
+        .checked_add_signed(offset)
+        .filter(|t| *t < items.len())
+    else {
+        return false;
+    };
+    items.swap(index, target);
+    data.settings
+        .insert("watchQueue".to_owned(), Value::Array(items));
+    true
+}
+
+/// Empties the queue (`clearWatchQueue`). Answers whether
+/// anything was queued.
+fn clear_watch_queue(data: &mut AppData) -> bool {
+    let had = matches!(data.setting("watchQueue"), Some(Value::Array(items)) if !items.is_empty());
+    if had {
+        data.settings
+            .insert("watchQueue".to_owned(), Value::Array(Vec::new()));
+    }
+    had
+}
+
 thread_local! {
     /// The watch page the queue last opened (`playedVideoId`
     /// in the JavaScript store) and whether the current
@@ -2890,10 +2957,11 @@ fn watch_queue_for_watch(
 }
 
 /// The Home watch-queue section: queued rows in order,
-/// click to play (the row leaves the queue), remove to
-/// drop one without playing. Nothing renders when the
-/// queue is empty or the section is hidden in the layout,
-/// like Home.vue's section.
+/// click to play (the row leaves the queue), move buttons
+/// step a row up or down, remove drops one without
+/// playing, and Clear Queue empties the carrier. Nothing
+/// renders when the queue is empty or the section is
+/// hidden in the layout, like Home.vue's section.
 fn watch_queue_view(data: RwSignal<AppData>, snapshot: &AppData, go: Callback<Route>) -> AnyView {
     if !home_section_visible(snapshot, "watchQueue") {
         return ().into_any();
@@ -2916,6 +2984,9 @@ fn watch_queue_view(data: RwSignal<AppData>, snapshot: &AppData, go: Callback<Ro
             let play_video = row.video_id.clone();
             let remove_title = title.clone();
             let remove_video = row.video_id.clone();
+            let move_title = title.clone();
+            let move_id = queue_item_id.clone();
+            let move_video = row.video_id.clone();
             view! {
                 <li>
                     <button
@@ -2928,6 +2999,42 @@ fn watch_queue_view(data: RwSignal<AppData>, snapshot: &AppData, go: Callback<Ro
                         {(!row.author.is_empty()).then(|| view! {
                             <span>{format!(" - {}", row.author)}</span>
                         })}
+                    </button>
+                    <button
+                        type="button"
+                        aria-label=format!(
+                            "{}: {move_title}",
+                            crate::i18n::tr("Video.Move Video Up", "Move up in queue"),
+                        )
+                        on:click={
+                            let queue_item_id = move_id.clone();
+                            let video_id = move_video.clone();
+                            move |_| {
+                                let queue_item_id = queue_item_id.clone();
+                                let video_id = video_id.clone();
+                                data.update(|data| {
+                                    move_watch_queue_item(data, &queue_item_id, &video_id, -1);
+                                });
+                            }
+                        }
+                    >
+                        "\u{2191}"
+                    </button>
+                    <button
+                        type="button"
+                        aria-label=format!(
+                            "{}: {move_title}",
+                            crate::i18n::tr("Video.Move Video Down", "Move down in queue"),
+                        )
+                        on:click=move |_| {
+                            let queue_item_id = move_id.clone();
+                            let video_id = move_video.clone();
+                            data.update(|data| {
+                                move_watch_queue_item(data, &queue_item_id, &video_id, 1);
+                            });
+                        }
+                    >
+                        "\u{2193}"
                     </button>
                     <button
                         type="button"
@@ -2955,6 +3062,16 @@ fn watch_queue_view(data: RwSignal<AppData>, snapshot: &AppData, go: Callback<Ro
                 {crate::i18n::tr("Home Page.Watch queue", "Watch queue")}
                 {format!(" ({count})")}
             </h2>
+            <button
+                type="button"
+                on:click=move |_| {
+                    data.update(|data| {
+                        clear_watch_queue(data);
+                    });
+                }
+            >
+                {crate::i18n::tr("Video.Clear Queue", "Clear Queue")}
+            </button>
             <ol>{items}</ol>
         </section>
     }
@@ -15451,6 +15568,21 @@ pub fn AppShell(#[prop(optional)] data: Option<AppData>) -> impl IntoView {
                                     "Close tab {title}",
                                     &[("title", &title)],
                                 );
+                                let pin_label = if tab.pinned {
+                                    crate::i18n::tr_format(
+                                        "Global.Unpin Tab",
+                                        "Unpin tab {title}",
+                                        &[("title", &title)],
+                                    )
+                                } else {
+                                    crate::i18n::tr_format(
+                                        "Global.Pin Tab",
+                                        "Pin tab {title}",
+                                        &[("title", &title)],
+                                    )
+                                };
+                                let pinned = tab.pinned;
+                                let pin_id = tab.id.clone();
                                 let id = tab.id.clone();
                                 let selected_id = tab.id.clone();
                                 let style_id = tab.id.clone();
@@ -15503,6 +15635,19 @@ pub fn AppShell(#[prop(optional)] data: Option<AppData>) -> impl IntoView {
                                             }
                                         >
                                             {title}
+                                        </button>
+                                        <button
+                                            type="button"
+                                            aria-label=pin_label
+                                            aria-pressed=pinned.to_string()
+                                            on:click=move |_| {
+                                                let pin_id = pin_id.clone();
+                                                tabs.update(|open| {
+                                                    toggle_tab_pinned(open, &pin_id);
+                                                });
+                                            }
+                                        >
+                                            {if pinned { "\u{1f4cc}" } else { "\u{1f4cd}" }}
                                         </button>
                                         <button
                                             type="button"
@@ -17686,6 +17831,28 @@ mod tests {
         assert_eq!(tab_title(&search), "Search: lofi");
         assert_eq!(tab_title(&watch), "Watch abc");
 
+        // Pinning moves the tab to the pinned block's edge
+        // and survives the session round-trip below;
+        // unpinning drops it before the first unpinned tab.
+        assert!(toggle_tab_pinned(&mut tabs, &watch_id));
+        assert_eq!(
+            tabs.iter().map(|tab| tab.id.as_str()).collect::<Vec<_>>(),
+            [watch_id.as_str(), "main", search_id.as_str()]
+        );
+        assert!(tabs[0].pinned);
+        assert!(!toggle_tab_pinned(&mut tabs, "missing"));
+        assert!(toggle_tab_pinned(&mut tabs, &watch_id));
+        assert_eq!(
+            tabs.iter().map(|tab| tab.id.as_str()).collect::<Vec<_>>(),
+            [watch_id.as_str(), "main", search_id.as_str()]
+        );
+        assert!(!tabs[0].pinned);
+        assert!(toggle_tab_pinned(&mut tabs, &search_id));
+        assert_eq!(
+            tabs.iter().map(|tab| tab.id.as_str()).collect::<Vec<_>>(),
+            [search_id.as_str(), watch_id.as_str(), "main"]
+        );
+
         // Cycling wraps both ways and needs two tabs.
         assert_eq!(
             cycle_tab(&tabs, &watch_id, true).map(|tab| tab.id.as_str()),
@@ -19036,6 +19203,31 @@ mod tests {
                 .collect::<Vec<_>>(),
             [("q1", "v1")]
         );
+        // Reorder steps by identity and stops at both ends;
+        // a miss changes nothing. Clear empties once.
+        data.settings.insert(
+            "watchQueue".to_owned(),
+            json!([
+                { "videoId": "v1", "queueItemId": "q1" },
+                { "videoId": "v2", "queueItemId": "q2" },
+                { "videoId": "v1", "queueItemId": "q3" }
+            ]),
+        );
+        assert!(!move_watch_queue_item(&mut data, "q1", "v1", -1));
+        assert!(move_watch_queue_item(&mut data, "q1", "v1", 1));
+        assert!(move_watch_queue_item(&mut data, "", "v1", 1));
+        assert!(!move_watch_queue_item(&mut data, "q1", "v1", 1));
+        assert!(!move_watch_queue_item(&mut data, "missing", "v9", 1));
+        assert_eq!(
+            watch_queue_rows(&data)
+                .iter()
+                .map(|(id, _)| id.as_str())
+                .collect::<Vec<_>>(),
+            ["q2", "q3", "q1"]
+        );
+        assert!(clear_watch_queue(&mut data));
+        assert!(watch_queue_rows(&data).is_empty());
+        assert!(!clear_watch_queue(&mut data));
     }
 
     #[test]
