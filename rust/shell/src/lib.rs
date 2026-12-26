@@ -4032,6 +4032,11 @@ fn deep_link_take(
     state.pending_deep_links.lock().ok()?.remove(window.label())
 }
 
+/// The published app handle plus handoffs queued before setup
+/// finished; one lock so publish and drain cannot race.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+type SecondInstanceSlot = Arc<Mutex<(Option<tauri::AppHandle>, Vec<Vec<String>>)>>;
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     // Filled in during setup: the data dir for window-state saves
@@ -4043,8 +4048,7 @@ pub fn run() {
     // OK and dropping them.
     let state_dir: Arc<Mutex<Option<PathBuf>>> = Arc::new(Mutex::new(None));
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    let app_handle_slot: Arc<Mutex<(Option<tauri::AppHandle>, Vec<Vec<String>>)>> =
-        Arc::new(Mutex::new((None, Vec::new())));
+    let app_handle_slot: SecondInstanceSlot = Arc::new(Mutex::new((None, Vec::new())));
     #[cfg(any(target_os = "android", target_os = "ios"))]
     let app_handle_slot: Arc<Mutex<Option<tauri::AppHandle>>> = Arc::new(Mutex::new(None));
     // Like the Electron shell, development runs skip the lock so a
@@ -4478,6 +4482,9 @@ mod tests {
     #[test]
     fn launch_args_are_lossy_and_capped() {
         use std::ffi::OsString;
+        // Only the unix block below pushes; on Windows the
+        // binding is never mutated.
+        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut raw: Vec<OsString> = vec![
             OsString::from("--new-window"),
             OsString::from("x".repeat(MAX_SECOND_INSTANCE_ARG_LEN + 1)),

@@ -1028,6 +1028,7 @@ fn landing_tabs(
 /// lands on: the normal tab already showing that destination,
 /// else the first normal tab (which then takes the history
 /// destination). `None` when only incognito tabs are open.
+#[cfg(any(target_arch = "wasm32", test))]
 fn history_return_tab(tabs: &[TabState], target: &Destination) -> Option<String> {
     tabs.iter()
         .find(|tab| !tab.incognito && &tab.destination == target)
