@@ -495,6 +495,13 @@ fn deep_link_id(raw: &str) -> Option<String> {
 /// carrying them still lands. Watch wins over a playlist the
 /// same link also names, like YouTube itself.
 pub fn destination_from_deep_link(url: &str) -> Option<Destination> {
+    // A deep link is untrusted input: past this length it is
+    // junk, and letting it through would put a multi-kilobyte
+    // query in the tab title, the hash, and the saved session
+    // (whose sanitizer then drops the tab silently).
+    if url.len() > 4096 {
+        return None;
+    }
     let mut link = url.trim();
     for prefix in ["opentubex://", "freetube://", "opentubex:", "freetube:"] {
         if let Some(rest) = link.strip_prefix(prefix) {
@@ -580,7 +587,7 @@ pub fn destination_from_deep_link(url: &str) -> Option<Destination> {
             .and_then(|id| deep_link_id(&id))
             .map(|id| Destination::Route(Route::Playlist { id })),
         ["results"] => deep_link_query(query, "search_query")
-            .filter(|query| !query.trim().is_empty())
+            .filter(|query| !query.trim().is_empty() && query.chars().count() <= 512)
             .map(|query| Destination::Route(Route::Search { query })),
         ["channel", id, rest @ ..] => deep_link_id(id).map(|id| {
             Destination::Route(Route::Channel {
@@ -601,7 +608,8 @@ pub fn destination_from_deep_link(url: &str) -> Option<Destination> {
         }
         ["hashtag", tag, ..] => {
             let tag = deep_link_decode(tag);
-            (!tag.trim().is_empty()).then_some(Destination::Route(Route::Hashtag { tag }))
+            (!tag.trim().is_empty() && tag.chars().count() <= 128)
+                .then_some(Destination::Route(Route::Hashtag { tag }))
         }
         ["post", id, ..] => deep_link_id(id).map(|id| Destination::Route(Route::Post { id })),
         ["feed", "subscriptions"] => route(Route::Subscriptions),
@@ -676,21 +684,34 @@ fn fresh_tab_id(tabs: &[TabState], closed: &[TabState]) -> String {
     }
 }
 
+/// Open tabs kept at once, matching the persisted session cap
+/// (`persist::MAX_TABS`): past it the tab bar DOM grows without
+/// bound and the session sanitizer silently truncates the
+/// overflow (active tab included) on save.
+const MAX_OPEN_TABS: usize = 200;
+/// Closed tabs kept for reopen, matching the shell's stack.
+const MAX_CLOSED_TABS: usize = 50;
+
 /// Opens `destination` as a new tab at the end and returns its
-/// id. The caller makes it active.
+/// id, or `None` at [`MAX_OPEN_TABS`] (the caller then stays
+/// on the current tab instead of opening one that cannot be
+/// shown or saved). The caller makes it active.
 fn open_tab(
     tabs: &mut Vec<TabState>,
     closed: &[TabState],
     destination: Destination,
     incognito: bool,
-) -> String {
+) -> Option<String> {
+    if tabs.len() >= MAX_OPEN_TABS {
+        return None;
+    }
     let id = fresh_tab_id(tabs, closed);
     tabs.push(TabState {
         id: id.clone(),
         destination,
         incognito,
     });
-    id
+    Some(id)
 }
 
 /// Closes tab `id`, pushing it onto `closed` for reopen.
@@ -710,14 +731,14 @@ fn close_tab(
     let tab = tabs.remove(index);
     if !tab.incognito && !matches!(tab.destination, Destination::Unknown(_)) {
         closed.push(tab);
-        // The shell keeps at most 50 closed tabs.
-        if closed.len() > 50 {
+        if closed.len() > MAX_CLOSED_TABS {
             closed.remove(0);
         }
     }
     if tabs.is_empty() {
         let home = Destination::Route(Route::Home);
-        let new_id = open_tab(tabs, closed, home.clone(), false);
+        // The strip is empty, so the cap cannot refuse this.
+        let new_id = open_tab(tabs, closed, home.clone(), false)?;
         return Some((new_id, home));
     }
     if active != id {
@@ -759,7 +780,7 @@ fn tab_session_entry(tab: &TabState) -> Value {
 /// first saved tab becomes active in the session. `None` when
 /// no tab can be saved at all.
 fn tabs_session_value(tabs: &[TabState], active: &str, closed: &[TabState]) -> Option<Value> {
-    let saved: Vec<&TabState> = tabs
+    let mut saved: Vec<&TabState> = tabs
         .iter()
         .filter(|tab| !tab.incognito && !matches!(tab.destination, Destination::Unknown(_)))
         .collect();
@@ -769,15 +790,30 @@ fn tabs_session_value(tabs: &[TabState], active: &str, closed: &[TabState]) -> O
     } else {
         first.id.as_str()
     };
+    // Cap here, keeping the active tab, instead of letting the
+    // store truncate the tail (active tab included) silently.
+    if saved.len() > MAX_OPEN_TABS {
+        let active_tab = saved.iter().find(|tab| tab.id == active_id).copied();
+        saved.truncate(MAX_OPEN_TABS);
+        if let Some(active_tab) =
+            active_tab.filter(|_| !saved.iter().any(|tab| tab.id == active_id))
+        {
+            *saved.last_mut().expect("capped list is not empty") = active_tab;
+        }
+    }
+    let mut closed_saved: Vec<&TabState> = closed
+        .iter()
+        .filter(|tab| !tab.incognito && !matches!(tab.destination, Destination::Unknown(_)))
+        .collect();
+    if closed_saved.len() > MAX_CLOSED_TABS {
+        closed_saved.drain(..closed_saved.len() - MAX_CLOSED_TABS);
+    }
     Some(json!({
         "tabs": saved.iter().map(|tab| tab_session_entry(tab)).collect::<Vec<_>>(),
         "activeTabId": active_id,
-        "closedTabs": closed
+        "closedTabs": closed_saved
             .iter()
-            .filter(|tab| {
-                !tab.incognito && !matches!(tab.destination, Destination::Unknown(_))
-            })
-            .map(tab_session_entry)
+            .map(|tab| tab_session_entry(tab))
             .collect::<Vec<_>>(),
     }))
 }
@@ -786,9 +822,12 @@ fn tabs_session_value(tabs: &[TabState], active: &str, closed: &[TabState]) -> O
 /// incognito tabs and urls no route matches (external links,
 /// junk) never restore, matching the shell's own sanitizer,
 /// and duplicate ids keep the first tab only.
-fn tabs_from_session_list(list: Option<&Value>) -> Vec<TabState> {
+fn tabs_from_session_list(list: Option<&Value>, limit: usize) -> Vec<TabState> {
     let mut tabs: Vec<TabState> = Vec::new();
     for tab in list.and_then(Value::as_array).into_iter().flatten() {
+        if tabs.len() >= limit {
+            break;
+        }
         let incognito = tab
             .get("isIncognito")
             .or_else(|| tab.get("incognito"))
@@ -803,7 +842,13 @@ fn tabs_from_session_list(list: Option<&Value>) -> Vec<TabState> {
         ) else {
             continue;
         };
-        if id.is_empty() || tabs.iter().any(|held| held.id == id) {
+        // Same bounds as the persisted-session sanitizer: an
+        // overlong id or url is junk, not a tab to render.
+        if id.is_empty()
+            || id.len() > 128
+            || url.len() > 4096
+            || tabs.iter().any(|held| held.id == id)
+        {
             continue;
         }
         if let destination @ Destination::Route(_)
@@ -826,7 +871,7 @@ fn tabs_from_session_list(list: Option<&Value>) -> Vec<TabState> {
 /// restored tab, else the first tab), and the closed stack.
 /// `None` when no tab restores.
 fn tabs_from_session(session: &Value) -> Option<(Vec<TabState>, String, Vec<TabState>)> {
-    let tabs = tabs_from_session_list(session.get("tabs"));
+    let tabs = tabs_from_session_list(session.get("tabs"), MAX_OPEN_TABS);
     let first = tabs.first()?;
     let active = session
         .get("activeTabId")
@@ -834,7 +879,7 @@ fn tabs_from_session(session: &Value) -> Option<(Vec<TabState>, String, Vec<TabS
         .filter(|id| tabs.iter().any(|tab| tab.id == *id))
         .unwrap_or(first.id.as_str())
         .to_owned();
-    let closed = tabs_from_session_list(session.get("closedTabs"));
+    let closed = tabs_from_session_list(session.get("closedTabs"), MAX_CLOSED_TABS);
     Some((tabs, active, closed))
 }
 
@@ -845,7 +890,7 @@ fn tabs_from_session(session: &Value) -> Option<(Vec<TabState>, String, Vec<TabS
 /// matching `tab_session_entry`; incognito tabs carry their
 /// flag so the persist sanitizer drops them before storage.
 fn persisted_tab_state(tabs: &[TabState], active: &str) -> crate::persist::PersistedTabState {
-    let tabs: Vec<crate::persist::PersistedTab> = tabs
+    let mut tabs: Vec<crate::persist::PersistedTab> = tabs
         .iter()
         .filter(|tab| !matches!(tab.destination, Destination::Unknown(_)))
         .map(|tab| crate::persist::PersistedTab {
@@ -856,6 +901,16 @@ fn persisted_tab_state(tabs: &[TabState], active: &str) -> crate::persist::Persi
             is_incognito: tab.incognito,
         })
         .collect();
+    // Cap here, keeping the active tab: the persist sanitizer
+    // truncates the tail, which would drop an active tab past
+    // the cap and silently restore the first tab instead.
+    if tabs.len() > MAX_OPEN_TABS {
+        let active_tab = tabs.iter().find(|tab| tab.id == active).cloned();
+        tabs.truncate(MAX_OPEN_TABS);
+        if let Some(active_tab) = active_tab.filter(|_| !tabs.iter().any(|tab| tab.id == active)) {
+            *tabs.last_mut().expect("capped list is not empty") = active_tab;
+        }
+    }
     let active_tab_id = tabs
         .iter()
         .find(|tab| tab.id == active)
@@ -895,6 +950,7 @@ fn merge_open_tabs(
     closed: &[TabState],
     open: Vec<TabState>,
     open_active: &str,
+    reuse_duplicates: bool,
 ) -> (Vec<TabState>, String) {
     let mut active = tabs
         .first()
@@ -903,11 +959,14 @@ fn merge_open_tabs(
     for tab in open {
         // The startup hash often names a tab the session already
         // restored (reloading #/trending): reuse that tab instead
-        // of showing the same destination twice.
-        if let Some(held) = tabs
-            .iter()
-            .find(|held| held.destination == tab.destination && held.incognito == tab.incognito)
-        {
+        // of showing the same destination twice. Only the
+        // startup merge asks for this; a session restore must
+        // keep duplicate tabs the user deliberately opened.
+        let held = reuse_duplicates.then(|| {
+            tabs.iter()
+                .find(|held| held.destination == tab.destination && held.incognito == tab.incognito)
+        });
+        if let Some(Some(held)) = held {
             if tab.id == open_active {
                 active = held.id.clone();
             }
@@ -927,16 +986,63 @@ fn merge_open_tabs(
             incognito: tab.incognito,
         });
     }
+    // Restored plus already-open can pass the cap even though
+    // each side respected it: drop from the tail, never the
+    // active tab.
+    while tabs.len() > MAX_OPEN_TABS {
+        let Some(index) = tabs.iter().rposition(|tab| tab.id != active) else {
+            break;
+        };
+        tabs.remove(index);
+    }
     (tabs, active)
+}
+
+/// `loadLandingPage` startup: the saved tabs stay (unloaded in
+/// the original; here destinations only), with a Home tab shown
+/// instead of the saved active one. Replacing the strip with a
+/// lone Home tab would let the next session save overwrite the
+/// saved session and lose every restored tab.
+fn landing_tabs(
+    mut tabs: Vec<TabState>,
+    closed: &[TabState],
+    saved_active: &str,
+) -> (Vec<TabState>, String) {
+    let home = Destination::Route(Route::Home);
+    if let Some(held_id) = tabs
+        .iter()
+        .find(|tab| tab.destination == home && !tab.incognito)
+        .map(|tab| tab.id.clone())
+    {
+        return (tabs, held_id);
+    }
+    match open_tab(&mut tabs, closed, home, false) {
+        Some(id) => (tabs, id),
+        // Full strip: show the saved active tab rather than
+        // dropping a restored tab to make room.
+        None => (tabs, saved_active.to_owned()),
+    }
+}
+
+/// The tab a browser-history move out of an incognito tab
+/// lands on: the normal tab already showing that destination,
+/// else the first normal tab (which then takes the history
+/// destination). `None` when only incognito tabs are open.
+fn history_return_tab(tabs: &[TabState], target: &Destination) -> Option<String> {
+    tabs.iter()
+        .find(|tab| !tab.incognito && &tab.destination == target)
+        .or_else(|| tabs.iter().find(|tab| !tab.incognito))
+        .map(|tab| tab.id.clone())
 }
 
 /// What startup does with the saved tab session, from the
 /// `startupBehavior` setting (default `loadLastActiveTab`, like
 /// `settingsDefaults.js`). The three restore behaviors all
-/// restore every saved tab with its active tab shown;
-/// `loadLandingPage` opens one Home tab instead and
-/// `emptySession` clears the saved session without
-/// restoring it.
+/// restore every saved tab with its active tab shown (the
+/// loaded/unloaded distinction has no renderer state here);
+/// `loadLandingPage` restores the tabs but shows Home (see
+/// [`landing_tabs`]) and `emptySession` clears the saved
+/// session without restoring it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum StartupTabAction {
     Restore,
@@ -5351,11 +5457,13 @@ fn set_hash(hash: &str) {
     }
 }
 
-/// Replaces the current history entry's hash without adding
-/// one (`history.replaceState`), for the incognito neutral
-/// hash: `location.hash` would push the entry Back returns to.
+/// Writes the hash through the History API for the incognito
+/// neutral hash. Entering incognito pushes a neutral entry so
+/// Back returns to the normal tab's entry instead of that
+/// entry being overwritten; moving inside incognito replaces
+/// the neutral entry, so no incognito route reaches history.
 #[cfg(target_arch = "wasm32")]
-fn set_hash_replacing(hash: &str) {
+fn set_hash_history(hash: &str, push: bool) {
     use leptos::web_sys::js_sys::{Function, Reflect};
     use wasm_bindgen::{JsCast, JsValue};
     let Some(window) = leptos::web_sys::window() else {
@@ -5364,7 +5472,8 @@ fn set_hash_replacing(hash: &str) {
     let Ok(history) = Reflect::get(&window, &JsValue::from_str("history")) else {
         return;
     };
-    let Ok(replace) = Reflect::get(&history, &JsValue::from_str("replaceState"))
+    let method = if push { "pushState" } else { "replaceState" };
+    let Ok(replace) = Reflect::get(&history, &JsValue::from_str(method))
         .and_then(|f| f.dyn_into::<Function>().map_err(|_| JsValue::NULL))
     else {
         return;
@@ -5375,6 +5484,41 @@ fn set_hash_replacing(hash: &str) {
         &JsValue::from_str(""),
         &JsValue::from_str(hash),
     );
+}
+
+/// Shows the incognito neutral hash: pushes a fresh entry
+/// when the current one still names a normal route (entering
+/// incognito), replaces when already neutral (moving inside
+/// it, or forcing Back/forward attempts back to neutral).
+#[cfg(target_arch = "wasm32")]
+fn set_incognito_hash() {
+    set_hash_history("#/", current_hash() != "#/" && !current_hash().is_empty());
+}
+
+/// Moves keyboard focus to a tab button after arrow-key
+/// navigation activates it (roving tabindex alone would leave
+/// focus on the now-unselected tab).
+fn focus_tab_button(id: &str) {
+    #[cfg(target_arch = "wasm32")]
+    {
+        use wasm_bindgen::JsValue;
+        if let Some(element) = leptos::web_sys::window()
+            .map(JsValue::from)
+            .and_then(|window| promise::get(&window, "document"))
+            .and_then(|document| {
+                promise::call(
+                    &document,
+                    "getElementById",
+                    &[JsValue::from_str(&format!("tab-button-{id}"))],
+                )
+                .ok()
+            })
+        {
+            let _ = promise::call(&element, "focus", &[]);
+        }
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    let _ = id;
 }
 
 fn loading_note(what: &str) -> impl IntoView {
@@ -12210,7 +12354,7 @@ pub fn AppShell(#[prop(optional)] data: Option<AppData>) -> impl IntoView {
                 .find(|tab| tab.id == active_tab.get_untracked())
                 .is_some_and(|tab| tab.incognito);
             if incognito {
-                set_hash_replacing(&hash_for_tab(&target, true));
+                set_incognito_hash();
             } else {
                 set_hash(&hash_for_tab(&target, false));
             }
@@ -12219,7 +12363,10 @@ pub fn AppShell(#[prop(optional)] data: Option<AppData>) -> impl IntoView {
     });
 
     // Shows an already-open tab: active id, hash, destination.
-    let activate_tab = Callback::new(move |id: String| {
+    // `write_hash` is false when browser history already shows
+    // the destination (Back out of an incognito tab), so no
+    // duplicate entry is pushed.
+    let show_tab = Callback::new(move |(id, write_hash): (String, bool)| {
         let Some((target, _incognito)) = tabs
             .get_untracked()
             .into_iter()
@@ -12230,19 +12377,27 @@ pub fn AppShell(#[prop(optional)] data: Option<AppData>) -> impl IntoView {
         };
         active_tab.set(id);
         #[cfg(target_arch = "wasm32")]
-        if _incognito {
-            set_hash_replacing(&hash_for_tab(&target, true));
-        } else {
-            set_hash(&hash_for_tab(&target, false));
+        if write_hash {
+            if _incognito {
+                set_incognito_hash();
+            } else {
+                set_hash(&hash_for_tab(&target, false));
+            }
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        let _ = write_hash;
         destination.set(target);
     });
+    let activate_tab = Callback::new(move |id: String| show_tab.run((id, true)));
 
     let open_tab_at = Callback::new(move |(target, incognito): (Destination, bool)| {
         let mut open = tabs.get_untracked();
-        let id = open_tab(&mut open, &closed_tabs.get_untracked(), target, incognito);
-        tabs.set(open);
-        activate_tab.run(id);
+        // At the cap nothing opens and the current tab stays
+        // shown, instead of a tab the session cannot save.
+        if let Some(id) = open_tab(&mut open, &closed_tabs.get_untracked(), target, incognito) {
+            tabs.set(open);
+            activate_tab.run(id);
+        }
     });
 
     let open_new_tab = Callback::new(move |target: Destination| {
@@ -12330,12 +12485,27 @@ pub fn AppShell(#[prop(optional)] data: Option<AppData>) -> impl IntoView {
                 crate::persist::set_tab_state(crate::persist::PersistedTabState::default());
             }
             StartupTabAction::Landing => {
-                tabs.set(vec![TabState {
-                    id: "main".to_owned(),
-                    destination: Destination::Route(Route::Home),
-                    incognito: false,
-                }]);
-                activate_tab.run("main".to_owned());
+                // Keep the saved tabs, show Home: replacing the
+                // strip here would let the save effect overwrite
+                // the persisted session with a lone Home tab.
+                if let Some((saved, active)) = tabs_from_persisted(&crate::persist::tab_state()) {
+                    let (saved, active) = if restore_replaces(&destination.get_untracked()) {
+                        (saved, active)
+                    } else {
+                        merge_open_tabs(
+                            saved,
+                            &[],
+                            tabs.get_untracked(),
+                            &active_tab.get_untracked(),
+                            true,
+                        )
+                    };
+                    let (landed, landed_active) = landing_tabs(saved, &[], &active);
+                    tabs.set(landed);
+                    activate_tab.run(landed_active);
+                } else {
+                    activate_tab.run("main".to_owned());
+                }
             }
             StartupTabAction::Restore => {
                 if let Some((saved, active)) = tabs_from_persisted(&crate::persist::tab_state()) {
@@ -12348,6 +12518,7 @@ pub fn AppShell(#[prop(optional)] data: Option<AppData>) -> impl IntoView {
                             &[],
                             tabs.get_untracked(),
                             &active_tab.get_untracked(),
+                            true,
                         );
                         tabs.set(merged);
                         activate_tab.run(merged_active);
@@ -12362,14 +12533,29 @@ pub fn AppShell(#[prop(optional)] data: Option<AppData>) -> impl IntoView {
         use wasm_bindgen::JsCast;
         let on_hash_change = wasm_bindgen::closure::Closure::<dyn FnMut()>::new(move || {
             // Back/forward or a hand-edited hash must not rewrite
-            // an incognito tab or resurrect its route into history.
+            // an incognito tab or resurrect its route into
+            // history. A real hash here means history moved out
+            // of the neutral incognito entry: land on the normal
+            // tab for it (hash already correct, write nothing)
+            // instead of overwriting that entry with "#/".
             if tabs
                 .get_untracked()
                 .iter()
                 .find(|tab| tab.id == active_tab.get_untracked())
                 .is_some_and(|tab| tab.incognito)
             {
-                set_hash_replacing("#/");
+                let target = destination_from_hash(&current_hash());
+                match history_return_tab(&tabs.get_untracked(), &target) {
+                    Some(id) if current_hash() != "#/" && !current_hash().is_empty() => {
+                        tabs.update(|tabs| {
+                            if let Some(tab) = tabs.iter_mut().find(|tab| tab.id == id) {
+                                tab.destination = target;
+                            }
+                        });
+                        show_tab.run((id, false));
+                    }
+                    _ => set_hash_history("#/", false),
+                }
                 return;
             }
             let target = destination_from_hash(&current_hash());
@@ -12422,14 +12608,42 @@ pub fn AppShell(#[prop(optional)] data: Option<AppData>) -> impl IntoView {
                 }),
             ),
             StartupTabAction::Landing => {
-                tabs.set(vec![TabState {
-                    id: "main".to_owned(),
-                    destination: Destination::Route(Route::Home),
-                    incognito: false,
-                }]);
-                closed_tabs.set(Vec::new());
-                session_ready.set(true);
-                activate_tab.run("main".to_owned());
+                // Like the web path: restore the saved tabs and
+                // show Home, so the save effect cannot overwrite
+                // the shell session with a lone Home tab.
+                let initial = destination.get_untracked();
+                invoke_shell(
+                    "tab_session_load",
+                    json!({}),
+                    Box::new(move |reply| {
+                        session_ready.set(true);
+                        match reply.ok().and_then(|session| tabs_from_session(&session)) {
+                            Some((saved, active, saved_closed)) => {
+                                let (saved, active) = if restore_replaces(&initial)
+                                    && destination.get_untracked() == initial
+                                    && tabs.get_untracked().len() == 1
+                                    && active_tab.get_untracked() == "main"
+                                {
+                                    (saved, active)
+                                } else {
+                                    merge_open_tabs(
+                                        saved,
+                                        &saved_closed,
+                                        tabs.get_untracked(),
+                                        &active_tab.get_untracked(),
+                                        true,
+                                    )
+                                };
+                                let (landed, landed_active) =
+                                    landing_tabs(saved, &saved_closed, &active);
+                                tabs.set(landed);
+                                closed_tabs.set(saved_closed);
+                                activate_tab.run(landed_active);
+                            }
+                            None => activate_tab.run(active_tab.get_untracked()),
+                        }
+                    }),
+                );
             }
             StartupTabAction::Restore => {
                 let initial = destination.get_untracked();
@@ -12459,6 +12673,7 @@ pub fn AppShell(#[prop(optional)] data: Option<AppData>) -> impl IntoView {
                                     &saved_closed,
                                     tabs.get_untracked(),
                                     &active_tab.get_untracked(),
+                                    true,
                                 );
                                 tabs.set(merged);
                                 closed_tabs.set(saved_closed);
@@ -12491,12 +12706,14 @@ pub fn AppShell(#[prop(optional)] data: Option<AppData>) -> impl IntoView {
                         reply.ok().and_then(|session| tabs_from_session(&session))
                     {
                         // Merge, never replace: restoring must not
-                        // drop open tabs (incognito included).
+                        // drop open tabs (incognito included,
+                        // duplicates included).
                         let (merged, merged_active) = merge_open_tabs(
                             saved,
                             &saved_closed,
                             tabs.get_untracked(),
                             &active_tab.get_untracked(),
+                            false,
                         );
                         let _ = active;
                         tabs.set(merged);
@@ -12516,11 +12733,12 @@ pub fn AppShell(#[prop(optional)] data: Option<AppData>) -> impl IntoView {
         listen_deep_link(move |url| {
             if let Some(target) = destination_from_deep_link(&url) {
                 navigate.run(target);
-                // Ack: clear the queued copy, or the next
-                // reload's deep_link_take replays this link
-                // over the session.
-                invoke_shell("deep_link_take", json!({}), Box::new(|_| {}));
             }
+            // Ack either way: clear the queued copy, or the
+            // next reload's deep_link_take replays this link
+            // over the session. An unmappable link left queued
+            // would replay (and be ignored) on every reload.
+            invoke_shell("deep_link_take", json!({}), Box::new(|_| {}));
         });
         invoke_shell(
             "deep_link_take",
@@ -12759,13 +12977,19 @@ pub fn AppShell(#[prop(optional)] data: Option<AppData>) -> impl IntoView {
                                 let selected_id = tab.id.clone();
                                 let style_id = tab.id.clone();
                                 let close_id = tab.id.clone();
+                                let key_id = tab.id.clone();
+                                let button_id = format!("tab-button-{}", tab.id);
                                 view! {
                                     <span style="display:inline-flex;align-items:center;gap:2px;white-space:nowrap">
                                         <button
                                             type="button"
+                                            id=button_id
                                             role="tab"
                                             aria-selected=move || {
-                                                (active_tab.get() == selected_id).then_some("true")
+                                                (active_tab.get() == selected_id).to_string()
+                                            }
+                                            tabindex=move || {
+                                                if active_tab.get() == key_id { "0" } else { "-1" }
                                             }
                                             style=move || {
                                                 if active_tab.get() == style_id {
@@ -12775,6 +12999,30 @@ pub fn AppShell(#[prop(optional)] data: Option<AppData>) -> impl IntoView {
                                                 }
                                             }
                                             on:click=move |_| activate_tab.run(id.clone())
+                                            on:keydown=move |event: leptos::ev::KeyboardEvent| {
+                                                // APG tab pattern: arrows move
+                                                // and activate, Home/End jump.
+                                                let open = tabs.get_untracked();
+                                                let Some(index) = open
+                                                    .iter()
+                                                    .position(|tab| tab.id == active_tab.get_untracked())
+                                                else {
+                                                    return;
+                                                };
+                                                let next = match event.key().as_str() {
+                                                    "ArrowRight" => (index + 1) % open.len(),
+                                                    "ArrowLeft" => {
+                                                        (index + open.len() - 1) % open.len()
+                                                    }
+                                                    "Home" => 0,
+                                                    "End" => open.len() - 1,
+                                                    _ => return,
+                                                };
+                                                event.prevent_default();
+                                                let next_id = open[next].id.clone();
+                                                activate_tab.run(next_id.clone());
+                                                focus_tab_button(&next_id);
+                                            }
                                         >
                                             {title}
                                         </button>
@@ -14094,6 +14342,18 @@ mod tests {
         ] {
             assert_eq!(destination_from_deep_link(url), None, "{url}");
         }
+        // Overlong search/hashtag/link payloads are junk, not
+        // tabs with multi-kilobyte titles and hashes.
+        for url in [
+            format!(
+                "https://www.youtube.com/results?search_query={}",
+                "a".repeat(513)
+            ),
+            format!("https://www.youtube.com/hashtag/{}", "a".repeat(129)),
+            format!("https://www.youtube.com/watch?v={}", "a".repeat(5000)),
+        ] {
+            assert_eq!(destination_from_deep_link(&url), None);
+        }
     }
 
     #[test]
@@ -14917,8 +15177,8 @@ mod tests {
             incognito: false,
         }];
         let mut closed = Vec::new();
-        let search_id = open_tab(&mut tabs, &closed, search.clone(), false);
-        let watch_id = open_tab(&mut tabs, &closed, watch.clone(), false);
+        let search_id = open_tab(&mut tabs, &closed, search.clone(), false).expect("tab opens");
+        let watch_id = open_tab(&mut tabs, &closed, watch.clone(), false).expect("tab opens");
         assert_ne!(search_id, watch_id);
         assert_eq!(tab_title(&search), "Search: lofi");
         assert_eq!(tab_title(&watch), "Watch abc");
@@ -14974,6 +15234,7 @@ mod tests {
                 incognito: false,
             }],
             "main",
+            true,
         );
         assert_eq!(merged.len(), 2);
         assert_ne!(merged[0].id, merged[1].id);
@@ -14995,9 +15256,129 @@ mod tests {
                 incognito: false,
             }],
             "main",
+            true,
         );
         assert_eq!(merged.len(), 1);
         assert_eq!(merged_active, "saved");
+
+        // A session restore (no reuse) keeps duplicate open
+        // tabs instead of collapsing them into the restored one.
+        let (merged, _) = merge_open_tabs(
+            vec![TabState {
+                id: "saved".into(),
+                destination: watch.clone(),
+                incognito: false,
+            }],
+            &[],
+            vec![
+                TabState {
+                    id: "a".into(),
+                    destination: watch.clone(),
+                    incognito: false,
+                },
+                TabState {
+                    id: "b".into(),
+                    destination: watch.clone(),
+                    incognito: false,
+                },
+            ],
+            "a",
+            false,
+        );
+        assert_eq!(merged.len(), 3);
+    }
+
+    #[test]
+    fn tab_caps_landing_and_history_return() {
+        let home = Destination::Route(Route::Home);
+        let watch = Destination::Route(Route::Watch { id: "abc".into() });
+        let tab = |id: String, destination: Destination, incognito: bool| TabState {
+            id,
+            destination,
+            incognito,
+        };
+        // Opening stops at the cap instead of growing past what
+        // the session can save.
+        let mut tabs: Vec<TabState> = (0..MAX_OPEN_TABS)
+            .map(|n| tab(format!("t{n}"), home.clone(), false))
+            .collect();
+        assert_eq!(open_tab(&mut tabs, &[], watch.clone(), false), None);
+        assert_eq!(tabs.len(), MAX_OPEN_TABS);
+        // Saving caps at the same bound and keeps the active
+        // tab even when it sits past the tail cut.
+        let last = format!("t{}", MAX_OPEN_TABS - 1);
+        let mut over = tabs.clone();
+        over.push(tab("extra".into(), watch.clone(), false));
+        let session = tabs_session_value(&over, "extra", &[]).expect("session");
+        assert_eq!(
+            session["tabs"].as_array().map(Vec::len),
+            Some(MAX_OPEN_TABS)
+        );
+        assert_eq!(session["activeTabId"], "extra");
+        assert!(session["tabs"]
+            .as_array()
+            .expect("tabs")
+            .iter()
+            .any(|entry| entry["id"] == "extra"));
+        let persisted = persisted_tab_state(&over, "extra");
+        assert_eq!(persisted.tabs.len(), MAX_OPEN_TABS);
+        assert_eq!(persisted.active_tab_id.as_deref(), Some("extra"));
+        // Restoring caps open and closed lists and drops
+        // overlong ids/urls.
+        let session = json!({
+            "tabs": (0..MAX_OPEN_TABS + 5)
+                .map(|n| json!({ "id": format!("t{n}"), "url": "#/trending" }))
+                .collect::<Vec<_>>(),
+            "activeTabId": "t0",
+            "closedTabs": (0..MAX_CLOSED_TABS + 5)
+                .map(|n| json!({ "id": format!("c{n}"), "url": "#/popular" }))
+                .collect::<Vec<_>>(),
+        });
+        let (restored, _, restored_closed) = tabs_from_session(&session).expect("restored");
+        assert_eq!(restored.len(), MAX_OPEN_TABS);
+        assert_eq!(restored_closed.len(), MAX_CLOSED_TABS);
+        let session = json!({
+            "tabs": [
+                { "id": "x".repeat(129), "url": "#/trending" },
+                { "id": "ok", "url": "#/trending" },
+            ],
+            "activeTabId": "ok",
+        });
+        let (restored, active, _) = tabs_from_session(&session).expect("restored");
+        assert_eq!(restored.len(), 1);
+        assert_eq!(active, "ok");
+        // Landing keeps the saved tabs and shows Home, reusing
+        // an existing Home tab; a full strip keeps its active.
+        let (landed, active) = landing_tabs(vec![tab("a".into(), watch.clone(), false)], &[], "a");
+        assert_eq!(landed.len(), 2);
+        assert_eq!(landed[1].destination, home);
+        assert_eq!(active, landed[1].id);
+        let (landed, active) = landing_tabs(
+            vec![
+                tab("a".into(), watch.clone(), false),
+                tab("b".into(), home.clone(), false),
+            ],
+            &[],
+            "a",
+        );
+        assert_eq!(landed.len(), 2);
+        assert_eq!(active, "b");
+        let full: Vec<TabState> = (0..MAX_OPEN_TABS)
+            .map(|n| tab(format!("t{n}"), watch.clone(), false))
+            .collect();
+        let (landed, active) = landing_tabs(full, &[], &last);
+        assert_eq!(landed.len(), MAX_OPEN_TABS);
+        assert_eq!(active, last);
+        // History out of incognito lands on the matching normal
+        // tab, else the first normal one, else nowhere.
+        let strip = vec![
+            tab("secret".into(), watch.clone(), true),
+            tab("a".into(), Destination::Route(Route::Trending), false),
+            tab("b".into(), watch.clone(), false),
+        ];
+        assert_eq!(history_return_tab(&strip, &watch).as_deref(), Some("b"));
+        assert_eq!(history_return_tab(&strip, &home).as_deref(), Some("a"));
+        assert_eq!(history_return_tab(&strip[..1], &watch), None);
     }
 
     #[test]
@@ -15215,7 +15596,8 @@ mod tests {
             &closed,
             Destination::Route(Route::Watch { id: "abc".into() }),
             true,
-        );
+        )
+        .expect("tab opens");
         // The shell session holds only the normal tab, with
         // the active id repaired off the incognito tab.
         let session = tabs_session_value(&tabs, &secret_id, &closed).expect("session");
