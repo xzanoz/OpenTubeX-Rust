@@ -479,7 +479,7 @@ fn write_download(
     // then describes nothing and must not fake a truncation.
     let chunked = response
         .header("transfer-encoding")
-        .is_some_and(transfer_encoding_chunked);
+        .is_some_and(|v| transfer_encoding_chunked(v));
     let total = if chunked {
         None
     } else {
@@ -706,7 +706,7 @@ fn http_request_deadline(
     // carry a length describing a body that is not sent.
     let chunked = response
         .header("transfer-encoding")
-        .is_some_and(transfer_encoding_chunked);
+        .is_some_and(|v| transfer_encoding_chunked(v));
     if !chunked && method != "HEAD" && !matches!(response.status, 204 | 304) {
         if let Some(length) = response.content_length() {
             if out.len() as u64 != length {
@@ -3377,7 +3377,7 @@ fn proxy_response_head(status: u16, headers: &HashMap<String, String>, method: &
     );
     let chunked = headers
         .get("transfer-encoding")
-        .is_some_and(transfer_encoding_chunked);
+        .is_some_and(|v| transfer_encoding_chunked(v));
     if let Some(value) = headers.get("content-length") {
         if value.trim().parse::<u64>().is_ok() && !(chunked && method != "HEAD") {
             push("Content-Length", value.trim());
@@ -3569,7 +3569,7 @@ fn open_http_deadline(
     let (status, response_headers) = read_headers(&mut reader, head_deadline)?;
     let chunked = response_headers
         .get("transfer-encoding")
-        .is_some_and(transfer_encoding_chunked);
+        .is_some_and(|v| transfer_encoding_chunked(v));
     let body: Box<dyn Read + Send> = if chunked {
         Box::new(ChunkedReader::new(reader))
     } else if let Some(length) = response_headers
