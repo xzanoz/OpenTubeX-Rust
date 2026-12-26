@@ -7735,6 +7735,10 @@ pub const SETTINGS_PANEL_ROWS: &[SettingsPanelRow] = &[
     row("privacy", "watchedPercentageThreshold", "Settings.Privacy Settings.Watched Percentage Threshold", "Count videos as watched after", Number),
     row("data", "ytDlpPlaybackCacheMaxEntrySize", "Settings.Storage Settings.Playback URL Cache Entry Size", "yt-dlp stream URL cache size per video", Number),
     row("data", "enableVideoMetadataCache", "Settings.Privacy Settings.Cache Video Metadata", "Metadata history", Toggle),
+    row("sync", "syncServerEnabled", "Settings.Sync Settings.Enable Sync", "Enable sync", Toggle),
+    row("sync", "syncServerUrl", "Settings.Sync Settings.Server URL", "Server URL", Text),
+    row("sync", "syncServerUsername", "Settings.Sync Settings.Username", "Username", Text),
+    row("sync", "syncServerAutoSync", "Settings.Sync Settings.Sync Automatically", "Sync automatically", Toggle),
     row("sync", "youTubeAccountPlayback", "Settings.YouTube Account Settings.Play With Account", "Automatically play blocked videos with this account", Toggle),
     row("sync", "youTubeAccountSyncSubscriptions", "Settings.YouTube Account Settings.Sync Subscriptions", "Sync subscriptions with YouTube", Toggle),
     row("sync", "youTubeAccountSyncPlaylists", "Settings.YouTube Account Settings.Sync Playlists", "Sync playlists with YouTube", Toggle),
@@ -8123,6 +8127,10 @@ pub fn settings_panel_default(key: &str) -> Option<Value> {
         "watchedPercentageThreshold" => Some(serde_json::json!(90)),
         "ytDlpPlaybackCacheMaxEntrySize" => Some(serde_json::json!(5)),
         "enableVideoMetadataCache" => Some(serde_json::json!(false)),
+        "syncServerEnabled" => Some(serde_json::json!(false)),
+        "syncServerUrl" => Some(serde_json::json!("https://sync.opentubex.org")),
+        "syncServerUsername" => Some(serde_json::json!("")),
+        "syncServerAutoSync" => Some(serde_json::json!(true)),
         "youTubeAccountPlayback" => Some(serde_json::json!(false)),
         "youTubeAccountSyncSubscriptions" => Some(serde_json::json!(false)),
         "youTubeAccountSyncPlaylists" => Some(serde_json::json!(false)),
@@ -8998,6 +9006,19 @@ mod tests {
         let scale = settings_panel_row("appearance", "uiScale").unwrap();
         assert_eq!(coerce_settings_panel_value(scale, "999"), Some(json!(300)));
         assert_eq!(coerce_settings_panel_value(scale, "102"), Some(json!(100)));
+        // Sync config rows exist on a fresh profile, with the
+        // Vue default server, so pairing has an origin.
+        let sync_defs = settings_panel_defs("sync", &Value::Null);
+        let sync_value = |key: &str| &sync_defs.iter().find(|def| def.key == key).unwrap().value;
+        assert_eq!(
+            sync_value("syncServerUrl"),
+            &json!("https://sync.opentubex.org")
+        );
+        assert_eq!(sync_value("syncServerEnabled"), &json!(false));
+        assert_eq!(sync_value("syncServerAutoSync"), &json!(true));
+        // `defaultVolume` slider percent stores as a fraction.
+        let volume = settings_panel_row("playback", "defaultVolume").unwrap();
+        assert_eq!(coerce_settings_panel_value(volume, "25"), Some(json!(0.25)));
         // Panel defs carry the real control kinds.
         let defs = settings_panel_defs(
             "appearance",

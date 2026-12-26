@@ -213,9 +213,19 @@ impl SettingDef {
             kind,
             value: Value::Null,
         };
-        def.value = def
-            .coerced(doc.get("value").cloned().unwrap_or(Value::Null))
-            .unwrap_or_else(|| def.default_value());
+        // Stored `defaultVolume` is a 0-1 fraction; `coerced`
+        // takes the slider's percentage position, like the DOM.
+        let stored = doc.get("value").cloned().unwrap_or(Value::Null);
+        let stored = if def.key == "defaultVolume" {
+            stored
+                .as_f64()
+                .or_else(|| stored.as_str().and_then(|s| s.trim().parse().ok()))
+                .map(|fraction| serde_json::json!(fraction * 100.0))
+                .unwrap_or(stored)
+        } else {
+            stored
+        };
+        def.value = def.coerced(stored).unwrap_or_else(|| def.default_value());
         def
     }
 
@@ -416,6 +426,13 @@ pub fn slider_value(key: &str, spec: &SliderSpec, position: f64) -> Value {
     if key == "fixedTabWidth" && snapped == spec.min {
         return Value::from(0);
     }
+    // `defaultVolume` stores a 0-1 fraction (Vue dispatches
+    // `value / 100`); the slider position is the percentage.
+    if key == "defaultVolume" {
+        return serde_json::Number::from_f64(snapped / 100.0)
+            .map(Value::Number)
+            .unwrap_or_else(|| Value::from(0));
+    }
     if snapped.fract() == 0.0 {
         Value::from(snapped as i64)
     } else {
@@ -435,6 +452,9 @@ pub fn slider_position(key: &str, spec: &SliderSpec, value: &Value) -> f64 {
         .unwrap_or(spec.min);
     if key == "fixedTabWidth" && number <= 0.0 {
         return spec.min;
+    }
+    if key == "defaultVolume" {
+        return (number * 100.0).clamp(spec.min, spec.max);
     }
     number.clamp(spec.min, spec.max)
 }
@@ -2065,13 +2085,72 @@ pub fn is_transferable_setting(key: &str) -> bool {
         && !key.starts_with("subscriptionSeenPosts.")
 }
 
+/// Whether `key` is a real setting from `settingsDefaults.js`,
+/// not a carrier/internal key the shell parks in the settings
+/// map (`ytDlpDownloads`, feed caches, watch stats). Export and
+/// import only ever move known settings.
+pub fn is_known_setting(key: &str) -> bool {
+    opentubex_core::settings_defaults::DEFAULT_SETTINGS
+        .iter()
+        .any(|(name, _)| *name == key)
+}
+
+/// A fresh def for a known setting the shell never supplied
+/// (fresh profile), typed from its `settingsDefaults.js`
+/// default, so importing it is not dropped as unknown. Lists
+/// and objects arrive as JSON text, like the shell's own rows.
+pub fn default_setting_def(key: &str) -> Option<SettingDef> {
+    use opentubex_core::settings_defaults::SettingValue;
+    let (_, default) = opentubex_core::settings_defaults::DEFAULT_SETTINGS
+        .iter()
+        .find(|(name, _)| *name == key)?;
+    let (kind, value) = match default {
+        SettingValue::Bool(on) => (SettingKind::Toggle, Value::Bool(*on)),
+        SettingValue::Number(number) => (SettingKind::Text, Value::String(number.to_string())),
+        SettingValue::String(text) => (SettingKind::Text, Value::String((*text).to_owned())),
+        SettingValue::List(items) => (
+            SettingKind::Text,
+            Value::String(serde_json::json!(items).to_string()),
+        ),
+    };
+    let mut def = SettingDef {
+        key: key.to_owned(),
+        label: key.to_owned(),
+        panel: String::new(),
+        description: String::new(),
+        kind,
+        value,
+    };
+    enrich_setting_def(&mut def);
+    Some(def)
+}
+
+/// Whether an imported non-string value must reach `apply` as
+/// JSON text: the def is a text row, or (fresh profile, no def
+/// yet) the setting's default is a string/list.
+fn import_value_is_text(defs: &[SettingDef], key: &str) -> bool {
+    use opentubex_core::settings_defaults::SettingValue;
+    match defs.iter().find(|def| def.key == key) {
+        Some(def) => matches!(def.kind, SettingKind::Text),
+        None => opentubex_core::settings_defaults::DEFAULT_SETTINGS
+            .iter()
+            .find(|(name, _)| *name == key)
+            .is_some_and(|(_, default)| {
+                matches!(default, SettingValue::String(_) | SettingValue::List(_))
+            }),
+    }
+}
+
+/// Largest settings import accepted, file or pasted text.
+pub const SETTINGS_IMPORT_MAX_BYTES: usize = 4 * 1024 * 1024;
+
 /// Settings export document: one `{"_id", "value"}` JSON object
 /// per line, the `.db` spelling `exportSettings` writes in
 /// DataSettings.vue. Non-transferable settings stay out.
 pub fn settings_export_ndjson(defs: &[SettingDef]) -> String {
     let mut out = String::new();
     for def in defs {
-        if def.key.is_empty() || !is_transferable_setting(&def.key) {
+        if def.key.is_empty() || !is_transferable_setting(&def.key) || !is_known_setting(&def.key) {
             continue;
         }
         let value = match (&def.key, &def.value) {
@@ -2105,19 +2184,29 @@ pub fn settings_export_ndjson(defs: &[SettingDef]) -> String {
 /// "value"}` row, or line-delimited rows. Rows without a string
 /// `_id`/`value` pair drop out, like the Vue warning path.
 pub fn parse_settings_import(content: &str) -> Result<Vec<(String, Value)>, String> {
+    if content.len() > SETTINGS_IMPORT_MAX_BYTES {
+        return Err("The settings file was too large.".to_owned());
+    }
     let content = content.trim();
     if content.is_empty() {
         return Err("The settings file was empty.".to_owned());
     }
+    // Duplicate keys keep the last row, like the Vue import
+    // applying rows in order, without applying twice.
     let rows = |items: &[Value]| -> Vec<(String, Value)> {
-        items
-            .iter()
-            .filter_map(|item| {
-                let id = item.get("_id")?.as_str()?;
-                let value = item.get("value")?.clone();
-                Some((id.to_owned(), value))
-            })
-            .collect()
+        let mut out: Vec<(String, Value)> = Vec::new();
+        for item in items {
+            let (Some(id), Some(value)) =
+                (item.get("_id").and_then(Value::as_str), item.get("value"))
+            else {
+                continue;
+            };
+            match out.iter_mut().find(|(key, _)| key == id) {
+                Some((_, slot)) => *slot = value.clone(),
+                None => out.push((id.to_owned(), value.clone())),
+            }
+        }
+        out
     };
     if let Ok(doc) = serde_json::from_str::<Value>(content) {
         match &doc {
@@ -2195,6 +2284,11 @@ impl std::fmt::Debug for PairingCode {
 /// key transfer stay with the shell, through the caller
 /// functions below.
 pub fn parse_pairing_code(raw: &str) -> Result<PairingCode, String> {
+    // Real codes are well under 1 KiB; reject pasted bulk
+    // before the codec copies it around.
+    if raw.len() > 4096 {
+        return Err(opentubex_core::sync_server_pairing::INVALID_PAIRING_CODE_MESSAGE.to_owned());
+    }
     use opentubex_core::sync_pairing_payload::{
         pairing_comparison_code, parse_pairing_invite_payload, parse_pairing_qr_payload,
     };
@@ -3315,6 +3409,14 @@ fn read_settings_file(
     else {
         return;
     };
+    let size = leptos::web_sys::js_sys::Reflect::get(&file, &"size".into())
+        .ok()
+        .and_then(|size| size.as_f64())
+        .unwrap_or(0.0);
+    if size > SETTINGS_IMPORT_MAX_BYTES as f64 {
+        set_data_status.set("The settings file was too large.".to_owned());
+        return;
+    }
     let Ok(reader) = leptos::web_sys::FileReader::new() else {
         set_data_status.set("The settings file could not be read.".to_owned());
         return;
@@ -3663,6 +3765,14 @@ pub fn Settings(
         // event value.
         let mut accepted = None;
         set_defs.update(|defs| {
+            // A known setting with no def yet (fresh profile
+            // import) gets its default-typed def on first write
+            // instead of being dropped as unknown.
+            if !defs.iter().any(|def| def.key == key) {
+                if let Some(def) = default_setting_def(&key) {
+                    defs.push(def);
+                }
+            }
             if let Some(def) = defs.iter_mut().find(|def| def.key == key) {
                 if def.apply_change(value.clone()) {
                     accepted = Some(def.value.clone());
@@ -4546,8 +4656,6 @@ pub fn Settings(
                             "data:application/x-freetube-db;charset=utf-8,{}",
                             data_uri_text(&settings_export_ndjson(&all))
                         );
-                        let known: Vec<String> =
-                            all.iter().map(|def| def.key.clone()).collect();
                         view! {
                             <div class="settings-custom data-controls">
                                 <h3>{tr("Settings.Data Settings.Data Settings", "Data")}</h3>
@@ -4597,7 +4705,7 @@ pub fn Settings(
                                                 let (mut total, mut failed, mut skipped) =
                                                     (0, 0, 0);
                                                 for (key, value) in entries {
-                                                    if !known.contains(&key)
+                                                    if !is_known_setting(&key)
                                                         || !is_transferable_setting(&key)
                                                     {
                                                         skipped += 1;
@@ -4607,19 +4715,30 @@ pub fn Settings(
                                                     // Text rows hold JSON spelling
                                                     // for non-strings, like the
                                                     // shell's own defs.
+                                                    // `defaultVolume` imports as
+                                                    // the stored 0-1 fraction;
+                                                    // the slider row takes the
+                                                    // percentage position.
+                                                    let value = if key == "defaultVolume" {
+                                                        value
+                                                            .as_f64()
+                                                            .map(|fraction| {
+                                                                serde_json::json!(
+                                                                    fraction * 100.0
+                                                                )
+                                                            })
+                                                            .unwrap_or(value)
+                                                    } else {
+                                                        value
+                                                    };
                                                     let value = match value {
                                                         Value::String(_) | Value::Bool(_) => value,
                                                         other => {
-                                                            let def_is_text = defs
-                                                                .get_untracked()
-                                                                .iter()
-                                                                .find(|def| def.key == key)
-                                                                .is_some_and(|def| {
-                                                                    matches!(
-                                                                        def.kind,
-                                                                        SettingKind::Text
-                                                                    )
-                                                                });
+                                                            let def_is_text =
+                                                                import_value_is_text(
+                                                                    &defs.get_untracked(),
+                                                                    &key,
+                                                                );
                                                             if def_is_text {
                                                                 Value::String(other.to_string())
                                                             } else {
@@ -4838,6 +4957,7 @@ pub fn Settings(
                                         let code = pairing_code.get_untracked();
                                         match parse_pairing_code(&code) {
                                             Ok(parsed) if !parsed.invite => {
+                                                set_pairing_code.set(String::new());
                                                 // Approving another
                                                 // device is a separate,
                                                 // explicit step: show
@@ -4861,6 +4981,7 @@ pub fn Settings(
                                                 }
                                             }
                                             Ok(parsed) => {
+                                                set_pairing_code.set(String::new());
                                                 set_pairing_confirm.set(None);
                                                 set_pairing_approver_origin.set(None);
                                                 if on_pairing.is_none() && on_action.is_none() {
@@ -5073,6 +5194,21 @@ pub fn Settings(
                                                         )
                                                         prop:value=code
                                                     ></textarea>
+                                                    // Local dismiss only: the
+                                                    // shell has no revoke
+                                                    // action for a created
+                                                    // code, so this hides the
+                                                    // secret, it does not
+                                                    // cancel the pairing.
+                                                    <button
+                                                        type="button"
+                                                        on:click=move |_| {
+                                                            pairing_state
+                                                                .set(PairingState::Idle);
+                                                        }
+                                                    >
+                                                        {tr("Dismiss", "Dismiss")}
+                                                    </button>
                                                 }
                                             })}
                                             {comparison_code.map(|comparison| {
@@ -7987,7 +8123,7 @@ mod tests {
         // in its panel and stores a number.
         let mut volume = SettingDef::from_value(&json!({
             "key": "defaultVolume", "label": "defaultVolume",
-            "panel": "general", "kind": "text", "value": "40"
+            "panel": "general", "kind": "text", "value": "0.4"
         }));
         enrich_setting_def(&mut volume);
         assert_eq!(volume.panel, "playback");
@@ -7998,9 +8134,13 @@ mod tests {
             (spec.min, spec.max, spec.step, spec.unit),
             (0.0, 100.0, 1.0, "%")
         );
-        assert_eq!(volume.value, json!(40));
+        // Stored as a 0-1 fraction; the slider shows percent.
+        assert_eq!(volume.value, json!(0.4));
+        assert_eq!(slider_position("defaultVolume", &spec, &volume.value), 40.0);
         assert!(volume.apply_change(json!("250")));
-        assert_eq!(volume.value, json!(100));
+        assert_eq!(volume.value, json!(1.0));
+        assert!(volume.apply_change(json!("25")));
+        assert_eq!(volume.value, json!(0.25));
         assert!(!volume.apply_change(json!("loud")));
         assert_eq!(slider_readout(&spec, 40.0), "40%");
 
@@ -8155,7 +8295,7 @@ mod tests {
                    "kind": "text", "value": "720"}),
             json!({"key": "syncServerToken", "label": "Token", "panel": "sync",
                    "kind": "text", "value": "secret"}),
-            json!({"key": "autoplay", "label": "Autoplay", "panel": "playback",
+            json!({"key": "autoplayVideos", "label": "Autoplay", "panel": "playback",
                    "kind": "toggle", "value": true}),
         ]
         .iter()
@@ -8169,22 +8309,53 @@ mod tests {
             imported,
             [
                 ("defaultQuality".to_owned(), json!("720")),
-                ("autoplay".to_owned(), json!(true)),
+                ("autoplayVideos".to_owned(), json!(true)),
             ]
         );
         // Object and single-row spellings import too.
         assert_eq!(
-            parse_settings_import(r#"{"autoplay": false}"#).unwrap(),
-            [("autoplay".to_owned(), json!(false))]
+            parse_settings_import(r#"{"autoplayVideos": false}"#).unwrap(),
+            [("autoplayVideos".to_owned(), json!(false))]
         );
         assert_eq!(
-            parse_settings_import(r#"{"_id": "autoplay", "value": false}"#).unwrap(),
-            [("autoplay".to_owned(), json!(false))]
+            parse_settings_import(r#"{"_id": "autoplayVideos", "value": false}"#).unwrap(),
+            [("autoplayVideos".to_owned(), json!(false))]
         );
         assert!(parse_settings_import("").is_err());
         assert!(parse_settings_import("not json").is_err());
         assert!(!is_transferable_setting("proxyPassword"));
         assert!(is_transferable_setting("defaultQuality"));
+        // Carrier/internal keys in the settings map never export.
+        let carriers: Vec<SettingDef> = [
+            json!({"key": "ytDlpDownloads", "label": "Downloads", "panel": "general",
+                   "kind": "text", "value": "[]"}),
+            json!({"key": "homeVideos", "label": "Home", "panel": "general",
+                   "kind": "text", "value": "[]"}),
+        ]
+        .iter()
+        .map(SettingDef::from_value)
+        .collect();
+        assert_eq!(settings_export_ndjson(&carriers), "");
+        assert!(!is_known_setting("ytDlpDownloads"));
+        // Duplicate rows keep the last value, applied once.
+        assert_eq!(
+            parse_settings_import(
+                "{\"_id\": \"defaultQuality\", \"value\": \"720\"}\n{\"_id\": \"defaultQuality\", \"value\": \"1080\"}"
+            )
+            .unwrap(),
+            [("defaultQuality".to_owned(), json!("1080"))]
+        );
+        // Oversized imports are rejected before parsing.
+        assert!(parse_settings_import(&" ".repeat(SETTINGS_IMPORT_MAX_BYTES + 1)).is_err());
+        // A known setting with no def yet (fresh profile) gets a
+        // default-typed def; carriers and secrets do not import
+        // through it (transferable check stays with the caller).
+        let fresh = default_setting_def("defaultVolume").unwrap();
+        assert!(matches!(fresh.kind, SettingKind::Slider(_)));
+        assert!(default_setting_def("ytDlpDownloads").is_none());
+        let mut toggle = default_setting_def("autoplayVideos").unwrap();
+        assert!(toggle.apply_change(json!(false)));
+        assert_eq!(toggle.value, json!(false));
     }
 
     #[test]
