@@ -189,7 +189,14 @@ impl<T: Transport> InvidiousClient<T> {
                 instance: self.instance_url.clone(),
             });
         }
-        let mut url = format!("{}/api/v1/{resource}/{id}", self.instance_url);
+        // The id is one path segment; a supplied id carrying
+        // `../` or encoded separators must not walk the request
+        // (with its Authorization header) to another endpoint.
+        let mut url = format!(
+            "{}/api/v1/{resource}/{}",
+            self.instance_url,
+            encode_path_segment(id)
+        );
         if let Some(sub) = sub_resource {
             url.push('/');
             url.push_str(sub);
@@ -287,7 +294,13 @@ impl<T: Transport> InvidiousClient<T> {
         let mut url = uri.to_string();
         if !query_has_param(uri, "host") {
             // Invidious requires the host param filled with the stream origin.
+            // `URL.origin` in the JS drops userinfo; the string origin
+            // here keeps it, and it must not ride into the `host`
+            // parameter sent to (and logged by) the instance. A
+            // password containing `&` would otherwise inject extra
+            // query parameters.
             let host = origin.strip_prefix("https://").unwrap_or(origin);
+            let host = encode_path_segment(host.rsplit('@').next().unwrap_or(host));
             let separator = if uri.contains('?') { '&' } else { '?' };
             // URLSearchParams appends before any fragment.
             match url.find('#') {
@@ -2351,6 +2364,12 @@ mod tests {
         assert_eq!(
             c.proxy_url("https://invidious.example/videoplayback?host=x"),
             "https://invidious.example/videoplayback?host=x"
+        );
+        // Userinfo in a supplied stream URL must not leak into
+        // the host parameter.
+        assert_eq!(
+            c.proxy_url("https://user:pass@rr1.googlevideo.com/videoplayback?id=1"),
+            "https://invidious.example/videoplayback?id=1&host=rr1.googlevideo.com"
         );
         // Existing host param is kept, origin still swapped.
         assert_eq!(

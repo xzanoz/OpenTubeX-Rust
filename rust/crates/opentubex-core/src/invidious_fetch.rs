@@ -28,13 +28,22 @@ fn is_on(url: &str, base: &str) -> bool {
         return false;
     }
     // A server that decodes `%2f`/`%5c` in the path could be
-    // walked out of the instance with them; real API paths
+    // walked out of the instance with them, and one that decodes
+    // twice turns `%252e%252e` into a dot segment after the URL
+    // parser has seen only an ordinary segment; real API paths
     // never carry them (continuation tokens ride in the query,
-    // which is not checked).
+    // which is not checked). Collapsing `%25` layer by layer
+    // catches every encoding depth.
     let path = url.split(['?', '#']).next().unwrap_or(url);
-    let path = path.to_ascii_lowercase();
+    let mut path = path.to_ascii_lowercase();
     if path.contains("%2f") || path.contains("%5c") {
         return false;
+    }
+    while path.contains("%25") {
+        if path.contains("%252e") || path.contains("%252f") || path.contains("%255c") {
+            return false;
+        }
+        path = path.replace("%25", "%");
     }
     // Origin and dot-segment aware, unlike a string prefix: a
     // request for `.../base/../other` does not belong to a
@@ -162,8 +171,12 @@ pub fn get_proxy_url(uri: &str, current_instance: &str) -> String {
         .any(|part| part.starts_with("host="))
     {
         // Invidious requires the host parameter to be filled with the
-        // origin of the stream.
+        // origin of the stream. `URL.origin` in the JS drops
+        // userinfo; the string origin here keeps it, and it must
+        // not ride into the `host` parameter sent to (and logged
+        // by) the instance.
         let host = origin.strip_prefix("https://").unwrap_or(origin);
+        let host = host.rsplit('@').next().unwrap_or(host);
         let separator = if query.contains('?') { '&' } else { '?' };
         let (before_fragment, fragment) = match proxied.split_once('#') {
             Some((before, fragment)) => (before.to_string(), format!("#{fragment}")),
@@ -212,6 +225,11 @@ mod tests {
             "https://example.test/invidious\\..\\admin",
             "https://example.test/invidious%2f..%2fadmin",
             "https://example.test/invidious%5c..%5cadmin",
+            "https://example.test/invidious/%252e%252e/admin",
+            "https://example.test/invidious/%252f..%252fadmin",
+            "https://example.test/invidious/%255c..%255cadmin",
+            "https://example.test/invidious/.%252e/admin",
+            "https://example.test/invidious/%25252e%25252e/admin",
         ] {
             assert_eq!(server_authorization(url, &servers), None, "{url}");
         }
@@ -221,6 +239,15 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(server_authorization("bar:/base/api", &opaque), None);
+        // Double-encoded bytes in the query are continuation
+        // tokens, not path escapes.
+        assert_eq!(
+            server_authorization(
+                "https://example.test/invidious/api/v1/search?q=%252e%252e",
+                &servers
+            ),
+            Some("Basic secret".to_string())
+        );
     }
 
     fn servers() -> ServerCredentials {
@@ -396,6 +423,15 @@ mod tests {
         for instance in ["https://video.example", "https://video.example/proxy"] {
             assert_eq!(
                 get_proxy_url("https://rr1.googlevideo.com/videoplayback?id=1", instance),
+                format!("{instance}/videoplayback?id=1&host=rr1.googlevideo.com")
+            );
+            // Userinfo in a supplied stream URL must not leak
+            // into the host parameter.
+            assert_eq!(
+                get_proxy_url(
+                    "https://user:pass@rr1.googlevideo.com/videoplayback?id=1",
+                    instance
+                ),
                 format!("{instance}/videoplayback?id=1&host=rr1.googlevideo.com")
             );
             // URLs the instance returns already go through it.

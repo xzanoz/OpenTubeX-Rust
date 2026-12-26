@@ -62,7 +62,7 @@ Status: `belum` belum disentuh, `jalan` sedang dikerjakan,
 | Storage/persist/quota | antre | 26 Des 2026 | quota gagal diam selamanya, cap history decode, dua tab overwrite, encode penuh tiap ubah |
 | Core data/tanggal/normalizer | selesai | 26 Des 2026 | date_timestamp validasi, feed-cache cap, history dedupe. Antre: normalizer ganda, seen marks uncapped |
 | Core/net RSS | selesai | 26 Des 2026 | batas parser core `e9b523ac`; batas parser net shell (kedalaman 32, entri 1000, atribut 64/64KiB, teks terbaca 16KiB) + decode_entities linear core/platform. Pola sama di luar wilayah dicatat pekerja: cast_manifest_rewrite, new_upload_notifications, bilibili, dailymotion, opml |
-| Proxy/Invidious fetch | jalan | 26 Des 2026 | komponen proxy `29edfd43`, kredensial tidak escape path `5e7ea379`. Pekerja jalan: double-encoded dot-segment, proxy userinfo leak |
+| Proxy/Invidious fetch | selesai | 26 Des 2026 | komponen proxy `29edfd43`, kredensial tidak escape path `5e7ea379`; double-encoded dot-segment `%252e` ditolak semua kedalaman, userinfo stream URL tidak bocor ke `host=`, id api_call di-encode satu segmen |
 | Innertube/SABR/PO token core+net | antre | 26 Des 2026 | transport tanpa cap/timeout/header-safe, budget timeline DASH, proxy kosong PO token |
 | Shell gerbang jendela perintah Tauri | jalan | 26 Des 2026 | peninjau ronde 10: datastore/invidious/innertube/window/bilibili/rss/soundcloud tanpa gerbang, bisa dipanggil jendela mint |
 | Shell pairing/single-instance/updater | antre | 26 Des 2026 | port 47821 tanpa auth, AES handroll lambat, pairing abaikan proxy, updater mati |
