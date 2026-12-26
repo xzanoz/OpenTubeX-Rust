@@ -26,7 +26,8 @@ use crate::model::VideoItem;
 /// Hash-route href for a video, percent-encoded by [`Route`], or
 /// `None` when there is no id to open.
 pub fn watch_href(video_id: &str) -> Option<String> {
-    (!video_id.trim().is_empty()).then(|| {
+    let video_id = video_id.trim();
+    (!video_id.is_empty()).then(|| {
         format!(
             "#{}",
             Route::Watch {
@@ -39,7 +40,8 @@ pub fn watch_href(video_id: &str) -> Option<String> {
 
 /// Hash-route href for a channel, or `None` without an author id.
 pub fn channel_href(author_id: &str) -> Option<String> {
-    (!author_id.trim().is_empty()).then(|| {
+    let author_id = author_id.trim();
+    (!author_id.is_empty()).then(|| {
         format!(
             "#{}",
             Route::Channel {
@@ -117,22 +119,76 @@ fn trim_decimal(value: f64) -> String {
 
 /// Thumbnail URL on the ytimg pattern `getVideoThumbnailUrl` builds:
 /// portrait `oardefault` for Shorts, `maxresdefault` otherwise.
+/// The id is one path segment, never raw interpolation: everything
+/// outside the YouTube id alphabet (`A-Za-z0-9-_`) is
+/// percent-encoded, dots included, so `../`, `?`, `#`, `%`, spaces
+/// or quotes in a stored/API id cannot traverse the path or forge
+/// a query/fragment. A plain id passes through unchanged.
 pub fn thumbnail_url(video_id: &str, is_short: bool) -> String {
     let quality = if is_short {
         "oardefault"
     } else {
         "maxresdefault"
     };
-    format!("https://i.ytimg.com/vi/{video_id}/{quality}.jpg")
+    let mut segment = String::with_capacity(video_id.len());
+    for byte in video_id.trim().bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' => segment.push(byte as char),
+            _ => segment.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    format!("https://i.ytimg.com/vi/{segment}/{quality}.jpg")
+}
+
+/// An image URL from a document, safe to put in `src`, or `None`:
+/// http(s), protocol-relative and relative URLs, plus inline
+/// `data:image/`. Other schemes (`javascript:`, `file:`, `blob:`),
+/// credentialed authorities, and raw whitespace/control/backslash
+/// (which browsers reinterpret, e.g. `\` as `/`) are rejected
+/// instead of silently loading a broken or smuggled address.
+fn image_src(url: &str) -> Option<String> {
+    let url = url.trim();
+    if url.is_empty()
+        || url
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || c == '\\')
+    {
+        return None;
+    }
+    let lower = url.to_ascii_lowercase();
+    if lower.starts_with("data:image/") {
+        return Some(url.to_owned());
+    }
+    let authority = ["https://", "http://", "//"]
+        .iter()
+        .find_map(|prefix| lower.strip_prefix(prefix).map(|_| &url[prefix.len()..]))
+        .map(|rest| rest.split(['/', '?', '#']).next().unwrap_or_default());
+    match authority {
+        // Absolute or protocol-relative: needs a real,
+        // credential-free authority, like `external_media_href`.
+        Some(authority) => {
+            (!authority.is_empty() && !authority.contains('@')).then(|| url.to_owned())
+        }
+        // Relative unless it carries some other scheme: a colon
+        // before any `/`, `?` or `#` is a scheme, not a path.
+        None => {
+            let scheme_end = url.find(':');
+            let path_end = url.find(['/', '?', '#']);
+            match (scheme_end, path_end) {
+                (Some(colon), Some(end)) if colon > end => Some(url.to_owned()),
+                (None, _) => Some(url.to_owned()),
+                _ => None,
+            }
+        }
+    }
 }
 
 /// Thumbnail the card actually loads: the document's own URL when
-/// it carries one (Invidious-proxied, external media, Shorts
-/// lockups), else the synthesized ytimg URL, else nothing.
+/// it carries a usable one (Invidious-proxied, external media,
+/// Shorts lockups), else the synthesized ytimg URL, else nothing.
 pub fn card_thumbnail_url(video: &VideoItem) -> Option<String> {
-    let provided = video.thumbnail_url.trim();
-    if !provided.is_empty() {
-        Some(provided.to_owned())
+    if let Some(provided) = image_src(&video.thumbnail_url) {
+        Some(provided)
     } else if !video.video_id.trim().is_empty() {
         Some(thumbnail_url(&video.video_id, video.is_short))
     } else {
@@ -144,16 +200,15 @@ pub fn card_thumbnail_url(video: &VideoItem) -> Option<String> {
 /// `mqdefault` every video has, once. Only for plain YouTube IDs:
 /// anything else is not interpolated into script at all.
 pub fn thumbnail_fallback_onerror(video: &VideoItem) -> Option<String> {
-    let plain_id = !video.video_id.is_empty()
-        && video
-            .video_id
+    let video_id = video.video_id.trim();
+    let plain_id = !video_id.is_empty()
+        && video_id
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'));
-    (plain_id && video.thumbnail_url.trim().is_empty() && !video.is_short).then(|| {
-        format!(
-            "this.onerror=null;this.src='https://i.ytimg.com/vi/{}/mqdefault.jpg'",
-            video.video_id
-        )
+    // Only when the card loads the synthesized URL: a usable
+    // provided thumbnail has no ytimg fallback to swap in.
+    (plain_id && image_src(&video.thumbnail_url).is_none() && !video.is_short).then(|| {
+        format!("this.onerror=null;this.src='https://i.ytimg.com/vi/{video_id}/mqdefault.jpg'")
     })
 }
 
@@ -263,7 +318,8 @@ pub fn duration_overlay(video: &VideoItem) -> Option<(String, &'static str)> {
 /// View-count line under the title: watching count while live, view
 /// count otherwise, nothing for upcoming or unknown counts.
 pub fn view_count_label(video: &VideoItem) -> Option<String> {
-    let raw = video.view_count?;
+    // A negative count is an unknown sentinel, not zero views.
+    let raw = video.view_count.filter(|count| *count >= 0)?;
     let count = format_view_count(raw);
     if video.is_live && raw <= 0 {
         // Instance did not report a watching count.
@@ -291,7 +347,7 @@ pub fn view_count_label(video: &VideoItem) -> Option<String> {
 /// one, else an initial disc so the channel line never shows
 /// an empty grey circle.
 fn channel_avatar(url: &str, author: &str) -> impl IntoView {
-    let url = url.trim().to_owned();
+    let url = image_src(url).unwrap_or_default();
     if url.is_empty() {
         let initial = author
             .trim()
@@ -430,7 +486,9 @@ pub fn external_media_href(url: &str) -> Option<String> {
     let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
     if authority.is_empty()
         || authority.contains('@')
-        || url.chars().any(|c| c.is_whitespace() || c.is_control())
+        || url
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || c == '\\')
     {
         return None;
     }
@@ -600,11 +658,11 @@ pub fn ExternalVideoCard(
     } else {
         item.channel_id.clone()
     };
-    let thumbnail = (!item.thumbnail.trim().is_empty()).then(|| {
+    let thumbnail = image_src(&item.thumbnail).map(|src| {
         view! {
             <img
                 class="thumbnailImage"
-                src=item.thumbnail.trim().to_owned()
+                src=src
                 alt=""
                 loading="lazy"
                 decoding="async"
@@ -767,6 +825,13 @@ mod tests {
             watch_href("a/b#c d").as_deref(),
             Some("#/watch/a%2Fb%23c%20d")
         );
+        // Surrounding whitespace is storage noise, not part of
+        // the id; encoding it would link to a different id.
+        assert_eq!(
+            watch_href(" dQw4w9WgXcQ ").as_deref(),
+            Some("#/watch/dQw4w9WgXcQ")
+        );
+        assert_eq!(channel_href(" UCabc ").as_deref(), Some("#/channel/UCabc"));
         assert_eq!(watch_href(""), None);
         assert_eq!(channel_href(""), None);
     }
@@ -781,6 +846,47 @@ mod tests {
             thumbnail_url("dQw4w9WgXcQ", true),
             "https://i.ytimg.com/vi/dQw4w9WgXcQ/oardefault.jpg"
         );
+        // An untrusted id stays one encoded path segment: no
+        // traversal, query, fragment or escape smuggling.
+        assert_eq!(
+            thumbnail_url("../etc?x=1#y", false),
+            "https://i.ytimg.com/vi/%2E%2E%2Fetc%3Fx%3D1%23y/maxresdefault.jpg"
+        );
+        assert_eq!(
+            thumbnail_url(" a b%c'd\\e ", false),
+            "https://i.ytimg.com/vi/a%20b%25c%27d%5Ce/maxresdefault.jpg"
+        );
+        assert_eq!(
+            thumbnail_url("caf\u{e9}", true),
+            "https://i.ytimg.com/vi/caf%C3%A9/oardefault.jpg"
+        );
+    }
+
+    #[test]
+    fn image_src_rejects_unusable_document_urls() {
+        for url in [
+            "https://example.test/thumb.jpg",
+            "http://example.test/thumb.jpg",
+            "//example.test/thumb.jpg",
+            "/vi/abc/mqdefault.jpg",
+            "thumb.jpg",
+            "data:image/png;base64,iVBORw0KGgo=",
+        ] {
+            assert_eq!(image_src(url).as_deref(), Some(url), "{url}");
+        }
+        for url in [
+            "",
+            "javascript:alert(1)",
+            "file:///etc/passwd",
+            "blob:https://example.test/id",
+            "data:text/html,<script>1</script>",
+            "https://user:pw@example.test/thumb.jpg",
+            "https:///thumb.jpg",
+            "https://example.test/a b.jpg",
+            "/\\example.test/thumb.jpg",
+        ] {
+            assert_eq!(image_src(url), None, "{url}");
+        }
     }
 
     #[test]
@@ -803,7 +909,17 @@ mod tests {
             .is_some_and(|script| script.contains("/mqdefault.jpg")));
         item.video_id = "a'b".to_owned();
         assert_eq!(thumbnail_fallback_onerror(&item), None);
+        // An unusable provided URL falls back to the synthesized
+        // ytimg one (with its mqdefault retry), not a broken img.
+        item.video_id = "dQw4w9WgXcQ".to_owned();
+        item.thumbnail_url = "javascript:alert(1)".to_owned();
+        assert_eq!(
+            card_thumbnail_url(&item).as_deref(),
+            Some("https://i.ytimg.com/vi/dQw4w9WgXcQ/maxresdefault.jpg")
+        );
+        assert!(thumbnail_fallback_onerror(&item).is_some());
         item.video_id.clear();
+        item.thumbnail_url.clear();
         assert_eq!(card_thumbnail_url(&item), None);
         item.thumbnail_url = "https://example.test/only.jpg".to_owned();
         assert_eq!(
@@ -922,6 +1038,10 @@ mod tests {
         assert_eq!(external_media_href("javascript:alert(1)"), None);
         assert_eq!(external_media_href("https://user:pw@example.test/v"), None);
         assert_eq!(external_media_href("https:///v"), None);
+        assert_eq!(
+            external_media_href("https://example.test\\@evil.test/v"),
+            None
+        );
         assert_eq!(external_channel_href("unknown-platform", "x"), None);
         assert_eq!(external_channel_href("twitch", " "), None);
         assert_eq!(external_category_href("", "1"), None);
@@ -997,6 +1117,9 @@ mod tests {
         assert_eq!(view_count_label(&item), None);
         item.is_upcoming = false;
         item.view_count = None;
+        assert_eq!(view_count_label(&item), None);
+        // Negative is the unknown sentinel, not "0 views".
+        item.view_count = Some(-1);
         assert_eq!(view_count_label(&item), None);
     }
 }

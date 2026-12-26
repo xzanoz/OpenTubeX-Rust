@@ -6108,22 +6108,64 @@ pub fn Settings(
 
 // ------------------------------------------------------------------ search
 
-/// Widest `url` in a thumbnails array, or empty.
-fn video_thumbnail(doc: &Value, key: &str) -> String {
-    doc.get(key)
-        .and_then(Value::as_array)
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(|item| item.get("url").and_then(Value::as_str))
-                .max_by_key(|url| url.len())
-                .unwrap_or_default()
-                .to_owned()
-        })
-        .unwrap_or_default()
+/// Image URL an untrusted document may hand the screen, same
+/// gate `data.rs` applies to channel images: http(s) or
+/// protocol-relative with a credential-free authority, or a
+/// plain relative path (instance-proxied thumbnails). Any other
+/// scheme (`javascript:`, `data:`), embedded credentials,
+/// whitespace/control/backslash, and overlong values reject.
+fn image_url_ok(url: &str) -> bool {
+    if url.is_empty()
+        || url.len() > 4096
+        || url
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || c == '\\')
+    {
+        return false;
+    }
+    let authority = if let Some(rest) = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))
+        .or_else(|| url.strip_prefix("//"))
+    {
+        rest.split(['/', '?', '#']).next().unwrap_or_default()
+    } else {
+        // Any other scheme (`javascript:`, `data:`), or a colon
+        // a browser would read as one; plain relative paths pass.
+        return !url.contains(':');
+    };
+    !authority.is_empty() && !authority.contains('@')
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Widest usable image from a `[{url, width}]` array, or the
+/// value itself when a document already flattened it to a
+/// string. Unusable URLs never win, however wide.
+fn widest_image(value: Option<&Value>) -> String {
+    match value {
+        Some(Value::String(url)) if image_url_ok(url.trim()) => url.trim().to_owned(),
+        Some(Value::Array(images)) => images
+            .iter()
+            .filter_map(|image| {
+                let url = image.get("url").and_then(Value::as_str)?.trim();
+                image_url_ok(url).then(|| {
+                    (
+                        image.get("width").and_then(Value::as_f64).unwrap_or(0.0),
+                        url,
+                    )
+                })
+            })
+            .max_by(|a, b| a.0.total_cmp(&b.0))
+            .map(|(_, url)| url.to_owned())
+            .unwrap_or_default(),
+        _ => String::new(),
+    }
+}
+
+fn video_thumbnail(doc: &Value, key: &str) -> String {
+    widest_image(doc.get(key))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum SearchKind {
     Video,
     Channel,
@@ -6164,16 +6206,25 @@ impl SearchResultItem {
         };
         let mut id = text(doc, id_key);
         if kind == SearchKind::Hashtag {
-            id = id
-                .rsplit('/')
-                .next()
-                .unwrap_or_default()
-                .trim_start_matches('#')
-                .to_owned();
+            // `/hashtag/<tag>` possibly absolute, with a trailing
+            // slash, query, or fragment: the segment after
+            // `hashtag`, never the query or an empty tail.
+            let path = id.trim().split('?').next().unwrap_or_default();
+            let segments: Vec<&str> = path
+                .split('/')
+                .filter_map(|seg| seg.split('#').next())
+                .filter(|seg| !seg.is_empty())
+                .collect();
+            id = match segments.iter().position(|seg| *seg == "hashtag") {
+                Some(at) => segments.get(at + 1).copied().unwrap_or_default(),
+                None => segments.last().copied().unwrap_or_default(),
+            }
+            .trim_start_matches('#')
+            .to_owned();
             if id.is_empty() {
                 id = text(doc, "title").trim().trim_start_matches('#').to_owned();
             }
-        } else if id.is_empty() {
+        } else if id.trim().is_empty() {
             id = text(doc, "id");
         }
         let mut title = text(doc, "title");
@@ -6193,11 +6244,31 @@ impl SearchResultItem {
         let thumbnail_url = match kind {
             SearchKind::Channel => video_thumbnail(doc, "authorThumbnails"),
             SearchKind::Playlist => {
-                let cover = text(doc, "playlistThumbnail");
-                if cover.is_empty() {
-                    video_thumbnail(doc, "videos")
-                } else {
+                // `playlistThumbnail` is a string from Invidious
+                // but a thumbnails array from Innertube; without
+                // either, the first video's own thumbnail is the
+                // cover (its entries carry no bare `url`).
+                let cover = video_thumbnail(doc, "playlistThumbnail");
+                if !cover.is_empty() {
                     cover
+                } else {
+                    doc.get("videos")
+                        .and_then(Value::as_array)
+                        .and_then(|videos| videos.first())
+                        .map(|first| {
+                            let thumb = video_thumbnail(first, "videoThumbnails");
+                            if thumb.is_empty() {
+                                ["thumbnailUrl", "thumbnail", "url"]
+                                    .iter()
+                                    .map(|key| text(first, key))
+                                    .find(|url| image_url_ok(url.trim()))
+                                    .map(|url| url.trim().to_owned())
+                                    .unwrap_or_default()
+                            } else {
+                                thumb
+                            }
+                        })
+                        .unwrap_or_default()
                 }
             }
             SearchKind::Video | SearchKind::Hashtag => String::new(),
@@ -6219,22 +6290,15 @@ pub fn search_results_from_value(doc: &Value) -> Vec<SearchResultItem> {
     let items = doc
         .as_array()
         .or_else(|| doc.get("results").and_then(Value::as_array));
-    let mut seen: Vec<(SearchKind, String)> = Vec::new();
+    let mut seen: std::collections::HashSet<(SearchKind, String)> =
+        std::collections::HashSet::new();
     items
         .map(|items| {
             items
                 .iter()
                 .map(SearchResultItem::from_value)
                 .filter(|item| !item.id.is_empty() && !item.title.is_empty())
-                .filter(|item| {
-                    let key = (item.kind, item.id.clone());
-                    if seen.contains(&key) {
-                        false
-                    } else {
-                        seen.push(key);
-                        true
-                    }
-                })
+                .filter(|item| seen.insert((item.kind, item.id.clone())))
                 .collect()
         })
         .unwrap_or_default()
@@ -6259,6 +6323,9 @@ pub fn SearchResults(
     #[prop(optional)] correction: Option<String>,
     #[prop(optional)] on_open: Option<Callback<SearchResultItem>>,
 ) -> impl IntoView {
+    let correction = correction
+        .map(|corrected| corrected.trim().to_owned())
+        .filter(|corrected| !corrected.is_empty());
     view! {
         <section class="search-results">
             <h2 class="search-query">{query}</h2>
@@ -6300,7 +6367,7 @@ pub fn SearchResults(
                                     .next()
                                     .map(|c| c.to_uppercase().to_string())
                                     .unwrap_or_else(|| "?".to_owned());
-                                let thumb = if item.thumbnail_url.is_empty() {
+                                let thumb = if !image_url_ok(item.thumbnail_url.trim()) {
                                     view! {
                                         <span class="search-result-thumb search-result-initial" aria-hidden="true">
                                             {initial}
@@ -6311,7 +6378,7 @@ pub fn SearchResults(
                                     view! {
                                         <img
                                             class="search-result-thumb"
-                                            src=item.thumbnail_url.clone()
+                                            src=item.thumbnail_url.trim().to_owned()
                                             alt=""
                                             loading="lazy"
                                             decoding="async"
@@ -6388,12 +6455,19 @@ pub fn channel_tab_label(id: &str, fallback: &str) -> String {
 
 /// The requested tab if visible, else the first visible tab, else home.
 pub fn normalize_channel_tab(requested: &str, visible: &[String]) -> String {
-    if visible.iter().any(|tab| tab == requested) {
+    let requested = requested.trim();
+    let visible = || {
+        visible
+            .iter()
+            .map(|tab| tab.trim())
+            .filter(|tab| !tab.is_empty())
+    };
+    if visible().any(|tab| tab == requested) {
         requested.to_owned()
     } else {
-        visible
-            .first()
-            .cloned()
+        visible()
+            .next()
+            .map(str::to_owned)
             .unwrap_or_else(|| "home".to_owned())
     }
 }
@@ -6413,13 +6487,15 @@ pub struct ChannelInfo {
 impl ChannelInfo {
     pub fn from_value(doc: &Value) -> Self {
         Self {
-            id: text(doc, "authorId"),
-            name: text(doc, "author"),
-            handle: text(doc, "authorHandle"),
+            id: text(doc, "authorId").trim().to_owned(),
+            name: text(doc, "author").trim().to_owned(),
+            handle: text(doc, "authorHandle").trim().to_owned(),
             subscriber_count: number(doc, "subCount").filter(|n| *n >= 0),
             verified: flag(doc, "authorVerified"),
-            banner_url: text(doc, "authorBanners"),
-            thumbnail_url: text(doc, "authorThumbnails"),
+            // String once `data.rs` flattened it, array in a raw
+            // Invidious document; either way gated.
+            banner_url: video_thumbnail(doc, "authorBanners"),
+            thumbnail_url: video_thumbnail(doc, "authorThumbnails"),
             is_subscribed: flag(doc, "isSubscribed"),
         }
     }
@@ -6433,14 +6509,24 @@ pub fn ChannelHeader(
     #[prop(optional)] on_tab: Option<Callback<String>>,
     #[prop(optional)] on_subscribe: Option<Callback<String>>,
 ) -> impl IntoView {
+    // Duplicate or blank tabs would mount duplicate buttons
+    // with the same target; first occurrence wins.
+    let mut seen_tabs = std::collections::HashSet::new();
+    let tabs: Vec<String> = tabs
+        .iter()
+        .map(|tab| tab.trim().to_owned())
+        .filter(|tab| !tab.is_empty() && seen_tabs.insert(tab.clone()))
+        .collect();
     let current = normalize_channel_tab(&current_tab, &tabs);
     let channel_id = info.id.clone();
+    let banner_url =
+        image_url_ok(info.banner_url.trim()).then(|| info.banner_url.trim().to_owned());
+    let thumbnail_url =
+        image_url_ok(info.thumbnail_url.trim()).then(|| info.thumbnail_url.trim().to_owned());
     view! {
         <header class="channel-header">
-            {(!info.banner_url.is_empty())
-                .then(|| view! { <img class="channel-banner" src=info.banner_url alt="" /> })}
-            {(!info.thumbnail_url.is_empty())
-                .then(|| view! { <img class="channel-avatar" src=info.thumbnail_url alt="" /> })}
+            {banner_url.map(|url| view! { <img class="channel-banner" src=url alt="" /> })}
+            {thumbnail_url.map(|url| view! { <img class="channel-avatar" src=url alt="" /> })}
             <h2>
                 {info.name}
                 {info.verified.then(|| view! { <span class="verified" aria-label=tr("Channel.Verified", "Verified")>" ✓"</span> })}
@@ -6528,30 +6614,28 @@ pub struct VideoRow {
 
 impl VideoRow {
     pub fn from_value(doc: &Value) -> Self {
-        let thumbnail = doc
+        // Medium first, then the rest in order, then the flat
+        // fields: the first usable URL wins, so an unsafe or
+        // blank medium entry does not shadow a good thumbnail.
+        let thumbs = doc
             .get("videoThumbnails")
             .and_then(Value::as_array)
-            .and_then(|thumbs| {
-                thumbs
-                    .iter()
-                    .find(|thumb| text(thumb, "quality") == "medium")
-                    .or_else(|| thumbs.first())
-            })
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let thumbnail = thumbs
+            .iter()
+            .filter(|thumb| text(thumb, "quality") == "medium")
+            .chain(thumbs.iter())
             .map(|thumb| text(thumb, "url"))
-            .filter(|url| !url.is_empty())
-            .unwrap_or_else(|| {
-                let url = text(doc, "thumbnailUrl");
-                if url.is_empty() {
-                    text(doc, "thumbnail")
-                } else {
-                    url
-                }
-            });
+            .chain([text(doc, "thumbnailUrl"), text(doc, "thumbnail")])
+            .find(|url| image_url_ok(url.trim()))
+            .map(|url| url.trim().to_owned())
+            .unwrap_or_default();
         Self {
-            video_id: text(doc, "videoId"),
-            title: text(doc, "title"),
-            author: text(doc, "author"),
-            length_seconds: number(doc, "lengthSeconds").unwrap_or(0),
+            video_id: text(doc, "videoId").trim().to_owned(),
+            title: text(doc, "title").trim().to_owned(),
+            author: text(doc, "author").trim().to_owned(),
+            length_seconds: number(doc, "lengthSeconds").unwrap_or(0).max(0),
             unavailable: flag(doc, "unavailable") || text(doc, "type") == "unavailableVideo",
             thumbnail,
         }
@@ -6586,11 +6670,11 @@ pub struct PlaylistInfo {
 impl PlaylistInfo {
     pub fn from_value(doc: &Value) -> Self {
         Self {
-            id: text(doc, "playlistId"),
-            title: text(doc, "title"),
-            channel_name: text(doc, "author"),
-            channel_id: text(doc, "authorId"),
-            description: text(doc, "description"),
+            id: text(doc, "playlistId").trim().to_owned(),
+            title: text(doc, "title").trim().to_owned(),
+            channel_name: text(doc, "author").trim().to_owned(),
+            channel_id: text(doc, "authorId").trim().to_owned(),
+            description: text(doc, "description").trim().to_owned(),
             video_count: number(doc, "videoCount").filter(|n| *n >= 0),
             view_count: number(doc, "viewCount").filter(|n| *n >= 0),
         }
@@ -6668,6 +6752,22 @@ pub fn PlaylistHeader(
     }
 }
 
+/// Thumbnail a playlist row loads: its own gated URL, else the
+/// ytimg pattern for a plain video ID only (anything else would
+/// interpolate path/query syntax into the URL), else nothing.
+pub fn playlist_thumb_src(item: &VideoRow) -> Option<String> {
+    let provided = item.thumbnail.trim();
+    if image_url_ok(provided) {
+        return Some(provided.to_owned());
+    }
+    let plain_id = !item.video_id.is_empty()
+        && item
+            .video_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'));
+    plain_id.then(|| format!("https://i.ytimg.com/vi/{}/mqdefault.jpg", item.video_id))
+}
+
 #[component]
 pub fn PlaylistList(
     items: Vec<PlaylistItem>,
@@ -6697,34 +6797,34 @@ pub fn PlaylistList(
                                 }
                             >
                                 <span class="item-index">{index + 1}</span>
-                                {(!item.video_id.is_empty() && !item.unavailable).then(|| {
-                                    let thumb = if item.thumbnail.is_empty() {
-                                        format!(
-                                            "https://i.ytimg.com/vi/{}/mqdefault.jpg",
-                                            item.video_id
-                                        )
-                                    } else {
-                                        item.thumbnail.clone()
-                                    };
-                                    view! {
-                                        <span class="item-thumb">
-                                            <img
-                                                src=thumb
-                                                alt=""
-                                                loading="lazy"
-                                                decoding="async"
-                                                onerror="this.style.display='none'"
-                                            />
-                                            {(item.length_seconds > 0).then(|| {
-                                                view! {
-                                                    <span class="videoDuration">
-                                                        {format_duration(item.length_seconds)}
-                                                    </span>
-                                                }
-                                            })}
-                                        </span>
-                                    }
-                                })}
+                                {(!item.unavailable
+                                    && (playlist_thumb_src(&item).is_some()
+                                        || item.length_seconds > 0))
+                                    .then(|| {
+                                        let thumb = playlist_thumb_src(&item);
+                                        view! {
+                                            <span class="item-thumb">
+                                                {thumb.map(|thumb| {
+                                                    view! {
+                                                        <img
+                                                            src=thumb
+                                                            alt=""
+                                                            loading="lazy"
+                                                            decoding="async"
+                                                            onerror="this.style.display='none'"
+                                                        />
+                                                    }
+                                                })}
+                                                {(item.length_seconds > 0).then(|| {
+                                                    view! {
+                                                        <span class="videoDuration">
+                                                            {format_duration(item.length_seconds)}
+                                                        </span>
+                                                    }
+                                                })}
+                                            </span>
+                                        }
+                                    })}
                                 <span class="item-info">
                                     <span class="item-title">
                                         {if item.unavailable {
@@ -10265,11 +10365,38 @@ mod tests {
     }
 
     #[test]
+    fn search_thumbnails_gated_and_playlist_cover_fallbacks() {
+        let items = search_results_from_value(&json!([
+            {"type": "channel", "authorId": "c1", "author": "Chan",
+             "authorThumbnails": [
+                 {"url": "https://user:pass@img.example/big.jpg", "width": 800},
+                 {"url": "https://img.example/small.jpg", "width": 88}]},
+            {"type": "playlist", "playlistId": "p1", "title": "Innertube",
+             "playlistThumbnail": [{"url": "https://img.example/cover.jpg", "width": 336}]},
+            {"type": "playlist", "playlistId": "p2", "title": "Invidious",
+             "videos": [{"videoId": "v1", "title": "One",
+                         "videoThumbnails": [{"url": "https://img.example/v.jpg", "width": 320}]}]},
+            {"type": "hashtag", "url": "https://inv.example/hashtag/rust/?page=2#top",
+             "title": "#rust"},
+            {"type": "hashtag", "url": "/hashtag/", "title": "#fallback"}
+        ]));
+        assert_eq!(items[0].thumbnail_url, "https://img.example/small.jpg");
+        assert_eq!(items[1].thumbnail_url, "https://img.example/cover.jpg");
+        assert_eq!(items[2].thumbnail_url, "https://img.example/v.jpg");
+        assert_eq!(items[3].id, "rust");
+        assert_eq!(items[4].id, "fallback");
+    }
+
+    #[test]
     fn channel_tab_falls_back_to_first_visible() {
         let visible = vec!["videos".to_owned(), "about".to_owned()];
         assert_eq!(normalize_channel_tab("about", &visible), "about");
         assert_eq!(normalize_channel_tab("shorts", &visible), "videos");
         assert_eq!(normalize_channel_tab("videos", &[]), "home");
+        // Blank entries are not tabs, padded names still match.
+        let padded = vec![" ".to_owned(), " videos ".to_owned()];
+        assert_eq!(normalize_channel_tab(" videos ", &padded), "videos");
+        assert_eq!(normalize_channel_tab("shorts", &padded), "videos");
     }
 
     #[test]
@@ -10280,6 +10407,16 @@ mod tests {
         }));
         assert_eq!(info.subscriber_count, Some(1_234_567));
         assert!(info.verified && info.is_subscribed);
+        // Raw Invidious image arrays parse too, gated: a
+        // credentialed banner drops instead of loading.
+        let raw = ChannelInfo::from_value(&json!({
+            "authorId": " UC2 ", "author": " Raw ",
+            "authorBanners": [{"url": "https://user:pass@img.example/b.jpg", "width": 1280}],
+            "authorThumbnails": [{"url": "//img.example/a.jpg", "width": 88}]
+        }));
+        assert_eq!(raw.id, "UC2");
+        assert_eq!(raw.banner_url, "");
+        assert_eq!(raw.thumbnail_url, "//img.example/a.jpg");
     }
 
     #[test]
@@ -10313,6 +10450,34 @@ mod tests {
         assert_eq!(items.len(), 3);
         assert!(items[1].unavailable);
         assert_eq!(total_duration(&items), 90);
+        // An unsafe medium thumbnail does not shadow a usable
+        // one, and the synthesized ytimg URL only takes plain
+        // IDs (no path/query smuggling through the ID).
+        let row = VideoRow::from_value(&json!({
+            "videoId": " a/b?x ", "title": " T ", "lengthSeconds": -5,
+            "videoThumbnails": [
+                {"quality": "medium", "url": "javascript:alert(1)"},
+                {"quality": "default", "url": "https://img.example/ok.jpg"}]
+        }));
+        assert_eq!(row.video_id, "a/b?x");
+        assert_eq!(row.thumbnail, "https://img.example/ok.jpg");
+        assert_eq!(row.length_seconds, 0);
+        assert_eq!(
+            playlist_thumb_src(&VideoRow {
+                video_id: "../etc".to_owned(),
+                ..Default::default()
+            }),
+            None
+        );
+        assert_eq!(
+            playlist_thumb_src(&VideoRow {
+                video_id: "abc-1_2".to_owned(),
+                thumbnail: "https://user:pass@img.example/x.jpg".to_owned(),
+                ..Default::default()
+            })
+            .as_deref(),
+            Some("https://i.ytimg.com/vi/abc-1_2/mqdefault.jpg")
+        );
     }
 
     #[test]

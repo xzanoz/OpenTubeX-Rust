@@ -838,58 +838,47 @@ fn toggle_tab_pinned(tabs: &mut Vec<TabState>, id: &str) -> bool {
     true
 }
 
-/// One tab as the shell session stores it.
-fn tab_session_entry(tab: &TabState) -> Value {
+/// One sanitized tab as the shell session stores it.
+fn tab_session_entry(tab: &crate::persist::PersistedTab) -> Value {
     json!({
         "id": tab.id,
-        "url": hash_for_destination(&tab.destination),
-        "title": tab.display_title(),
-        "isPinned": tab.pinned,
+        "url": tab.url,
+        "title": tab.title,
+        "isPinned": tab.is_pinned,
     })
 }
 
 /// The tab session this renderer persists through the shell's
 /// `tab_session_save`: every open tab, the active id, and the
-/// closed stack. Unknown-hash tabs are never worth restoring
-/// and are dropped; when the active tab is one of those, the
-/// first saved tab becomes active in the session. `None` when
-/// no tab can be saved at all.
+/// closed stack, through the core sanitizer (incognito and
+/// malformed tabs drop, duplicate ids keep the first open and
+/// newest closed entry, the caps keep the active tab and the
+/// newest closed entries, and a dropped or stale active id
+/// falls back to the first saved tab). Unknown-hash tabs are
+/// never worth restoring and drop before it, so they eat no
+/// cap slot. `None` when no tab can be saved at all. The
+/// closed stack is oldest first; the core takes it newest
+/// first and returns it oldest first.
 fn tabs_session_value(tabs: &[TabState], active: &str, closed: &[TabState]) -> Option<Value> {
-    let mut saved: Vec<&TabState> = tabs
+    let open: Vec<crate::persist::PersistedTab> = tabs
         .iter()
-        .filter(|tab| !tab.incognito && !matches!(tab.destination, Destination::Unknown(_)))
+        .filter(|tab| !matches!(tab.destination, Destination::Unknown(_)))
+        .map(persisted_tab)
         .collect();
-    let first = saved.first()?;
-    let active_id = if saved.iter().any(|tab| tab.id == active) {
-        active
-    } else {
-        first.id.as_str()
-    };
-    // Cap here, keeping the active tab, instead of letting the
-    // store truncate the tail (active tab included) silently.
-    if saved.len() > MAX_SESSION_TABS {
-        let active_tab = saved.iter().find(|tab| tab.id == active_id).copied();
-        saved.truncate(MAX_SESSION_TABS);
-        if let Some(active_tab) =
-            active_tab.filter(|_| !saved.iter().any(|tab| tab.id == active_id))
-        {
-            *saved.last_mut().expect("capped list is not empty") = active_tab;
-        }
-    }
-    let mut closed_saved: Vec<&TabState> = closed
+    let closed: Vec<crate::persist::PersistedTab> = closed
         .iter()
-        .filter(|tab| !tab.incognito && !matches!(tab.destination, Destination::Unknown(_)))
+        .filter(|tab| !matches!(tab.destination, Destination::Unknown(_)))
+        .map(persisted_tab)
         .collect();
-    if closed_saved.len() > MAX_CLOSED_TABS {
-        closed_saved.drain(..closed_saved.len() - MAX_CLOSED_TABS);
-    }
+    let (state, closed) = sanitize_tab_session(
+        open.iter().map(crate::persist::PersistedTab::raw),
+        Some(active),
+        closed.iter().rev().map(crate::persist::PersistedTab::raw),
+    );
     Some(json!({
-        "tabs": saved.iter().map(|tab| tab_session_entry(tab)).collect::<Vec<_>>(),
-        "activeTabId": active_id,
-        "closedTabs": closed_saved
-            .iter()
-            .map(|tab| tab_session_entry(tab))
-            .collect::<Vec<_>>(),
+        "tabs": state.tabs.iter().map(tab_session_entry).collect::<Vec<_>>(),
+        "activeTabId": state.active_tab_id?,
+        "closedTabs": closed.iter().map(tab_session_entry).collect::<Vec<_>>(),
     }))
 }
 
@@ -986,10 +975,9 @@ fn tabs_from_session(session: &Value) -> Option<(Vec<TabState>, String, Vec<TabS
     ))
 }
 
-/// One tab as the persisted web session stores it, pin and
-/// title included, matching `tab_session_entry`; incognito
-/// tabs carry their flag so the persist sanitizer drops them
-/// before storage.
+/// One tab as the persisted session stores it, pin and title
+/// included; incognito tabs carry their flag so the core
+/// sanitizer drops them before storage.
 fn persisted_tab(tab: &TabState) -> crate::persist::PersistedTab {
     crate::persist::PersistedTab {
         id: tab.id.clone(),
@@ -1012,34 +1000,21 @@ fn persisted_closed_tabs(closed: &[TabState]) -> Vec<crate::persist::PersistedTa
         .collect()
 }
 
-/// Open tabs as the persisted web session: unknown-hash tabs
-/// drop out like in [`tabs_session_value`], and a dropped or
-/// stale active id falls back to the first saved tab.
+/// Open tabs as the persisted web session, through the core
+/// sanitizer like [`tabs_session_value`]: unknown-hash tabs
+/// drop out before it, incognito and malformed tabs drop in
+/// it, the cap keeps the active tab, and a dropped or stale
+/// active id falls back to the first saved tab.
 fn persisted_tab_state(tabs: &[TabState], active: &str) -> crate::persist::PersistedTabState {
-    let mut tabs: Vec<crate::persist::PersistedTab> = tabs
+    let tabs: Vec<crate::persist::PersistedTab> = tabs
         .iter()
         .filter(|tab| !matches!(tab.destination, Destination::Unknown(_)))
         .map(persisted_tab)
         .collect();
-    // Cap here, keeping the active tab: the persist sanitizer
-    // truncates the tail, which would drop an active tab past
-    // the cap and silently restore the first tab instead.
-    if tabs.len() > MAX_SESSION_TABS {
-        let active_tab = tabs.iter().find(|tab| tab.id == active).cloned();
-        tabs.truncate(MAX_SESSION_TABS);
-        if let Some(active_tab) = active_tab.filter(|_| !tabs.iter().any(|tab| tab.id == active)) {
-            *tabs.last_mut().expect("capped list is not empty") = active_tab;
-        }
-    }
-    let active_tab_id = tabs
-        .iter()
-        .find(|tab| tab.id == active)
-        .or_else(|| tabs.first())
-        .map(|tab| tab.id.clone());
-    crate::persist::PersistedTabState {
-        tabs,
-        active_tab_id,
-    }
+    sanitize_persisted_tab_state(
+        tabs.iter().map(crate::persist::PersistedTab::raw),
+        Some(active),
+    )
 }
 
 /// The persisted web session as renderer state, through the
@@ -15066,11 +15041,16 @@ pub fn App() -> impl IntoView {
 /// overwritten.
 #[component]
 pub fn AppShell(#[prop(optional)] data: Option<AppData>) -> impl IntoView {
-    let (initial, persist_enabled) = match data {
-        Some(data) => (data, false),
+    let (initial, persist_enabled, load_notice) = match data {
+        Some(data) => (data, false, None),
         None => {
             let (loaded, save_allowed) = crate::persist::load();
-            (loaded.unwrap_or_default(), save_allowed)
+            // Taken right after load, shown as a banner in
+            // `main` below: a corrupt document whose copy
+            // could not be preserved must not be replaced by
+            // the defaults silently.
+            let load_notice = crate::persist::take_load_notice();
+            (loaded.unwrap_or_default(), save_allowed, load_notice)
         }
     };
     let data = RwSignal::new(initial);
@@ -15894,6 +15874,21 @@ pub fn AppShell(#[prop(optional)] data: Option<AppData>) -> impl IntoView {
                 {nav_more_menu(destination, navigate, open_menu)}
             </nav>
             <main id="main-content" tabindex="-1">
+                {move || {
+                    load_notice.map(|notice| {
+                        let message = match notice {
+                            crate::persist::LoadNotice::CorruptPreserveFailed => {
+                                crate::i18n::tr(
+                                    "Global.Storage Corrupt State Not Preserved",
+                                    "Your saved state was corrupt and could not be preserved (storage full or blocked), so it will be replaced with defaults.",
+                                )
+                            }
+                        };
+                        view! {
+                            <p class="persist-banner" role="alert">{message}</p>
+                        }
+                    })
+                }}
                 {move || {
                     use crate::persist::SaveOutcome;
                     persist_status.get().map(|outcome| {
@@ -18344,6 +18339,19 @@ mod tests {
         let persisted = persisted_tab_state(&over, "extra");
         assert_eq!(persisted.tabs.len(), MAX_SESSION_TABS);
         assert_eq!(persisted.active_tab_id.as_deref(), Some("extra"));
+        // Saving caps the closed stack at its newest entries,
+        // still oldest first.
+        let closed_over: Vec<TabState> = (0..MAX_CLOSED_TABS + 5)
+            .map(|n| tab(format!("c{n}"), watch.clone(), false))
+            .collect();
+        let session = tabs_session_value(&over, "extra", &closed_over).expect("session");
+        let closed_saved = session["closedTabs"].as_array().expect("closed tabs");
+        assert_eq!(closed_saved.len(), MAX_CLOSED_TABS);
+        assert_eq!(closed_saved[0]["id"], "c5");
+        assert_eq!(
+            closed_saved[MAX_CLOSED_TABS - 1]["id"],
+            format!("c{}", MAX_CLOSED_TABS + 4)
+        );
         // Restoring caps open and closed lists through the
         // core sanitizer: the active tab past the cap is
         // kept, the closed stack keeps its newest entries
@@ -18638,10 +18646,11 @@ mod tests {
         let session = tabs_session_value(&tabs, &secret_id, &closed).expect("session");
         assert_eq!(session["tabs"].as_array().map(Vec::len), Some(1));
         assert_eq!(session["activeTabId"], "main");
-        // The web session carries the flag for its sanitizer,
-        // and restoring it drops the incognito tab.
+        // The web session drops it at save time too, with
+        // the active id repaired off it.
         let persisted = persisted_tab_state(&tabs, &secret_id);
-        assert!(persisted.tabs[1].is_incognito);
+        assert_eq!(persisted.tabs.len(), 1);
+        assert_eq!(persisted.active_tab_id.as_deref(), Some("main"));
         let (restored, active) = tabs_from_persisted(&persisted).expect("restored");
         assert_eq!(restored.len(), 1);
         assert_eq!(active, "main");

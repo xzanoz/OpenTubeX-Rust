@@ -7540,14 +7540,14 @@ impl ChannelSearchResult {
     /// live/upcoming next, then the 180s short fallback. A supplied
     /// `channelSearchResultType` (saved/unlisted rows) wins.
     pub fn from_value(doc: &Value) -> Self {
-        let supplied = text(doc, "channelSearchResultType");
-        let length_seconds = number(doc, "lengthSeconds").unwrap_or(0);
+        let supplied = text(doc, "channelSearchResultType").trim().to_lowercase();
+        let length_seconds = number(doc, "lengthSeconds").unwrap_or(0).max(0);
         let kind = if CHANNEL_SEARCH_FILTERS
             .iter()
             .any(|(id, _)| *id == supplied && supplied != "all")
         {
             supplied
-        } else if text(doc, "type") == "playlist" {
+        } else if text(doc, "type").trim().eq_ignore_ascii_case("playlist") {
             "playlists".to_owned()
         } else if flag(doc, "liveNow") || flag(doc, "isUpcoming") {
             "live".to_owned()
@@ -7563,12 +7563,26 @@ impl ChannelSearchResult {
         };
         Self {
             kind,
-            id: if id.is_empty() { text(doc, "id") } else { id },
-            title: text(doc, "title"),
-            author: text(doc, "author"),
+            id: if id.trim().is_empty() {
+                text(doc, "id").trim().to_owned()
+            } else {
+                id.trim().to_owned()
+            },
+            title: text(doc, "title").trim().to_owned(),
+            author: text(doc, "author").trim().to_owned(),
             length_seconds,
-            published_ms: number(doc, "published"),
-            video_count: number(doc, "videoCount"),
+            // Invidious `published` is epoch seconds, local rows
+            // carry milliseconds; magnitude tells them apart
+            // (same rule as `VideoItem`), so a mixed list sorts
+            // by date, not by unit. Non-positive is no date.
+            published_ms: number(doc, "published").filter(|n| *n > 0).map(|n| {
+                if n < 10_000_000_000 {
+                    n * 1000
+                } else {
+                    n
+                }
+            }),
+            video_count: number(doc, "videoCount").filter(|n| *n >= 0),
         }
     }
 }
@@ -12250,6 +12264,33 @@ mod tests {
             &json!({"videos": [{"videoId": "v9", "title": "Yattee", "lengthSeconds": 999}]}),
         );
         assert_eq!(wrapped[0].kind, "videos");
+    }
+
+    #[test]
+    fn channel_search_trims_and_normalizes_published() {
+        let rows = channel_search_results_from_value(&json!([
+            {"videoId": " ", "title": "Blank id", "lengthSeconds": 600},
+            {"videoId": "v1", "title": "  ", "lengthSeconds": 600},
+            {"type": " Playlist ", "playlistId": " pl1 ", "title": " List ",
+             "videoCount": -2},
+            {"videoId": "v2", "title": "Seconds", "lengthSeconds": -9,
+             "published": 1_700_000_000},
+            {"videoId": "v3", "title": "Millis", "lengthSeconds": 600,
+             "published": 1_600_000_000_000i64,
+             "channelSearchResultType": " Videos "}
+        ]));
+        assert_eq!(
+            rows.iter().map(|row| row.id.as_str()).collect::<Vec<_>>(),
+            ["pl1", "v2", "v3"]
+        );
+        assert_eq!(rows[0].kind, "playlists");
+        assert_eq!(rows[0].video_count, None);
+        assert_eq!(rows[1].length_seconds, 0);
+        assert_eq!(rows[1].published_ms, Some(1_700_000_000_000));
+        // Mixed units sort by date: seconds row is the newer one.
+        let newest = sort_channel_search_results(rows, "newest");
+        assert_eq!(newest[0].id, "v2");
+        assert_eq!(newest[1].id, "v3");
     }
 
     #[test]
