@@ -29,7 +29,8 @@ use opentubex_core::tab_session_store::{
 };
 use opentubex_net::http::{Transport as HttpTransport, UreqTransport};
 use opentubex_net::innertube::{
-    HttpTransport as InnertubeHttpTransport, Transport as InnertubeTransport,
+    ClientContext, ClientKind, HttpTransport as InnertubeHttpTransport, PlayerRequest,
+    SearchRequest, Transport as InnertubeTransport,
 };
 use opentubex_net::invidious::{InvidiousClient, SearchSettings};
 use opentubex_net::sabr::{BytesResponse, BytesTransport, Error as SabrError};
@@ -803,7 +804,9 @@ fn validate_client_version(value: &str) -> Result<String, String> {
     if valid {
         Ok(value.to_owned())
     } else {
-        Err(format!("invalid Innertube client version {value:?}"))
+        // Never echo the value: it is renderer-supplied and the
+        // error crosses back over IPC and into logs.
+        Err("invalid Innertube client version".to_string())
     }
 }
 
@@ -1031,8 +1034,13 @@ fn valid_innertube_token(token: &str) -> bool {
 /// `continuation` on any endpoint must be a valid token, `/next`
 /// needs a usable `videoId` or `continuation` (the live-chat
 /// opener sends the former), and the live-chat poll and replay
-/// endpoints poll only a valid `continuation`. Other fields
-/// ride as they do for `player`/`search`/`browse`.
+/// endpoints poll only a valid `continuation`. `/player` and
+/// `/search` go through the net crate's own request `validate`
+/// (the shell posts the renderer's body directly, so without
+/// this it would bypass the checks `Client::player`/`search`
+/// run); `/browse` has no net request type, so its fields ride
+/// under the total-body cap. Errors name the field, never echo
+/// its value.
 fn validate_innertube_body(endpoint: &str, body: &Value) -> Result<(), String> {
     let continuation = match body.get("continuation") {
         None => None,
@@ -1062,6 +1070,30 @@ fn validate_innertube_body(endpoint: &str, body: &Value) -> Result<(), String> {
             if continuation.is_none() =>
         {
             Err("Innertube live chat body needs a continuation token".to_string())
+        }
+        "/player" => match body.get("videoId") {
+            Some(Value::String(id)) => PlayerRequest::new(id.clone())
+                .validate()
+                .map_err(|e| e.to_string()),
+            _ => Err("invalid Innertube videoId".to_string()),
+        },
+        "/search" => {
+            let query = match body.get("query") {
+                None => "",
+                Some(Value::String(query)) => query,
+                Some(_) => return Err("invalid Innertube query".to_string()),
+            };
+            // No continuation is passed on purpose: the shell
+            // forwards the body as built, so a `query` beside a
+            // continuation is still sent (unlike the net body
+            // builder, which drops it) and stays capped.
+            SearchRequest {
+                query: query.to_owned(),
+                params: None,
+                continuation: None,
+            }
+            .validate()
+            .map_err(|e| e.to_string())
         }
         _ => Ok(()),
     }
@@ -1118,6 +1150,37 @@ fn stamp_client_version(body: &mut Value, injected: Option<&str>) -> Result<(), 
             None => Err("no Innertube client version injected and body carries none".to_string()),
         },
     }
+}
+
+/// The net crate's context check on the stamped body, run right
+/// before `post_json`: the shell posts the renderer's body
+/// directly, so this is what bounds `hl`/`gl` (and re-checks the
+/// stamped `clientVersion`) the way `Client::player`/`search`
+/// would. Every body the web crate builds carries string
+/// `hl`/`gl`; a missing or non-string one fails as missing.
+/// `clientName` rides as sent (names past the net enum, e.g.
+/// `WEB_REMIX`, stay allowed), so the kind here is a placeholder
+/// `validate` does not read. The error names the field only.
+fn validate_innertube_context(body: &Value) -> Result<(), String> {
+    let client = body
+        .get("context")
+        .and_then(|context| context.get("client"));
+    let field = |name: &str| {
+        client
+            .and_then(|client| client.get(name))
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned()
+    };
+    ClientContext {
+        client: ClientKind::Web,
+        client_version: field("clientVersion"),
+        hl: field("hl"),
+        gl: field("gl"),
+        visitor_data: None,
+    }
+    .validate()
+    .map_err(|e| e.to_string())
 }
 
 /// Bounds the response before the net transport parses it as JSON.
@@ -1179,6 +1242,7 @@ async fn innertube_fetch(
     tauri::async_runtime::spawn_blocking(move || {
         let mut body = body;
         stamp_client_version(&mut body, injected.as_deref())?;
+        validate_innertube_context(&body)?;
         let transport = InnertubeHttpTransport::new(LimitedTransport(UreqTransport::new()))
             .base_url(INNERTUBE_BASE_URL)
             .api_key(api_key)
@@ -7040,6 +7104,45 @@ mod tests {
             validate_innertube_body("/search", &serde_json::json!({"continuation": "a b"}))
                 .is_err()
         );
+        // Player/search fields go through the net request
+        // validate: a usable videoId is required, the query is
+        // capped even beside a continuation (the shell forwards
+        // both), and errors never echo the value.
+        assert!(
+            validate_innertube_body("/player", &serde_json::json!({"videoId": "abc123"})).is_ok()
+        );
+        for bad in [
+            serde_json::json!({}),
+            serde_json::json!({"videoId": ""}),
+            serde_json::json!({"videoId": "a b"}),
+            serde_json::json!({"videoId": "x".repeat(257)}),
+            serde_json::json!({"videoId": 7}),
+        ] {
+            assert!(validate_innertube_body("/player", &bad).is_err(), "{bad}");
+        }
+        let error =
+            validate_innertube_body("/player", &serde_json::json!({"videoId": "sekret id"}))
+                .unwrap_err();
+        assert!(!error.contains("sekret"), "{error}");
+        assert!(validate_innertube_body(
+            "/search",
+            &serde_json::json!({"query": "x".repeat(4096)})
+        )
+        .is_ok());
+        assert!(validate_innertube_body(
+            "/search",
+            &serde_json::json!({"query": "x".repeat(4097)})
+        )
+        .is_err());
+        assert!(validate_innertube_body(
+            "/search",
+            &serde_json::json!({"query": "x".repeat(4097), "continuation": "tok"})
+        )
+        .is_err());
+        assert!(
+            validate_innertube_body("/search", &serde_json::json!({"continuation": "tok"})).is_ok()
+        );
+        assert!(validate_innertube_body("/search", &serde_json::json!({"query": 7})).is_err());
         assert_eq!(validate_api_key(None).unwrap(), None);
         assert_eq!(validate_api_key(Some("  ".into())).unwrap(), None);
         assert!(validate_api_key(Some("AIzaSyA-1_2".into())).is_ok());
@@ -7143,6 +7246,40 @@ mod tests {
             "2.20261223.01.00"
         );
         assert!(stamp_client_version(&mut serde_json::json!({}), Some("2.0")).is_err());
+        // The stamped context goes through the net validate:
+        // hl/gl are bounded locale tokens, and no error echoes
+        // the offending value.
+        let context_body = |hl: Value, gl: Value| {
+            serde_json::json!({"context": {"client": {
+                "clientName": "WEB_REMIX",
+                "clientVersion": "2.20261223.01.00",
+                "hl": hl,
+                "gl": gl,
+            }}})
+        };
+        assert!(validate_innertube_context(&context_body(
+            serde_json::json!("en-US"),
+            serde_json::json!("US")
+        ))
+        .is_ok());
+        for bad in [
+            context_body(serde_json::json!(""), serde_json::json!("US")),
+            context_body(serde_json::json!("en US"), serde_json::json!("US")),
+            context_body(serde_json::json!("x".repeat(33)), serde_json::json!("US")),
+            context_body(serde_json::json!(7), serde_json::json!("US")),
+            context_body(serde_json::json!("en"), serde_json::json!("U/S")),
+            serde_json::json!({"context": {"client": {"clientVersion": "2.0"}}}),
+        ] {
+            assert!(validate_innertube_context(&bad).is_err(), "{bad}");
+        }
+        let error = validate_innertube_context(&context_body(
+            serde_json::json!("sekret hl"),
+            serde_json::json!("US"),
+        ))
+        .unwrap_err();
+        assert!(!error.contains("sekret"), "{error}");
+        let error = validate_client_version("sekret").unwrap_err();
+        assert!(!error.contains("sekret"), "{error}");
     }
 
     #[test]

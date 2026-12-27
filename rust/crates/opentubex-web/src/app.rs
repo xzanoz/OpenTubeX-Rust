@@ -5030,6 +5030,7 @@ fn start_sponsor_fetch(cache: SponsorCache, key: String, video_id: String, snaps
                 fetch_body(
                     request.url,
                     "text",
+                    MAX_JSON_BODY_BYTES,
                     None,
                     Box::new(move |result| {
                         // The JS logs a failed DeArrow fetch and
@@ -5066,6 +5067,7 @@ fn start_sponsor_fetch(cache: SponsorCache, key: String, video_id: String, snaps
                 fetch_body(
                     request.url,
                     "text",
+                    MAX_JSON_BODY_BYTES,
                     None,
                     Box::new(move |result| {
                         // The JS logs a failed SponsorBlock
@@ -5228,6 +5230,7 @@ fn start_sponsor_chapters_fetch(
             fetch_body(
                 request.url,
                 "text",
+                MAX_JSON_BODY_BYTES,
                 None,
                 Box::new(move |result| {
                     // Like the segments fetch: log and leave
@@ -12438,16 +12441,47 @@ mod promise {
     }
 }
 
-/// GETs `url` and reads the body with `response[method]()` (`json`
-/// or `text`), handing back the HTTP status and the raw body value.
+/// Largest JSON body one fetch may hand its parser: the 8 MiB
+/// response cap the shell and net crate already apply to JSON
+/// answers (Innertube, Bilibili, SoundCloud resolve). Invidious
+/// and SponsorBlock/DeArrow answers are paginated or
+/// prefix-filtered and sit far under it; without it a hostile
+/// or broken instance's body materializes whole (and is then
+/// stringified again by `promise::to_json`) before any parser
+/// cap can refuse it.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+const MAX_JSON_BODY_BYTES: usize = 8 * 1024 * 1024;
+
+/// Largest RSS body one fetch may hand its parser: the shell's
+/// `MAX_FEED_BODY_BYTES` for the same feed, so the plain-web
+/// fetch refuses exactly what the shell path refuses. A real
+/// channel feed carries about 15 entries.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+const MAX_RSS_BODY_BYTES: usize = 2 * 1024 * 1024;
+
+/// GETs `url` and reads the body (`json` or `text`) as a stream
+/// capped at `cap` bytes (see [`read_capped_body`]), handing
+/// back the HTTP status and the raw body value. A body over
+/// the cap is refused whole with an error naming the cap,
+/// never truncated: a cut JSON document or feed would parse
+/// as a different, silently wrong answer. Error statuses are
+/// still read, as before: Invidious and SponsorBlock report
+/// their errors in the body.
 #[cfg(target_arch = "wasm32")]
 type BodyDone = Box<dyn FnOnce(Result<(i64, wasm_bindgen::JsValue), String>)>;
 
 #[cfg(target_arch = "wasm32")]
-fn fetch_body(url: String, method: &'static str, timeout_ms: Option<u32>, done: BodyDone) {
+fn fetch_body(
+    url: String,
+    method: &'static str,
+    cap: usize,
+    timeout_ms: Option<u32>,
+    done: BodyDone,
+) {
     fetch_body_with_headers(
         url,
         method,
+        cap,
         timeout_ms,
         Vec::new(),
         Box::new(move |result| done(result.map(|(status, body, _)| (status, body)))),
@@ -12466,6 +12500,7 @@ type HeadedBodyDone =
 fn fetch_body_with_headers(
     url: String,
     method: &'static str,
+    cap: usize,
     timeout_ms: Option<u32>,
     headers: Vec<(String, String)>,
     done: HeadedBodyDone,
@@ -12546,28 +12581,24 @@ fn fetch_body_with_headers(
                     }
                 }
             }
-            match promise::call(&response, method, &[]) {
-                Ok(body_promise) => {
-                    let done_body = done_ok.clone();
-                    promise::then(
-                        &body_promise,
-                        Box::new(move |body| {
-                            promise::finish(&done_body, Ok((status, body, validators)));
-                            JsValue::UNDEFINED
-                        }),
-                        Box::new(move |error| {
-                            promise::finish(
-                                &done_ok,
-                                Err(format!(
-                                    "HTTP {status} without a readable body: {}",
-                                    promise::error_text(&error)
-                                )),
-                            );
+            let done_body = done_ok.clone();
+            read_capped_body(
+                response,
+                status,
+                cap,
+                Box::new(move |result| {
+                    promise::finish(
+                        &done_body,
+                        result.and_then(|text| {
+                            body_value(method, &text)
+                                .map(|body| (status, body, validators))
+                                .map_err(|message| {
+                                    format!("HTTP {status} without a readable body: {message}")
+                                })
                         }),
                     );
-                }
-                Err(message) => promise::finish(&done_ok, Err(message)),
-            }
+                }),
+            );
             JsValue::UNDEFINED
         }),
         Box::new(move |error| {
@@ -12599,6 +12630,7 @@ fn fetch_json_timeout(url: String, timeout_ms: u32, done: promise::Done) {
     fetch_body(
         url,
         "json",
+        MAX_JSON_BODY_BYTES,
         (timeout_ms > 0).then_some(timeout_ms),
         Box::new(move |result| {
             done(result.and_then(|(status, json)| {
@@ -12733,6 +12765,18 @@ fn body_chunk_fits(have: usize, chunk_len: usize, cap: usize) -> bool {
     chunk_len <= cap.saturating_sub(have)
 }
 
+/// A body already materialized by the no-stream `text()`
+/// fallback, refused whole when it is over `cap` instead of
+/// truncated, with the same error the streamed read gives.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+fn capped_text_body(text: String, cap: usize) -> Result<String, String> {
+    if text.len() <= cap {
+        Ok(text)
+    } else {
+        Err(format!("response body exceeds {cap} bytes"))
+    }
+}
+
 /// Cancels a response body stream or its reader, swallowing the
 /// cancel promise's rejection so it never surfaces as an
 /// unhandled rejection for a body nobody will read.
@@ -12747,6 +12791,76 @@ fn cancel_body_stream(stream: &wasm_bindgen::JsValue) {
     }
 }
 
+/// One capped body as the raw value `fetch_body`'s callers
+/// read: the parsed JSON value for `json` (what
+/// `response.json()` handed back, parse failure included), the
+/// text itself otherwise.
+#[cfg(target_arch = "wasm32")]
+fn body_value(method: &str, text: &str) -> Result<wasm_bindgen::JsValue, String> {
+    if method == "json" {
+        leptos::web_sys::js_sys::JSON::parse(text).map_err(|error| promise::error_text(&error))
+    } else {
+        Ok(wasm_bindgen::JsValue::from_str(text))
+    }
+}
+
+/// Reads one response body as a stream capped at `cap` bytes
+/// and hands back its text: the reader is cancelled and the
+/// body refused whole past the cap, so a body far larger than
+/// any parser accepts -- absent or lying `Content-Length`
+/// included -- never materializes whole in the tab before the
+/// parser can refuse it. A WebView without a readable body
+/// stream falls back to `response.text()` with the same cap
+/// checked on the result ([`capped_text_body`]). `status` only
+/// names the fallback's unreadable-body error, as the
+/// `text()`/`json()` rejection did before.
+#[cfg(target_arch = "wasm32")]
+fn read_capped_body(
+    response: wasm_bindgen::JsValue,
+    status: i64,
+    cap: usize,
+    done: Box<dyn FnOnce(Result<String, String>)>,
+) {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use wasm_bindgen::JsValue;
+
+    let done = promise::share(done);
+    let reader = promise::get(&response, "body")
+        .and_then(|body| promise::call(&body, "getReader", &[]).ok());
+    let Some(reader) = reader else {
+        match promise::call(&response, "text", &[]) {
+            Ok(body_promise) => {
+                let done_body = done.clone();
+                promise::then(
+                    &body_promise,
+                    Box::new(move |body| {
+                        promise::finish(
+                            &done_body,
+                            body.as_string()
+                                .ok_or_else(|| "response was not text".to_owned())
+                                .and_then(|text| capped_text_body(text, cap)),
+                        );
+                        JsValue::UNDEFINED
+                    }),
+                    Box::new(move |error| {
+                        promise::finish(
+                            &done,
+                            Err(format!(
+                                "HTTP {status} without a readable body: {}",
+                                promise::error_text(&error)
+                            )),
+                        );
+                    }),
+                );
+            }
+            Err(message) => promise::finish(&done, Err(message)),
+        }
+        return;
+    };
+    read_capped_chunk(reader, Rc::new(RefCell::new(Vec::new())), cap, done);
+}
+
 /// GETs one URL as text (locale YAML); a non-OK status is an error,
 /// so a missing locale file never parses as messages. The body is
 /// read as a stream capped at [`crate::i18n::MAX_LOCALE_YAML_BYTES`]
@@ -12758,8 +12872,6 @@ fn cancel_body_stream(stream: &wasm_bindgen::JsValue) {
 /// same cap checked on the result.
 #[cfg(target_arch = "wasm32")]
 fn fetch_text(url: String, done: Box<dyn FnOnce(Result<String, String>)>) {
-    use std::cell::RefCell;
-    use std::rc::Rc;
     use wasm_bindgen::JsValue;
 
     const CAP: usize = crate::i18n::MAX_LOCALE_YAML_BYTES;
@@ -12790,45 +12902,13 @@ fn fetch_text(url: String, done: Box<dyn FnOnce(Result<String, String>)>) {
                 promise::finish(&done_ok, Err(format!("HTTP {status}")));
                 return JsValue::UNDEFINED;
             }
-            let reader = promise::get(&response, "body")
-                .and_then(|body| promise::call(&body, "getReader", &[]).ok());
-            let Some(reader) = reader else {
-                match promise::call(&response, "text", &[]) {
-                    Ok(body_promise) => {
-                        let done_body = done_ok.clone();
-                        promise::then(
-                            &body_promise,
-                            Box::new(move |body| {
-                                promise::finish(
-                                    &done_body,
-                                    body.as_string()
-                                        .ok_or_else(|| "response was not text".to_owned())
-                                        .and_then(|text| {
-                                            if text.len() <= CAP {
-                                                Ok(text)
-                                            } else {
-                                                Err(format!("response body exceeds {CAP} bytes"))
-                                            }
-                                        }),
-                                );
-                                JsValue::UNDEFINED
-                            }),
-                            Box::new(move |error| {
-                                promise::finish(
-                                    &done_ok,
-                                    Err(format!(
-                                        "HTTP {status} without a readable body: {}",
-                                        promise::error_text(&error)
-                                    )),
-                                );
-                            }),
-                        );
-                    }
-                    Err(message) => promise::finish(&done_ok, Err(message)),
-                }
-                return JsValue::UNDEFINED;
-            };
-            fetch_text_chunk(reader, Rc::new(RefCell::new(Vec::new())), done_ok);
+            let done_body = done_ok.clone();
+            read_capped_body(
+                response,
+                status,
+                CAP,
+                Box::new(move |result| promise::finish(&done_body, result)),
+            );
             JsValue::UNDEFINED
         }),
         Box::new(move |error| {
@@ -12843,21 +12923,22 @@ fn fetch_text(url: String, done: Box<dyn FnOnce(Result<String, String>)>) {
     );
 }
 
-/// One `reader.read()` step of [`fetch_text`]'s capped stream:
-/// appends the chunk when it fits under the cap, cancels the
-/// reader and errors when it does not, and decodes the whole
-/// body as UTF-8 (lossy, like `response.text()` on a UTF-8
-/// catalog; the parser strips a BOM) once the stream ends.
+/// One `reader.read()` step of [`read_capped_body`]'s capped
+/// stream: appends the chunk when it fits under the cap,
+/// cancels the reader and errors when it does not, and
+/// decodes the whole body as UTF-8 (lossy, like
+/// `response.text()` on a UTF-8 body; the locale parser
+/// strips a BOM) once the stream ends.
 #[cfg(target_arch = "wasm32")]
-fn fetch_text_chunk(
+fn read_capped_chunk(
     reader: wasm_bindgen::JsValue,
     bytes: std::rc::Rc<std::cell::RefCell<Vec<u8>>>,
+    cap: usize,
     done: promise::SharedDone<Result<String, String>>,
 ) {
     use leptos::web_sys::js_sys::Uint8Array;
     use wasm_bindgen::{JsCast, JsValue};
 
-    const CAP: usize = crate::i18n::MAX_LOCALE_YAML_BYTES;
     let read_promise = match promise::call(&reader, "read", &[]) {
         Ok(promise) => promise,
         Err(message) => {
@@ -12887,13 +12968,13 @@ fn fetch_text_chunk(
             // The length is checked before the chunk is copied
             // into Rust memory, so an oversized chunk is refused
             // without allocating for it here.
-            if !body_chunk_fits(bytes.borrow().len(), value.length() as usize, CAP) {
+            if !body_chunk_fits(bytes.borrow().len(), value.length() as usize, cap) {
                 cancel_body_stream(&reader);
-                promise::finish(&done_ok, Err(format!("response body exceeds {CAP} bytes")));
+                promise::finish(&done_ok, Err(format!("response body exceeds {cap} bytes")));
                 return JsValue::UNDEFINED;
             }
             bytes.borrow_mut().extend_from_slice(&value.to_vec());
-            fetch_text_chunk(reader, bytes, done_ok);
+            read_capped_chunk(reader, bytes, cap, done_ok);
             JsValue::UNDEFINED
         }),
         Box::new(move |error| {
@@ -12955,6 +13036,7 @@ fn fetch_rss_feed(
     fetch_body_with_headers(
         url.clone(),
         "text",
+        MAX_RSS_BODY_BYTES,
         None,
         headers,
         Box::new(move |result| {
@@ -21858,6 +21940,19 @@ mod tests {
         assert!(!body_chunk_fits(cap, 1, cap));
         // A have past the cap fits nothing, without underflow.
         assert!(!body_chunk_fits(cap + 1, 1, cap));
+    }
+
+    #[test]
+    fn capped_text_body_refuses_over_cap_whole() {
+        // The no-stream fallback: exactly the cap passes, one
+        // byte past it is refused whole with the cap named,
+        // never truncated into a silently wrong document.
+        assert_eq!(capped_text_body("abc".to_owned(), 3), Ok("abc".to_owned()));
+        assert_eq!(
+            capped_text_body("abcd".to_owned(), 3),
+            Err("response body exceeds 3 bytes".to_owned())
+        );
+        assert_eq!(capped_text_body(String::new(), 0), Ok(String::new()));
     }
 
     #[test]

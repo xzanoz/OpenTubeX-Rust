@@ -145,6 +145,35 @@ pub fn recommendation_page(videos: &[VideoItem], limit: usize) -> (&[VideoItem],
     (&videos[..shown], videos.len() > shown)
 }
 
+/// Bidi and invisible format characters that can disguise the
+/// text around them wherever untrusted text is shown, as
+/// `is_hidden_format` in `external`.
+fn is_hidden_format(c: char) -> bool {
+    matches!(
+        c,
+        '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+            | '\u{feff}'
+    )
+}
+
+/// Untrusted display text, bounded: control and bidi-override
+/// characters drop (a U+202E in a channel name or error line can
+/// disguise the text around it; a newline in a one-line label
+/// would forge extra lines), and the length caps at `max` chars
+/// so one hostile document cannot mount a huge text node. RSS
+/// author/title text alone can reach the core parser's 16 KiB
+/// text cap. `keep_newlines` is for the multi-line error
+/// banner, whose lines are already capped and deduped upstream.
+fn clean_display_text(value: &str, max: usize, keep_newlines: bool) -> String {
+    value
+        .chars()
+        .filter(|c| (!c.is_control() || (keep_newlines && *c == '\n')) && !is_hidden_format(*c))
+        .take(max)
+        .collect::<String>()
+        .trim()
+        .to_owned()
+}
+
 /// Merges raw per-channel subscription RSS documents into a feed.
 /// Returns the combined rows (supplied rows first, so they win the
 /// grouping dedupe over an RSS copy of the same video) and one
@@ -154,6 +183,10 @@ pub fn merge_rss_feeds(
     rss_feeds: &[(String, String)],
 ) -> (Vec<VideoItem>, Vec<String>) {
     let mut errors = Vec::new();
+    // Membership by set, not a scan of `errors`: a subscription
+    // list with thousands of dead channels would otherwise make
+    // the dedupe quadratic in the channel count.
+    let mut seen_errors = std::collections::HashSet::new();
     for (channel_id, xml) in rss_feeds {
         match opentubex_core::feed_rss::parse_subscription_rss(xml, channel_id) {
             Ok(feed) => videos.extend(feed.videos.into_iter().map(|video| VideoItem {
@@ -171,27 +204,13 @@ pub fn merge_rss_feeds(
             })),
             Err(error) => {
                 // The channel id is shell-supplied text going into
-                // a line-based banner: control/bidi characters
-                // (a newline would forge extra error lines past
-                // the banner cap) become spaces, and the id is
-                // capped like other display ids. The same dead
-                // channel listed twice reports once.
-                let label: String = channel_id
-                    .trim()
-                    .chars()
-                    .map(|c| {
-                        if c.is_control()
-                            || matches!(c, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
-                        {
-                            ' '
-                        } else {
-                            c
-                        }
-                    })
-                    .take(64)
-                    .collect();
-                let line = format!("{}: {}", label.trim(), error.message());
-                if !errors.contains(&line) {
+                // a line-based banner: cleaned and capped like
+                // other display ids, so a newline cannot forge
+                // extra error lines past the banner cap. The same
+                // dead channel listed twice reports once.
+                let label = clean_display_text(channel_id.trim(), 64, false);
+                let line = format!("{label}: {}", error.message());
+                if seen_errors.insert(line.clone()) {
                     errors.push(line);
                 }
             }
@@ -359,10 +378,26 @@ pub fn group_by_channel(videos: Vec<VideoItem>) -> Vec<FeedGroup> {
         // author id is no id (it must not split one unknown
         // channel into a group per spelling), and a
         // whitespace-only author is the placeholder, not a name.
+        // An id past the external screens' 512-char id cap, or
+        // carrying control/bidi characters, is no id either:
+        // dropped whole rather than truncated into a different
+        // channel's id, so no giant id reaches the group key or
+        // the heading href. The label is cleaned and capped
+        // like other display names, and the id-less key uses
+        // that same bounded form.
         let author_id = video.author_id.trim();
-        let author = video.author.trim();
+        let author_id = if author_id.chars().take(513).count() > 512
+            || author_id
+                .chars()
+                .any(|c| c.is_control() || is_hidden_format(c))
+        {
+            ""
+        } else {
+            author_id
+        };
+        let author = clean_display_text(video.author.trim(), 512, false);
         let key = if author_id.is_empty() {
-            (false, author.to_owned())
+            (false, author.clone())
         } else {
             (true, author_id.to_owned())
         };
@@ -373,7 +408,7 @@ pub fn group_by_channel(videos: Vec<VideoItem>) -> Vec<FeedGroup> {
                     group.href = channel_href(author_id);
                 }
                 if *placeholder && !author.is_empty() {
-                    group.label = author.to_owned();
+                    group.label = author;
                     *placeholder = false;
                 }
                 group.videos.push(video);
@@ -387,7 +422,7 @@ pub fn group_by_channel(videos: Vec<VideoItem>) -> Vec<FeedGroup> {
                         label: if author.is_empty() {
                             tr("Stats.Unknown channel", "Unknown channel")
                         } else {
-                            author.to_owned()
+                            author
                         },
                         videos: vec![video],
                     },
@@ -444,10 +479,14 @@ fn FeedBody(
 ) -> impl IntoView {
     let has_videos = groups.iter().any(|group| !group.videos.is_empty());
     let banner = match &status {
+        // The shell's message is display text like any other:
+        // cleaned and capped here, the last point before it
+        // mounts, so a huge or bidi-laden failure string cannot
+        // bury the feed under the banner. Its lines survive.
         FeedStatus::Error(message) => Some(
             view! {
                 <div class="feed-error" role="alert">
-                    <p>{message.clone()}</p>
+                    <p>{clean_display_text(message, 2048, true)}</p>
                     {on_retry.map(|on_retry| view! {
                         <button type="button" on:click=move |_| on_retry.run(())>
                             {tr("User Playlists.SinglePlaylistView.Retry", "Retry")}
@@ -590,6 +629,16 @@ fn RecommendationSection(
                     <p class="feed-loading" role="status">
                         {tr("Global.Loading", "Loading…")}
                     </p>
+                })}
+                // Cards stay up when a refresh fails, but not
+                // silently: without this the stale ranking reads
+                // as a successful refresh, unlike the feed body,
+                // which banners its error above the list.
+                {(matches!(recommendations.status, FeedStatus::Error(_))).then(|| view! {
+                    <p role="alert">{tr(
+                        "Home Page.Recommendations unavailable",
+                        "Could not load recommendations. Try again later.",
+                    )}</p>
                 })}
                 {move || {
                     let (shown, has_more) =
@@ -1165,6 +1214,44 @@ mod tests {
         assert!(!errors[0].contains('\u{202e}'));
         assert!(errors[0].chars().count() < 100);
         assert!(errors[0].ends_with("Invalid subscription RSS root"));
+    }
+
+    #[test]
+    fn channel_label_and_id_are_bounded_display_text() {
+        // An author name carrying bidi/newline controls or past
+        // the display cap mounts cleaned and capped, and an
+        // overlong author id is no id: no giant heading href,
+        // and the rows group by the bounded name instead.
+        let long_name = format!("Chan\u{202e}\nnel{}", "x".repeat(600));
+        let long_id = "U".repeat(600);
+        let groups = group_by_channel(vec![
+            video("1", &long_name, &long_id, Some(NOW)),
+            video("2", &long_name, &long_id, Some(NOW - DAY_MS)),
+            video(
+                "3",
+                "Bad\u{202e}Id",
+                "UC\u{202e}bad",
+                Some(NOW - 2 * DAY_MS),
+            ),
+        ]);
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0].videos.len(), 2);
+        assert_eq!(groups[0].href, None);
+        assert_eq!(groups[0].label.chars().count(), 512);
+        assert!(!groups[0].label.contains('\u{202e}'));
+        assert!(!groups[0].label.contains('\n'));
+        assert_eq!(groups[1].label, "BadId");
+        assert_eq!(groups[1].href, None);
+    }
+
+    #[test]
+    fn error_banner_text_is_cleaned_and_capped_lines_kept() {
+        let message = format!("first\u{202e}\r\nsecond{}", "x".repeat(3000));
+        let cleaned = clean_display_text(&message, 2048, true);
+        assert_eq!(cleaned.chars().count(), 2048);
+        assert!(cleaned.starts_with("first\nsecond"));
+        assert!(!cleaned.contains('\u{202e}'));
+        assert!(!cleaned.contains('\r'));
     }
 
     #[test]
