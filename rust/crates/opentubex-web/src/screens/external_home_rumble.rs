@@ -36,6 +36,27 @@
 //! `screens/mod.rs`, plan with [`rumble_home_plan`] or
 //! [`rumble_search_plan`], fetch `plan.url`, fold the document, and
 //! render `page.cards`; `page.continuation` feeds the next plan.
+//!
+//! Plain web, verified live 2026-12-27 with
+//! `Origin: https://yt-uji.nazuaf.com`: home, `/videos`, search,
+//! channel, watch, and channel `/rss` pages all answer HTTP 403
+//! with a Cloudflare challenge (`cf-mitigated: challenge`) and no
+//! `Access-Control-Allow-Origin`, so a browser fetch cannot even
+//! read the status; `/rss` and `/api/...` are plain HTML pages,
+//! not a feed or an API, also without CORS; `player.rumble.com`
+//! answers 421. There is no anonymous home/search/channel path
+//! on the plain web without the shell session (or a same-origin
+//! relay that itself passes the challenge, which a datacenter
+//! relay will not). Playback is the one partial exception: the
+//! public oEmbed document ([`rumble_oembed_url`]) answers 200
+//! JSON without a challenge but also without CORS, so only the
+//! shell or a relay can fetch it; its `html` names the embed
+//! player ([`rumble_embed_url_from_oembed`]), whose ID is not
+//! the watch slug's ID (the slug ID under `/embed/` answers
+//! 410), and that embed page answers 200 with the request origin
+//! echoed in `Access-Control-Allow-Origin` and no
+//! `X-Frame-Options`, so the iframe itself may load cross-origin
+//! once its address is known.
 
 use serde_json::Value;
 
@@ -137,6 +158,36 @@ fn encode_query(value: &str) -> String {
         }
     }
     encoded
+}
+
+/// The public oEmbed address for one Rumble watch page, or `None`
+/// for anything that is not one. The document answers without a
+/// challenge but without CORS (see the module note), so the
+/// caller fetches it through the shell or a same-origin relay,
+/// never a plain browser fetch, and folds it with
+/// [`rumble_embed_url_from_oembed`].
+pub fn rumble_oembed_url(watch_url: &str) -> Option<String> {
+    let (_, url) = rum::parse_video_link(Some(watch_url))?;
+    Some(format!(
+        "{}/api/Media/oembed.json?url={}",
+        rum::ORIGIN,
+        encode_query(&url)
+    ))
+}
+
+/// The embed player address an oEmbed document names in its
+/// `html` iframe, or `None` when it names none on a Rumble host.
+/// The embed ID differs from the watch slug's ID, so it is read,
+/// never derived from the watch address.
+pub fn rumble_embed_url_from_oembed(document: &Value) -> Option<String> {
+    let html = document.get("html")?.as_str()?;
+    let src_at = html.find("src=\"")? + "src=\"".len();
+    let src = html[src_at..].split('"').next()?;
+    let rest = src.strip_prefix("https://rumble.com/embed/")?;
+    let id = rest.strip_suffix('/').unwrap_or(rest);
+    let token = id.strip_prefix('v')?;
+    (!token.is_empty() && token.bytes().all(|byte| byte.is_ascii_alphanumeric()))
+        .then(|| format!("https://rumble.com/embed/{id}/"))
 }
 
 /// One result card, in the shapes the external screens render.
@@ -993,6 +1044,47 @@ Second line</p></a></article>
             rumble_search_plan("example", RumbleListKind::Videos, Some("10001")),
             None
         );
+    }
+
+    #[test]
+    fn oembed_names_the_embed_player() {
+        // Shape verified live 2026-12-27: the embed ID in `html`
+        // is not the watch slug's ID.
+        assert_eq!(
+            rumble_oembed_url("https://rumble.com/v1srch1-example-video.html").as_deref(),
+            Some(
+                "https://rumble.com/api/Media/oembed.json?url=\
+                 https%3A%2F%2Frumble.com%2Fv1srch1-example-video.html"
+            )
+        );
+        assert_eq!(rumble_oembed_url("https://rumble.com/c/Example"), None);
+        assert_eq!(
+            rumble_oembed_url("https://example.test/v1srch1-x.html"),
+            None
+        );
+
+        let document = json!({
+            "type": "video",
+            "html": "<iframe src=\"https://rumble.com/embed/v9emb3d/\" \
+                     width=\"1228\" height=\"652\" allowfullscreen></iframe>",
+        });
+        assert_eq!(
+            rumble_embed_url_from_oembed(&document).as_deref(),
+            Some("https://rumble.com/embed/v9emb3d/")
+        );
+        for html in [
+            "<iframe src=\"https://example.test/embed/v9emb3d/\"></iframe>",
+            "<iframe src=\"https://rumble.com/embed/v9-emb/\"></iframe>",
+            "<iframe src=\"https://rumble.com/embed/\"></iframe>",
+            "no iframe here",
+        ] {
+            assert_eq!(
+                rumble_embed_url_from_oembed(&json!({ "html": html })),
+                None,
+                "{html}"
+            );
+        }
+        assert_eq!(rumble_embed_url_from_oembed(&json!({})), None);
     }
 
     #[test]

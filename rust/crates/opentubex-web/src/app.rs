@@ -249,7 +249,7 @@ use crate::screens::external::{
     TwitchActionState, TwitchChannelRewards, TwitchScreen, TwitchSignInPending,
 };
 #[cfg(target_arch = "wasm32")]
-use crate::screens::external::{fetch_external_shell_get, shell_fetch_platform};
+use crate::screens::external::{fetch_external_shell_get, odysee_relay_url, shell_fetch_platform};
 use crate::screens::external_home::ExternalHomeScreen;
 #[cfg(any(target_arch = "wasm32", test))]
 use crate::screens::extra::parse_youtube_live_chat_replay;
@@ -11198,9 +11198,19 @@ fn external_view(
     let retry = Callback::new(move |()| fetch_cache.set(None));
     match &target {
         ExternalTarget::Media { url, timestamp_ms } => {
+            // PeerTube has no fixed domain, so the URL lookup
+            // never names it; a watch/embed address on an
+            // instance host is PeerTube by shape.
             let platform = crate::data::external_platform_for_url(url)
                 .map(|meta| meta.id.to_owned())
-                .unwrap_or_default();
+                .unwrap_or_else(|| {
+                    if crate::screens::external_home_peertube::peertube_media_target(url).is_some()
+                    {
+                        "peertube".to_owned()
+                    } else {
+                        String::new()
+                    }
+                });
             // A Twitch channel page is its live page (a VOD or
             // clip names no live login), so the chat, rewards,
             // account, and follow panels mount for it.
@@ -12696,10 +12706,19 @@ fn fetch_post_json(request: crate::data::InnertubeRequest, done: promise::Done) 
             return;
         }
     }
+    // The Odysee proxy's preflight answer carries no
+    // Access-Control-Allow-Origin, so on the plain web its
+    // anonymous JSON-RPC POSTs go through the same-origin relay
+    // (`odysee_relay_url`); the shell posts directly.
+    let url = if in_tauri_shell() {
+        request.url.clone()
+    } else {
+        odysee_relay_url(&request.url).unwrap_or_else(|| request.url.clone())
+    };
     let fetch_promise = match promise::call(
         &window,
         "fetch",
-        &[JsValue::from_str(&request.url), JsValue::from(init)],
+        &[JsValue::from_str(&url), JsValue::from(init)],
     ) {
         Ok(promise) => promise,
         Err(message) => {
@@ -12707,6 +12726,7 @@ fn fetch_post_json(request: crate::data::InnertubeRequest, done: promise::Done) 
             return;
         }
     };
+    let odysee_relay = url.starts_with("/odysee-api/");
     let done_ok = done.clone();
     promise::then(
         &fetch_promise,
@@ -12725,7 +12745,17 @@ fn fetch_post_json(request: crate::data::InnertubeRequest, done: promise::Done) 
                         result.and_then(|text| {
                             body_value("json", &text)
                                 .map_err(|message| {
-                                    format!("HTTP {status} without a readable body: {message}")
+                                    // A static host's HTML 404 means
+                                    // no relay is deployed here, not
+                                    // an Odysee answer.
+                                    if odysee_relay && status == 404 {
+                                        "Odysee is not reachable from this web \
+                                         deployment: its same-origin relay is \
+                                         not deployed here."
+                                            .to_owned()
+                                    } else {
+                                        format!("HTTP {status} without a readable body: {message}")
+                                    }
                                 })
                                 .and_then(|body| {
                                     promise::to_json(&body).and_then(|doc| {

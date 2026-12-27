@@ -7,22 +7,32 @@
 //! fetches. The caller sends each planned URL through the shell
 //! path that already exists, `fetch_external_shell_get` in
 //! [`super::external`], which routes the three Bilibili API hosts
-//! to the shell's `bilibili_fetch` command (no cookies, no origin,
-//! no account token). Home is the public web API's popular list
+//! to the shell's `bilibili_fetch` command in the Tauri shell and
+//! to the same-origin `/bilibili-api/<host>/...` relay on the
+//! plain web (no cookies, no origin, no account token either
+//! way; a browser fetch straight to Bilibili is rejected, as a
+//! foreign `Origin` answers 403 without CORS headers). Home is
+//! the public web API's popular list
 //! or all-site ranking; search is the app API search
 //! `searchPage` in `src/platforms/bilibili.js` already uses,
 //! signed with the Android app's public key and secret, so no
 //! account is involved either way.
 //!
-//! Risk control is the retry that already exists: an HTTP 412
-//! answer, or a body code of -352/-412, is repeated up to
+//! Risk control defines a retry budget here: an HTTP 412 answer,
+//! or a body code of -352/-412, may be repeated up to
 //! `RISK_CONTROL_ATTEMPTS` (three) attempts total, exactly as
 //! `request` in bilibili.js and
-//! `opentubex_core::bilibili::request_outcome` define it. The
-//! caller asks [`BilibiliRequestPlan::should_retry`] after each
-//! attempt and only hands the final answer to a parser here; a
-//! risk-control answer that reaches a parser is its error, never
-//! an empty page.
+//! `opentubex_core::bilibili::request_outcome` define it, and
+//! [`BilibiliRequestPlan::should_retry`] is that decision. No
+//! caller runs the retry yet (verified 27 Dec 2026: the fetch
+//! dispatch sends each planned URL once), so a risk-control
+//! answer reaches a parser here and is its error, never an
+//! empty page. That matters on the plain web: the deployed
+//! relay's egress was answered 412 `request was banned` on
+//! every Bilibili host that day while the same GETs without an
+//! origin answered code 0 elsewhere, so until the relay's
+//! egress passes risk control, plain-web Bilibili fails with
+//! that error instead of loading.
 //!
 //! Parsed pages are [`ExternalPage`]s of the card types
 //! `crate::data` already defines, so a screen renders

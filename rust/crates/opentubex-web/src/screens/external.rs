@@ -61,6 +61,9 @@ use serde_json::{json, Value};
 
 use crate::i18n::{tr, tr_format};
 use crate::player::{BridgeCommand, Player, PlayerState};
+use crate::screens::external_home_peertube::{
+    peertube_media_target, peertube_stream_url, peertube_video_api_url,
+};
 use crate::screens::extra::{external_playback, ExternalPlayback};
 use crate::screens::home::FeedStatus;
 use crate::screens::misc::{format_count, format_duration};
@@ -1663,10 +1666,11 @@ fn external_fetch_body_bytes(status: u16, body: Vec<u8>) -> Result<(u16, String)
 /// scrapes the ID (`soundcloud_client_id` in
 /// `rust/shell/src/soundcloud.rs`) and the plain web build goes
 /// through the same-origin relay in
-/// `rust/crates/opentubex-web/relay/soundcloud-relay.js`;
-/// Bilibili's APIs reject a foreign origin, which only the shell
-/// proxy avoids (`bilibili_fetch` in
-/// `rust/shell/src/bilibili_proxy.rs`).
+/// `rust/crates/opentubex-web/relay/external-relay.js`;
+/// Bilibili's APIs reject a foreign origin, which the shell
+/// proxy (`bilibili_fetch` in
+/// `rust/shell/src/bilibili_proxy.rs`) and that relay avoid by
+/// sending no origin at all.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ShellFetchPlatform {
     SoundCloud,
@@ -1788,7 +1792,7 @@ fn soundcloud_document(status: u16, body: &str) -> Result<Value, String> {
 /// api-v2 GET, or `None` for anything else. api-v2 sends no CORS
 /// headers, so a browser fetch to it is rejected before the
 /// status is even readable; the relay
-/// (`relay/soundcloud-relay.js`, deployed on the web host)
+/// (`relay/external-relay.js`, deployed on the web host)
 /// scrapes the client ID and forwards the GET server-side. Any
 /// baked-in `client_id` and the fragment stay behind: the relay
 /// supplies its own ID.
@@ -1834,6 +1838,116 @@ fn soundcloud_relay_document(status: u16, body: &str) -> Result<Value, String> {
         )),
         _ => soundcloud_document(status, body),
     }
+}
+
+/// The same-origin relay address for one planned Bilibili API
+/// GET, or `None` for anything else. Bilibili answers a foreign
+/// `Origin` with 403 and no CORS headers, so the browser fetch
+/// is rejected; the relay (`relay/external-relay.js`) forwards
+/// the GET server-side with no origin, like the shell proxy.
+/// The API host rides in the path because three hosts share the
+/// relay; the relay re-checks it against the same allowlist.
+pub fn bilibili_relay_url(url: &str) -> Option<String> {
+    if shell_fetch_platform(url) != Some(ShellFetchPlatform::Bilibili) {
+        return None;
+    }
+    let page = site_page(url, false, |_| true)?;
+    let query = if page.query.is_empty() {
+        String::new()
+    } else {
+        format!("?{}", page.query)
+    };
+    Some(format!(
+        "/bilibili-api/{}{}{query}",
+        page.host, page.pathname
+    ))
+}
+
+/// One Bilibili relay answer as a document. A non-JSON 404 is
+/// the static host answering for a relay that is not deployed
+/// here, not Bilibili; everything else folds as the shell
+/// answer does.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+fn bilibili_relay_document(status: u16, body: &str) -> Result<Value, String> {
+    let trimmed = body.trim_start();
+    if status == 404 && !trimmed.starts_with('{') && !trimmed.starts_with('[') {
+        return Err("Bilibili is not reachable from this web deployment: \
+             its same-origin relay is not deployed here."
+            .to_owned());
+    }
+    bilibili_body_document(status, body)
+}
+
+/// The same-origin relay address for one planned Odysee
+/// JSON-RPC POST, or `None` for anything else. The public
+/// proxy's preflight answer carries no
+/// `Access-Control-Allow-Origin`, so the browser blocks the
+/// `application/json` POST before it is sent; the relay
+/// forwards it server-side. Only the two anonymous methods the
+/// app plans are relayed.
+pub fn odysee_relay_url(url: &str) -> Option<String> {
+    if !url
+        .get(..8)
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("https://"))
+    {
+        return None;
+    }
+    let page = site_page(url, false, |host| host == "api.na-backend.odysee.com")?;
+    if page.pathname != "/api/v1/proxy" {
+        return None;
+    }
+    match page.query.as_str() {
+        "m=claim_search" | "m=resolve" => Some(format!("/odysee-api/proxy?{}", page.query)),
+        _ => None,
+    }
+}
+
+/// The same-origin relay address for one Rumble watch page's
+/// oEmbed document, or `None` for anything else. Rumble pages
+/// answer cross-origin fetches with a bot challenge and no CORS
+/// headers, so home/search/channel cannot run on the plain web;
+/// the oEmbed endpoint answers server-side and names the embed
+/// ID the watch slug does not carry, which is all playback
+/// needs.
+pub fn rumble_oembed_relay_url(url: &str) -> Option<String> {
+    if shell_fetch_platform(url) != Some(ShellFetchPlatform::Rumble) {
+        return None;
+    }
+    let page = site_page(url, false, |_| true)?;
+    let slug = page.pathname.strip_prefix('/')?;
+    if !slug.starts_with('v') || !slug.ends_with(".html") || slug.contains('/') {
+        return None;
+    }
+    Some(format!(
+        "/rumble-api/oembed?url={}",
+        encode_query(&format!("https://rumble.com{}", page.pathname))
+    ))
+}
+
+/// One relayed oEmbed answer as the document the playback
+/// caller reads: the `html` field as a string, which
+/// `rumble_embed_url_from_page` scans for the embed address
+/// exactly as it scans the watch page. A non-JSON 404 is the
+/// static host answering for a relay that is not deployed here.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+fn rumble_oembed_document(status: u16, body: &str) -> Result<Value, String> {
+    let trimmed = body.trim_start();
+    if status == 404 && !trimmed.starts_with('{') {
+        return Err(
+            "Rumble playback is not reachable from this web deployment: \
+             its same-origin relay is not deployed here."
+                .to_owned(),
+        );
+    }
+    if !(200..300).contains(&status) {
+        return Err(format!("Rumble returned HTTP {status}"));
+    }
+    let doc: Value =
+        serde_json::from_str(body).map_err(|_| "Rumble returned invalid JSON".to_owned())?;
+    doc.get("html")
+        .and_then(Value::as_str)
+        .map(|html| Value::String(html.to_owned()))
+        .ok_or_else(|| "Rumble oEmbed named no embed".to_owned())
 }
 
 /// Rumble shell answer `{status, text, challenge}` as document:
@@ -1913,12 +2027,12 @@ pub fn rumble_fetch_step(answer: &Value, challenge_retried: bool) -> RumbleFetch
 /// as `rejected` and retries, like `api()` in soundcloud.js, and
 /// Rumble goes through `rumble_fetch`, opening the challenge
 /// window and retrying once when the answer is challenged. On
-/// the plain web there is no shell to ask: SoundCloud goes
-/// through the same-origin relay (api-v2 sends no CORS
-/// headers), while Bilibili and Rumble run directly and their
-/// real failure is the answer, named as a plain-web limit
-/// where the shell is what is missing; nothing reports success
-/// the platform did not give.
+/// the plain web there is no shell to ask: SoundCloud and
+/// Bilibili go through the same-origin relay (api-v2 sends no
+/// CORS headers, Bilibili rejects a foreign origin), and a
+/// Rumble watch page resolves its embed through the relayed
+/// oEmbed while browsing stays shell-only; nothing reports
+/// success the platform did not give.
 pub fn fetch_external_shell_get(url: String, done: ExternalFetchDone) -> bool {
     let Some(platform) = shell_fetch_platform(&url) else {
         return false;
@@ -1937,6 +2051,32 @@ pub fn fetch_external_shell_get(url: String, done: ExternalFetchDone) -> bool {
     true
 }
 
+/// One plain browser GET of a JSON document, for platform APIs
+/// that send CORS headers (PeerTube instance APIs answer
+/// `Access-Control-Allow-Origin: *`). Same body cap as the
+/// shell/relay fetches.
+pub fn fetch_external_plain_get(url: String, done: ExternalFetchDone) {
+    #[cfg(target_arch = "wasm32")]
+    shell_fetch::fetch_text(
+        url,
+        Box::new(move |result| {
+            done(match result {
+                Ok((status, body)) if (200..300).contains(&status) => serde_json::from_str(&body)
+                    .map_err(|_| "the platform returned invalid JSON".to_owned()),
+                Ok((status, _)) => Err(format!("the platform returned HTTP {status}")),
+                Err(message) => Err(message),
+            })
+        }),
+    );
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = &url;
+        done(Err("this needs the browser or the Tauri shell; this host \
+             build has neither."
+            .to_owned()));
+    }
+}
+
 /// The wasm half: `window.__TAURI__.core.invoke` for the shell
 /// commands and `window.fetch` for the SoundCloud api-v2 call
 /// (and the plain-web attempts), through `Reflect` like the
@@ -1944,11 +2084,11 @@ pub fn fetch_external_shell_get(url: String, done: ExternalFetchDone) -> bool {
 #[cfg(target_arch = "wasm32")]
 mod shell_fetch {
     use super::{
-        bilibili_body_document, bilibili_shell_document, external_fetch_body,
+        bilibili_relay_document, bilibili_relay_url, bilibili_shell_document, external_fetch_body,
         external_fetch_body_bytes, external_fetch_chunk, external_fetch_declared_too_large,
-        rumble_fetch_step, soundcloud_document, soundcloud_relay_document, soundcloud_relay_url,
-        soundcloud_url_with_client_id, ExternalFetchDone, RumbleFetchStep, ShellFetchPlatform,
-        MAX_EXTERNAL_FETCH_BYTES,
+        rumble_fetch_step, rumble_oembed_document, rumble_oembed_relay_url, soundcloud_document,
+        soundcloud_relay_document, soundcloud_relay_url, soundcloud_url_with_client_id,
+        ExternalFetchDone, RumbleFetchStep, ShellFetchPlatform, MAX_EXTERNAL_FETCH_BYTES,
     };
     use leptos::web_sys::js_sys::{Function, Reflect, Uint8Array, JSON};
     use serde_json::{json, Value};
@@ -2071,7 +2211,7 @@ mod shell_fetch {
     /// One plain GET as status plus body text. Transport errors
     /// come back as text; the caller decides whether naming them
     /// could leak anything (the SoundCloud caller does not).
-    fn fetch_text(url: String, done: Box<dyn FnOnce(Result<(u16, String), String>)>) {
+    pub(super) fn fetch_text(url: String, done: Box<dyn FnOnce(Result<(u16, String), String>)>) {
         let Some(window) = leptos::web_sys::window() else {
             done(Err("no browser window".to_owned()));
             return;
@@ -2222,37 +2362,45 @@ mod shell_fetch {
                 );
             }
             (ShellFetchPlatform::Bilibili, false) => {
+                // Bilibili rejects a foreign Origin, so the
+                // same-origin relay forwards the GET with no
+                // origin, like the shell proxy.
+                let Some(relay) = bilibili_relay_url(&url) else {
+                    done(Err("Bilibili request is not relayable".to_owned()));
+                    return;
+                };
                 fetch_text(
-                    url,
+                    relay,
                     Box::new(move |result| {
                         done(match result {
-                            Ok((status, body)) => bilibili_body_document(status, &body),
-                            Err(message) => Err(format!(
-                                "Bilibili could not be reached from the \
-                                 plain web build ({message}); its API \
-                                 rejects foreign origins, so this page \
-                                 needs the Tauri shell."
-                            )),
+                            Ok((status, body)) => bilibili_relay_document(status, &body),
+                            Err(_) => Err("Bilibili could not be reached through \
+                                 this site's relay."
+                                .to_owned()),
                         })
                     }),
                 );
             }
             (ShellFetchPlatform::Rumble, true) => rumble_attempt(url, false, done),
             (ShellFetchPlatform::Rumble, false) => {
+                // Rumble pages challenge cross-origin fetches and
+                // send no CORS headers, so home/search/channel
+                // need the shell session; a watch page's embed
+                // ID still resolves through the relayed oEmbed.
+                let Some(relay) = rumble_oembed_relay_url(&url) else {
+                    done(Err("Rumble blocks plain-web requests with a browser \
+                         challenge; browsing it needs the Tauri shell."
+                        .to_owned()));
+                    return;
+                };
                 fetch_text(
-                    url,
+                    relay,
                     Box::new(move |result| {
                         done(match result {
-                            Ok((404, _)) => Ok(Value::Null),
-                            Ok((status, body)) if (200..300).contains(&status) => {
-                                Ok(Value::String(body))
-                            }
-                            Ok((status, _)) => Err(format!(
-                                "Rumble returned HTTP {status} from the plain web build;                                  its session challenge needs the Tauri shell."
-                            )),
-                            Err(message) => Err(format!(
-                                "Rumble could not be reached from the plain web build ({message})"
-                            )),
+                            Ok((status, body)) => rumble_oembed_document(status, &body),
+                            Err(_) => Err("Rumble could not be reached through \
+                                 this site's relay."
+                                .to_owned()),
                         })
                     }),
                 );
@@ -3548,6 +3696,45 @@ pub fn bilibili_live_load(
     Ok((player, command))
 }
 
+/// Playback load for a PeerTube video from its instance API
+/// document: the HLS playlist (or largest MP4) as a direct
+/// source, which plays even on instances that frame-block
+/// their embed. No stream in the document is an honest error;
+/// the caller falls back to the embed.
+pub fn peertube_load(
+    item: &ExternalItem,
+    doc: &Value,
+    start_seconds: f64,
+) -> Result<(Player, BridgeCommand), String> {
+    if peertube_media_target(&item.url).is_none() {
+        return Err(external_unsupported_message(item));
+    }
+    let url = peertube_stream_url(doc)
+        .ok_or_else(|| "this PeerTube video names no stream this build can play".to_owned())?;
+    let mime = if url.contains(".m3u8") {
+        "application/x-mpegURL"
+    } else {
+        "video/mp4"
+    };
+    let video_id = if item.id.trim().is_empty() {
+        item.url.as_str()
+    } else {
+        item.id.as_str()
+    };
+    let doc = json!({
+        "directUrl": url,
+        "mimeType": mime,
+        "isLive": false,
+    });
+    let mut player = Player::new();
+    let command = player
+        .load_from_external(video_id, &doc, start_seconds, true)?
+        .into_iter()
+        .next()
+        .ok_or_else(|| "PeerTube stream produced no load command".to_owned())?;
+    Ok((player, command))
+}
+
 /// Where the external screen's bridge commands go. The shell's
 /// `on_play` wins when given (it may queue or route them itself);
 /// with only the mount callback the screen dispatches to the bridge
@@ -3909,14 +4096,11 @@ pub fn ExternalMediaScreen(
         dispatch.run(command);
         set_play_state.set(ExternalPlayState::Requested);
     });
-    let play = move |_| match external_player_load(&play_item, &parent_host, start_seconds) {
-        Ok(loaded) => start_playback.run(loaded),
-        Err(message) if rumble_watch_page(&play_item) => {
-            // The watch slug names no embed; the page itself does.
-            // Fetch it through the session (challenge window and
-            // one retry included), then dispatch its embed like
-            // any other. Nothing to dispatch into means no fetch
-            // and no challenge window either.
+    let play = move |_| {
+        // PeerTube: the instance API names an HLS stream that
+        // plays even where the embed is frame-blocked; the
+        // embed load below is the fallback when the API fails.
+        if let Some(api_url) = peertube_video_api_url(&play_item.url) {
             if route == ExternalDispatch::NotWired {
                 set_play_state.set(ExternalPlayState::Error(tr(
                     "External.Playback not wired",
@@ -3930,75 +4114,118 @@ pub fn ExternalMediaScreen(
             resolving.set_value(true);
             set_play_state.set(ExternalPlayState::Requested);
             let item = play_item.clone();
-            let started = fetch_external_shell_get(
-                play_item.url.clone(),
+            let parent = parent_host.clone();
+            fetch_external_plain_get(
+                api_url,
                 Box::new(move |result| {
                     resolving.set_value(false);
                     if !alive.get_value() {
                         return;
                     }
-                    match result {
-                        Ok(Value::String(html)) => {
-                            match rumble_embed_load(&item, &html, start_seconds) {
+                    let loaded = result
+                        .and_then(|doc| peertube_load(&item, &doc, start_seconds))
+                        .or_else(|_| external_player_load(&item, &parent, start_seconds));
+                    match loaded {
+                        Ok(loaded) => start_playback.run(loaded),
+                        Err(message) => set_play_state.set(ExternalPlayState::Error(message)),
+                    }
+                }),
+            );
+            return;
+        }
+        match external_player_load(&play_item, &parent_host, start_seconds) {
+            Ok(loaded) => start_playback.run(loaded),
+            Err(message) if rumble_watch_page(&play_item) => {
+                // The watch slug names no embed; the page itself does.
+                // Fetch it through the session (challenge window and
+                // one retry included), then dispatch its embed like
+                // any other. Nothing to dispatch into means no fetch
+                // and no challenge window either.
+                if route == ExternalDispatch::NotWired {
+                    set_play_state.set(ExternalPlayState::Error(tr(
+                        "External.Playback not wired",
+                        "Playback is not wired up in this build yet.",
+                    )));
+                    return;
+                }
+                if resolving.get_value() {
+                    return;
+                }
+                resolving.set_value(true);
+                set_play_state.set(ExternalPlayState::Requested);
+                let item = play_item.clone();
+                let started = fetch_external_shell_get(
+                    play_item.url.clone(),
+                    Box::new(move |result| {
+                        resolving.set_value(false);
+                        if !alive.get_value() {
+                            return;
+                        }
+                        match result {
+                            Ok(Value::String(html)) => {
+                                match rumble_embed_load(&item, &html, start_seconds) {
+                                    Ok(loaded) => start_playback.run(loaded),
+                                    Err(message) => {
+                                        set_play_state.set(ExternalPlayState::Error(message))
+                                    }
+                                }
+                            }
+                            Ok(_) => set_play_state.set(ExternalPlayState::Error(
+                                "Rumble returned no such video page.".to_owned(),
+                            )),
+                            Err(message) => set_play_state.set(ExternalPlayState::Error(message)),
+                        }
+                    }),
+                );
+                if !started {
+                    resolving.set_value(false);
+                    set_play_state.set(ExternalPlayState::Error(message));
+                }
+            }
+            Err(message) if bilibili_live_room_id(&play_item).is_some() => {
+                // The room page names no embed; the live API names
+                // the HLS stream. Fetch its play-info through the
+                // shell proxy or the plain-web relay, then dispatch
+                // the stream as a direct source.
+                if route == ExternalDispatch::NotWired {
+                    set_play_state.set(ExternalPlayState::Error(tr(
+                        "External.Playback not wired",
+                        "Playback is not wired up in this build yet.",
+                    )));
+                    return;
+                }
+                if resolving.get_value() {
+                    return;
+                }
+                let room_id = bilibili_live_room_id(&play_item).unwrap_or_default();
+                resolving.set_value(true);
+                set_play_state.set(ExternalPlayState::Requested);
+                let item = play_item.clone();
+                let started = fetch_external_shell_get(
+                    bilibili_live_play_info_url(&room_id),
+                    Box::new(move |result| {
+                        resolving.set_value(false);
+                        if !alive.get_value() {
+                            return;
+                        }
+                        match result {
+                            Ok(doc) => match bilibili_live_load(&item, &doc, start_seconds) {
                                 Ok(loaded) => start_playback.run(loaded),
                                 Err(message) => {
                                     set_play_state.set(ExternalPlayState::Error(message))
                                 }
-                            }
-                        }
-                        Ok(_) => set_play_state.set(ExternalPlayState::Error(
-                            "Rumble returned no such video page.".to_owned(),
-                        )),
-                        Err(message) => set_play_state.set(ExternalPlayState::Error(message)),
-                    }
-                }),
-            );
-            if !started {
-                resolving.set_value(false);
-                set_play_state.set(ExternalPlayState::Error(message));
-            }
-        }
-        Err(message) if bilibili_live_room_id(&play_item).is_some() => {
-            // The room page names no embed; the live API names
-            // the HLS stream. Fetch its play-info through the
-            // shell proxy (the plain web gets its real failure),
-            // then dispatch the stream as a direct source.
-            if route == ExternalDispatch::NotWired {
-                set_play_state.set(ExternalPlayState::Error(tr(
-                    "External.Playback not wired",
-                    "Playback is not wired up in this build yet.",
-                )));
-                return;
-            }
-            if resolving.get_value() {
-                return;
-            }
-            let room_id = bilibili_live_room_id(&play_item).unwrap_or_default();
-            resolving.set_value(true);
-            set_play_state.set(ExternalPlayState::Requested);
-            let item = play_item.clone();
-            let started = fetch_external_shell_get(
-                bilibili_live_play_info_url(&room_id),
-                Box::new(move |result| {
-                    resolving.set_value(false);
-                    if !alive.get_value() {
-                        return;
-                    }
-                    match result {
-                        Ok(doc) => match bilibili_live_load(&item, &doc, start_seconds) {
-                            Ok(loaded) => start_playback.run(loaded),
+                            },
                             Err(message) => set_play_state.set(ExternalPlayState::Error(message)),
-                        },
-                        Err(message) => set_play_state.set(ExternalPlayState::Error(message)),
-                    }
-                }),
-            );
-            if !started {
-                resolving.set_value(false);
-                set_play_state.set(ExternalPlayState::Error(message));
+                        }
+                    }),
+                );
+                if !started {
+                    resolving.set_value(false);
+                    set_play_state.set(ExternalPlayState::Error(message));
+                }
             }
+            Err(message) => set_play_state.set(ExternalPlayState::Error(message)),
         }
-        Err(message) => set_play_state.set(ExternalPlayState::Error(message)),
     };
     let unmount_video_id = video_id.clone();
     on_cleanup(move || {
@@ -5784,13 +6011,13 @@ mod tests {
             url: url.to_owned(),
             ..Default::default()
         };
-        // A platform page becomes its embed, start carried both in
-        // the embed address and as the command's start time.
+        // A platform page becomes its embed, start carried as
+        // the command's start time.
         let command = external_load_command(
             &item(
-                "dailymotion",
-                "x123abc",
-                "https://www.dailymotion.com/video/x123abc",
+                "soundcloud",
+                "123",
+                "https://soundcloud.com/artist-name/track-name",
             ),
             "example.org",
             30.0,
@@ -5799,8 +6026,9 @@ mod tests {
         assert_eq!(
             command,
             BridgeCommand::LoadExternal {
-                video_id: "x123abc".to_owned(),
-                url: "https://www.dailymotion.com/embed/video/x123abc?start=30".to_owned(),
+                video_id: "123".to_owned(),
+                url: "https://w.soundcloud.com/player/?url=https%3A%2F%2Fsoundcloud.com%2Fartist-name%2Ftrack-name&auto_play=false"
+                    .to_owned(),
                 embed: true,
                 mime_type: None,
                 start_time: 30.0,
@@ -5840,6 +6068,8 @@ mod tests {
     fn embed_plan_frames_only_allowlisted_platform_hosts() {
         // A derivable platform embed and a direct file play; a page
         // naming neither stays unsupported with its fallback link.
+        // Dailymotion's legacy embed was sunset in Feb 2026 and
+        // needs the owner's Player ID, so it stays unsupported.
         assert_eq!(
             external_embed_plan(
                 "dailymotion",
@@ -5847,9 +6077,7 @@ mod tests {
                 "example.org",
                 0.0,
             ),
-            ExternalPlayback::Embed {
-                src: "https://www.dailymotion.com/embed/video/x123abc".to_owned()
-            }
+            ExternalPlayback::Unsupported
         );
         assert!(matches!(
             external_embed_plan("", "https://example.com/movie.mp4", "", 0.0),
@@ -6930,6 +7158,90 @@ mod tests {
             rejected.contains("HTTP 401") && rejected.contains("relay"),
             "{rejected}"
         );
+    }
+
+    #[test]
+    fn bilibili_and_odysee_plain_web_go_through_the_same_origin_relay() {
+        // The API host rides in the relay path; the signed query
+        // passes through untouched.
+        assert_eq!(
+            bilibili_relay_url("https://api.bilibili.com/x/web-interface/popular?pn=1&ps=20")
+                .as_deref(),
+            Some("/bilibili-api/api.bilibili.com/x/web-interface/popular?pn=1&ps=20")
+        );
+        assert_eq!(
+            bilibili_relay_url(
+                "https://api.live.bilibili.com/xlive/web-room/v2/index/getRoomPlayInfo?room_id=1"
+            )
+            .as_deref(),
+            Some(
+                "/bilibili-api/api.live.bilibili.com/xlive/web-room/v2/index/getRoomPlayInfo?room_id=1"
+            )
+        );
+        for url in [
+            "https://www.bilibili.com/video/BV1xx411c7mD",
+            "https://api.bilibili.com.evil.example/x",
+            "http://api.bilibili.com/x",
+        ] {
+            assert_eq!(bilibili_relay_url(url), None, "{url}");
+        }
+        // Relay JSON folds like the shell answer, risk control
+        // included; a static HTML 404 means no relay here.
+        assert_eq!(
+            bilibili_relay_document(200, "{\"code\":0,\"data\":{}}"),
+            Ok(json!({ "code": 0, "data": {} }))
+        );
+        assert_eq!(
+            bilibili_relay_document(412, "{\"code\":-412,\"message\":\"risk\"}"),
+            Ok(json!({ "code": -412, "message": "risk" }))
+        );
+        let missing = bilibili_relay_document(404, "<!DOCTYPE html>").unwrap_err();
+        assert!(missing.contains("relay is not deployed"), "{missing}");
+        // Only the two anonymous Odysee methods are relayed.
+        assert_eq!(
+            odysee_relay_url("https://api.na-backend.odysee.com/api/v1/proxy?m=claim_search")
+                .as_deref(),
+            Some("/odysee-api/proxy?m=claim_search")
+        );
+        assert_eq!(
+            odysee_relay_url("https://api.na-backend.odysee.com/api/v1/proxy?m=resolve").as_deref(),
+            Some("/odysee-api/proxy?m=resolve")
+        );
+        for url in [
+            "https://api.na-backend.odysee.com/api/v1/proxy?m=wallet_send",
+            "https://api.na-backend.odysee.com/api/v1/proxy",
+            "http://api.na-backend.odysee.com/api/v1/proxy?m=resolve",
+            "https://lighthouse.odysee.tv/search?s=lofi",
+        ] {
+            assert_eq!(odysee_relay_url(url), None, "{url}");
+        }
+        // Only a Rumble watch page resolves through oEmbed;
+        // home/search/channel stay shell-only.
+        assert_eq!(
+            rumble_oembed_relay_url("https://rumble.com/v46rii8-some-title.html").as_deref(),
+            Some("/rumble-api/oembed?url=https%3A%2F%2Frumble.com%2Fv46rii8-some-title.html")
+        );
+        for url in [
+            "https://rumble.com/",
+            "https://rumble.com/videos",
+            "https://rumble.com/search/video?q=test",
+            "https://rumble.com/c/c-2199152",
+            "https://rumble.com/embed/v4466ow/",
+        ] {
+            assert_eq!(rumble_oembed_relay_url(url), None, "{url}");
+        }
+        assert_eq!(
+            rumble_oembed_document(
+                200,
+                "{\"html\":\"<iframe src=\\\"https://rumble.com/embed/v4466ow/\\\"></iframe>\"}"
+            ),
+            Ok(Value::String(
+                "<iframe src=\"https://rumble.com/embed/v4466ow/\"></iframe>".to_owned()
+            ))
+        );
+        let missing = rumble_oembed_document(404, "<!DOCTYPE html>").unwrap_err();
+        assert!(missing.contains("relay is not deployed"), "{missing}");
+        assert!(rumble_oembed_document(200, "{}").is_err());
     }
 
     #[test]

@@ -9686,23 +9686,15 @@ fn embed_playback(
             found.unwrap_or(ExternalPlayback::Unsupported)
         }
         "dailymotion.com" | "www.dailymotion.com" | "dai.ly" => {
-            let id = match segments.as_slice() {
-                ["video", id] if host != "dai.ly" => id.split('_').next().unwrap_or_default(),
-                [id] if host == "dai.ly" => id,
-                _ => "",
-            };
-            if is_token(id, "") {
-                embed(format!(
-                    "https://www.dailymotion.com/embed/video/{id}{}",
-                    if start > 0 {
-                        format!("?start={start}")
-                    } else {
-                        String::new()
-                    }
-                ))
-            } else {
-                ExternalPlayback::Unsupported
-            }
+            // Dailymotion sunset the legacy /embed endpoint in
+            // Feb 2026: it now redirects to a player that
+            // answers 403 without a Player ID from the site
+            // owner's own Dailymotion Studio account
+            // (geo.dailymotion.com/player/{PLAYER_ID}.html).
+            // Until Zan supplies one, playback is honestly
+            // unsupported with the original link below instead
+            // of a blank 403 iframe.
+            ExternalPlayback::Unsupported
         }
         "bilibili.com" | "www.bilibili.com" | "player.bilibili.com" => {
             let key = match segments.as_slice() {
@@ -12739,12 +12731,15 @@ mod tests {
             ),
             ExternalPlayback::Unsupported
         );
+        // The legacy Dailymotion embed was sunset in Feb 2026
+        // and answers 403 without the owner's Player ID, so
+        // playback is unsupported until Zan supplies one.
         assert_eq!(
             play(
                 "dailymotion",
                 "https://www.dailymotion.com/video/x8abcde_some-title"
             ),
-            embed("https://www.dailymotion.com/embed/video/x8abcde")
+            ExternalPlayback::Unsupported
         );
         assert_eq!(
             play("bilibili", "https://www.bilibili.com/video/BV1xx411c7mD"),

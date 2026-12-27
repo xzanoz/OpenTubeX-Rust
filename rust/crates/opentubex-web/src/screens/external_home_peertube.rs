@@ -488,6 +488,87 @@ pub fn peertube_search_page(
     })
 }
 
+/// The instance host and video ID one PeerTube watch page names
+/// (`/w/<id>`, `/videos/watch/<id>`, `/videos/embed/<id>` on an
+/// instance host), or `None` for anything else. The media route
+/// carries only the page address, and PeerTube has no fixed
+/// domain for the shell to classify it by, so this is how a
+/// PeerTube item is recognized there at all.
+pub fn peertube_media_target(url: &str) -> Option<(String, String)> {
+    let rest = url.trim().strip_prefix("https://")?;
+    let (authority, path) = rest.split_once('/')?;
+    if authority.contains('@') || authority.contains(':') {
+        return None;
+    }
+    let host = core::peer_tube_host(authority, &other_platform_hosts())?;
+    let path = path.split(['?', '#']).next().unwrap_or_default();
+    let id = core::video_path_id(path)?;
+    Some((host, id.to_owned()))
+}
+
+/// The instance API address that answers one watch page's
+/// streaming playlists: `GET /api/v1/videos/<id>`. Instances
+/// answer it anonymously with `Access-Control-Allow-Origin: *`
+/// (verified live 27 Dec 2026 on tilvids.com, spectra.video,
+/// peertube.dynlinux.io, bolha.tube, video.macver.org), so the
+/// plain web can fetch it directly, no relay.
+pub fn peertube_video_api_url(url: &str) -> Option<String> {
+    let (host, id) = peertube_media_target(url)?;
+    Some(format!("https://{host}/api/v1/videos/{id}"))
+}
+
+/// A stream address from an instance answer, kept only as a
+/// credential-free https URL on a public host with the expected
+/// extension. The playlist often lives on the instance's object
+/// storage, not the instance host (verified live 27 Dec 2026:
+/// spectra.video serves from a linodeobjects.com bucket,
+/// bolha.tube from wasabisys.com, both `ACAO: *`), so the host
+/// is any public one, never a local or other-platform name.
+fn stream_url(value: &str, extension: &str) -> Option<String> {
+    let rest = value.strip_prefix("https://")?;
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    if authority.contains('@') || authority.contains(':') {
+        return None;
+    }
+    core::peer_tube_host(authority, &other_platform_hosts())?;
+    let path = rest.split(['?', '#']).next().unwrap_or_default();
+    path.ends_with(extension).then(|| value.to_owned())
+}
+
+/// The playable stream one `GET /api/v1/videos/<id>` answer
+/// names: its HLS master playlist (`streamingPlaylists[].`
+/// `playlistUrl`), else its largest direct file (`files[].`
+/// `fileUrl`). Native HLS is the playback path that works on
+/// every instance: the embed iframe is blocked wherever the
+/// instance's reverse proxy sends `X-Frame-Options: SAMEORIGIN`
+/// or `frame-ancestors 'self'` (verified live 27 Dec 2026 on
+/// bolha.tube, whose HLS playlist answers `ACAO: *`).
+pub fn peertube_stream_url(doc: &Value) -> Option<String> {
+    if let Some(url) = doc
+        .get("streamingPlaylists")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .find_map(|playlist| stream_url(&text(playlist, "playlistUrl"), ".m3u8"))
+    {
+        return Some(url);
+    }
+    doc.get("files")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|file| {
+            let url = stream_url(&text(file, "fileUrl"), ".mp4")?;
+            let height = file
+                .get("resolution")
+                .map(|resolution| count(resolution, "id").unwrap_or(0))
+                .unwrap_or(0);
+            Some((height, url))
+        })
+        .max_by_key(|(height, _)| *height)
+        .map(|(_, url)| url)
+}
+
 /// PeerTube home/search on the generic external home screen: the
 /// heading names the server in use (the trending instance at home,
 /// the search server for a query), so neither fallback is mistaken
@@ -934,5 +1015,64 @@ mod tests {
         far["data"] = Value::Array(vec![video(); 20]);
         let page = peertube_search_page(&far, "videos", Some("9999999"));
         assert_eq!(page.continuation, None);
+    }
+
+    #[test]
+    fn media_target_recognizes_watch_pages_on_any_instance() {
+        // The shapes instances actually mint: /videos/watch/<uuid>
+        // (tilvids.com, spectra.video) and /w/<shortUUID>.
+        assert_eq!(
+            peertube_media_target(&format!("https://tilvids.com/videos/watch/{UUID}")),
+            Some(("tilvids.com".to_owned(), UUID.to_owned()))
+        );
+        assert_eq!(
+            peertube_video_api_url("https://bolha.tube/w/aB3dEf7HiJkLmNoPqRsTuV?t=30").as_deref(),
+            Some("https://bolha.tube/api/v1/videos/aB3dEf7HiJkLmNoPqRsTuV")
+        );
+        // Other platforms, local hosts, credentials, ports, and
+        // non-video pages name no PeerTube target.
+        for url in [
+            "https://www.youtube.com/watch?v=abcdefghijk",
+            "https://localhost/w/aB3dEf7HiJkLmNoPqRsTuV",
+            "https://user@videos.example.org/w/aB3dEf7HiJkLmNoPqRsTuV",
+            "https://videos.example.org:8443/w/aB3dEf7HiJkLmNoPqRsTuV",
+            "https://videos.example.org/c/rider",
+            "http://videos.example.org/w/aB3dEf7HiJkLmNoPqRsTuV",
+        ] {
+            assert_eq!(peertube_media_target(url), None, "{url}");
+        }
+    }
+
+    #[test]
+    fn stream_url_prefers_hls_on_object_storage_then_largest_file() {
+        // The playlist may live on object storage, not the
+        // instance host; a local or credentialed one never plays.
+        let doc = json!({
+            "streamingPlaylists": [
+                { "playlistUrl": "https://127.0.0.1/master.m3u8" },
+                { "playlistUrl": "https://bucket.example.net/hls/master.m3u8" }
+            ],
+            "files": [
+                { "fileUrl": "https://videos.example.org/static/360.mp4",
+                  "resolution": { "id": 360 } }
+            ]
+        });
+        assert_eq!(
+            peertube_stream_url(&doc).as_deref(),
+            Some("https://bucket.example.net/hls/master.m3u8")
+        );
+        let files_only = json!({ "files": [
+            { "fileUrl": "https://videos.example.org/static/360.mp4",
+              "resolution": { "id": 360 } },
+            { "fileUrl": "https://videos.example.org/static/720.mp4",
+              "resolution": { "id": 720 } },
+            { "fileUrl": "https://user@videos.example.org/static/1080.mp4",
+              "resolution": { "id": 1080 } }
+        ]});
+        assert_eq!(
+            peertube_stream_url(&files_only).as_deref(),
+            Some("https://videos.example.org/static/720.mp4")
+        );
+        assert_eq!(peertube_stream_url(&json!({})), None);
     }
 }
