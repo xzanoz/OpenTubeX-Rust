@@ -2704,6 +2704,17 @@ Video:
     Hide Video: 隱藏影片
     Cast Empty: "尚未列出任何裝置。重新整理以搜尋您的網路。"
     Cast No Devices Found: "找不到裝置。重新整理以再次搜尋。"
+    Cast Refresh Status: "重新整理投放狀態"
+    Cast Searching: "正在搜尋裝置…"
+    Cast Starting: "正在開始投放…"
+    Cast Unavailable: "網頁版無法使用投放。請使用桌面應用程式投放到您網路中的裝置。"
+    Mute: "靜音"
+    Pause: "暫停"
+    Play: "播放"
+    Seek Back: "倒退 10 秒"
+    Seek Forward: "快進 10 秒"
+    Unmute: "取消靜音"
+    Volume: "音量"
   External Media:
     Open Local Network Link: "要開啟 {url} 嗎？此連結指向這台電腦或你的區域網路。"
     Dislikes: "倒讚"
@@ -3417,6 +3428,7 @@ Downloads:
     Empty: 'yt-dlp 尚未輸出任何內容。'
     Unavailable: '此記錄已無法使用。OpenTubeX 只會在關閉前保留記錄。'
     Copied: '已複製記錄'
+    Hide: "隱藏記錄"
   Queued: 已排入佇列
   Queued Position: 已排入佇列，位置 {position}
   Paused: 已暫停
@@ -3458,6 +3470,17 @@ Downloads:
   Remove File Failed: 無法移除已下載的檔案。
   Removed Listened Episode: 已在收聽後移除「{title}」的下載
   Removed Watched Video: 已在觀看後移除「{title}」的下載
+  File Actions Unavailable: "網頁版中無法使用；這需要桌面應用程式。"
+  File Actions Unavailable Note: "繼續、顯示記錄、在資料夾中顯示和移除檔案需要桌面應用程式，在網頁版中無法使用。"
+  File Removed: "檔案已移除。"
+  Interrupted: "已中斷"
+  No Such Download: "Shell 中沒有該 id 的下載。"
+  Opened In Folder: "已在檔案總管中開啟。"
+  Remove File Confirm: "要從磁碟移除已下載的檔案嗎？此操作無法復原。"
+  Resume Requested: "已要求繼續。有空閒的下載位置時將繼續。"
+  Still Interrupted: "下載仍處於中斷狀態。"
+  Still Paused: "下載仍處於暫停狀態。"
+  Working: "處理中…"
 Channels:
   Load More Channels: "載入更多頻道"
   Activity: 活動
@@ -3783,6 +3806,8 @@ Platforms:
     Upload: "上傳"
   Anonymous: "匿名"
   Category Name Unavailable: 無法取得分類名稱
+  Load Error Generic: "無法載入這個頁面。"
+  Episode Number: "第 {number} 集"
 YouTube Account:
   "{author} replied to {commentAuthor}": "{author} 回覆了 {commentAuthor}"
   Like: "喜歡"

@@ -2701,6 +2701,17 @@ Video:
     Hide Video: Skryť video
     Cast Empty: "Zatiaľ nie sú uvedené žiadne zariadenia. Obnovte pre vyhľadanie vo vašej sieti."
     Cast No Devices Found: "Nenašli sa žiadne zariadenia. Obnovte pre opätovné vyhľadanie."
+    Cast Refresh Status: "Obnoviť stav vysielania"
+    Cast Searching: "Hľadanie zariadení…"
+    Cast Starting: "Spúšťanie vysielania…"
+    Cast Unavailable: "Vysielanie nie je vo webovej verzii dostupné. Na vysielanie do zariadenia vo vašej sieti použite počítačovú aplikáciu."
+    Mute: "Stlmiť"
+    Pause: "Pozastaviť"
+    Play: "Prehrať"
+    Seek Back: "Späť o 10 sekúnd"
+    Seek Forward: "Vpred o 10 sekúnd"
+    Unmute: "Zrušiť stlmenie"
+    Volume: "Hlasitosť"
   External Media:
     Open Local Network Link: "Otvoriť {url}? Tento odkaz smeruje na tento počítač alebo do vašej miestnej siete."
     Dislikes: "Negatívne hodnotenie | Negatívne hodnotenia | Negatívnych hodnotení"
@@ -3414,6 +3425,7 @@ Downloads:
     Empty: 'yt-dlp zatiaľ nič nevypísal.'
     Unavailable: 'Tento záznam už nie je k dispozícii. OpenTubeX uchováva záznamy iba do zatvorenia.'
     Copied: 'Záznam skopírovaný'
+    Hide: "Skryť záznam"
   Queued: V poradí
   Queued Position: V poradí na pozícii {position}
   Paused: Pozastavené
@@ -3455,6 +3467,17 @@ Downloads:
   Remove File Failed: Stiahnutý súbor sa nepodarilo odstrániť.
   Removed Listened Episode: Stiahnutie „{title}“ bolo po vypočutí odstránené
   Removed Watched Video: Stiahnutie „{title}“ bolo po pozretí odstránené
+  File Actions Unavailable: "Vo webovej verzii nie je dostupné; na to je potrebná počítačová aplikácia."
+  File Actions Unavailable Note: "Pokračovanie, zobrazenie záznamu, zobrazenie v priečinku a odstránenie súboru vyžadujú počítačovú aplikáciu a vo webovej verzii nie sú dostupné."
+  File Removed: "Súbor odstránený."
+  Interrupted: "Prerušené"
+  No Such Download: "Shell nemá žiadne sťahovanie s týmto id."
+  Opened In Folder: "Otvorené v správcovi súborov."
+  Remove File Confirm: "Odstrániť stiahnutý súbor z disku? Toto sa nedá vrátiť späť."
+  Resume Requested: "Bolo požiadané o pokračovanie. Bude pokračovať, keď sa uvoľní miesto na sťahovanie."
+  Still Interrupted: "Sťahovanie je stále prerušené."
+  Still Paused: "Sťahovanie je stále pozastavené."
+  Working: "Pracuje sa…"
 Channels:
   Load More Channels: "Načítať ďalšie kanály"
   Activity: Aktivita
@@ -3780,6 +3803,8 @@ Platforms:
     Upload: "Nahrané videá"
   Anonymous: "Anonymné"
   Category Name Unavailable: Názov kategórie nie je dostupný
+  Load Error Generic: "Túto stránku sa nepodarilo načítať."
+  Episode Number: "Epizóda {number}"
 YouTube Account:
   "{author} replied to {commentAuthor}": "{author} odpovedal(a) používateľovi {commentAuthor}"
   Like: "Páči sa mi to"

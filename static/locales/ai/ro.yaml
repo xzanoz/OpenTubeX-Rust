@@ -2706,6 +2706,17 @@ Video:
     Hide Video: Ascunde videoclipul
     Cast Empty: "Încă nu sunt dispozitive listate. Reîncarcă pentru a căuta în rețea."
     Cast No Devices Found: "Nu s-au găsit dispozitive. Reîncarcă pentru a căuta din nou."
+    Cast Refresh Status: "Reîncarcă starea transmiterii"
+    Cast Searching: "Se caută dispozitive…"
+    Cast Starting: "Se începe transmiterea…"
+    Cast Unavailable: "Transmiterea nu este disponibilă în versiunea web. Folosește aplicația desktop pentru a transmite către un dispozitiv din rețeaua ta."
+    Mute: "Dezactivează sunetul"
+    Pause: "Pauză"
+    Play: "Redă"
+    Seek Back: "Înapoi 10 secunde"
+    Seek Forward: "Înainte 10 secunde"
+    Unmute: "Activează sunetul"
+    Volume: "Volum"
   External Media:
     Open Local Network Link: "Deschizi {url}? Acest link indică spre acest computer sau spre rețeaua ta locală."
     Dislikes: "Apreciere negativă | Aprecieri negative | Aprecieri negative"
@@ -3420,6 +3431,7 @@ Downloads:
     Empty: 'yt-dlp nu a afișat încă nimic.'
     Unavailable: 'Acest jurnal nu mai este disponibil. OpenTubeX păstrează jurnalele doar până se închide.'
     Copied: 'Jurnal copiat'
+    Hide: "Ascunde jurnalul"
   Queued: În coadă
   Queued Position: În coadă, poziția {position}
   Paused: Întreruptă
@@ -3461,6 +3473,17 @@ Downloads:
   Remove File Failed: Fișierul descărcat nu a putut fi eliminat.
   Removed Listened Episode: Descărcarea „{title}” a fost eliminată după ce l-ai ascultat
   Removed Watched Video: Descărcarea „{title}” a fost eliminată după ce l-ai vizionat
+  File Actions Unavailable: "Nu este disponibil în versiunea web; pentru aceasta este necesară aplicația desktop."
+  File Actions Unavailable Note: "Reluarea, afișarea jurnalului, afișarea în folder și eliminarea fișierului necesită aplicația desktop și nu sunt disponibile în versiunea web."
+  File Removed: "Fișier eliminat."
+  Interrupted: "Întreruptă"
+  No Such Download: "Shell-ul nu are nicio descărcare cu acel id."
+  Opened In Folder: "Deschis în managerul de fișiere."
+  Remove File Confirm: "Elimini fișierul descărcat de pe disc? Acest lucru nu poate fi anulat."
+  Resume Requested: "Reluare solicitată. Va continua când un loc de descărcare va fi liber."
+  Still Interrupted: "Descărcarea este în continuare întreruptă."
+  Still Paused: "Descărcarea este în continuare în pauză."
+  Working: "Se lucrează…"
 Channels:
   Load More Channels: "Încarcă mai multe canale"
   Activity: Activitate
@@ -3785,6 +3808,8 @@ Platforms:
     Upload: "Încărcări"
   Anonymous: "Anonim"
   Category Name Unavailable: Numele categoriei nu este disponibil
+  Load Error Generic: "Această pagină nu a putut fi încărcată."
+  Episode Number: "Episodul {number}"
 YouTube Account:
   "{author} replied to {commentAuthor}": "{author} i-a răspuns lui {commentAuthor}"
   Like: "Îmi place"

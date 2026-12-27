@@ -3222,6 +3222,17 @@ Video:
     Hide Video: Amaga el vídeo
     Cast Empty: "Encara no hi ha cap dispositiu a la llista. Actualitza per cercar a la xarxa."
     Cast No Devices Found: "No s'ha trobat cap dispositiu. Actualitza per tornar a cercar."
+    Cast Refresh Status: "Actualitza l'estat de transmissió"
+    Cast Searching: "S'estan cercant dispositius…"
+    Cast Starting: "S'està iniciant la transmissió…"
+    Cast Unavailable: "La transmissió no està disponible a la versió web. Fes servir l'aplicació d'escriptori per transmetre a un dispositiu de la teva xarxa."
+    Mute: "Silencia"
+    Pause: "Pausa"
+    Play: "Reprodueix"
+    Seek Back: "Retrocedeix 10 segons"
+    Seek Forward: "Avança 10 segons"
+    Unmute: "Activa el so"
+    Volume: "Volum"
   Watch:
     'Remaining preroll-ad time: {remindingTimeSeconds}s': 'Temps restant de l''anunci previ: {remindingTimeSeconds}s'
     'Remaining SABR backoff time: {remindingTimeSeconds}s': 'Temps d''espera de SABR restant: {remindingTimeSeconds}s'
@@ -4107,6 +4118,7 @@ Downloads:
     Empty: 'yt-dlp encara no ha imprès res.'
     Unavailable: 'Aquest registre ja no està disponible. OpenTubeX només conserva els registres fins que es tanca.'
     Copied: 'S''ha copiat el registre'
+    Hide: "Amaga el registre"
   Queued: A la cua
   Queued Position: A la cua, posició {position}
   Paused: En pausa
@@ -4148,6 +4160,17 @@ Downloads:
   Remove File Failed: No s’ha pogut eliminar el fitxer baixat.
   Removed Listened Episode: S'ha eliminat la baixada de «{title}» després d'escoltar-lo
   Removed Watched Video: S'ha eliminat la baixada de «{title}» després de mirar-lo
+  File Actions Unavailable: "No està disponible a la versió web; cal l'aplicació d'escriptori."
+  File Actions Unavailable Note: "Reprendre, Mostrar el registre, Mostrar a la carpeta i Suprimir el fitxer necessiten l'aplicació d'escriptori i no estan disponibles a la versió web."
+  File Removed: "Fitxer suprimit."
+  Interrupted: "Interrompuda"
+  No Such Download: "El shell no té cap baixada amb aquest id."
+  Opened In Folder: "S'ha obert al gestor de fitxers."
+  Remove File Confirm: "Vols suprimir el fitxer baixat del disc? Això no es pot desfer."
+  Resume Requested: "S'ha demanat reprendre. Continuarà quan hi hagi un espai de baixada lliure."
+  Still Interrupted: "La baixada encara està interrompuda."
+  Still Paused: "La baixada encara està en pausa."
+  Working: "Treballant…"
 Theme Discovery:
   Discover Themes: "Descobreix temes"
   Refresh: "Actualitza"
@@ -4431,6 +4454,8 @@ Platforms:
     Upload: "Pujades"
   Anonymous: "Anònim"
   Category Name Unavailable: El nom de la categoria no està disponible
+  Load Error Generic: "No s'ha pogut carregar aquesta pàgina."
+  Episode Number: "Episodi {number}"
 YouTube Account:
   "{author} replied to {commentAuthor}": "{author} ha respost a {commentAuthor}"
   Like: "M'agrada"

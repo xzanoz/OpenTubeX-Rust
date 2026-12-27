@@ -3026,6 +3026,17 @@ Video:
     Hide Video: Versteek video
     Cast Empty: "Nog geen toestelle gelys nie. Verfris om jou netwerk te deursoek."
     Cast No Devices Found: "Geen toestelle gevind nie. Verfris om weer te soek."
+    Cast Refresh Status: "Verfris uitsaaistatus"
+    Cast Searching: "Soek na toestelle…"
+    Cast Starting: "Begin uitsending…"
+    Cast Unavailable: "Uitsending is nie in die webweergawe beskikbaar nie. Gebruik die rekenaartoep om na 'n toestel op jou netwerk uit te saai."
+    Mute: "Demp"
+    Pause: "Pouseer"
+    Play: "Speel"
+    Seek Back: "Spoel 10 sekondes terug"
+    Seek Forward: "Spoel 10 sekondes vorentoe"
+    Unmute: "Kanselleer demping"
+    Volume: "Volume"
   Watch:
     'Remaining preroll-ad time: {remindingTimeSeconds}s': 'Oorblywende tyd van voorafadvertensie: {remindingTimeSeconds}s'
     'Remaining SABR backoff time: {remindingTimeSeconds}s': 'Oorblywende SABR-wagtyd: {remindingTimeSeconds}s'
@@ -3736,6 +3747,7 @@ Downloads:
     Empty: 'yt-dlp het nog niks uitgevoer nie.'
     Unavailable: 'Hierdie logboek is nie meer beskikbaar nie. OpenTubeX hou logboeke net totdat dit toemaak.'
     Copied: 'Logboek gekopieer'
+    Hide: "Versteek logboek"
   Queued: In tou
   Queued Position: In tou, posisie {position}
   Waiting for Unmetered Network: Wag vir ’n ongemeterde netwerk
@@ -3777,6 +3789,17 @@ Downloads:
   Remove File Failed: Kon nie die afgelaaide lêer verwyder nie.
   Removed Listened Episode: Aflaai van "{title}" verwyder nadat jy daarna geluister het
   Removed Watched Video: Aflaai van "{title}" verwyder nadat jy dit gekyk het
+  File Actions Unavailable: "Nie in die webweergawe beskikbaar nie; dit benodig die rekenaartoep."
+  File Actions Unavailable Note: "Hervat, Wys logboek, Wys in vouer en Verwyder lêer benodig die rekenaartoep en is nie in die webweergawe beskikbaar nie."
+  File Removed: "Lêer verwyder."
+  Interrupted: "Onderbreek"
+  No Such Download: "Die shell het geen aflaai met daardie id nie."
+  Opened In Folder: "In die lêerbestuurder oopgemaak."
+  Remove File Confirm: "Verwyder die afgelaaide lêer van die skyf? Dit kan nie ongedaan gemaak word nie."
+  Resume Requested: "Hervatting aangevra. Dit gaan voort wanneer 'n aflaai-gleuf vry is."
+  Still Interrupted: "Die aflaai is steeds onderbreek."
+  Still Paused: "Die aflaai is steeds gepouseer."
+  Working: "Besig…"
 Theme Discovery:
   Discover Themes: Ontdek temas
   Refresh: Verfris
@@ -3990,6 +4013,8 @@ Platforms:
     Upload: "Oplaaie"
   Anonymous: "Anoniem"
   Category Name Unavailable: Kategorienaam nie beskikbaar nie
+  Load Error Generic: "Hierdie bladsy kon nie gelaai word nie."
+  Episode Number: "Episode {number}"
 YouTube Account:
   "{author} replied to {commentAuthor}": "{author} het op {commentAuthor} geantwoord"
   Like: "Hou van"

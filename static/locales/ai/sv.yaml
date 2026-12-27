@@ -2702,6 +2702,17 @@ Video:
     Hide Video: Dölj video
     Cast Empty: "Inga enheter listade ännu. Läs in igen för att söka på ditt nätverk."
     Cast No Devices Found: "Inga enheter hittades. Läs in igen för att söka på nytt."
+    Cast Refresh Status: "Uppdatera caststatus"
+    Cast Searching: "Söker efter enheter…"
+    Cast Starting: "Startar cast…"
+    Cast Unavailable: "Cast är inte tillgängligt i webbversionen. Använd skrivbordsappen för att casta till en enhet på ditt nätverk."
+    Mute: "Stäng av ljudet"
+    Pause: "Pausa"
+    Play: "Spela upp"
+    Seek Back: "Spola tillbaka 10 sekunder"
+    Seek Forward: "Spola framåt 10 sekunder"
+    Unmute: "Slå på ljudet"
+    Volume: "Volym"
   External Media:
     Open Local Network Link: "Öppna {url}? Länken pekar på den här datorn eller ditt lokala nätverk."
     Dislikes: "Ogillamarkering | Ogillamarkeringar"
@@ -3415,6 +3426,7 @@ Downloads:
     Empty: 'yt-dlp har inte skrivit ut något ännu.'
     Unavailable: 'Den här loggen är inte längre tillgänglig. OpenTubeX behåller loggar bara tills appen stängs.'
     Copied: 'Loggen kopierades'
+    Hide: "Dölj logg"
   Queued: I kö
   Queued Position: I kö, plats {position}
   Paused: Pausad
@@ -3456,6 +3468,17 @@ Downloads:
   Remove File Failed: Det gick inte att ta bort den nedladdade filen.
   Removed Listened Episode: Nedladdningen av ”{title}” togs bort efter att du lyssnat på det
   Removed Watched Video: Nedladdningen av ”{title}” togs bort efter att du tittat på den
+  File Actions Unavailable: "Inte tillgängligt i webbversionen; detta kräver skrivbordsappen."
+  File Actions Unavailable Note: "Återuppta, Visa logg, Visa i mapp och Ta bort fil kräver skrivbordsappen och är inte tillgängliga i webbversionen."
+  File Removed: "Filen har tagits bort."
+  Interrupted: "Avbruten"
+  No Such Download: "Shellen har ingen nedladdning med det id:t."
+  Opened In Folder: "Öppnad i filhanteraren."
+  Remove File Confirm: "Ta bort den nedladdade filen från disken? Detta kan inte ångras."
+  Resume Requested: "Återupptagning begärd. Den fortsätter när en nedladdningsplats blir ledig."
+  Still Interrupted: "Nedladdningen är fortfarande avbruten."
+  Still Paused: "Nedladdningen är fortfarande pausad."
+  Working: "Arbetar…"
 Channels:
   Load More Channels: "Läs in fler kanaler"
   Activity: Aktivitet
@@ -3780,6 +3803,8 @@ Platforms:
     Upload: "Uppladdningar"
   Anonymous: "Anonym"
   Category Name Unavailable: Kategorinamnet är inte tillgängligt
+  Load Error Generic: "Den här sidan kunde inte läsas in."
+  Episode Number: "Avsnitt {number}"
 YouTube Account:
   "{author} replied to {commentAuthor}": "{author} svarade {commentAuthor}"
   Like: "Gilla"

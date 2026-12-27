@@ -3058,6 +3058,17 @@ Video:
     Hide Video: 동영상 숨기기
     Cast Empty: "아직 나열된 기기가 없습니다. 새로고침하여 네트워크를 검색하세요."
     Cast No Devices Found: "기기를 찾을 수 없습니다. 새로고침하여 다시 검색하세요."
+    Cast Refresh Status: "전송 상태 새로고침"
+    Cast Searching: "기기 검색 중…"
+    Cast Starting: "전송 시작 중…"
+    Cast Unavailable: "웹 버전에서는 전송을 사용할 수 없습니다. 네트워크의 기기로 전송하려면 데스크톱 앱을 사용하세요."
+    Mute: "음소거"
+    Pause: "일시정지"
+    Play: "재생"
+    Seek Back: "10초 뒤로"
+    Seek Forward: "10초 앞으로"
+    Unmute: "음소거 해제"
+    Volume: "음량"
   Watch:
     'Remaining preroll-ad time: {remindingTimeSeconds}s': '프리롤 광고 남은 시간: {remindingTimeSeconds}초'
     'Remaining SABR backoff time: {remindingTimeSeconds}s': 'SABR 대기 남은 시간: {remindingTimeSeconds}초'
@@ -3880,6 +3891,7 @@ Downloads:
     Empty: 'yt-dlp가 아직 아무것도 출력하지 않았습니다.'
     Unavailable: '이 로그는 더 이상 사용할 수 없습니다. OpenTubeX는 종료될 때까지만 로그를 보관합니다.'
     Copied: '로그를 복사했습니다'
+    Hide: "로그 숨기기"
   Queued: 대기 중
   Queued Position: '대기 중, {position}번째'
   Paused: 일시 정지됨
@@ -3921,6 +3933,17 @@ Downloads:
   Remove File Failed: 다운로드한 파일을 제거할 수 없습니다.
   Removed Listened Episode: '"{title}"을(를) 들은 후 다운로드를 삭제했습니다'
   Removed Watched Video: '"{title}"을(를) 시청한 후 다운로드를 삭제했습니다'
+  File Actions Unavailable: "웹 버전에서는 사용할 수 없습니다. 데스크톱 앱이 필요합니다."
+  File Actions Unavailable Note: "계속, 로그 표시, 폴더에 표시, 파일 제거에는 데스크톱 앱이 필요하며 웹 버전에서는 사용할 수 없습니다."
+  File Removed: "파일이 제거되었습니다."
+  Interrupted: "중단됨"
+  No Such Download: "셸에 해당 id의 다운로드가 없습니다."
+  Opened In Folder: "파일 관리자에서 열었습니다."
+  Remove File Confirm: "다운로드한 파일을 디스크에서 제거하시겠습니까? 되돌릴 수 없습니다."
+  Resume Requested: "계속이 요청되었습니다. 다운로드 슬롯이 비면 계속됩니다."
+  Still Interrupted: "다운로드가 여전히 중단되어 있습니다."
+  Still Paused: "다운로드가 여전히 일시 정지되어 있습니다."
+  Working: "작업 중…"
 Channels:
   Load More Channels: "채널 더 불러오기"
   Activity: 활동
@@ -4237,6 +4260,8 @@ Platforms:
     Upload: "업로드"
   Anonymous: "익명"
   Category Name Unavailable: 카테고리 이름을 확인할 수 없습니다
+  Load Error Generic: "이 페이지를 불러올 수 없습니다."
+  Episode Number: "에피소드 {number}"
 YouTube Account:
   "{author} replied to {commentAuthor}": "{author}님이 {commentAuthor}님에게 답글을 남겼습니다"
   Like: "좋아요"

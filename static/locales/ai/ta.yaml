@@ -2763,6 +2763,17 @@ Video:
     Hide Video: வீடியோவை மறை
     Cast Empty: "இன்னும் சாதனங்கள் பட்டியலிடப்படவில்லை. உங்கள் வலையமைப்பைத் தேட புதுப்பிக்கவும்."
     Cast No Devices Found: "சாதனங்கள் கிடைக்கவில்லை. மீண்டும் தேட புதுப்பிக்கவும்."
+    Cast Refresh Status: "ஒளிபரப்பு நிலையைப் புதுப்பி"
+    Cast Searching: "சாதனங்களைத் தேடுகிறது…"
+    Cast Starting: "ஒளிபரப்பைத் தொடங்குகிறது…"
+    Cast Unavailable: "வலைப் பதிப்பில் ஒளிபரப்பு கிடைக்காது. உங்கள் வலையமைப்பில் உள்ள சாதனத்திற்கு ஒளிபரப்ப மேசைத்தளச் செயலியைப் பயன்படுத்தவும்."
+    Mute: "ஒலியை அணை"
+    Pause: "இடைநிறுத்து"
+    Play: "இயக்கு"
+    Seek Back: "10 வினாடிகள் பின்னால்"
+    Seek Forward: "10 வினாடிகள் முன்னால்"
+    Unmute: "ஒலியை இயக்கு"
+    Volume: "ஒலியளவு"
   Watch:
     'Remaining preroll-ad time: {remindingTimeSeconds}s': 'தொடக்க விளம்பரத்தில் மீதமுள்ள நேரம்: {remindingTimeSeconds}வி.'
   Station: நிலையம்
@@ -3488,6 +3499,7 @@ Downloads:
     Empty: 'yt-dlp இன்னும் எதுவும் அச்சிடவில்லை.'
     Unavailable: 'இந்தப் பதிவு இனி கிடைக்காது. OpenTubeX பதிவுகளை மூடும் வரை மட்டுமே வைத்திருக்கும்.'
     Copied: 'பதிவு நகலெடுக்கப்பட்டது'
+    Hide: "பதிவை மறை"
   Queued: வரிசையில் உள்ளது
   Queued Position: வரிசையில், இடம் {position}
   Paused: இடைநிறுத்தப்பட்டது
@@ -3529,6 +3541,17 @@ Downloads:
   Remove File Failed: பதிவிறக்கிய கோப்பை அகற்ற முடியவில்லை.
   Removed Listened Episode: '"{title}" கேட்ட பிறகு அதன் பதிவிறக்கம் அகற்றப்பட்டது'
   Removed Watched Video: '"{title}" பார்த்த பிறகு அதன் பதிவிறக்கம் அகற்றப்பட்டது'
+  File Actions Unavailable: "வலைப் பதிப்பில் கிடைக்காது; இதற்கு மேசைத்தளச் செயலி தேவை."
+  File Actions Unavailable Note: "தொடர்தல், பதிவைக் காட்டுதல், கோப்புறையில் காட்டுதல் மற்றும் கோப்பை அகற்றுதல் ஆகியவற்றுக்கு மேசைத்தளச் செயலி தேவை, அவை வலைப் பதிப்பில் கிடைக்காது."
+  File Removed: "கோப்பு அகற்றப்பட்டது."
+  Interrupted: "தடைபட்டது"
+  No Such Download: "shell-இல் அந்த id கொண்ட பதிவிறக்கம் இல்லை."
+  Opened In Folder: "கோப்பு மேலாளரில் திறக்கப்பட்டது."
+  Remove File Confirm: "பதிவிறக்கிய கோப்பை வட்டிலிருந்து அகற்றவா? இதை மீட்டெடுக்க முடியாது."
+  Resume Requested: "தொடரக் கோரப்பட்டது. பதிவிறக்க இடம் காலியாகும்போது அது தொடரும்."
+  Still Interrupted: "பதிவிறக்கம் இன்னும் தடைபட்டுள்ளது."
+  Still Paused: "பதிவிறக்கம் இன்னும் இடைநிறுத்தப்பட்டுள்ளது."
+  Working: "வேலை செய்கிறது…"
 Channels:
   Load More Channels: "மேலும் சேனல்களை ஏற்று"
   Activity: செயல்பாடு
@@ -3845,6 +3868,8 @@ Platforms:
     Upload: "பதிவேற்றங்கள்"
   Anonymous: "அநாமதேயம்"
   Category Name Unavailable: வகைப் பெயர் கிடைக்கவில்லை
+  Load Error Generic: "இந்தப் பக்கத்தை ஏற்ற முடியவில்லை."
+  Episode Number: "பகுதி {number}"
 YouTube Account:
   "{author} replied to {commentAuthor}": "{author} {commentAuthor}-க்குப் பதிலளித்தார்"
   Like: "பிடித்துள்ளது"

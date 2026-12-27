@@ -2673,6 +2673,17 @@ Video:
     Hide Video: Masquer la vidéo
     Cast Empty: "Aucun appareil répertorié pour le moment. Actualisez pour rechercher sur votre réseau."
     Cast No Devices Found: "Aucun appareil trouvé. Actualisez pour rechercher à nouveau."
+    Cast Refresh Status: "Actualiser l’état de la diffusion"
+    Cast Searching: "Recherche d’appareils…"
+    Cast Starting: "Démarrage de la diffusion…"
+    Cast Unavailable: "La diffusion n’est pas disponible dans la version web. Utilisez l’application de bureau pour diffuser vers un appareil de votre réseau."
+    Mute: "Couper le son"
+    Pause: "Pause"
+    Play: "Lire"
+    Seek Back: "Reculer de 10 secondes"
+    Seek Forward: "Avancer de 10 secondes"
+    Unmute: "Rétablir le son"
+    Volume: "Volume"
   External Media:
     Open Local Network Link: "Ouvrir {url} ? Ce lien pointe vers cet ordinateur ou votre réseau local."
     Dislikes: "Vote négatif | Votes négatifs | Votes négatifs"
@@ -3385,6 +3396,7 @@ Downloads:
     Empty: 'yt-dlp n’a encore rien affiché.'
     Unavailable: 'Ce journal n’est plus disponible. OpenTubeX ne conserve les journaux que jusqu’à sa fermeture.'
     Copied: 'Journal copié'
+    Hide: "Masquer le journal"
   Queued: En attente
   Queued Position: En attente, position {position}
   Paused: En pause
@@ -3426,6 +3438,17 @@ Downloads:
   Remove File Failed: Impossible de supprimer le fichier téléchargé.
   Removed Listened Episode: Téléchargement de « {title} » supprimé après l'écoute
   Removed Watched Video: Téléchargement de « {title} » supprimé après le visionnage
+  File Actions Unavailable: "Non disponible dans la version web ; cela nécessite l’application de bureau."
+  File Actions Unavailable Note: "Reprendre, Afficher le journal, Afficher dans le dossier et Supprimer le fichier nécessitent l’application de bureau et ne sont pas disponibles dans la version web."
+  File Removed: "Fichier supprimé."
+  Interrupted: "Interrompu"
+  No Such Download: "Le shell n’a aucun téléchargement avec cet id."
+  Opened In Folder: "Ouvert dans le gestionnaire de fichiers."
+  Remove File Confirm: "Supprimer le fichier téléchargé du disque ? Cette action est irréversible."
+  Resume Requested: "Reprise demandée. Il continuera lorsqu’un emplacement de téléchargement sera libre."
+  Still Interrupted: "Le téléchargement est toujours interrompu."
+  Still Paused: "Le téléchargement est toujours en pause."
+  Working: "En cours…"
 Channels:
   Load More Channels: "Charger plus de chaînes"
   Activity: Activité
@@ -3751,6 +3774,8 @@ Platforms:
     Upload: "Mises en ligne"
   Anonymous: "Anonyme"
   Category Name Unavailable: Nom de la catégorie indisponible
+  Load Error Generic: "Impossible de charger cette page."
+  Episode Number: "Épisode {number}"
 YouTube Account:
   "{author} replied to {commentAuthor}": "{author} a répondu à {commentAuthor}"
   Like: "J’aime"

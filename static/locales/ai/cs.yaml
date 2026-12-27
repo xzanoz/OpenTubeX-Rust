@@ -2701,6 +2701,17 @@ Video:
     Hide Video: Skrýt video
     Cast Empty: "Zatím nejsou uvedena žádná zařízení. Obnovte pro vyhledání ve vaší síti."
     Cast No Devices Found: "Nebyla nalezena žádná zařízení. Obnovte pro opětovné vyhledání."
+    Cast Refresh Status: "Obnovit stav vysílání"
+    Cast Searching: "Hledání zařízení…"
+    Cast Starting: "Spouštění vysílání…"
+    Cast Unavailable: "Vysílání není ve webové verzi k dispozici. K vysílání do zařízení ve vaší síti použijte aplikaci pro počítač."
+    Mute: "Ztlumit"
+    Pause: "Pozastavit"
+    Play: "Přehrát"
+    Seek Back: "Zpět o 10 sekund"
+    Seek Forward: "Vpřed o 10 sekund"
+    Unmute: "Zrušit ztlumení"
+    Volume: "Hlasitost"
   External Media:
     Open Local Network Link: "Otevřít {url}? Tento odkaz vede na tento počítač nebo do vaší místní sítě."
     Dislikes: "Dislajk | Dislajky | Dislajků"
@@ -3414,6 +3425,7 @@ Downloads:
     Empty: 'yt-dlp zatím nic nevypsal.'
     Unavailable: 'Tento protokol už není k dispozici. OpenTubeX uchovává protokoly jen do zavření.'
     Copied: 'Protokol zkopírován'
+    Hide: "Skrýt protokol"
   Queued: Ve frontě
   Queued Position: Ve frontě na pozici {position}
   Paused: Pozastaveno
@@ -3455,6 +3467,17 @@ Downloads:
   Remove File Failed: Stažený soubor se nepodařilo odstranit.
   Removed Listened Episode: Stažení „{title}“ bylo po poslechu odebráno
   Removed Watched Video: Stažení „{title}“ bylo po zhlédnutí odebráno
+  File Actions Unavailable: "Ve webové verzi není k dispozici; je k tomu potřeba aplikace pro počítač."
+  File Actions Unavailable Note: "Pokračování, zobrazení protokolu, zobrazení ve složce a odebrání souboru vyžadují aplikaci pro počítač a ve webové verzi nejsou k dispozici."
+  File Removed: "Soubor odebrán."
+  Interrupted: "Přerušeno"
+  No Such Download: "Shell nemá žádné stahování s tímto id."
+  Opened In Folder: "Otevřeno ve správci souborů."
+  Remove File Confirm: "Odebrat stažený soubor z disku? Tuto akci nelze vrátit zpět."
+  Resume Requested: "Bylo požádáno o pokračování. Bude pokračovat, až se uvolní místo pro stahování."
+  Still Interrupted: "Stahování je stále přerušeno."
+  Still Paused: "Stahování je stále pozastaveno."
+  Working: "Pracuje se…"
 Channels:
   Load More Channels: "Načíst další kanály"
   Activity: Aktivita
@@ -3780,6 +3803,8 @@ Platforms:
     Upload: "Nahraná videa"
   Anonymous: "Anonymní"
   Category Name Unavailable: Název kategorie není dostupný
+  Load Error Generic: "Tuto stránku se nepodařilo načíst."
+  Episode Number: "Epizoda {number}"
 YouTube Account:
   "{author} replied to {commentAuthor}": "{author} odpověděl(a) uživateli {commentAuthor}"
   Like: "Líbí se mi"

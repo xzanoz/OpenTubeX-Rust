@@ -2709,6 +2709,17 @@ Video:
     Hide Video: Piilota video
     Cast Empty: "Luettelossa ei ole vielä laitteita. Päivitä hakeaksesi verkostasi."
     Cast No Devices Found: "Laitteita ei löytynyt. Päivitä hakeaksesi uudelleen."
+    Cast Refresh Status: "Päivitä suoratoiston tila"
+    Cast Searching: "Etsitään laitteita…"
+    Cast Starting: "Aloitetaan suoratoistoa…"
+    Cast Unavailable: "Suoratoisto ei ole käytettävissä verkkoversiossa. Käytä työpöytäsovellusta suoratoistaaksesi verkossasi olevaan laitteeseen."
+    Mute: "Vaimenna"
+    Pause: "Tauko"
+    Play: "Toista"
+    Seek Back: "Kelaa 10 sekuntia taaksepäin"
+    Seek Forward: "Kelaa 10 sekuntia eteenpäin"
+    Unmute: "Poista vaimennus"
+    Volume: "Äänenvoimakkuus"
   Station: Asema
   External Media:
     Open Local Network Link: "Avataanko {url}? Tämä linkki osoittaa tähän tietokoneeseen tai lähiverkkoosi."
@@ -3423,6 +3434,7 @@ Downloads:
     Empty: 'yt-dlp ei ole vielä tulostanut mitään.'
     Unavailable: 'Tämä loki ei ole enää saatavilla. OpenTubeX säilyttää lokit vain sulkeutumiseen asti.'
     Copied: 'Loki kopioitu'
+    Hide: "Piilota loki"
   Queued: Jonossa
   Queued Position: Jonossa sijalla {position}
   Paused: Keskeytetty
@@ -3464,6 +3476,17 @@ Downloads:
   Remove File Failed: Ladattua tiedostoa ei voitu poistaa.
   Removed Listened Episode: Jakson ”{title}” lataus poistettiin kuuntelun jälkeen
   Removed Watched Video: Kohteen ”{title}” lataus poistettiin katselun jälkeen
+  File Actions Unavailable: "Ei käytettävissä verkkoversiossa; tähän tarvitaan työpöytäsovellus."
+  File Actions Unavailable Note: "Jatka, Näytä loki, Näytä kansiossa ja Poista tiedosto vaativat työpöytäsovelluksen eivätkä ole käytettävissä verkkoversiossa."
+  File Removed: "Tiedosto poistettu."
+  Interrupted: "Keskeytynyt"
+  No Such Download: "Shellillä ei ole latausta kyseisellä id:llä."
+  Opened In Folder: "Avattu tiedostonhallinnassa."
+  Remove File Confirm: "Poistetaanko ladattu tiedosto levyltä? Tätä ei voi kumota."
+  Resume Requested: "Jatkamista pyydetty. Se jatkuu, kun latauspaikka vapautuu."
+  Still Interrupted: "Lataus on edelleen keskeytynyt."
+  Still Paused: "Lataus on edelleen tauolla."
+  Working: "Työstetään…"
 Channels:
   Load More Channels: "Lataa lisää kanavia"
   Activity: Aktiivisuus
@@ -3789,6 +3812,8 @@ Platforms:
     Upload: "Lataukset"
   Anonymous: "Anonyymi"
   Category Name Unavailable: Kategorian nimeä ei ole saatavilla
+  Load Error Generic: "Tätä sivua ei voitu ladata."
+  Episode Number: "Jakso {number}"
 YouTube Account:
   "{author} replied to {commentAuthor}": "{author} vastasi käyttäjälle {commentAuthor}"
   Like: "Tykkää"

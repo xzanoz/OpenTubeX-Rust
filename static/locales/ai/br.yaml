@@ -2712,6 +2712,17 @@ Video:
     Hide Video: Kuzhat ar video
     Cast Empty: "N'eus trobarzhell ebet rollet c'hoazh. Freskait evit klask en ho rouedad."
     Cast No Devices Found: "N'eus trobarzhell ebet kavet. Freskait evit klask en-dro."
+    Cast Refresh Status: "Freskaat stad ar skignañ"
+    Cast Searching: "O klask trobarzhelloù…"
+    Cast Starting: "O kregiñ gant ar skignañ…"
+    Cast Unavailable: "N'eo ket hegerz ar skignañ er stumm web. Implijit arload burev evit skignañ d'un trobarzhell war ho rouedad."
+    Mute: "Tennañ ar son"
+    Pause: "Ehan"
+    Play: "Pleiñ"
+    Seek Back: "Distreiñ 10 eilenn"
+    Seek Forward: "Mont war-raok 10 eilenn"
+    Unmute: "Adlakaat ar son"
+    Volume: "Ampled"
   External Media:
     Open Local Network Link: "Digeriñ {url}? Al liamm-mañ a gas d’an urzhiataer-mañ pe d’ho rouedad lec’hel."
     Dislikes: "Displijadenn | Displijadennoù | Displijadennoù | Displijadennoù | Displijadennoù"
@@ -3425,6 +3436,7 @@ Downloads:
     Empty: 'N’en deus yt-dlp skrivet netra c’hoazh.'
     Unavailable: 'N’eo ket hegerz al log-mañ ken. OpenTubeX a vir al logoù betek ma vez serret nemetken.'
     Copied: 'Log eilet'
+    Hide: "Kuzhat al log"
   Queued: "El lost"
   Queued Position: "El lost, el lec'h {position}"
   Paused: "En ehan"
@@ -3466,6 +3478,17 @@ Downloads:
   Remove File Failed: N’eus ket bet gallet dilemel ar restr pellgarget.
   Removed Listened Episode: Dilamet eo bet pellgargadur "{title}" goude ma ho peus selaouet outañ
   Removed Watched Video: Dilamet eo bet pellgargadur "{title}" goude ma ho peus sellet outañ
+  File Actions Unavailable: "N'eo ket hegerz er stumm web; ezhomm zo eus arload burev evit se."
+  File Actions Unavailable Note: "Ezhomm zo eus arload burev evit adkregiñ, diskouez al log, diskouez en teuliad ha dilemel ar restr, ha n'int ket hegerz er stumm web."
+  File Removed: "Dilamet eo ar restr."
+  Interrupted: "Torret"
+  No Such Download: "N'eus pellgargadenn ebet gant an id-se er shell."
+  Opened In Folder: "Digoret e merour ar restroù."
+  Remove File Confirm: "Dilemel ar restr pellgarget diwar ar bladenn? N'hall ket bezañ dizoberet."
+  Resume Requested: "Goulennet eo adkregiñ. Kenderc'hel a raio pa vo dieub ul lec'h pellgargañ."
+  Still Interrupted: "Torret eo ar pellgargadenn c'hoazh."
+  Still Paused: "En ehan emañ ar pellgargadenn c'hoazh."
+  Working: "O labourat…"
 Channels:
   Load More Channels: "Kargañ muioc'h a chadennoù"
   Activity: Oberiantiz
@@ -3791,6 +3814,8 @@ Platforms:
     Upload: "Videoioù kaset"
   Anonymous: "Dizanv"
   Category Name Unavailable: N'eo ket hegerz anv ar rummad
+  Load Error Generic: "N'eus ket bet gallet kargañ ar bajenn-mañ."
+  Episode Number: "Abadenn {number}"
 YouTube Account:
   "{author} replied to {commentAuthor}": "{author} en deus respontet da {commentAuthor}"
   Like: "Plijout a ra din"

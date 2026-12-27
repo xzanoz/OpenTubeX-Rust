@@ -2757,6 +2757,17 @@ Video:
     Hide Video: Ocultar o vídeo
     Cast Empty: "Aínda non hai dispositivos na lista. Actualiza para buscar na túa rede."
     Cast No Devices Found: "Non se atoparon dispositivos. Actualiza para buscar de novo."
+    Cast Refresh Status: "Actualizar o estado da transmisión"
+    Cast Searching: "Buscando dispositivos…"
+    Cast Starting: "Iniciando a transmisión…"
+    Cast Unavailable: "A transmisión non está dispoñible na versión web. Usa a aplicación de escritorio para transmitir a un dispositivo da túa rede."
+    Mute: "Silenciar"
+    Pause: "Pausa"
+    Play: "Reproducir"
+    Seek Back: "Retroceder 10 segundos"
+    Seek Forward: "Avanzar 10 segundos"
+    Unmute: "Activar o son"
+    Volume: "Volume"
   Station: Estación
   Playlist:
     Unavailable videos are hidden: 1 vídeo non dispoñible está oculto | {count} vídeos non dispoñibles están ocultos
@@ -3478,6 +3489,7 @@ Downloads:
     Empty: 'yt-dlp aínda non imprimiu nada.'
     Unavailable: 'Este rexistro xa non está dispoñible. OpenTubeX só garda os rexistros ata que se pecha.'
     Copied: 'Rexistro copiado'
+    Hide: "Agochar o rexistro"
   Queued: Na cola
   Queued Position: Na cola, posición {position}
   Paused: En pausa
@@ -3519,6 +3531,17 @@ Downloads:
   Remove File Failed: Non se puido eliminar o ficheiro descargado.
   Removed Listened Episode: Quitouse a descarga de «{title}» despois de escoitalo
   Removed Watched Video: Quitouse a descarga de «{title}» despois de velo
+  File Actions Unavailable: "Non está dispoñible na versión web; isto necesita a aplicación de escritorio."
+  File Actions Unavailable Note: "Continuar, Amosar o rexistro, Amosar no cartafol e Eliminar o ficheiro necesitan a aplicación de escritorio e non están dispoñibles na versión web."
+  File Removed: "Ficheiro eliminado."
+  Interrupted: "Interrompida"
+  No Such Download: "O shell non ten ningunha descarga con ese id."
+  Opened In Folder: "Abriuse no xestor de ficheiros."
+  Remove File Confirm: "Eliminar do disco o ficheiro descargado? Isto non se pode desfacer."
+  Resume Requested: "Solicitouse continuar. Continuará cando haxa un espazo de descarga libre."
+  Still Interrupted: "A descarga segue interrompida."
+  Still Paused: "A descarga segue en pausa."
+  Working: "Traballando…"
 Channels:
   Load More Channels: "Cargar máis canles"
   Activity: Actividade
@@ -3845,6 +3868,8 @@ Platforms:
     Upload: "Cargas"
   Anonymous: "Anónimo"
   Category Name Unavailable: O nome da categoría non está dispoñible
+  Load Error Generic: "Non se puido cargar esta páxina."
+  Episode Number: "Episodio {number}"
 YouTube Account:
   "{author} replied to {commentAuthor}": "{author} respondeu a {commentAuthor}"
   Like: "Gústame"

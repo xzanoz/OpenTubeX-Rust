@@ -2786,12 +2786,6 @@ fn claimed_sessions(state: &AppState) -> std::sync::MutexGuard<'_, HashSet<Strin
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// Marks a label's session as owned by this process, so a later
-/// load in the same process restores what it saved or cleared.
-fn claim_tab_session(state: &AppState, label: &str) {
-    claimed_sessions(state).insert(label.to_owned());
-}
-
 /// Removes a destroyed `window-<n>`'s session file, so a large
 /// label from an earlier run of windows does not leave its file
 /// behind for good: labels only grow in a process, so nothing
@@ -2888,20 +2882,37 @@ fn tab_session_save(
 /// unknown label errors like `require_renderer` (and
 /// save/clear) rather than reading as no session, so a
 /// non-renderer caller is never mistaken for an empty restore;
-/// the label is not echoed.
+/// the label is not echoed. A load queued before its
+/// `window-<n>` was destroyed and running after is refused the
+/// same way, like `tab_session_save`, instead of reinserting
+/// the claim the destroy cleanup just dropped (the stale
+/// discard below claims the label); `main` still loads, so its
+/// restore survives its own destruction. `registered` reports
+/// whether the label is still in Tauri's window registry and
+/// is only called under the claim lock, like the save guard:
+/// either this load finishes its claim first and the cleanup
+/// drops it, or the cleanup already ran and the label is gone
+/// from the registry (removed before the `Destroyed` handlers
+/// run), which is what refuses the queued load.
 fn load_tab_session(
     data_dir: &Path,
     claimed: &Mutex<HashSet<String>>,
     label: &str,
+    registered: impl FnOnce() -> bool,
 ) -> Result<Option<Value>, String> {
     let path = tab_session_path(data_dir, label).ok_or_else(|| "unknown window".to_string())?;
     {
-        // Hold the claim lock across the removal so a second
-        // load cannot slip in and read the stale file first.
-        // Recover a poisoned lock like `claimed_sessions`.
+        // Hold the claim lock across the live check and the
+        // removal so a second load cannot slip in and read the
+        // stale file first, and the destroy cleanup cannot slip
+        // between check and claim. Recover a poisoned lock like
+        // `claimed_sessions`.
         let mut claimed = claimed
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if label != "main" && !registered() {
+            return Err("unknown window".to_string());
+        }
         if stale_window_session(&claimed, label) {
             match std::fs::remove_file(&path) {
                 Ok(()) => {}
@@ -2940,10 +2951,48 @@ fn load_tab_session(
 #[tauri::command]
 fn tab_session_load(
     window: tauri::WebviewWindow,
+    app: tauri::AppHandle,
     state: tauri::State<'_, AppState>,
 ) -> Result<Option<Value>, String> {
+    use tauri::Manager as _;
     require_renderer(&window)?;
-    load_tab_session(&state.data_dir, &state.claimed_tab_sessions, window.label())
+    let label = window.label();
+    load_tab_session(&state.data_dir, &state.claimed_tab_sessions, label, || {
+        app.get_webview_window(label).is_some()
+    })
+}
+
+/// Drops one window's saved tab session and claims the label
+/// for this process, so a later load restores what it saved or
+/// cleared instead of discarding it as stale. Returns whether
+/// one existed. A clear queued before its `window-<n>` was
+/// destroyed and running after is refused, like
+/// `tab_session_save`, instead of reinserting the claim the
+/// destroy cleanup just dropped; `main` still clears, so its
+/// restore can be dropped after its own destruction.
+/// `registered` is only called under the claim lock, which is
+/// held across the check, the claim, and the removal for the
+/// same reason as in `load_tab_session`.
+fn clear_tab_session(
+    data_dir: &Path,
+    claimed: &Mutex<HashSet<String>>,
+    label: &str,
+    registered: impl FnOnce() -> bool,
+) -> Result<bool, String> {
+    let path = tab_session_path(data_dir, label)
+        .ok_or_else(|| format!("unknown window label {label:?}"))?;
+    let mut claimed = claimed
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if label != "main" && !registered() {
+        return Err("unknown window".to_string());
+    }
+    claimed.insert(label.to_owned());
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error.to_string()),
+    }
 }
 
 /// Drops the calling window's saved tab session. Returns whether
@@ -2951,17 +3000,15 @@ fn tab_session_load(
 #[tauri::command]
 fn tab_session_clear(
     window: tauri::WebviewWindow,
+    app: tauri::AppHandle,
     state: tauri::State<'_, AppState>,
 ) -> Result<bool, String> {
+    use tauri::Manager as _;
     require_renderer(&window)?;
-    claim_tab_session(&state, window.label());
-    let path = tab_session_path(&state.data_dir, window.label())
-        .ok_or_else(|| format!("unknown window label {:?}", window.label()))?;
-    match std::fs::remove_file(path) {
-        Ok(()) => Ok(true),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(error) => Err(error.to_string()),
-    }
+    let label = window.label();
+    clear_tab_session(&state.data_dir, &state.claimed_tab_sessions, label, || {
+        app.get_webview_window(label).is_some()
+    })
 }
 
 /// Most windows (tab hosts) at once; past this `window_open`
@@ -5860,13 +5907,13 @@ mod tests {
 
         // Nothing saved is the only quiet empty restore, and an
         // unknown label is an error, not an empty restore.
-        assert_eq!(load_tab_session(&dir, &claimed, "main"), Ok(None));
-        assert!(load_tab_session(&dir, &claimed, "po-token").is_err());
-        assert!(load_tab_session(&dir, &claimed, "../etc").is_err());
+        assert_eq!(load_tab_session(&dir, &claimed, "main", || true), Ok(None));
+        assert!(load_tab_session(&dir, &claimed, "po-token", || true).is_err());
+        assert!(load_tab_session(&dir, &claimed, "../etc", || true).is_err());
 
         // A saved session loads unchanged in shape.
         std::fs::write(&main_path, valid).expect("write session");
-        let loaded = load_tab_session(&dir, &claimed, "main")
+        let loaded = load_tab_session(&dir, &claimed, "main", || true)
             .expect("load")
             .expect("session");
         assert_eq!(loaded["tabs"][0]["id"], "a");
@@ -5875,16 +5922,16 @@ mod tests {
         // Corrupt JSON and a file with nothing restorable (save
         // clears instead of writing one) are errors.
         std::fs::write(&main_path, "{not json").expect("write corrupt");
-        assert!(load_tab_session(&dir, &claimed, "main")
+        assert!(load_tab_session(&dir, &claimed, "main", || true)
             .expect_err("corrupt")
             .contains("corrupt"));
         std::fs::write(&main_path, "{}").expect("write empty");
-        assert!(load_tab_session(&dir, &claimed, "main").is_err());
+        assert!(load_tab_session(&dir, &claimed, "main", || true).is_err());
 
         // A read failure other than not-found is an error.
         std::fs::remove_file(&main_path).expect("remove session");
         std::fs::create_dir(&main_path).expect("session as dir");
-        assert!(load_tab_session(&dir, &claimed, "main").is_err());
+        assert!(load_tab_session(&dir, &claimed, "main", || true).is_err());
         std::fs::remove_dir(&main_path).expect("remove session dir");
 
         // A stale previous-process file is discarded once and
@@ -5892,22 +5939,31 @@ mod tests {
         // saved file loads. A missing stale file is the same.
         let window_path = dir.join("tab-session-window-1.json");
         std::fs::write(&window_path, valid).expect("write stale");
-        assert_eq!(load_tab_session(&dir, &claimed, "window-1"), Ok(None));
+        assert_eq!(
+            load_tab_session(&dir, &claimed, "window-1", || true),
+            Ok(None)
+        );
         assert!(!window_path.exists());
         std::fs::write(&window_path, valid).expect("write own");
-        assert!(load_tab_session(&dir, &claimed, "window-1")
+        assert!(load_tab_session(&dir, &claimed, "window-1", || true)
             .expect("load own")
             .is_some());
-        assert_eq!(load_tab_session(&dir, &claimed, "window-3"), Ok(None));
+        assert_eq!(
+            load_tab_session(&dir, &claimed, "window-3", || true),
+            Ok(None)
+        );
 
         // A failed stale discard errors and stays unclaimed, so
         // the next load retries instead of restoring stale tabs.
         let blocked_path = dir.join("tab-session-window-2.json");
         std::fs::create_dir(&blocked_path).expect("stale as dir");
-        assert!(load_tab_session(&dir, &claimed, "window-2").is_err());
+        assert!(load_tab_session(&dir, &claimed, "window-2", || true).is_err());
         assert!(!claimed.lock().expect("claimed").contains("window-2"));
         std::fs::remove_dir(&blocked_path).expect("remove stale dir");
-        assert_eq!(load_tab_session(&dir, &claimed, "window-2"), Ok(None));
+        assert_eq!(
+            load_tab_session(&dir, &claimed, "window-2", || true),
+            Ok(None)
+        );
         assert!(claimed.lock().expect("claimed").contains("window-2"));
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -5953,6 +6009,59 @@ mod tests {
         remove_destroyed_window_tab_session(&dir, "window-10");
         assert!(blocked_path.is_dir());
         assert!(other_path.exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn queued_tab_session_load_and_clear_after_destroy_are_refused() {
+        let dir = std::env::temp_dir().join(format!(
+            "opentubex-tab-session-queued-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|elapsed| elapsed.as_nanos())
+                .unwrap_or_default()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let claimed = Mutex::new(HashSet::new());
+        let valid = r#"{"tabs":[{"id":"a","url":"/watch?v=1"}],"activeTabId":"a"}"#;
+        let window_path = dir.join("tab-session-window-4.json");
+        std::fs::write(&window_path, valid).expect("write session");
+
+        // Destroyed `window-<n>`: neither queued command
+        // reinserts the dropped claim nor touches the file the
+        // destroy cleanup owns.
+        assert!(load_tab_session(&dir, &claimed, "window-4", || false).is_err());
+        assert!(clear_tab_session(&dir, &claimed, "window-4", || false).is_err());
+        assert!(window_path.exists());
+        assert!(!claimed.lock().expect("claimed").contains("window-4"));
+
+        // The same clear from the live window claims and drops
+        // the file; a second one reports nothing existed.
+        assert_eq!(
+            clear_tab_session(&dir, &claimed, "window-4", || true),
+            Ok(true)
+        );
+        assert!(!window_path.exists());
+        assert!(claimed.lock().expect("claimed").contains("window-4"));
+        assert_eq!(
+            clear_tab_session(&dir, &claimed, "window-4", || true),
+            Ok(false)
+        );
+
+        // `main` is exempt from the registry guard, so its
+        // restore still loads and clears after its destruction.
+        let main_path = dir.join("tab-session.json");
+        std::fs::write(&main_path, valid).expect("write main session");
+        assert!(load_tab_session(&dir, &claimed, "main", || false)
+            .expect("load main")
+            .is_some());
+        assert_eq!(
+            clear_tab_session(&dir, &claimed, "main", || false),
+            Ok(true)
+        );
+        assert!(!main_path.exists());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -2981,6 +2981,17 @@ Video:
     Hide Video: Skjul video
     Cast Empty: "Ingen einingar er oppførte enno. Last inn på nytt for å søkje på nettverket ditt."
     Cast No Devices Found: "Ingen einingar funne. Last inn på nytt for å søkje igjen."
+    Cast Refresh Status: "Oppdater strøymestatus"
+    Cast Searching: "Søkjer etter einingar…"
+    Cast Starting: "Startar strøyming…"
+    Cast Unavailable: "Strøyming er ikkje tilgjengeleg i nettversjonen. Bruk skrivebordsprogrammet for å strøyme til ei eining på nettverket ditt."
+    Mute: "Slå av lyden"
+    Pause: "Pause"
+    Play: "Spill av"
+    Seek Back: "Spol 10 sekund tilbake"
+    Seek Forward: "Spol 10 sekund fram"
+    Unmute: "Slå på lyden"
+    Volume: "Lydstyrke"
   Watch:
     'Remaining preroll-ad time: {remindingTimeSeconds}s': 'Attverande tid for førehandsannonsen: {remindingTimeSeconds}s'
     'Remaining SABR backoff time: {remindingTimeSeconds}s': 'Attverande ventetid for SABR: {remindingTimeSeconds}s'
@@ -3810,6 +3821,7 @@ Downloads:
     Empty: 'yt-dlp har ikkje skrive ut noko enno.'
     Unavailable: 'Denne loggen er ikkje lenger tilgjengeleg. OpenTubeX held på loggar berre til appen blir lukka.'
     Copied: 'Logg kopiert'
+    Hide: "Gøym logg"
   Queued: I kø
   Queued Position: I kø som nummer {position}
   Paused: På pause
@@ -3851,6 +3863,17 @@ Downloads:
   Remove File Failed: Kunne ikkje fjerne den nedlasta fila.
   Removed Listened Episode: Nedlastinga av «{title}» vart fjerna etter at du lytta til han
   Removed Watched Video: Nedlastinga av «{title}» vart fjerna etter at du såg han
+  File Actions Unavailable: "Ikkje tilgjengeleg i nettversjonen; dette krev skrivebordsprogrammet."
+  File Actions Unavailable Note: "Hald fram, Vis logg, Vis i mappe og Fjern fila krev skrivebordsprogrammet og er ikkje tilgjengelege i nettversjonen."
+  File Removed: "Fila er fjerna."
+  Interrupted: "Avbroten"
+  No Such Download: "Shellen har inga nedlasting med den id-en."
+  Opened In Folder: "Opna i filhandsamaren."
+  Remove File Confirm: "Fjerne den nedlasta fila frå disken? Dette kan ikkje angrast."
+  Resume Requested: "Framhald er etterspurt. Ho held fram når ein nedlastingsplass blir ledig."
+  Still Interrupted: "Nedlastinga er framleis avbroten."
+  Still Paused: "Nedlastinga er framleis på pause."
+  Working: "Arbeider…"
 Channels:
   Load More Channels: "Last inn fleire kanalar"
   Activity: Aktivitet
@@ -4176,6 +4199,8 @@ Platforms:
     Upload: "Opplastingar"
   Anonymous: "Anonym"
   Category Name Unavailable: Kategorinamnet er ikkje tilgjengeleg
+  Load Error Generic: "Kunne ikkje lasta inn denne sida."
+  Episode Number: "Episode {number}"
 YouTube Account:
   "{author} replied to {commentAuthor}": "{author} svarte {commentAuthor}"
   Like: "Lik"

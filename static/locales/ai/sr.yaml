@@ -2772,6 +2772,17 @@ Video:
     Hide Video: Сакриј видео
     Cast Empty: "Још нема наведених уређаја. Освежите да бисте претражили мрежу."
     Cast No Devices Found: "Нису пронађени уређаји. Освежите да бисте поново претражили."
+    Cast Refresh Status: "Освежи статус емитовања"
+    Cast Searching: "Тражење уређаја…"
+    Cast Starting: "Покретање емитовања…"
+    Cast Unavailable: "Емитовање није доступно у веб верзији. Користите апликацију за рачунар да бисте емитовали на уређај на вашој мрежи."
+    Mute: "Утишај"
+    Pause: "Паузирај"
+    Play: "Репродукуј"
+    Seek Back: "Назад 10 секунди"
+    Seek Forward: "Напред 10 секунди"
+    Unmute: "Укључи звук"
+    Volume: "Јачина звука"
   Watch:
     'Remaining preroll-ad time: {remindingTimeSeconds}s': 'Преостало време уводног огласа: {remindingTimeSeconds}s'
     'Remaining SABR backoff time: {remindingTimeSeconds}s': 'Преостало време до поновног покушаја SABR-а: {remindingTimeSeconds}s'
@@ -3502,6 +3513,7 @@ Downloads:
     Empty: 'yt-dlp још ништа није исписао.'
     Unavailable: 'Овај дневник више није доступан. OpenTubeX чува дневнике само до затварања.'
     Copied: 'Дневник копиран'
+    Hide: "Сакриј дневник"
   Queued: На чекању
   Queued Position: На чекању, позиција {position}
   Paused: Паузирано
@@ -3543,6 +3555,17 @@ Downloads:
   Remove File Failed: Није могуће уклонити преузету датотеку.
   Removed Listened Episode: Преузимање „{title}“ је уклоњено након слушања
   Removed Watched Video: Преузимање „{title}“ је уклоњено након гледања
+  File Actions Unavailable: "Није доступно у веб верзији; за то је потребна апликација за рачунар."
+  File Actions Unavailable Note: "Наставак, приказ дневника, приказ у фасцикли и уклањање датотеке захтевају апликацију за рачунар и нису доступни у веб верзији."
+  File Removed: "Датотека је уклоњена."
+  Interrupted: "Прекинуто"
+  No Such Download: "Shell нема преузимање са тим id-ом."
+  Opened In Folder: "Отворено у управљачу датотекама."
+  Remove File Confirm: "Уклонити преузету датотеку са диска? Ово се не може поништити."
+  Resume Requested: "Затражен је наставак. Наставиће се када се ослободи место за преузимање."
+  Still Interrupted: "Преузимање је и даље прекинуто."
+  Still Paused: "Преузимање је и даље паузирано."
+  Working: "Ради…"
 Channels:
   Load More Channels: "Учитај још канала"
   Activity: Активност
@@ -3869,6 +3892,8 @@ Platforms:
     Upload: "Отпремања"
   Anonymous: "Анонимно"
   Category Name Unavailable: Назив категорије није доступан
+  Load Error Generic: "Ова страница није могла да се учита."
+  Episode Number: "Епизода {number}"
 YouTube Account:
   "{author} replied to {commentAuthor}": "{author} је одговорио/ла кориснику {commentAuthor}"
   Like: "Свиђа ми се"

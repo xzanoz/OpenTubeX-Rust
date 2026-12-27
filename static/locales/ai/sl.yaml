@@ -3164,6 +3164,17 @@ Video:
     Hide Video: Skrij videoposnetek
     Cast Empty: "Na seznamu še ni naprav. Osvežite za iskanje po omrežju."
     Cast No Devices Found: "Ni najdenih naprav. Osvežite za ponovno iskanje."
+    Cast Refresh Status: "Osveži stanje predvajanja v napravi"
+    Cast Searching: "Iskanje naprav…"
+    Cast Starting: "Začenjanje predvajanja v napravi…"
+    Cast Unavailable: "Predvajanje v napravi ni na voljo v spletni različici. Za predvajanje v napravo v svojem omrežju uporabite namizno aplikacijo."
+    Mute: "Izklopi zvok"
+    Pause: "Zaustavi"
+    Play: "Predvajaj"
+    Seek Back: "Nazaj za 10 sekund"
+    Seek Forward: "Naprej za 10 sekund"
+    Unmute: "Vklopi zvok"
+    Volume: "Glasnost"
   Watch:
     'Remaining preroll-ad time: {remindingTimeSeconds}s': 'Preostali čas oglasa pred videoposnetkom: {remindingTimeSeconds}s'
     'Remaining SABR backoff time: {remindingTimeSeconds}s': 'Preostali čas zakasnitve SABR: {remindingTimeSeconds}s'
@@ -4019,6 +4030,7 @@ Downloads:
     Empty: 'yt-dlp še ni izpisal ničesar.'
     Unavailable: 'Ta dnevnik ni več na voljo. OpenTubeX hrani dnevnike le do zaprtja.'
     Copied: 'Dnevnik kopiran'
+    Hide: "Skrij dnevnik"
   Queued: V čakalni vrsti
   Queued Position: V čakalni vrsti, mesto {position}
   Paused: Začasno ustavljeno
@@ -4060,6 +4072,17 @@ Downloads:
   Remove File Failed: Prenesene datoteke ni bilo mogoče odstraniti.
   Removed Listened Episode: Prenos »{title}« je bil odstranjen, ko ste ga poslušali
   Removed Watched Video: Prenos »{title}« je bil odstranjen, ko ste si ga ogledali
+  File Actions Unavailable: "Ni na voljo v spletni različici; za to je potrebna namizna aplikacija."
+  File Actions Unavailable Note: "Nadaljevanje, prikaz dnevnika, prikaz v mapi in odstranjevanje datoteke zahtevajo namizno aplikacijo in niso na voljo v spletni različici."
+  File Removed: "Datoteka odstranjena."
+  Interrupted: "Prekinjeno"
+  No Such Download: "Shell nima prenosa s tem id."
+  Opened In Folder: "Odprto v upravitelju datotek."
+  Remove File Confirm: "Odstraniti preneseno datoteko z diska? Tega ni mogoče razveljaviti."
+  Resume Requested: "Zahtevano je nadaljevanje. Nadaljevalo se bo, ko se sprosti mesto za prenos."
+  Still Interrupted: "Prenos je še vedno prekinjen."
+  Still Paused: "Prenos je še vedno začasno ustavljen."
+  Working: "Delo poteka…"
 Channels:
   Load More Channels: "Naloži več kanalov"
   Activity: Dejavnost
@@ -4366,6 +4389,8 @@ Platforms:
     Upload: "Naloženi videoposnetki"
   Anonymous: "Anonimno"
   Category Name Unavailable: Ime kategorije ni na voljo
+  Load Error Generic: "Te strani ni bilo mogoče naložiti."
+  Episode Number: "Epizoda {number}"
 YouTube Account:
   "{author} replied to {commentAuthor}": "{author} je odgovoril(-a) uporabniku {commentAuthor}"
   Like: "Všeč mi je"

@@ -2760,6 +2760,17 @@ Video:
     Hide Video: Video verbergen
     Cast Empty: "Nog geen apparaten vermeld. Vernieuw om je netwerk te doorzoeken."
     Cast No Devices Found: "Geen apparaten gevonden. Vernieuw om opnieuw te zoeken."
+    Cast Refresh Status: "Caststatus vernieuwen"
+    Cast Searching: "Apparaten zoeken…"
+    Cast Starting: "Casten starten…"
+    Cast Unavailable: "Casten is niet beschikbaar in de webversie. Gebruik de desktop-app om te casten naar een apparaat op je netwerk."
+    Mute: "Dempen"
+    Pause: "Pauzeren"
+    Play: "Afspelen"
+    Seek Back: "10 seconden terug"
+    Seek Forward: "10 seconden vooruit"
+    Unmute: "Dempen opheffen"
+    Volume: "Volume"
   Watch:
     'Remaining preroll-ad time: {remindingTimeSeconds}s': 'Resterende tijd van preroll-advertentie: {remindingTimeSeconds}s'
     'Remaining SABR backoff time: {remindingTimeSeconds}s': 'Resterende SABR-wachttijd: {remindingTimeSeconds}s'
@@ -3486,6 +3497,7 @@ Downloads:
     Empty: 'yt-dlp heeft nog niets weergegeven.'
     Unavailable: 'Dit log is niet meer beschikbaar. OpenTubeX bewaart logs alleen tot het wordt gesloten.'
     Copied: 'Log gekopieerd'
+    Hide: "Log verbergen"
   Queued: In wachtrij
   Queued Position: In wachtrij, positie {position}
   Paused: Gepauzeerd
@@ -3527,6 +3539,17 @@ Downloads:
   Remove File Failed: Kan het gedownloade bestand niet verwijderen.
   Removed Listened Episode: Download van ‘{title}’ verwijderd nadat je ernaar hebt geluisterd
   Removed Watched Video: Download van ‘{title}’ verwijderd nadat je ernaar hebt gekeken
+  File Actions Unavailable: "Niet beschikbaar in de webversie; hiervoor is de desktop-app nodig."
+  File Actions Unavailable Note: "Hervatten, Log tonen, In map tonen en Bestand verwijderen vereisen de desktop-app en zijn niet beschikbaar in de webversie."
+  File Removed: "Bestand verwijderd."
+  Interrupted: "Onderbroken"
+  No Such Download: "De shell heeft geen download met dat id."
+  Opened In Folder: "Geopend in de bestandsbeheerder."
+  Remove File Confirm: "Het gedownloade bestand van de schijf verwijderen? Dit kan niet ongedaan worden gemaakt."
+  Resume Requested: "Hervatten aangevraagd. Het gaat verder zodra er een downloadplek vrij is."
+  Still Interrupted: "De download is nog steeds onderbroken."
+  Still Paused: "De download is nog steeds gepauzeerd."
+  Working: "Bezig…"
 Channels:
   Load More Channels: "Meer kanalen laden"
   Activity: Activiteit
@@ -3853,6 +3876,8 @@ Platforms:
     Upload: "Uploads"
   Anonymous: "Anoniem"
   Category Name Unavailable: Categorienaam niet beschikbaar
+  Load Error Generic: "Deze pagina kon niet worden geladen."
+  Episode Number: "Aflevering {number}"
 YouTube Account:
   "{author} replied to {commentAuthor}": "{author} heeft {commentAuthor} geantwoord"
   Like: "Vind ik leuk"

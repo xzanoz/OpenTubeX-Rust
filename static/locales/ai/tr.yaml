@@ -2701,6 +2701,17 @@ Video:
     Hide Video: Videoyu gizle
     Cast Empty: "Henüz listelenen cihaz yok. Ağınızı aramak için yenileyin."
     Cast No Devices Found: "Cihaz bulunamadı. Yeniden aramak için yenileyin."
+    Cast Refresh Status: "Yayın durumunu yenile"
+    Cast Searching: "Cihazlar aranıyor…"
+    Cast Starting: "Yayın başlatılıyor…"
+    Cast Unavailable: "Yayın, web sürümünde kullanılamaz. Ağınızdaki bir cihaza yayın yapmak için masaüstü uygulamasını kullanın."
+    Mute: "Sesi kapat"
+    Pause: "Duraklat"
+    Play: "Oynat"
+    Seek Back: "10 saniye geri"
+    Seek Forward: "10 saniye ileri"
+    Unmute: "Sesi aç"
+    Volume: "Ses düzeyi"
   External Media:
     Open Local Network Link: "{url} açılsın mı? Bu bağlantı bu bilgisayarı veya yerel ağınızı gösteriyor."
     Dislikes: "Beğenmeme | Beğenmeme"
@@ -3414,6 +3425,7 @@ Downloads:
     Empty: 'yt-dlp henüz bir şey yazdırmadı.'
     Unavailable: 'Bu günlük artık kullanılamıyor. OpenTubeX günlükleri yalnızca kapanana kadar tutar.'
     Copied: 'Günlük kopyalandı'
+    Hide: "Günlüğü gizle"
   Queued: Kuyruğa alındı
   Queued Position: 'Kuyruğa alındı, konum: {position}'
   Paused: Duraklatıldı
@@ -3455,6 +3467,17 @@ Downloads:
   Remove File Failed: İndirilen dosya kaldırılamadı.
   Removed Listened Episode: '"{title}" dinlendikten sonra indirmesi kaldırıldı'
   Removed Watched Video: '"{title}" izlendikten sonra indirmesi kaldırıldı'
+  File Actions Unavailable: "Web sürümünde kullanılamaz; bunun için masaüstü uygulaması gerekir."
+  File Actions Unavailable Note: "Sürdürme, günlüğü gösterme, klasörde gösterme ve dosyayı kaldırma masaüstü uygulamasını gerektirir ve web sürümünde kullanılamaz."
+  File Removed: "Dosya kaldırıldı."
+  Interrupted: "Kesildi"
+  No Such Download: "Shell'de bu id ile bir indirme yok."
+  Opened In Folder: "Dosya yöneticisinde açıldı."
+  Remove File Confirm: "İndirilen dosya diskten kaldırılsın mı? Bu geri alınamaz."
+  Resume Requested: "Sürdürme istendi. Bir indirme yeri boşaldığında devam edecek."
+  Still Interrupted: "İndirme hâlâ kesik."
+  Still Paused: "İndirme hâlâ duraklatılmış durumda."
+  Working: "Çalışıyor…"
 Channels:
   Load More Channels: "Daha fazla kanal yükle"
   Activity: Etkinlik
@@ -3780,6 +3803,8 @@ Platforms:
     Upload: "Yüklemeler"
   Anonymous: "Anonim"
   Category Name Unavailable: Kategori adı kullanılamıyor
+  Load Error Generic: "Bu sayfa yüklenemedi."
+  Episode Number: "Bölüm {number}"
 YouTube Account:
   "{author} replied to {commentAuthor}": "{author}, {commentAuthor} adlı kullanıcıyı yanıtladı"
   Like: "Beğen"

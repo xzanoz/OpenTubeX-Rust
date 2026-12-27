@@ -2701,6 +2701,17 @@ Video:
     Hide Video: 動画を非表示
     Cast Empty: "デバイスはまだ一覧にありません。更新してネットワークを検索してください。"
     Cast No Devices Found: "デバイスが見つかりません。更新して再検索してください。"
+    Cast Refresh Status: "キャストの状態を更新"
+    Cast Searching: "デバイスを検索中…"
+    Cast Starting: "キャストを開始中…"
+    Cast Unavailable: "ウェブ版ではキャストを利用できません。ネットワーク上のデバイスにキャストするにはデスクトップアプリを使ってください。"
+    Mute: "ミュート"
+    Pause: "一時停止"
+    Play: "再生"
+    Seek Back: "10秒戻る"
+    Seek Forward: "10秒進む"
+    Unmute: "ミュート解除"
+    Volume: "音量"
   External Media:
     Open Local Network Link: "{url} を開きますか？このリンクはこのコンピューターまたはローカルネットワークを指しています。"
     Dislikes: "低評価"
@@ -3414,6 +3425,7 @@ Downloads:
     Empty: 'yt-dlp はまだ何も出力していません。'
     Unavailable: 'このログは利用できなくなりました。OpenTubeX はログを終了時まで保持します。'
     Copied: 'ログをコピーしました'
+    Hide: "ログを隠す"
   Queued: 待機中
   Queued Position: 待機中、{position}番目
   Paused: 一時停止中
@@ -3455,6 +3467,17 @@ Downloads:
   Remove File Failed: ダウンロードしたファイルを削除できませんでした。
   Removed Listened Episode: 聴き終えた「{title}」のダウンロードを削除しました
   Removed Watched Video: 視聴した「{title}」のダウンロードを削除しました
+  File Actions Unavailable: "ウェブ版では利用できません。これにはデスクトップアプリが必要です。"
+  File Actions Unavailable Note: "再開、ログを表示、フォルダーで表示、ファイルを削除にはデスクトップアプリが必要で、ウェブ版では利用できません。"
+  File Removed: "ファイルを削除しました。"
+  Interrupted: "中断"
+  No Such Download: "シェルにはその id のダウンロードがありません。"
+  Opened In Folder: "ファイルマネージャーで開きました。"
+  Remove File Confirm: "ダウンロードしたファイルをディスクから削除しますか？これは元に戻せません。"
+  Resume Requested: "再開をリクエストしました。ダウンロード枠が空くと続行します。"
+  Still Interrupted: "ダウンロードはまだ中断しています。"
+  Still Paused: "ダウンロードはまだ一時停止中です。"
+  Working: "処理中…"
 Channels:
   Load More Channels: "チャンネルをさらに読み込む"
   Activity: アクティビティ
@@ -3780,6 +3803,8 @@ Platforms:
     Upload: "アップロード"
   Anonymous: "匿名"
   Category Name Unavailable: カテゴリー名を取得できません
+  Load Error Generic: "このページを読み込めませんでした。"
+  Episode Number: "エピソード {number}"
 YouTube Account:
   "{author} replied to {commentAuthor}": "{author} さんが {commentAuthor} さんに返信しました"
   Like: "高く評価"

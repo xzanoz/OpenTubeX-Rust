@@ -2733,6 +2733,17 @@ Video:
     Hide Video: Cuddio'r fideo
     Cast Empty: "Dim dyfeisiau wedi'u rhestru eto. Adnewyddwch i chwilio'ch rhwydwaith."
     Cast No Devices Found: "Dim dyfeisiau wedi'u canfod. Adnewyddwch i chwilio eto."
+    Cast Refresh Status: "Adnewyddu statws castio"
+    Cast Searching: "Chwilio am ddyfeisiau…"
+    Cast Starting: "Dechrau castio…"
+    Cast Unavailable: "Nid yw castio ar gael yn y fersiwn we. Defnyddiwch yr ap bwrdd gwaith i gastio i ddyfais ar eich rhwydwaith."
+    Mute: "Tewi"
+    Pause: "Oedi"
+    Play: "Chwarae"
+    Seek Back: "Yn ôl 10 eiliad"
+    Seek Forward: "Ymlaen 10 eiliad"
+    Unmute: "Daddewi"
+    Volume: "Lefel sain"
   Station: Gorsaf
   Playlist:
     Unavailable videos are hidden: Mae {count} o fideos nad ydynt ar gael wedi'u cuddio | Mae 1 fideo nad yw ar gael wedi'i guddio | Mae {count} o fideos nad ydynt ar gael wedi'u cuddio | Mae {count} o fideos nad ydynt ar gael wedi'u cuddio | Mae {count} o fideos nad ydynt ar gael wedi'u cuddio | Mae {count} o fideos nad ydynt ar gael wedi'u cuddio
@@ -3454,6 +3465,7 @@ Downloads:
     Empty: 'Nid yw yt-dlp wedi argraffu dim eto.'
     Unavailable: 'Nid yw''r log hwn ar gael mwyach. Dim ond nes iddo gau y mae OpenTubeX yn cadw logiau.'
     Copied: 'Copïwyd y log'
+    Hide: "Cuddio'r log"
   Queued: Yn y ciw
   Queued Position: Yn y ciw, safle {position}
   Paused: Wedi'i oedi
@@ -3495,6 +3507,17 @@ Downloads:
   Remove File Failed: Methu tynnu’r ffeil a lwythwyd i lawr.
   Removed Listened Episode: Wedi tynnu llwythiad "{title}" ar ôl i chi wrando arno
   Removed Watched Video: Wedi tynnu llwythiad "{title}" ar ôl i chi ei wylio
+  File Actions Unavailable: "Nid yw ar gael yn y fersiwn we; mae angen yr ap bwrdd gwaith ar gyfer hyn."
+  File Actions Unavailable Note: "Mae angen yr ap bwrdd gwaith ar gyfer Ailafael, Dangos log, Dangos yn y ffolder a Thynnu'r ffeil, ac nid ydynt ar gael yn y fersiwn we."
+  File Removed: "Tynnwyd y ffeil."
+  Interrupted: "Wedi torri ar draws"
+  No Such Download: "Nid oes gan y shell lawrlwythiad gyda'r id hwnnw."
+  Opened In Folder: "Agorwyd yn y rheolwr ffeiliau."
+  Remove File Confirm: "Tynnu'r ffeil a lawrlwythwyd oddi ar y ddisg? Ni ellir dadwneud hyn."
+  Resume Requested: "Gofynnwyd am ailafael. Bydd yn parhau pan fydd lle lawrlwytho ar gael."
+  Still Interrupted: "Mae'r lawrlwythiad yn dal wedi torri ar draws."
+  Still Paused: "Mae'r lawrlwythiad yn dal wedi'i oedi."
+  Working: "Wrthi'n gweithio…"
 Channels:
   Load More Channels: "Llwytho mwy o sianeli"
   Activity: Gweithgarwch
@@ -3819,6 +3842,8 @@ Platforms:
     Upload: "Uwchlwythiadau"
   Anonymous: "Dienw"
   Category Name Unavailable: Nid yw enw'r categori ar gael
+  Load Error Generic: "Doedd dim modd llwytho'r dudalen hon."
+  Episode Number: "Pennod {number}"
 YouTube Account:
   "{author} replied to {commentAuthor}": "Atebodd {author} {commentAuthor}"
   Like: "Hoffi"

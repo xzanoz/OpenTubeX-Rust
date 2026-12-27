@@ -2701,6 +2701,17 @@ Video:
     Hide Video: Nascondi video
     Cast Empty: "Nessun dispositivo ancora elencato. Aggiorna per cercare nella tua rete."
     Cast No Devices Found: "Nessun dispositivo trovato. Aggiorna per cercare di nuovo."
+    Cast Refresh Status: "Aggiorna lo stato della trasmissione"
+    Cast Searching: "Ricerca di dispositivi…"
+    Cast Starting: "Avvio della trasmissione…"
+    Cast Unavailable: "La trasmissione non è disponibile nella versione web. Usa l'app desktop per trasmettere a un dispositivo sulla tua rete."
+    Mute: "Disattiva audio"
+    Pause: "Pausa"
+    Play: "Riproduci"
+    Seek Back: "Indietro di 10 secondi"
+    Seek Forward: "Avanti di 10 secondi"
+    Unmute: "Attiva audio"
+    Volume: "Volume"
   External Media:
     Open Local Network Link: "Aprire {url}? Questo link punta a questo computer o alla tua rete locale."
     Dislikes: "Non mi piace | Non mi piace | Non mi piace"
@@ -3414,6 +3425,7 @@ Downloads:
     Empty: 'yt-dlp non ha ancora stampato nulla.'
     Unavailable: 'Questo log non è più disponibile. OpenTubeX conserva i log solo fino alla chiusura.'
     Copied: 'Log copiato'
+    Hide: "Nascondi log"
   Queued: In coda
   Queued Position: In coda, posizione {position}
   Paused: In pausa
@@ -3455,6 +3467,17 @@ Downloads:
   Remove File Failed: Impossibile rimuovere il file scaricato.
   Removed Listened Episode: Download di "{title}" rimosso dopo l'ascolto
   Removed Watched Video: Download di "{title}" rimosso dopo la visione
+  File Actions Unavailable: "Non disponibile nella versione web; richiede l'app desktop."
+  File Actions Unavailable Note: "Riprendi, Mostra log, Mostra nella cartella e Rimuovi file richiedono l'app desktop e non sono disponibili nella versione web."
+  File Removed: "File rimosso."
+  Interrupted: "Interrotto"
+  No Such Download: "La shell non ha alcun download con quell'id."
+  Opened In Folder: "Aperto nel gestore file."
+  Remove File Confirm: "Rimuovere il file scaricato dal disco? Questa azione non può essere annullata."
+  Resume Requested: "Ripresa richiesta. Continuerà quando si libererà uno slot di download."
+  Still Interrupted: "Il download è ancora interrotto."
+  Still Paused: "Il download è ancora in pausa."
+  Working: "In corso…"
 Channels:
   Load More Channels: "Carica altri canali"
   Activity: Attività
@@ -3780,6 +3803,8 @@ Platforms:
     Upload: "Caricamenti"
   Anonymous: "Anonimo"
   Category Name Unavailable: Nome della categoria non disponibile
+  Load Error Generic: "Impossibile caricare questa pagina."
+  Episode Number: "Episodio {number}"
 YouTube Account:
   "{author} replied to {commentAuthor}": "{author} ha risposto a {commentAuthor}"
   Like: "Mi piace"

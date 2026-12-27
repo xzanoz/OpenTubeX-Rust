@@ -2733,6 +2733,17 @@ Video:
     Hide Video: Videonu gizlət
     Cast Empty: "Hələ heç bir cihaz siyahıda yoxdur. Şəbəkənizi axtarmaq üçün yeniləyin."
     Cast No Devices Found: "Cihaz tapılmadı. Yenidən axtarmaq üçün yeniləyin."
+    Cast Refresh Status: "Yayım vəziyyətini yenilə"
+    Cast Searching: "Cihazlar axtarılır…"
+    Cast Starting: "Yayım başladılır…"
+    Cast Unavailable: "Yayım veb versiyasında mövcud deyil. Şəbəkənizdəki cihaza yayımlamaq üçün masaüstü tətbiqindən istifadə edin."
+    Mute: "Səsi bağla"
+    Pause: "Fasilə"
+    Play: "Oynat"
+    Seek Back: "10 saniyə geri"
+    Seek Forward: "10 saniyə irəli"
+    Unmute: "Səsi aç"
+    Volume: "Səs səviyyəsi"
   External Media:
     Open Local Network Link: "{url} açılsın? Bu keçid bu kompüterə və ya yerli şəbəkənizə yönəlir."
     Dislikes: "Bəyənməmə | Bəyənməmə"
@@ -3447,6 +3458,7 @@ Downloads:
     Empty: 'yt-dlp hələ heç nə çap etməyib.'
     Unavailable: 'Bu jurnal artıq əlçatan deyil. OpenTubeX jurnalları yalnız bağlanana qədər saxlayır.'
     Copied: 'Jurnal kopyalandı'
+    Hide: "Jurnalı gizlət"
   Queued: Növbədədir
   Queued Position: Növbədədir, mövqe {position}
   Paused: Dayandırılıb
@@ -3488,6 +3500,17 @@ Downloads:
   Remove File Failed: Endirilmiş fayl silinə bilmədi.
   Removed Listened Episode: '"{title}" dinlənildikdən sonra yükləməsi silindi'
   Removed Watched Video: '"{title}" baxıldıqdan sonra yükləməsi silindi'
+  File Actions Unavailable: "Veb versiyasında mövcud deyil; bunun üçün masaüstü tətbiqi lazımdır."
+  File Actions Unavailable Note: "Davam etdirmək, Jurnalı göstərmək, Qovluqda göstərmək və Faylı silmək üçün masaüstü tətbiqi lazımdır və bunlar veb versiyasında mövcud deyil."
+  File Removed: "Fayl silindi."
+  Interrupted: "Kəsilib"
+  No Such Download: "Shell-də bu id ilə endirmə yoxdur."
+  Opened In Folder: "Fayl menecerində açıldı."
+  Remove File Confirm: "Endirilmiş fayl diskdən silinsin? Bunu geri qaytarmaq olmaz."
+  Resume Requested: "Davam etdirmək tələb olundu. Endirmə yeri boşaldıqda davam edəcək."
+  Still Interrupted: "Endirmə hələ də kəsilib."
+  Still Paused: "Endirmə hələ də dayandırılıb."
+  Working: "İşləyir…"
 Theme Discovery:
   Discover Themes: Mövzuları kəşf et
   Refresh: Yenilə
@@ -3789,6 +3812,8 @@ Platforms:
     Upload: "Yükləmələr"
   Anonymous: "Anonim"
   Category Name Unavailable: Kateqoriya adı mövcud deyil
+  Load Error Generic: "Bu səhifə yüklənə bilmədi."
+  Episode Number: "Epizod {number}"
 YouTube Account:
   "{author} replied to {commentAuthor}": "{author} {commentAuthor} istifadəçisinə cavab verdi"
   Like: "Bəyən"

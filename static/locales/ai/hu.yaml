@@ -2701,6 +2701,17 @@ Video:
     Hide Video: Videó elrejtése
     Cast Empty: "Még nincsenek eszközök a listában. Frissítsen a hálózat kereséséhez."
     Cast No Devices Found: "Nem találhatók eszközök. Frissítsen az újbóli kereséshez."
+    Cast Refresh Status: "Az átküldés állapotának frissítése"
+    Cast Searching: "Eszközök keresése…"
+    Cast Starting: "Átküldés indítása…"
+    Cast Unavailable: "Az átküldés nem érhető el a webes verzióban. Használja az asztali alkalmazást a hálózatán lévő eszközre való átküldéshez."
+    Mute: "Némítás"
+    Pause: "Szünet"
+    Play: "Lejátszás"
+    Seek Back: "Vissza 10 másodpercet"
+    Seek Forward: "Előre 10 másodpercet"
+    Unmute: "Némítás feloldása"
+    Volume: "Hangerő"
   External Media:
     Open Local Network Link: "Megnyitod a(z) {url} címet? Ez a hivatkozás erre a számítógépre vagy a helyi hálózatodra mutat."
     Dislikes: "Nemtetszés | Nemtetszés"
@@ -3415,6 +3426,7 @@ Downloads:
     Empty: 'A yt-dlp még nem írt ki semmit.'
     Unavailable: 'Ez a napló már nem érhető el. Az OpenTubeX csak a bezárásáig őrzi meg a naplókat.'
     Copied: 'Napló kimásolva'
+    Hide: "Napló elrejtése"
   Queued: Várólistán
   Queued Position: Várólistán, {position}. hely
   Paused: Szüneteltetve
@@ -3456,6 +3468,17 @@ Downloads:
   Remove File Failed: A letöltött fájl nem távolítható el.
   Removed Listened Episode: „{title}” letöltése meghallgatás után eltávolítva
   Removed Watched Video: „{title}” letöltése megtekintés után eltávolítva
+  File Actions Unavailable: "A webes verzióban nem érhető el; ehhez az asztali alkalmazás szükséges."
+  File Actions Unavailable Note: "A folytatáshoz, a napló megjelenítéséhez, a mappában való megjelenítéshez és a fájl eltávolításához az asztali alkalmazás szükséges, és ezek nem érhetők el a webes verzióban."
+  File Removed: "A fájl eltávolítva."
+  Interrupted: "Megszakadt"
+  No Such Download: "A shellben nincs ilyen id-jű letöltés."
+  Opened In Folder: "Megnyitva a fájlkezelőben."
+  Remove File Confirm: "Eltávolítja a letöltött fájlt a lemezről? Ez nem vonható vissza."
+  Resume Requested: "Folytatás kérve. Akkor folytatódik, ha felszabadul egy letöltési hely."
+  Still Interrupted: "A letöltés még mindig megszakadt."
+  Still Paused: "A letöltés még mindig szüneteltetve van."
+  Working: "Dolgozik…"
 Channels:
   Load More Channels: "További csatornák betöltése"
   Activity: Aktivitás
@@ -3781,6 +3804,8 @@ Platforms:
     Upload: "Feltöltések"
   Anonymous: "Névtelen"
   Category Name Unavailable: A kategória neve nem érhető el
+  Load Error Generic: "Ezt az oldalt nem sikerült betölteni."
+  Episode Number: "Epizód {number}"
 YouTube Account:
   "{author} replied to {commentAuthor}": "{author} válaszolt {commentAuthor} hozzászólására"
   Like: "Tetszik"

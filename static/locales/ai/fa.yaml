@@ -2791,6 +2791,17 @@ Video:
     Hide Video: پنهان کردن ویدیو
     Cast Empty: "هنوز دستگاهی در فهرست نیست. برای جستجوی شبکه خود تازه‌سازی کنید."
     Cast No Devices Found: "دستگاهی پیدا نشد. برای جستجوی دوباره تازه‌سازی کنید."
+    Cast Refresh Status: "تازه‌سازی وضعیت پخش"
+    Cast Searching: "در حال جستجوی دستگاه‌ها…"
+    Cast Starting: "در حال شروع پخش…"
+    Cast Unavailable: "پخش در نسخه وب در دسترس نیست. برای پخش به دستگاهی در شبکه خود از برنامه دسکتاپ استفاده کنید."
+    Mute: "بی‌صدا کردن"
+    Pause: "توقف"
+    Play: "پخش"
+    Seek Back: "۱۰ ثانیه عقب"
+    Seek Forward: "۱۰ ثانیه جلو"
+    Unmute: "لغو بی‌صدا"
+    Volume: "بلندی صدا"
   Watch:
     'Remaining preroll-ad time: {remindingTimeSeconds}s': 'زمان باقی‌ماندهٔ تبلیغ پیش از پخش: {remindingTimeSeconds}s'
     'Remaining SABR backoff time: {remindingTimeSeconds}s': 'زمان باقی‌ماندهٔ وقفهٔ SABR: {remindingTimeSeconds}s'
@@ -3521,6 +3532,7 @@ Downloads:
     Empty: 'yt-dlp هنوز چیزی چاپ نکرده است.'
     Unavailable: 'این گزارش دیگر در دسترس نیست. OpenTubeX گزارش‌ها را فقط تا زمان بسته‌شدن نگه می‌دارد.'
     Copied: 'گزارش کپی شد'
+    Hide: "پنهان کردن گزارش"
   Queued: در صف
   Queued Position: در صف، جایگاه {position}
   Paused: در حالت مکث
@@ -3562,6 +3574,17 @@ Downloads:
   Remove File Failed: حذف فایل بارگیری‌شده ممکن نشد.
   Removed Listened Episode: دانلود «{title}» پس از گوش دادن به آن حذف شد
   Removed Watched Video: دانلود «{title}» پس از تماشای آن حذف شد
+  File Actions Unavailable: "در نسخه وب در دسترس نیست؛ این کار به برنامه دسکتاپ نیاز دارد."
+  File Actions Unavailable Note: "ادامه، نمایش گزارش، نمایش در پوشه و حذف فایل به برنامه دسکتاپ نیاز دارند و در نسخه وب در دسترس نیستند."
+  File Removed: "فایل حذف شد."
+  Interrupted: "قطع شده"
+  No Such Download: "shell هیچ بارگیری با آن id ندارد."
+  Opened In Folder: "در مدیر فایل باز شد."
+  Remove File Confirm: "فایل بارگیری‌شده از دیسک حذف شود؟ این کار قابل بازگشت نیست."
+  Resume Requested: "درخواست ادامه ثبت شد. وقتی جای بارگیری خالی شود ادامه می‌یابد."
+  Still Interrupted: "بارگیری هنوز قطع شده است."
+  Still Paused: "بارگیری هنوز در حالت مکث است."
+  Working: "در حال کار…"
 Channels:
   Load More Channels: "بارگیری کانال‌های بیشتر"
   Activity: فعالیت
@@ -3878,6 +3901,8 @@ Platforms:
     Upload: "آپلودها"
   Anonymous: "ناشناس"
   Category Name Unavailable: نام دسته در دسترس نیست
+  Load Error Generic: "بارگیری این صفحه ممکن نشد."
+  Episode Number: "قسمت {number}"
 YouTube Account:
   "{author} replied to {commentAuthor}": "{author} به {commentAuthor} پاسخ داد"
   Like: "پسندیدن"

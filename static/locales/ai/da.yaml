@@ -2777,6 +2777,17 @@ Video:
     Hide Video: Skjul video
     Cast Empty: "Ingen enheder på listen endnu. Opdater for at søge på dit netværk."
     Cast No Devices Found: "Ingen enheder fundet. Opdater for at søge igen."
+    Cast Refresh Status: "Opdater caststatus"
+    Cast Searching: "Søger efter enheder…"
+    Cast Starting: "Starter cast…"
+    Cast Unavailable: "Cast er ikke tilgængelig i webversionen. Brug desktopappen til at caste til en enhed på dit netværk."
+    Mute: "Slå lyden fra"
+    Pause: "Pause"
+    Play: "Afspil"
+    Seek Back: "Spol 10 sekunder tilbage"
+    Seek Forward: "Spol 10 sekunder frem"
+    Unmute: "Slå lyden til"
+    Volume: "Lydstyrke"
   Watch:
     'Remaining preroll-ad time: {remindingTimeSeconds}s': 'Resterende tid for preroll-annonce: {remindingTimeSeconds}s'
     'Remaining SABR backoff time: {remindingTimeSeconds}s': 'Resterende SABR-ventetid: {remindingTimeSeconds}s'
@@ -3510,6 +3521,7 @@ Downloads:
     Empty: 'yt-dlp har ikke udskrevet noget endnu.'
     Unavailable: 'Denne log er ikke længere tilgængelig. OpenTubeX beholder kun logge, indtil appen lukkes.'
     Copied: 'Log kopieret'
+    Hide: "Skjul log"
   Queued: I kø
   Queued Position: I kø på placering {position}
   Paused: Sat på pause
@@ -3551,6 +3563,17 @@ Downloads:
   Remove File Failed: Den downloadede fil kunne ikke fjernes.
   Removed Listened Episode: Downloadet af "{title}" blev fjernet, efter du lyttede til den
   Removed Watched Video: Downloadet af "{title}" blev fjernet, efter du så den
+  File Actions Unavailable: "Ikke tilgængelig i webversionen; dette kræver desktopappen."
+  File Actions Unavailable Note: "Fortsæt, Vis log, Vis i mappe og Fjern fil kræver desktopappen og er ikke tilgængelige i webversionen."
+  File Removed: "Filen er fjernet."
+  Interrupted: "Afbrudt"
+  No Such Download: "Shellen har ingen download med det id."
+  Opened In Folder: "Åbnet i filhåndteringen."
+  Remove File Confirm: "Fjern den downloadede fil fra disken? Dette kan ikke fortrydes."
+  Resume Requested: "Fortsættelse anmodet. Den fortsætter, når der er en ledig downloadplads."
+  Still Interrupted: "Downloaden er stadig afbrudt."
+  Still Paused: "Downloaden er stadig sat på pause."
+  Working: "Arbejder…"
 Channels:
   Load More Channels: "Indlæs flere kanaler"
   Activity: Aktivitet
@@ -3877,6 +3900,8 @@ Platforms:
     Upload: "Uploads"
   Anonymous: "Anonym"
   Category Name Unavailable: Kategorinavnet er ikke tilgængeligt
+  Load Error Generic: "Denne side kunne ikke indlæses."
+  Episode Number: "Episode {number}"
 YouTube Account:
   "{author} replied to {commentAuthor}": "{author} svarede {commentAuthor}"
   Like: "Synes godt om"

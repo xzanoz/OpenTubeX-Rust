@@ -2711,6 +2711,17 @@ Video:
     Hide Video: Ezkutatu bideoa
     Cast Empty: "Oraindik ez dago gailurik zerrendan. Freskatu sarea bilatzeko."
     Cast No Devices Found: "Ez da gailurik aurkitu. Freskatu berriro bilatzeko."
+    Cast Refresh Status: "Freskatu igorpenaren egoera"
+    Cast Searching: "Gailuak bilatzen…"
+    Cast Starting: "Igorpena hasten…"
+    Cast Unavailable: "Igorpena ez dago erabilgarri web bertsioan. Erabili mahaigaineko aplikazioa zure sareko gailu batera igortzeko."
+    Mute: "Mututu"
+    Pause: "Pausatu"
+    Play: "Erreproduzitu"
+    Seek Back: "10 segundo atzera"
+    Seek Forward: "10 segundo aurrera"
+    Unmute: "Kendu mututasuna"
+    Volume: "Bolumena"
   External Media:
     Open Local Network Link: "{url} ireki? Esteka honek ordenagailu honetara edo zure sare lokalera darama."
     Dislikes: "Desatsegitea | Desatsegiteak"
@@ -3424,6 +3435,7 @@ Downloads:
     Empty: 'yt-dlp-k ez du oraindik ezer idatzi.'
     Unavailable: 'Erregistro hau ez dago eskuragarri jada. OpenTubeXek erregistroak itxi arte bakarrik gordetzen ditu.'
     Copied: 'Erregistroa kopiatu da'
+    Hide: "Ezkutatu erregistroa"
   Queued: Ilaran
   Queued Position: Ilaran, {position}. kokapenean
   Paused: Pausatuta
@@ -3465,6 +3477,17 @@ Downloads:
   Remove File Failed: Ezin izan da deskargatutako fitxategia kendu.
   Removed Listened Episode: '"{title}" atalaren deskarga kendu da entzun ondoren'
   Removed Watched Video: '"{title}" ikusi ondoren, haren deskarga kendu da'
+  File Actions Unavailable: "Ez dago erabilgarri web bertsioan; horretarako mahaigaineko aplikazioa behar da."
+  File Actions Unavailable Note: "Jarraitu, Erakutsi erregistroa, Erakutsi karpetan eta Kendu fitxategia funtzioetarako mahaigaineko aplikazioa behar da, eta ez daude erabilgarri web bertsioan."
+  File Removed: "Fitxategia kendu da."
+  Interrupted: "Etena"
+  No Such Download: "Shellak ez du id horrekin deskargarik."
+  Opened In Folder: "Fitxategi-kudeatzailean ireki da."
+  Remove File Confirm: "Kendu deskargatutako fitxategia diskotik? Ezin da hau desegin."
+  Resume Requested: "Jarraitzeko eskaera egin da. Deskarga-leku bat libre dagoenean jarraituko du."
+  Still Interrupted: "Deskarga etenik dago oraindik."
+  Still Paused: "Deskarga pausatuta dago oraindik."
+  Working: "Lanean…"
 Channels:
   Load More Channels: "Kargatu kanal gehiago"
   Activity: Jarduera
@@ -3790,6 +3813,8 @@ Platforms:
     Upload: "Igoerak"
   Anonymous: "Anonimoa"
   Category Name Unavailable: Kategoriaren izena ez dago erabilgarri
+  Load Error Generic: "Ezin izan da orri hau kargatu."
+  Episode Number: "Atala {number}"
 YouTube Account:
   "{author} replied to {commentAuthor}": "{author}(e)k {commentAuthor}(r)i erantzun dio"
   Like: "Atsegin dut"

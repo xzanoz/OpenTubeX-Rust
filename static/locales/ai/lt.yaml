@@ -3092,6 +3092,17 @@ Video:
     Hide Video: Slėpti vaizdo įrašą
     Cast Empty: "Įrenginių sąraše dar nėra. Įkelkite iš naujo, kad ieškotumėte tinkle."
     Cast No Devices Found: "Įrenginių nerasta. Įkelkite iš naujo, kad ieškotumėte dar kartą."
+    Cast Refresh Status: "Atnaujinti transliacijos būseną"
+    Cast Searching: "Ieškoma įrenginių…"
+    Cast Starting: "Pradedama transliacija…"
+    Cast Unavailable: "Transliacija negalima žiniatinklio versijoje. Norėdami transliuoti į įrenginį savo tinkle, naudokite darbalaukio programą."
+    Mute: "Nutildyti"
+    Pause: "Pristabdyti"
+    Play: "Groti"
+    Seek Back: "Atgal 10 sekundžių"
+    Seek Forward: "Pirmyn 10 sekundžių"
+    Unmute: "Įjungti garsą"
+    Volume: "Garsumas"
   Watch:
     'Remaining preroll-ad time: {remindingTimeSeconds}s': 'Reklamos prieš vaizdo įrašą likęs laikas: {remindingTimeSeconds} s'
     'Remaining SABR backoff time: {remindingTimeSeconds}s': 'Likęs SABR delsos laikas: {remindingTimeSeconds} s'
@@ -3926,6 +3937,7 @@ Downloads:
     Empty: 'yt-dlp dar nieko neišvedė.'
     Unavailable: 'Šis žurnalas nebepasiekiamas. „OpenTubeX“ saugo žurnalus tik iki uždarymo.'
     Copied: 'Žurnalas nukopijuotas'
+    Hide: "Slėpti žurnalą"
   Queued: Eilėje
   Queued Position: Eilėje, vieta {position}
   Paused: Pristabdyta
@@ -3967,6 +3979,17 @@ Downloads:
   Remove File Failed: Nepavyko pašalinti atsisiųsto failo.
   Removed Listened Episode: „{title}“ atsisiuntimas pašalintas jums jį išklausius
   Removed Watched Video: „{title}“ atsisiuntimas pašalintas jums jį peržiūrėjus
+  File Actions Unavailable: "Negalima žiniatinklio versijoje; tam reikia darbalaukio programos."
+  File Actions Unavailable Note: "Tęsimui, žurnalo rodymui, rodymui aplanke ir failo pašalinimui reikia darbalaukio programos, ir jie negalimi žiniatinklio versijoje."
+  File Removed: "Failas pašalintas."
+  Interrupted: "Nutraukta"
+  No Such Download: "Shell neturi atsisiuntimo su tuo id."
+  Opened In Folder: "Atidaryta failų tvarkyklėje."
+  Remove File Confirm: "Pašalinti atsisiųstą failą iš disko? To negalima atšaukti."
+  Resume Requested: "Paprašyta tęsti. Bus tęsiama, kai atsiras laisva atsisiuntimo vieta."
+  Still Interrupted: "Atsisiuntimas vis dar nutrauktas."
+  Still Paused: "Atsisiuntimas vis dar pristabdytas."
+  Working: "Dirbama…"
 Channels:
   Load More Channels: "Įkelti daugiau kanalų"
   Activity: Aktyvumas
@@ -4283,6 +4306,8 @@ Platforms:
     Upload: "Įkėlimai"
   Anonymous: "Anonimas"
   Category Name Unavailable: Kategorijos pavadinimas nepasiekiamas
+  Load Error Generic: "Nepavyko įkelti šio puslapio."
+  Episode Number: "Serija {number}"
 YouTube Account:
   "{author} replied to {commentAuthor}": "{author} atsakė naudotojui {commentAuthor}"
   Like: "Patinka"

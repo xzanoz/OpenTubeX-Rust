@@ -2792,6 +2792,17 @@ Video:
     Hide Video: Схаваць відэа
     Cast Empty: "Пакуль няма прылад у спісе. Абнавіце, каб пашукаць у вашай сетцы."
     Cast No Devices Found: "Прылады не знойдзены. Абнавіце, каб пашукаць зноў."
+    Cast Refresh Status: "Абнавіць стан трансляцыі"
+    Cast Searching: "Пошук прылад…"
+    Cast Starting: "Пачатак трансляцыі…"
+    Cast Unavailable: "Трансляцыя недаступная ў вэб-версіі. Выкарыстоўвайце праграму для настольнага камп'ютара, каб трансляваць на прыладу ў вашай сетцы."
+    Mute: "Выключыць гук"
+    Pause: "Паўза"
+    Play: "Гуляць"
+    Seek Back: "Назад на 10 секунд"
+    Seek Forward: "Наперад на 10 секунд"
+    Unmute: "Уключыць гук"
+    Volume: "Гучнасць"
   Watch:
     'Remaining preroll-ad time: {remindingTimeSeconds}s': 'Да канца рэкламы перад відэа: {remindingTimeSeconds} с'
     'Remaining SABR backoff time: {remindingTimeSeconds}s': 'Да паўторнай спробы SABR: {remindingTimeSeconds} с'
@@ -3525,6 +3536,7 @@ Downloads:
     Empty: 'yt-dlp яшчэ нічога не вывеў.'
     Unavailable: 'Гэты журнал больш недаступны. OpenTubeX захоўвае журналы толькі да закрыцця.'
     Copied: 'Журнал скапіраваны'
+    Hide: "Схаваць журнал"
   Queued: У чарзе
   Queued Position: У чарзе, пазіцыя {position}
   Paused: Прыпынена
@@ -3566,6 +3578,17 @@ Downloads:
   Remove File Failed: Не ўдалося выдаліць спампаваны файл.
   Removed Listened Episode: Спампоўка «{title}» выдалена пасля праслухоўвання
   Removed Watched Video: Спампоўка «{title}» выдалена пасля прагляду
+  File Actions Unavailable: "Недаступна ў вэб-версіі; для гэтага патрэбна праграма для настольнага камп'ютара."
+  File Actions Unavailable Note: "Для працягу, паказу журнала, паказу ў папцы і выдалення файла патрэбна праграма для настольнага камп'ютара, і яны недаступныя ў вэб-версіі."
+  File Removed: "Файл выдалены."
+  Interrupted: "Перарвана"
+  No Such Download: "У shell няма спампоўвання з такім id."
+  Opened In Folder: "Адкрыта ў файлавым менеджэры."
+  Remove File Confirm: "Выдаліць спампаваны файл з дыска? Гэта нельга адмяніць."
+  Resume Requested: "Запытана працягненне. Яно працягнецца, калі вызваліцца месца для спампоўвання."
+  Still Interrupted: "Спампоўванне ўсё яшчэ перапынена."
+  Still Paused: "Спампоўванне ўсё яшчэ прыпынена."
+  Working: "Працуе…"
 Channels:
   Load More Channels: "Загрузіць больш каналаў"
   Activity: Актыўнасць
@@ -3882,6 +3905,8 @@ Platforms:
     Upload: "Загрузкі"
   Anonymous: "Ананімна"
   Category Name Unavailable: Назва катэгорыі недаступная
+  Load Error Generic: "Не ўдалося загрузіць гэтую старонку."
+  Episode Number: "Эпізод {number}"
 YouTube Account:
   "{author} replied to {commentAuthor}": "{author} адказаў карыстальніку {commentAuthor}"
   Like: "Падабаецца"

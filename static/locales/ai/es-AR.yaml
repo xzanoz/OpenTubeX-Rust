@@ -3085,6 +3085,17 @@ Video:
     Hide Video: Ocultar video
     Cast Empty: "Todavía no hay dispositivos en la lista. Actualizá para buscar en tu red."
     Cast No Devices Found: "No se encontraron dispositivos. Actualizá para buscar de nuevo."
+    Cast Refresh Status: "Actualizar el estado de transmisión"
+    Cast Searching: "Buscando dispositivos…"
+    Cast Starting: "Iniciando la transmisión…"
+    Cast Unavailable: "La transmisión no está disponible en la versión web. Usá la aplicación de escritorio para transmitir a un dispositivo de tu red."
+    Mute: "Silenciar"
+    Pause: "Pausar"
+    Play: "Reproducir"
+    Seek Back: "Retroceder 10 segundos"
+    Seek Forward: "Avanzar 10 segundos"
+    Unmute: "Activar sonido"
+    Volume: "Volumen"
   Watch:
     'Remaining preroll-ad time: {remindingTimeSeconds}s': 'Tiempo restante previo al anuncio: {remindingTimeSeconds} s'
     'Remaining SABR backoff time: {remindingTimeSeconds}s': 'Tiempo restante de retroceso de SABR: {remindingTimeSeconds} s'
@@ -3991,6 +4002,7 @@ Downloads:
     Empty: 'yt-dlp todavía no mostró nada.'
     Unavailable: 'Este registro ya no está disponible. OpenTubeX conserva los registros solo hasta que se cierra.'
     Copied: 'Registro copiado'
+    Hide: "Ocultar registro"
   Queued: En cola
   Queued Position: En cola, posición {position}
   Paused: En pausa
@@ -4032,6 +4044,17 @@ Downloads:
   Remove File Failed: No se pudo eliminar el archivo descargado.
   Removed Listened Episode: Se quitó la descarga de «{title}» después de que lo escuchaste
   Removed Watched Video: Se quitó la descarga de «{title}» después de que lo viste
+  File Actions Unavailable: "No está disponible en la versión web; esto necesita la aplicación de escritorio."
+  File Actions Unavailable Note: "Reanudar, Mostrar registro, Mostrar en la carpeta y Eliminar archivo necesitan la aplicación de escritorio y no están disponibles en la versión web."
+  File Removed: "Archivo eliminado."
+  Interrupted: "Interrumpida"
+  No Such Download: "El shell no tiene ninguna descarga con ese id."
+  Opened In Folder: "Se abrió en el administrador de archivos."
+  Remove File Confirm: "¿Eliminar del disco el archivo descargado? Esto no se puede deshacer."
+  Resume Requested: "Reanudación solicitada. Continuará cuando haya un espacio de descarga libre."
+  Still Interrupted: "La descarga sigue interrumpida."
+  Still Paused: "La descarga sigue en pausa."
+  Working: "Trabajando…"
 Channels:
   Load More Channels: "Cargar más canales"
   Activity: Actividad
@@ -4348,6 +4371,8 @@ Platforms:
     Upload: "Subidos"
   Anonymous: "Anónimo"
   Category Name Unavailable: Nombre de la categoría no disponible
+  Load Error Generic: "No se pudo cargar esta página."
+  Episode Number: "Episodio {number}"
 YouTube Account:
   "{author} replied to {commentAuthor}": "{author} respondió a {commentAuthor}"
   Like: "Me gusta"

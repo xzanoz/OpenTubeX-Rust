@@ -2004,6 +2004,17 @@ Video:
     Hide Video: Ukryj wideo
     Cast Empty: "Nie ma jeszcze żadnych urządzeń na liście. Odśwież, aby przeszukać sieć."
     Cast No Devices Found: "Nie znaleziono urządzeń. Odśwież, aby wyszukać ponownie."
+    Cast Refresh Status: "Odśwież stan przesyłania"
+    Cast Searching: "Wyszukiwanie urządzeń…"
+    Cast Starting: "Rozpoczynanie przesyłania…"
+    Cast Unavailable: "Przesyłanie nie jest dostępne w wersji internetowej. Użyj aplikacji komputerowej, aby przesyłać do urządzenia w swojej sieci."
+    Mute: "Wycisz"
+    Pause: "Wstrzymaj"
+    Play: "Odtwórz"
+    Seek Back: "Cofnij o 10 sekund"
+    Seek Forward: "Przewiń o 10 sekund"
+    Unmute: "Wyłącz wyciszenie"
+    Volume: "Głośność"
   External Media:
     Open Local Network Link: "Otworzyć {url}? Ten link prowadzi do tego komputera lub Twojej sieci lokalnej."
     Dislikes: "Niepolubienie | Niepolubienia | Niepolubień"
@@ -2554,6 +2565,7 @@ Downloads:
     Empty: 'yt-dlp nie wyświetlił jeszcze niczego.'
     Unavailable: 'Ten dziennik nie jest już dostępny. OpenTubeX przechowuje dzienniki tylko do zamknięcia.'
     Copied: 'Skopiowano dziennik'
+    Hide: "Ukryj dziennik"
   Queued: W kolejce
   Queued Position: W kolejce, pozycja {position}
   Paused: Wstrzymano
@@ -2584,6 +2596,17 @@ Downloads:
   Remove File Failed: Nie można usunąć pobranego pliku.
   Removed Listened Episode: Usunięto pobrany odcinek „{title}” po wysłuchaniu
   Removed Watched Video: Usunięto pobrany plik „{title}” po obejrzeniu
+  File Actions Unavailable: "Niedostępne w wersji internetowej; wymaga aplikacji komputerowej."
+  File Actions Unavailable Note: "Wznawianie, pokazywanie dziennika, pokazywanie w folderze i usuwanie pliku wymagają aplikacji komputerowej i nie są dostępne w wersji internetowej."
+  File Removed: "Plik usunięty."
+  Interrupted: "Przerwano"
+  No Such Download: "Shell nie ma pobierania o tym id."
+  Opened In Folder: "Otwarto w menedżerze plików."
+  Remove File Confirm: "Usunąć pobrany plik z dysku? Tego nie można cofnąć."
+  Resume Requested: "Poproszono o wznowienie. Będzie kontynuowane, gdy zwolni się miejsce na pobieranie."
+  Still Interrupted: "Pobieranie jest nadal przerwane."
+  Still Paused: "Pobieranie jest nadal wstrzymane."
+  Working: "Trwa praca…"
 Playlist:
   Jump to Current Video: "Przejdź do bieżącego filmu"
   Sort Loading Progress: "Wczytywanie filmów do sortowania: {loaded} z {total}"
@@ -3031,6 +3054,8 @@ Platforms:
     Upload: "Przesłane"
   Anonymous: "Anonimowy"
   Category Name Unavailable: Nazwa kategorii jest niedostępna
+  Load Error Generic: "Nie udało się wczytać tej strony."
+  Episode Number: "Odcinek {number}"
 YouTube Account:
   "{author} replied to {commentAuthor}": "{author} odpowiada użytkownikowi {commentAuthor}"
   Like: "Podoba mi się"

@@ -2667,6 +2667,17 @@ Video:
     Hide Video: Скрыть видео
     Cast Empty: "Устройства пока не перечислены. Обновите, чтобы поискать в вашей сети."
     Cast No Devices Found: "Устройства не найдены. Обновите, чтобы поискать снова."
+    Cast Refresh Status: "Обновить состояние трансляции"
+    Cast Searching: "Поиск устройств…"
+    Cast Starting: "Запуск трансляции…"
+    Cast Unavailable: "Трансляция недоступна в веб-версии. Используйте приложение для компьютера, чтобы транслировать на устройство в вашей сети."
+    Mute: "Отключить звук"
+    Pause: "Пауза"
+    Play: "Воспроизвести"
+    Seek Back: "Назад на 10 секунд"
+    Seek Forward: "Вперёд на 10 секунд"
+    Unmute: "Включить звук"
+    Volume: "Громкость"
   External Media:
     Open Local Network Link: "Открыть {url}? Эта ссылка ведёт на этот компьютер или в вашу локальную сеть."
     Dislikes: "Дизлайк | Дизлайки | Дизлайков"
@@ -3379,6 +3390,7 @@ Downloads:
     Empty: 'yt-dlp пока ничего не вывел.'
     Unavailable: 'Этот журнал больше недоступен. OpenTubeX хранит журналы только до закрытия.'
     Copied: 'Журнал скопирован'
+    Hide: "Скрыть журнал"
   Queued: В очереди
   Queued Position: В очереди, позиция {position}
   Paused: Приостановлена
@@ -3420,6 +3432,17 @@ Downloads:
   Remove File Failed: Не удалось удалить скачанный файл.
   Removed Listened Episode: Загрузка «{title}» удалена после прослушивания
   Removed Watched Video: Загрузка «{title}» удалена после просмотра
+  File Actions Unavailable: "Недоступно в веб-версии; для этого нужно приложение для компьютера."
+  File Actions Unavailable Note: "Для возобновления, показа журнала, показа в папке и удаления файла нужно приложение для компьютера, и они недоступны в веб-версии."
+  File Removed: "Файл удалён."
+  Interrupted: "Прервано"
+  No Such Download: "В shell нет загрузки с таким id."
+  Opened In Folder: "Открыто в файловом менеджере."
+  Remove File Confirm: "Удалить загруженный файл с диска? Это нельзя отменить."
+  Resume Requested: "Запрошено возобновление. Оно продолжится, когда освободится место для загрузки."
+  Still Interrupted: "Загрузка по-прежнему прервана."
+  Still Paused: "Загрузка по-прежнему приостановлена."
+  Working: "Работает…"
 Channels:
   Load More Channels: "Загрузить больше каналов"
   Activity: Активность
@@ -3749,6 +3772,8 @@ Platforms:
     Upload: "Загрузки"
   Anonymous: "Аноним"
   Category Name Unavailable: Название категории недоступно
+  Load Error Generic: "Не удалось загрузить эту страницу."
+  Episode Number: "Эпизод {number}"
 YouTube Account:
   "{author} replied to {commentAuthor}": "{author} ответил(а) пользователю {commentAuthor}"
   Like: "Нравится"

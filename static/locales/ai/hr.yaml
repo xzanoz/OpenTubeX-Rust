@@ -2729,6 +2729,17 @@ Video:
     Hide Video: Sakrij videozapis
     Cast Empty: "Još nema navedenih uređaja. Osvježite za pretraživanje mreže."
     Cast No Devices Found: "Nisu pronađeni uređaji. Osvježite za ponovno pretraživanje."
+    Cast Refresh Status: "Osvježi status emitiranja"
+    Cast Searching: "Traženje uređaja…"
+    Cast Starting: "Pokretanje emitiranja…"
+    Cast Unavailable: "Emitiranje nije dostupno u web verziji. Upotrijebite aplikaciju za računala za emitiranje na uređaj na vašoj mreži."
+    Mute: "Isključi zvuk"
+    Pause: "Pauziraj"
+    Play: "Reproduciraj"
+    Seek Back: "Natrag 10 sekundi"
+    Seek Forward: "Naprijed 10 sekundi"
+    Unmute: "Uključi zvuk"
+    Volume: "Glasnoća"
   Station: Postaja
   Playlist:
     Unavailable videos are hidden: '{count} nedostupan videozapis je skriven | {count} nedostupna videozapisa su skrivena | {count} nedostupnih videozapisa je skriveno'
@@ -3450,6 +3461,7 @@ Downloads:
     Empty: 'yt-dlp još nije ništa ispisao.'
     Unavailable: 'Ovaj zapisnik više nije dostupan. OpenTubeX čuva zapisnike samo dok se ne zatvori.'
     Copied: 'Zapisnik kopiran'
+    Hide: "Sakrij zapisnik"
   Queued: U redu čekanja
   Queued Position: U redu čekanja, položaj {position}
   Paused: Pauzirano
@@ -3491,6 +3503,17 @@ Downloads:
   Remove File Failed: Nije moguće ukloniti preuzetu datoteku.
   Removed Listened Episode: Preuzimanje „{title}” uklonjeno je nakon slušanja
   Removed Watched Video: Preuzimanje „{title}” uklonjeno je nakon gledanja
+  File Actions Unavailable: "Nije dostupno u web verziji; za to je potrebna aplikacija za računala."
+  File Actions Unavailable Note: "Nastavak, prikaz zapisnika, prikaz u mapi i uklanjanje datoteke zahtijevaju aplikaciju za računala i nisu dostupni u web verziji."
+  File Removed: "Datoteka je uklonjena."
+  Interrupted: "Prekinuto"
+  No Such Download: "Shell nema preuzimanje s tim id-om."
+  Opened In Folder: "Otvoreno u upravitelju datoteka."
+  Remove File Confirm: "Ukloniti preuzetu datoteku s diska? To se ne može poništiti."
+  Resume Requested: "Zatražen je nastavak. Nastavit će se kada se oslobodi mjesto za preuzimanje."
+  Still Interrupted: "Preuzimanje je i dalje prekinuto."
+  Still Paused: "Preuzimanje je i dalje pauzirano."
+  Working: "Radi…"
 Channels:
   Load More Channels: "Učitaj više kanala"
   Activity: Aktivnost
@@ -3815,6 +3838,8 @@ Platforms:
     Upload: "Učitano"
   Anonymous: "Anonimno"
   Category Name Unavailable: Naziv kategorije nije dostupan
+  Load Error Generic: "Ova se stranica nije mogla učitati."
+  Episode Number: "Epizoda {number}"
 YouTube Account:
   "{author} replied to {commentAuthor}": "{author} je odgovorio korisniku {commentAuthor}"
   Like: "Sviđa mi se"

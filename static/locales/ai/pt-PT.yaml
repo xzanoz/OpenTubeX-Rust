@@ -2695,6 +2695,17 @@ Video:
     Hide Video: Ocultar vídeo
     Cast Empty: "Ainda não há dispositivos listados. Recarregue para pesquisar a sua rede."
     Cast No Devices Found: "Nenhum dispositivo encontrado. Recarregue para pesquisar novamente."
+    Cast Refresh Status: "Atualizar o estado da transmissão"
+    Cast Searching: "A procurar dispositivos…"
+    Cast Starting: "A iniciar a transmissão…"
+    Cast Unavailable: "A transmissão não está disponível na versão web. Use a aplicação para computador para transmitir para um dispositivo na sua rede."
+    Mute: "Silenciar"
+    Pause: "Pausa"
+    Play: "Reproduzir"
+    Seek Back: "Recuar 10 segundos"
+    Seek Forward: "Avançar 10 segundos"
+    Unmute: "Ativar som"
+    Volume: "Volume"
   Station: Estação
   Playlist:
     Unavailable videos are hidden: 1 vídeo indisponível está oculto | {count} vídeos indisponíveis estão ocultos | {count} vídeos indisponíveis estão ocultos
@@ -3415,6 +3426,7 @@ Downloads:
     Empty: 'O yt-dlp ainda não imprimiu nada.'
     Unavailable: 'Este registo já não está disponível. O OpenTubeX mantém os registos apenas até ser fechado.'
     Copied: 'Registo copiado'
+    Hide: "Ocultar registo"
   Queued: Na fila
   Queued Position: Na fila, posição {position}
   Paused: Em pausa
@@ -3456,6 +3468,17 @@ Downloads:
   Remove File Failed: Não foi possível remover o ficheiro transferido.
   Removed Listened Episode: A transferência de "{title}" foi removida depois de a ouvir
   Removed Watched Video: A transferência de "{title}" foi removida depois de o ver
+  File Actions Unavailable: "Não disponível na versão web; isto requer a aplicação para computador."
+  File Actions Unavailable Note: "Retomar, Mostrar registo, Mostrar na pasta e Remover ficheiro requerem a aplicação para computador e não estão disponíveis na versão web."
+  File Removed: "Ficheiro removido."
+  Interrupted: "Interrompida"
+  No Such Download: "O shell não tem nenhuma descarga com esse id."
+  Opened In Folder: "Aberto no gestor de ficheiros."
+  Remove File Confirm: "Remover o ficheiro descarregado do disco? Isto não pode ser anulado."
+  Resume Requested: "Retoma solicitada. Continuará quando houver um lugar de descarga livre."
+  Still Interrupted: "A descarga continua interrompida."
+  Still Paused: "A descarga continua em pausa."
+  Working: "A trabalhar…"
 Channels:
   Load More Channels: "Carregar mais canais"
   Activity: Atividade
@@ -3772,6 +3795,8 @@ Platforms:
     Upload: "Carregamentos"
   Anonymous: "Anónimo"
   Category Name Unavailable: Nome da categoria indisponível
+  Load Error Generic: "Não foi possível carregar esta página."
+  Episode Number: "Episódio {number}"
 YouTube Account:
   "{author} replied to {commentAuthor}": "{author} respondeu a {commentAuthor}"
   Like: "Gosto"

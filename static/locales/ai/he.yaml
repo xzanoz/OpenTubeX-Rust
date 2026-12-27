@@ -2754,6 +2754,17 @@ Video:
     Hide Video: הסתרת הסרטון
     Cast Empty: "עדיין לא רשומים מכשירים. יש לרענן כדי לחפש ברשת שלך."
     Cast No Devices Found: "לא נמצאו מכשירים. יש לרענן כדי לחפש שוב."
+    Cast Refresh Status: "רענון מצב השידור"
+    Cast Searching: "מחפש מכשירים…"
+    Cast Starting: "מתחיל שידור…"
+    Cast Unavailable: "השידור אינו זמין בגרסת האינטרנט. יש להשתמש ביישום שולחן העבודה כדי לשדר למכשיר ברשת שלך."
+    Mute: "השתק"
+    Pause: "השהה"
+    Play: "נגן"
+    Seek Back: "10 שניות אחורה"
+    Seek Forward: "10 שניות קדימה"
+    Unmute: "בטל השתקה"
+    Volume: "עוצמת קול"
   Station: תחנה
   Playlist:
     Unavailable videos are hidden: סרטון אחד שאינו זמין מוסתר | {count} סרטונים לא זמינים מוסתרים | {count} סרטונים לא זמינים מוסתרים
@@ -3477,6 +3488,7 @@ Downloads:
     Empty: 'yt-dlp עדיין לא הדפיס דבר.'
     Unavailable: 'היומן הזה כבר אינו זמין. OpenTubeX שומר יומנים רק עד שהוא נסגר.'
     Copied: 'היומן הועתק'
+    Hide: "הסתר יומן"
   Queued: בתור
   Queued Position: בתור, מיקום {position}
   Paused: מושהה
@@ -3518,6 +3530,17 @@ Downloads:
   Remove File Failed: לא ניתן להסיר את הקובץ שהורד.
   Removed Listened Episode: ההורדה של "{title}" הוסרה לאחר שהאזנת לו
   Removed Watched Video: ההורדה של "{title}" הוסרה לאחר שצפית בו
+  File Actions Unavailable: "אינו זמין בגרסת האינטרנט; זה דורש את יישום שולחן העבודה."
+  File Actions Unavailable Note: "המשך, הצגת יומן, הצגה בתיקייה והסרת קובץ דורשים את יישום שולחן העבודה ואינם זמינים בגרסת האינטרנט."
+  File Removed: "הקובץ הוסר."
+  Interrupted: "נקטעה"
+  No Such Download: "ל־shell אין הורדה עם ה־id הזה."
+  Opened In Folder: "נפתח במנהל הקבצים."
+  Remove File Confirm: "להסיר את הקובץ שהורד מהדיסק? לא ניתן לבטל זאת."
+  Resume Requested: "התבקש המשך. ההורדה תימשך כשיתפנה מקום להורדה."
+  Still Interrupted: "ההורדה עדיין קטועה."
+  Still Paused: "ההורדה עדיין מושהית."
+  Working: "עובד…"
 Channels:
   Load More Channels: "טעינת ערוצים נוספים"
   Activity: פעילות
@@ -3844,6 +3867,8 @@ Platforms:
     Upload: "העלאות"
   Anonymous: "אנונימי"
   Category Name Unavailable: שם הקטגוריה אינו זמין
+  Load Error Generic: "לא ניתן היה לטעון את הדף הזה."
+  Episode Number: "פרק {number}"
 YouTube Account:
   "{author} replied to {commentAuthor}": "{author} השיב/ה ל-{commentAuthor}"
   Like: "לייק"

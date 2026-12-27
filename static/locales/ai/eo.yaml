@@ -2826,6 +2826,17 @@ Video:
     Hide Video: Kaŝi videon
     Cast Empty: "Ankoraŭ neniuj aparatoj listigitaj. Aktualigu por serĉi vian reton."
     Cast No Devices Found: "Neniuj aparatoj trovitaj. Aktualigu por serĉi denove."
+    Cast Refresh Status: "Aktualigi la staton de elsendo"
+    Cast Searching: "Serĉado de aparatoj…"
+    Cast Starting: "Komencado de elsendo…"
+    Cast Unavailable: "Elsendo ne disponeblas en la reta versio. Uzu la labortablan aplikaĵon por elsendi al aparato en via reto."
+    Mute: "Silentigi"
+    Pause: "Paŭzi"
+    Play: "Ludi"
+    Seek Back: "Revolvi 10 sekundojn"
+    Seek Forward: "Antaŭeniri 10 sekundojn"
+    Unmute: "Malsilentigi"
+    Volume: "Laŭteco"
   Info panel source: 'Fonto: {source}'
   External Player:
     LaunchFailedTemplate: Ne eblis lanĉi {externalPlayer}. Kontrolu, ke ĝi estas instalita, aŭ agordu la vojon al ĝia plenumebla dosiero en la agordoj de ekstera ludilo.
@@ -3525,6 +3536,7 @@ Downloads:
     Empty: 'yt-dlp ankoraŭ presis nenion.'
     Unavailable: 'Ĉi tiu protokolo ne plu disponeblas. OpenTubeX konservas protokolojn nur ĝis ĝi fermiĝas.'
     Copied: 'Protokolo kopiita'
+    Hide: "Kaŝi la protokolon"
   Queued: Envicigita
   Queued Position: Envicigita, pozicio {position}
   Waiting for Unmetered Network: Atendado de nemezurata reto
@@ -3566,6 +3578,17 @@ Downloads:
   Remove File Failed: Ne eblis forigi la elŝutitan dosieron.
   Removed Listened Episode: La elŝuto de "{title}" estis forigita post kiam vi aŭskultis ĝin
   Removed Watched Video: La elŝuto de "{title}" estis forigita post kiam vi spektis ĝin
+  File Actions Unavailable: "Ne disponebla en la reta versio; tio bezonas la labortablan aplikaĵon."
+  File Actions Unavailable Note: "Daŭrigi, Montri protokolon, Montri en dosierujo kaj Forigi dosieron bezonas la labortablan aplikaĵon kaj ne disponeblas en la reta versio."
+  File Removed: "Dosiero forigita."
+  Interrupted: "Interrompita"
+  No Such Download: "La shell havas neniun elŝuton kun tiu id."
+  Opened In Folder: "Malfermita en la dosieradministrilo."
+  Remove File Confirm: "Forigi la elŝutitan dosieron de la disko? Tion oni ne povas malfari."
+  Resume Requested: "Daŭrigo petita. Ĝi daŭros kiam loko por elŝuto liberiĝos."
+  Still Interrupted: "La elŝuto ankoraŭ estas interrompita."
+  Still Paused: "La elŝuto ankoraŭ estas paŭzigita."
+  Working: "Laborado…"
 Theme Discovery:
   Discover Themes: Malkovri etosojn
   Refresh: Aktualigi
@@ -3779,6 +3802,8 @@ Platforms:
     Upload: "Alŝutaĵoj"
   Anonymous: "Anonima"
   Category Name Unavailable: Kategoria nomo ne disponeblas
+  Load Error Generic: "Ne eblis ŝargi ĉi tiun paĝon."
+  Episode Number: "Epizodo {number}"
 YouTube Account:
   "{author} replied to {commentAuthor}": "{author} respondis al {commentAuthor}"
   Like: "Ŝati"

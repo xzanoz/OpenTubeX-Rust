@@ -2717,6 +2717,17 @@ Video:
     Hide Video: Fela myndskeið
     Cast Empty: "Engin tæki eru enn á listanum. Endurhladdu til að leita á netinu þínu."
     Cast No Devices Found: "Engin tæki fundust. Endurhladdu til að leita aftur."
+    Cast Refresh Status: "Endurhlaða stöðu streymis"
+    Cast Searching: "Leita að tækjum…"
+    Cast Starting: "Byrja streymi…"
+    Cast Unavailable: "Streymi er ekki tiltækt í vefútgáfunni. Notaðu skjáborðsforritið til að streyma í tæki á netinu þínu."
+    Mute: "Slökkva á hljóði"
+    Pause: "Pása"
+    Play: "Spila"
+    Seek Back: "Til baka um 10 sekúndur"
+    Seek Forward: "Áfram um 10 sekúndur"
+    Unmute: "Kveikja á hljóði"
+    Volume: "Hljóðstyrkur"
   External Media:
     Open Local Network Link: "Opna {url}? Þessi tengill vísar á þessa tölvu eða staðarnetið þitt."
     Dislikes: "Neikvætt atkvæði | Neikvæð atkvæði"
@@ -3430,6 +3441,7 @@ Downloads:
     Empty: 'yt-dlp hefur ekki enn skrifað neitt út.'
     Unavailable: 'Þessi annáll er ekki lengur tiltækur. OpenTubeX geymir annála aðeins þar til forritinu er lokað.'
     Copied: 'Annáll afritaður'
+    Hide: "Fela annál"
   Queued: Í biðröð
   Queued Position: Í biðröð, staða {position}
   Paused: Í hléi
@@ -3471,6 +3483,17 @@ Downloads:
   Remove File Failed: Ekki tókst að fjarlægja sóttu skrána.
   Removed Listened Episode: Niðurhal „{title}“ var fjarlægt eftir að þú hlustaðir á það
   Removed Watched Video: Niðurhal „{title}“ var fjarlægt eftir að þú horfðir á það
+  File Actions Unavailable: "Ekki tiltækt í vefútgáfunni; þetta þarf skjáborðsforritið."
+  File Actions Unavailable Note: "Halda áfram, Sýna annál, Sýna í möppu og Fjarlægja skrá þurfa skjáborðsforritið og eru ekki tiltæk í vefútgáfunni."
+  File Removed: "Skrá fjarlægð."
+  Interrupted: "Rofið"
+  No Such Download: "Shellið hefur ekkert niðurhal með því id."
+  Opened In Folder: "Opnað í skráastjóranum."
+  Remove File Confirm: "Fjarlægja niðurhalaða skrá af diskinum? Ekki er hægt að afturkalla þetta."
+  Resume Requested: "Beðið um framhald. Það heldur áfram þegar niðurhalspláss losnar."
+  Still Interrupted: "Niðurhalið er enn rofið."
+  Still Paused: "Niðurhalið er enn í hléi."
+  Working: "Vinnur…"
 Channels:
   Load More Channels: "Hlaða fleiri rásum"
   Activity: Virkni
@@ -3796,6 +3819,8 @@ Platforms:
     Upload: "Innsendingar"
   Anonymous: "Nafnlaust"
   Category Name Unavailable: Heiti flokks er ekki tiltækt
+  Load Error Generic: "Ekki tókst að hlaða þessari síðu."
+  Episode Number: "Þáttur {number}"
 YouTube Account:
   "{author} replied to {commentAuthor}": "{author} svaraði {commentAuthor}"
   Like: "Líkar við"

@@ -2704,6 +2704,17 @@ Video:
     Hide Video: Приховати відео
     Cast Empty: "Пристроїв ще немає у списку. Оновіть, щоб пошукати у вашій мережі."
     Cast No Devices Found: "Пристроїв не знайдено. Оновіть, щоб пошукати знову."
+    Cast Refresh Status: "Оновити стан трансляції"
+    Cast Searching: "Пошук пристроїв…"
+    Cast Starting: "Запуск трансляції…"
+    Cast Unavailable: "Трансляція недоступна у вебверсії. Використовуйте програму для комп'ютера, щоб транслювати на пристрій у вашій мережі."
+    Mute: "Вимкнути звук"
+    Pause: "Пауза"
+    Play: "Відтворити"
+    Seek Back: "Назад на 10 секунд"
+    Seek Forward: "Уперед на 10 секунд"
+    Unmute: "Увімкнути звук"
+    Volume: "Гучність"
   External Media:
     Open Local Network Link: "Відкрити {url}? Це посилання веде на цей комп’ютер або у вашу локальну мережу."
     Dislikes: "дизлайк | дизлайки | дизлайків"
@@ -3417,6 +3428,7 @@ Downloads:
     Empty: 'yt-dlp ще нічого не вивів.'
     Unavailable: 'Цей журнал більше недоступний. OpenTubeX зберігає журнали лише до закриття.'
     Copied: 'Журнал скопійовано'
+    Hide: "Сховати журнал"
   Queued: У черзі
   Queued Position: У черзі, позиція {position}
   Paused: Призупинено
@@ -3458,6 +3470,17 @@ Downloads:
   Remove File Failed: Не вдалося видалити завантажений файл.
   Removed Listened Episode: Завантаження «{title}» вилучено після прослуховування
   Removed Watched Video: Завантаження «{title}» вилучено після перегляду
+  File Actions Unavailable: "Недоступно у вебверсії; для цього потрібна програма для комп'ютера."
+  File Actions Unavailable Note: "Для продовження, показу журналу, показу в папці та видалення файлу потрібна програма для комп'ютера, і вони недоступні у вебверсії."
+  File Removed: "Файл видалено."
+  Interrupted: "Перервано"
+  No Such Download: "У shell немає завантаження з таким id."
+  Opened In Folder: "Відкрито у файловому менеджері."
+  Remove File Confirm: "Видалити завантажений файл з диска? Це не можна скасувати."
+  Resume Requested: "Запитано продовження. Воно продовжиться, коли звільниться місце для завантаження."
+  Still Interrupted: "Завантаження досі перервано."
+  Still Paused: "Завантаження досі призупинено."
+  Working: "Працює…"
 Channels:
   Load More Channels: "Завантажити більше каналів"
   Activity: Активність
@@ -3782,6 +3805,8 @@ Platforms:
     Upload: "Завантаження"
   Anonymous: "Анонім"
   Category Name Unavailable: Назва категорії недоступна
+  Load Error Generic: "Не вдалося завантажити цю сторінку."
+  Episode Number: "Серія {number}"
 YouTube Account:
   "{author} replied to {commentAuthor}": "{author} відповідає користувачу {commentAuthor}"
   Like: "Подобається"

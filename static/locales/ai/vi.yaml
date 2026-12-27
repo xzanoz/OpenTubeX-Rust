@@ -2713,6 +2713,17 @@ Video:
     Hide Video: Ẩn video
     Cast Empty: "Chưa có thiết bị nào được liệt kê. Làm mới để tìm kiếm mạng của bạn."
     Cast No Devices Found: "Không tìm thấy thiết bị nào. Làm mới để tìm kiếm lại."
+    Cast Refresh Status: "Làm mới trạng thái truyền phát"
+    Cast Searching: "Đang tìm thiết bị…"
+    Cast Starting: "Đang bắt đầu truyền phát…"
+    Cast Unavailable: "Truyền phát không dùng được trong bản web. Hãy dùng ứng dụng máy tính để truyền phát tới thiết bị trên mạng của bạn."
+    Mute: "Tắt tiếng"
+    Pause: "Tạm dừng"
+    Play: "Phát"
+    Seek Back: "Lùi 10 giây"
+    Seek Forward: "Tiến 10 giây"
+    Unmute: "Bật tiếng"
+    Volume: "Âm lượng"
   Playlist:
     Unavailable videos are hidden: '{count} video không có sẵn đã bị ẩn'
   External Media:
@@ -3433,6 +3444,7 @@ Downloads:
     Empty: 'yt-dlp chưa in ra gì.'
     Unavailable: 'Nhật ký này không còn khả dụng. OpenTubeX chỉ giữ nhật ký cho đến khi đóng.'
     Copied: 'Đã sao chép nhật ký'
+    Hide: "Ẩn nhật ký"
   Queued: Đang chờ
   Queued Position: Đang chờ, vị trí {position}
   Paused: Đã tạm dừng
@@ -3474,6 +3486,17 @@ Downloads:
   Remove File Failed: Không thể xóa tệp đã tải xuống.
   Removed Listened Episode: Đã xóa bản tải xuống của "{title}" sau khi bạn nghe
   Removed Watched Video: Đã xóa bản tải xuống của "{title}" sau khi bạn xem
+  File Actions Unavailable: "Không dùng được trong bản web; việc này cần ứng dụng máy tính."
+  File Actions Unavailable Note: "Tiếp tục, Hiện nhật ký, Hiện trong thư mục và Xóa tệp cần ứng dụng máy tính và không dùng được trong bản web."
+  File Removed: "Đã xóa tệp."
+  Interrupted: "Đã bị gián đoạn"
+  No Such Download: "Shell không có lượt tải nào với id đó."
+  Opened In Folder: "Đã mở trong trình quản lý tệp."
+  Remove File Confirm: "Xóa tệp đã tải khỏi đĩa? Không thể hoàn tác việc này."
+  Resume Requested: "Đã yêu cầu tiếp tục. Nó sẽ tiếp tục khi có chỗ tải trống."
+  Still Interrupted: "Lượt tải vẫn bị gián đoạn."
+  Still Paused: "Lượt tải vẫn đang tạm dừng."
+  Working: "Đang làm việc…"
 Channels:
   Load More Channels: "Tải thêm kênh"
   Activity: Hoạt động
@@ -3798,6 +3821,8 @@ Platforms:
     Upload: "Video tải lên"
   Anonymous: "Ẩn danh"
   Category Name Unavailable: Không có tên danh mục
+  Load Error Generic: "Không thể tải trang này."
+  Episode Number: "Tập {number}"
 YouTube Account:
   "{author} replied to {commentAuthor}": "{author} đã trả lời {commentAuthor}"
   Like: "Thích"

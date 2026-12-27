@@ -2889,6 +2889,17 @@ Video:
     Hide Video: ویڈیو چھپائیں
     Cast Empty: "ابھی کوئی ڈیوائس درج نہیں۔ اپنے نیٹ ورک کو تلاش کرنے کے لیے ریفریش کریں۔"
     Cast No Devices Found: "کوئی ڈیوائس نہیں ملا۔ دوبارہ تلاش کے لیے ریفریش کریں۔"
+    Cast Refresh Status: "کاسٹ کی حالت ریفریش کریں"
+    Cast Searching: "ڈیوائسز تلاش کی جا رہی ہیں…"
+    Cast Starting: "کاسٹ شروع کی جا رہی ہے…"
+    Cast Unavailable: "ویب ورژن میں کاسٹ دستیاب نہیں۔ اپنے نیٹ ورک کی ڈیوائس پر کاسٹ کرنے کے لیے ڈیسک ٹاپ ایپ استعمال کریں۔"
+    Mute: "میوٹ کریں"
+    Pause: "روکیں"
+    Play: "چلائیں"
+    Seek Back: "10 سیکنڈ پیچھے"
+    Seek Forward: "10 سیکنڈ آگے"
+    Unmute: "میوٹ ختم کریں"
+    Volume: "والیوم"
   Playlist:
     Unavailable videos are hidden: 1 غیر دستیاب ویڈیو پوشیدہ ہے | {count} غیر دستیاب ویڈیوز پوشیدہ ہیں
   How this was made: یہ کیسے بنایا گیا
@@ -3597,6 +3608,7 @@ Downloads:
     Empty: 'yt-dlp نے ابھی تک کچھ پرنٹ نہیں کیا۔'
     Unavailable: 'یہ لاگ اب دستیاب نہیں ہے۔ OpenTubeX لاگز صرف بند ہونے تک رکھتا ہے۔'
     Copied: 'لاگ کاپی ہو گیا'
+    Hide: "لاگ چھپائیں"
   Queued: قطار میں
   Queued Position: قطار میں، مقام {position}
   Waiting for Unmetered Network: ان میٹرڈ نیٹ ورک کا انتظار ہے
@@ -3638,6 +3650,17 @@ Downloads:
   Remove File Failed: ڈاؤن لوڈ کی گئی فائل ہٹائی نہیں جا سکی۔
   Removed Listened Episode: '"{title}" سننے کے بعد اس کا ڈاؤن لوڈ ہٹا دیا گیا'
   Removed Watched Video: '"{title}" دیکھنے کے بعد اس کا ڈاؤن لوڈ ہٹا دیا گیا'
+  File Actions Unavailable: "ویب ورژن میں دستیاب نہیں؛ اس کے لیے ڈیسک ٹاپ ایپ درکار ہے۔"
+  File Actions Unavailable Note: "دوبارہ شروع کرنا، لاگ دکھانا، فولڈر میں دکھانا اور فائل ہٹانا ڈیسک ٹاپ ایپ مانگتے ہیں اور ویب ورژن میں دستیاب نہیں۔"
+  File Removed: "فائل ہٹا دی گئی۔"
+  Interrupted: "منقطع"
+  No Such Download: "shell میں اس id کے ساتھ کوئی ڈاؤن لوڈ نہیں۔"
+  Opened In Folder: "فائل مینیجر میں کھولا گیا۔"
+  Remove File Confirm: "ڈاؤن لوڈ کی گئی فائل ڈسک سے ہٹائیں؟ یہ واپس نہیں ہو سکتا۔"
+  Resume Requested: "دوبارہ شروع کرنے کی درخواست ہو گئی۔ ڈاؤن لوڈ کی جگہ خالی ہوتے ہی یہ جاری رہے گا۔"
+  Still Interrupted: "ڈاؤن لوڈ اب بھی منقطع ہے۔"
+  Still Paused: "ڈاؤن لوڈ اب بھی رکا ہوا ہے۔"
+  Working: "کام ہو رہا ہے…"
 Theme Discovery:
   Discover Themes: تھیمز دریافت کریں
   Refresh: ریفریش کریں
@@ -3851,6 +3874,8 @@ Platforms:
     Upload: "اپ لوڈز"
   Anonymous: "گمنام"
   Category Name Unavailable: زمرے کا نام دستیاب نہیں
+  Load Error Generic: "یہ صفحہ لوڈ نہیں ہو سکا۔"
+  Episode Number: "قسط {number}"
 YouTube Account:
   "{author} replied to {commentAuthor}": "{author} نے {commentAuthor} کو جواب دیا"
   Like: "پسند کریں"

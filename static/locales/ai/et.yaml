@@ -2618,6 +2618,17 @@ Video:
     Hide Video: Peida video
     Cast Empty: "Seadmeid pole veel loendis. Värskendage oma võrgu otsimiseks."
     Cast No Devices Found: "Seadmeid ei leitud. Värskendage uuesti otsimiseks."
+    Cast Refresh Status: "Värskenda edastuse olekut"
+    Cast Searching: "Seadmete otsimine…"
+    Cast Starting: "Edastuse alustamine…"
+    Cast Unavailable: "Edastamine pole veebiversioonis saadaval. Kasutage oma võrgus olevale seadmele edastamiseks töölauarakendust."
+    Mute: "Vaigista"
+    Pause: "Peata"
+    Play: "Esita"
+    Seek Back: "10 sekundit tagasi"
+    Seek Forward: "10 sekundit edasi"
+    Unmute: "Tühista vaigistus"
+    Volume: "Helitugevus"
   External Media:
     Open Local Network Link: "Kas avada {url}? See link viitab sellele arvutile või sinu kohtvõrku."
     Dislikes: "Ei meeldi | Ei meeldi"
@@ -3332,6 +3343,7 @@ Downloads:
     Empty: 'yt-dlp pole veel midagi väljastanud.'
     Unavailable: 'See logi pole enam saadaval. OpenTubeX hoiab logisid ainult sulgemiseni.'
     Copied: 'Logi kopeeritud'
+    Hide: "Peida logi"
   Queued: Järjekorras
   Queued Position: Järjekorras, koht {position}
   Paused: Peatatud
@@ -3373,6 +3385,17 @@ Downloads:
   Remove File Failed: Allalaaditud faili eemaldamine nurjus.
   Removed Listened Episode: „{title}“ allalaadimine eemaldati pärast kuulamist
   Removed Watched Video: „{title}“ allalaadimine eemaldati pärast vaatamist
+  File Actions Unavailable: "Pole veebiversioonis saadaval; selleks on vaja töölauarakendust."
+  File Actions Unavailable Note: "Jätkamine, logi kuvamine, kaustas kuvamine ja faili eemaldamine vajavad töölauarakendust ega ole veebiversioonis saadaval."
+  File Removed: "Fail eemaldatud."
+  Interrupted: "Katkestatud"
+  No Such Download: "Shellil pole selle id-ga allalaadimist."
+  Opened In Folder: "Avatud failihalduris."
+  Remove File Confirm: "Kas eemaldada allalaaditud fail kettalt? Seda ei saa tagasi võtta."
+  Resume Requested: "Jätkamist taotletud. See jätkub, kui allalaadimiskoht vabaneb."
+  Still Interrupted: "Allalaadimine on endiselt katkestatud."
+  Still Paused: "Allalaadimine on endiselt peatatud."
+  Working: "Töötamine…"
 Channels:
   Load More Channels: "Laadi rohkem kanaleid"
   Activity: Tegevus
@@ -3686,6 +3709,8 @@ Platforms:
     Upload: "Üleslaaditud"
   Anonymous: "Anonüümne"
   Category Name Unavailable: Kategooria nimi pole saadaval
+  Load Error Generic: "Seda lehte ei õnnestunud laadida."
+  Episode Number: "Episood {number}"
 YouTube Account:
   "{author} replied to {commentAuthor}": "{author} vastas kasutajale {commentAuthor}"
   Like: "Meeldib"

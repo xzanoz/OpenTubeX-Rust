@@ -2748,6 +2748,17 @@ Video:
     Hide Video: إخفاء الفيديو
     Cast Empty: "لا توجد أجهزة مدرجة بعد. حدّث للبحث في شبكتك."
     Cast No Devices Found: "لم يُعثر على أجهزة. حدّث للبحث مرة أخرى."
+    Cast Refresh Status: "تحديث حالة البث"
+    Cast Searching: "جارٍ البحث عن الأجهزة…"
+    Cast Starting: "جارٍ بدء البث…"
+    Cast Unavailable: "البث غير متاح في نسخة الويب. استخدم تطبيق سطح المكتب للبث إلى جهاز على شبكتك."
+    Mute: "كتم الصوت"
+    Pause: "إيقاف مؤقت"
+    Play: "تشغيل"
+    Seek Back: "الرجوع 10 ثوانٍ"
+    Seek Forward: "التقديم 10 ثوانٍ"
+    Unmute: "إلغاء كتم الصوت"
+    Volume: "مستوى الصوت"
   Station: محطة
   Playlist:
     Unavailable videos are hidden: تم إخفاء {count} من مقاطع الفيديو غير المتاحة | تم إخفاء فيديو واحد غير متاح | تم إخفاء {count} من مقاطع الفيديو غير المتاحة | تم إخفاء {count} من مقاطع الفيديو غير المتاحة | تم إخفاء {count} من مقاطع الفيديو غير المتاحة | تم إخفاء {count} من مقاطع الفيديو غير المتاحة
@@ -3477,6 +3488,7 @@ Downloads:
     Empty: 'لم يطبع yt-dlp أي شيء بعد.'
     Unavailable: 'هذا السجل لم يعد متاحًا. يحتفظ OpenTubeX بالسجلات حتى إغلاقه فقط.'
     Copied: 'تم نسخ السجل'
+    Hide: "إخفاء السجل"
   Queued: في قائمة الانتظار
   Queued Position: في قائمة الانتظار، موقف {position}
   Paused: متوقف مؤقتًا
@@ -3518,6 +3530,17 @@ Downloads:
   Remove File Failed: تعذّرت إزالة الملف الذي تم تنزيله.
   Removed Listened Episode: أُزيل تنزيل "{title}" بعد أن استمعت إليه
   Removed Watched Video: أُزيل تنزيل "{title}" بعد أن شاهدته
+  File Actions Unavailable: "غير متاح في نسخة الويب؛ يتطلب هذا تطبيق سطح المكتب."
+  File Actions Unavailable Note: "الاستئناف وعرض السجل والعرض في المجلد وإزالة الملف تتطلب تطبيق سطح المكتب وغير متاحة في نسخة الويب."
+  File Removed: "تمت إزالة الملف."
+  Interrupted: "منقطع"
+  No Such Download: "لا يوجد لدى shell تنزيل بهذا المعرّف."
+  Opened In Folder: "تم الفتح في مدير الملفات."
+  Remove File Confirm: "هل تريد إزالة الملف الذي تم تنزيله من القرص؟ لا يمكن التراجع عن هذا."
+  Resume Requested: "تم طلب الاستئناف. سيستمر عندما تتوفر خانة تنزيل."
+  Still Interrupted: "لا يزال التنزيل منقطعًا."
+  Still Paused: "لا يزال التنزيل متوقفًا مؤقتًا."
+  Working: "جارٍ العمل…"
 Channels:
   Load More Channels: "تحميل المزيد من القنوات"
   Activity: النشاط
@@ -3844,6 +3867,8 @@ Platforms:
     Upload: "الفيديوهات المرفوعة"
   Anonymous: "مجهول"
   Category Name Unavailable: اسم الفئة غير متاح
+  Load Error Generic: "تعذّر تحميل هذه الصفحة."
+  Episode Number: "الحلقة {number}"
 YouTube Account:
   "{author} replied to {commentAuthor}": "ردّ {author} على {commentAuthor}"
   Like: "إعجاب"

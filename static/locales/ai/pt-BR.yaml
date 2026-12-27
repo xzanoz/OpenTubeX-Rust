@@ -2655,6 +2655,17 @@ Video:
     Hide Video: Ocultar vídeo
     Cast Empty: "Ainda não há dispositivos listados. Recarregue para pesquisar sua rede."
     Cast No Devices Found: "Nenhum dispositivo encontrado. Recarregue para pesquisar novamente."
+    Cast Refresh Status: "Atualizar o estado da transmissão"
+    Cast Searching: "Procurando dispositivos…"
+    Cast Starting: "Iniciando a transmissão…"
+    Cast Unavailable: "A transmissão não está disponível na versão web. Use o aplicativo para computador para transmitir para um dispositivo na sua rede."
+    Mute: "Silenciar"
+    Pause: "Pausar"
+    Play: "Reproduzir"
+    Seek Back: "Voltar 10 segundos"
+    Seek Forward: "Avançar 10 segundos"
+    Unmute: "Ativar som"
+    Volume: "Volume"
   External Media:
     Open Local Network Link: "Abrir {url}? Este link aponta para este computador ou para sua rede local."
     Dislikes: "Desgosto | Desgostos | Desgostos"
@@ -3368,6 +3379,7 @@ Downloads:
     Empty: 'O yt-dlp ainda não exibiu nada.'
     Unavailable: 'Este log não está mais disponível. O OpenTubeX mantém os logs apenas até ser fechado.'
     Copied: 'Log copiado'
+    Hide: "Ocultar log"
   Queued: Na fila
   Queued Position: Na fila, posição {position}
   Paused: Em pausa
@@ -3409,6 +3421,17 @@ Downloads:
   Remove File Failed: Não foi possível remover o arquivo baixado.
   Removed Listened Episode: O download de "{title}" foi removido depois que você o ouviu
   Removed Watched Video: O download de "{title}" foi removido depois que você o assistiu
+  File Actions Unavailable: "Não disponível na versão web; isso requer o aplicativo para computador."
+  File Actions Unavailable Note: "Retomar, Mostrar log, Mostrar na pasta e Remover arquivo requerem o aplicativo para computador e não estão disponíveis na versão web."
+  File Removed: "Arquivo removido."
+  Interrupted: "Interrompido"
+  No Such Download: "O shell não tem nenhum download com esse id."
+  Opened In Folder: "Aberto no gerenciador de arquivos."
+  Remove File Confirm: "Remover o arquivo baixado do disco? Isso não pode ser desfeito."
+  Resume Requested: "Retomada solicitada. Ele continuará quando houver um espaço de download livre."
+  Still Interrupted: "O download continua interrompido."
+  Still Paused: "O download continua em pausa."
+  Working: "Trabalhando…"
 Channels:
   Load More Channels: "Carregar mais canais"
   Activity: Atividade
@@ -3726,6 +3749,8 @@ Platforms:
     Upload: "Envios"
   Anonymous: "Anônimo"
   Category Name Unavailable: Nome da categoria indisponível
+  Load Error Generic: "Não foi possível carregar esta página."
+  Episode Number: "Episódio {number}"
 YouTube Account:
   "{author} replied to {commentAuthor}": "{author} respondeu a {commentAuthor}"
   Like: "Gostei"

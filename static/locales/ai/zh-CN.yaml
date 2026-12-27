@@ -2701,6 +2701,17 @@ Video:
     Hide Video: 隐藏视频
     Cast Empty: "尚未列出任何设备。刷新以搜索您的网络。"
     Cast No Devices Found: "未找到设备。刷新以再次搜索。"
+    Cast Refresh Status: "刷新投屏状态"
+    Cast Searching: "正在搜索设备…"
+    Cast Starting: "正在开始投屏…"
+    Cast Unavailable: "网页版不支持投屏。请使用桌面应用投屏到您网络中的设备。"
+    Mute: "静音"
+    Pause: "暂停"
+    Play: "播放"
+    Seek Back: "后退 10 秒"
+    Seek Forward: "前进 10 秒"
+    Unmute: "取消静音"
+    Volume: "音量"
   External Media:
     Open Local Network Link: "要打开 {url} 吗？此链接指向这台电脑或你的本地网络。"
     Dislikes: "点踩"
@@ -3414,6 +3425,7 @@ Downloads:
     Empty: 'yt-dlp 尚未输出任何内容。'
     Unavailable: '此日志已不可用。OpenTubeX 仅在关闭前保留日志。'
     Copied: '日志已复制'
+    Hide: "隐藏日志"
   Queued: 已加入队列
   Queued Position: 已加入队列，位置 {position}
   Paused: 已暂停
@@ -3455,6 +3467,17 @@ Downloads:
   Remove File Failed: 无法删除已下载的文件。
   Removed Listened Episode: 已在收听后移除“{title}”的下载
   Removed Watched Video: 已在观看后移除“{title}”的下载
+  File Actions Unavailable: "网页版中不可用；这需要桌面应用。"
+  File Actions Unavailable Note: "继续、显示日志、在文件夹中显示和删除文件需要桌面应用，在网页版中不可用。"
+  File Removed: "文件已删除。"
+  Interrupted: "已中断"
+  No Such Download: "Shell 中没有该 id 的下载。"
+  Opened In Folder: "已在文件管理器中打开。"
+  Remove File Confirm: "要从磁盘删除已下载的文件吗？此操作无法撤销。"
+  Resume Requested: "已请求继续。有空闲的下载位置时将继续。"
+  Still Interrupted: "下载仍处于中断状态。"
+  Still Paused: "下载仍处于暂停状态。"
+  Working: "正在处理…"
 Channels:
   Load More Channels: "加载更多频道"
   Activity: 活动
@@ -3780,6 +3803,8 @@ Platforms:
     Upload: "上传"
   Anonymous: "匿名"
   Category Name Unavailable: 分类名称不可用
+  Load Error Generic: "无法加载此页面。"
+  Episode Number: "第 {number} 集"
 YouTube Account:
   "{author} replied to {commentAuthor}": "{author} 回复了 {commentAuthor}"
   Like: "喜欢"

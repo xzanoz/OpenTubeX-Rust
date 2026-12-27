@@ -2706,6 +2706,17 @@ Video:
     Hide Video: Skjul video
     Cast Empty: "Ingen enheter er oppført ennå. Last inn på nytt for å søke på nettverket ditt."
     Cast No Devices Found: "Ingen enheter funnet. Last inn på nytt for å søke igjen."
+    Cast Refresh Status: "Oppdater caststatus"
+    Cast Searching: "Søker etter enheter…"
+    Cast Starting: "Starter cast…"
+    Cast Unavailable: "Cast er ikke tilgjengelig i nettversjonen. Bruk skrivebordsappen for å caste til en enhet på nettverket ditt."
+    Mute: "Slå av lyden"
+    Pause: "Pause"
+    Play: "Spill av"
+    Seek Back: "Spol 10 sekunder tilbake"
+    Seek Forward: "Spol 10 sekunder frem"
+    Unmute: "Slå på lyden"
+    Volume: "Lydstyrke"
   External Media:
     Open Local Network Link: "Åpne {url}? Denne lenken peker til denne datamaskinen eller ditt lokale nettverk."
     Dislikes: "Misliking | Mislikinger"
@@ -3419,6 +3430,7 @@ Downloads:
     Empty: 'yt-dlp har ikke skrevet ut noe ennå.'
     Unavailable: 'Denne loggen er ikke lenger tilgjengelig. OpenTubeX beholder logger bare til appen lukkes.'
     Copied: 'Logg kopiert'
+    Hide: "Skjul logg"
   Queued: I kø
   Queued Position: I kø, plassering {position}
   Paused: Satt på pause
@@ -3460,6 +3472,17 @@ Downloads:
   Remove File Failed: Kunne ikke fjerne den nedlastede filen.
   Removed Listened Episode: Nedlastingen av «{title}» ble fjernet etter at du lyttet til den
   Removed Watched Video: Nedlastingen av «{title}» ble fjernet etter at du så den
+  File Actions Unavailable: "Ikke tilgjengelig i nettversjonen; dette krever skrivebordsappen."
+  File Actions Unavailable Note: "Fortsett, Vis logg, Vis i mappe og Fjern fil krever skrivebordsappen og er ikke tilgjengelige i nettversjonen."
+  File Removed: "Filen er fjernet."
+  Interrupted: "Avbrutt"
+  No Such Download: "Shellen har ingen nedlasting med den id-en."
+  Opened In Folder: "Åpnet i filbehandleren."
+  Remove File Confirm: "Fjerne den nedlastede filen fra disken? Dette kan ikke angres."
+  Resume Requested: "Fortsettelse forespurt. Den fortsetter når en nedlastingsplass blir ledig."
+  Still Interrupted: "Nedlastingen er fortsatt avbrutt."
+  Still Paused: "Nedlastingen er fortsatt satt på pause."
+  Working: "Arbeider…"
 Channels:
   Load More Channels: "Last inn flere kanaler"
   Activity: Aktivitet
@@ -3784,6 +3807,8 @@ Platforms:
     Upload: "Opplastinger"
   Anonymous: "Anonym"
   Category Name Unavailable: Kategorinavnet er ikke tilgjengelig
+  Load Error Generic: "Kunne ikke laste inn denne siden."
+  Episode Number: "Episode {number}"
 YouTube Account:
   "{author} replied to {commentAuthor}": "{author} svarte {commentAuthor}"
   Like: "Lik"

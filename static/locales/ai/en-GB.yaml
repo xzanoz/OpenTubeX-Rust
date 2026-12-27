@@ -2575,6 +2575,17 @@ Video:
     Hide Video: Hide Video
     Cast Empty: "No devices listed yet. Refresh to search your network."
     Cast No Devices Found: "No devices found. Refresh to search again."
+    Cast Refresh Status: "Refresh cast status"
+    Cast Searching: "Searching for devices…"
+    Cast Starting: "Starting cast…"
+    Cast Unavailable: "Casting is not available in the web build. Use the desktop app to cast to a device on your network."
+    Mute: "Mute"
+    Pause: "Pause"
+    Play: "Play"
+    Seek Back: "Seek back 10 seconds"
+    Seek Forward: "Seek forward 10 seconds"
+    Unmute: "Unmute"
+    Volume: "Volume"
   Station: Station
   Playlist:
     Unavailable videos are hidden: 1 unavailable video is hidden | {count} unavailable videos are hidden
@@ -3288,6 +3299,7 @@ Downloads:
     Empty: 'yt-dlp has not printed anything yet.'
     Unavailable: 'This log is no longer available. OpenTubeX keeps logs only until it closes.'
     Copied: 'Log copied'
+    Hide: "Hide log"
   Queued: Queued
   Queued Position: Queued, position {position}
   Paused: Paused
@@ -3329,6 +3341,17 @@ Downloads:
   Remove File Failed: Could not remove the downloaded file.
   Removed Listened Episode: Removed the download of "{title}" after you listened to it
   Removed Watched Video: Removed the download of "{title}" after you watched it
+  File Actions Unavailable: "Not available in the web build; this needs the desktop app."
+  File Actions Unavailable Note: "Resume, Show log, Show in Folder and Remove file need the desktop app and are not available in the web build."
+  File Removed: "File removed."
+  Interrupted: "Interrupted"
+  No Such Download: "The shell has no download with that id."
+  Opened In Folder: "Opened in the file manager."
+  Remove File Confirm: "Remove the downloaded file from disk? This cannot be undone."
+  Resume Requested: "Resume requested. It continues when a download slot is free."
+  Still Interrupted: "The download is still interrupted."
+  Still Paused: "The download is still paused."
+  Working: "Working…"
 Search Bar:
   Use Suggestion: Use suggestion
   Video Link: "Video: {title}"
@@ -3630,6 +3653,8 @@ Platforms:
     Upload: "Uploads"
   Anonymous: "Anonymous"
   Category Name Unavailable: Category name unavailable
+  Load Error Generic: "This page could not be loaded."
+  Episode Number: "Episode {number}"
 YouTube Account:
   "{author} replied to {commentAuthor}": "{author} replied to {commentAuthor}"
   Like: "Like"

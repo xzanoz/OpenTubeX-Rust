@@ -2717,6 +2717,17 @@ Video:
     Hide Video: Скриване на видеото
     Cast Empty: "Все още няма изброени устройства. Опреснете, за да потърсите в мрежата си."
     Cast No Devices Found: "Не са намерени устройства. Опреснете, за да потърсите отново."
+    Cast Refresh Status: "Опресняване на състоянието на предаването"
+    Cast Searching: "Търсене на устройства…"
+    Cast Starting: "Стартиране на предаването…"
+    Cast Unavailable: "Предаването не е налично в уеб версията. Използвайте настолното приложение, за да предавате към устройство във вашата мрежа."
+    Mute: "Изключване на звука"
+    Pause: "Пауза"
+    Play: "Пусни"
+    Seek Back: "Назад с 10 секунди"
+    Seek Forward: "Напред с 10 секунди"
+    Unmute: "Включване на звука"
+    Volume: "Сила на звука"
   Station: Станция
   Playlist:
     Unavailable videos are hidden: 1 недостъпен видеоклип е скрит | {count} недостъпни видеоклипа са скрити
@@ -3438,6 +3449,7 @@ Downloads:
     Empty: 'yt-dlp още не е извел нищо.'
     Unavailable: 'Този журнал вече не е наличен. OpenTubeX пази журналите само докато е отворено.'
     Copied: 'Журналът е копиран'
+    Hide: "Скриване на журнала"
   Queued: В опашката
   Queued Position: В опашката, позиция {position}
   Paused: На пауза
@@ -3479,6 +3491,17 @@ Downloads:
   Remove File Failed: Изтегленият файл не може да бъде премахнат.
   Removed Listened Episode: Изтеглянето на „{title}“ е премахнато, след като го изслушахте
   Removed Watched Video: Изтеглянето на „{title}“ е премахнато, след като го изгледахте
+  File Actions Unavailable: "Не е налично в уеб версията; за това е нужно настолното приложение."
+  File Actions Unavailable Note: "Продължаването, показването на журнала, показването в папката и премахването на файла изискват настолното приложение и не са налични в уеб версията."
+  File Removed: "Файлът е премахнат."
+  Interrupted: "Прекъснато"
+  No Such Download: "Shell няма изтегляне с този id."
+  Opened In Folder: "Отворено във файловия мениджър."
+  Remove File Confirm: "Да се премахне ли изтегленият файл от диска? Това не може да се отмени."
+  Resume Requested: "Поискано е продължаване. То ще продължи, когато се освободи място за изтегляне."
+  Still Interrupted: "Изтеглянето все още е прекъснато."
+  Still Paused: "Изтеглянето все още е на пауза."
+  Working: "Работи…"
 Channels:
   Load More Channels: "Зареждане на още канали"
   Activity: Активност
@@ -3805,6 +3828,8 @@ Platforms:
     Upload: "Качени видеа"
   Anonymous: "Анонимно"
   Category Name Unavailable: Името на категорията не е налично
+  Load Error Generic: "Тази страница не можа да бъде заредена."
+  Episode Number: "Епизод {number}"
 YouTube Account:
   "{author} replied to {commentAuthor}": "{author} отговори на {commentAuthor}"
   Like: "Харесване"
