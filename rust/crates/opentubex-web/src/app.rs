@@ -12725,23 +12725,185 @@ fn fetch_post_json(request: crate::data::InnertubeRequest, done: promise::Done) 
     );
 }
 
+/// Whether `chunk_len` more body bytes fit under `cap` on top of
+/// the `have` bytes already read. Saturating, so a `have` past
+/// the cap (never stored, but cheap to be safe) fits nothing.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+fn body_chunk_fits(have: usize, chunk_len: usize, cap: usize) -> bool {
+    chunk_len <= cap.saturating_sub(have)
+}
+
+/// Cancels a response body stream or its reader, swallowing the
+/// cancel promise's rejection so it never surfaces as an
+/// unhandled rejection for a body nobody will read.
+#[cfg(target_arch = "wasm32")]
+fn cancel_body_stream(stream: &wasm_bindgen::JsValue) {
+    if let Ok(cancelled) = promise::call(stream, "cancel", &[]) {
+        promise::then(
+            &cancelled,
+            Box::new(|_| wasm_bindgen::JsValue::UNDEFINED),
+            Box::new(|_| {}),
+        );
+    }
+}
+
 /// GETs one URL as text (locale YAML); a non-OK status is an error,
-/// so a missing locale file never parses as messages.
+/// so a missing locale file never parses as messages. The body is
+/// read as a stream capped at [`crate::i18n::MAX_LOCALE_YAML_BYTES`]
+/// (the parser's own cap) and the reader is cancelled past it, so
+/// a body far larger than any catalog -- absent or lying
+/// `Content-Length` included -- never materializes whole in the
+/// tab before the parser can refuse it. A WebView without a
+/// readable body stream falls back to `response.text()` with the
+/// same cap checked on the result.
 #[cfg(target_arch = "wasm32")]
 fn fetch_text(url: String, done: Box<dyn FnOnce(Result<String, String>)>) {
-    fetch_body(
-        url,
-        "text",
-        None,
-        Box::new(move |result| {
-            done(result.and_then(|(status, body)| {
-                if (200..300).contains(&status) {
-                    body.as_string()
-                        .ok_or_else(|| "response was not text".to_owned())
-                } else {
-                    Err(format!("HTTP {status}"))
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use wasm_bindgen::JsValue;
+
+    const CAP: usize = crate::i18n::MAX_LOCALE_YAML_BYTES;
+    let done = promise::share(done);
+    let Some(window) = leptos::web_sys::window().map(JsValue::from) else {
+        promise::finish(&done, Err("no browser window".to_owned()));
+        return;
+    };
+    let fetch_promise = match promise::call(&window, "fetch", &[JsValue::from_str(&url)]) {
+        Ok(promise) => promise,
+        Err(message) => {
+            promise::finish(&done, Err(message));
+            return;
+        }
+    };
+    let done_ok = done.clone();
+    promise::then(
+        &fetch_promise,
+        Box::new(move |response| {
+            let status = promise::get(&response, "status")
+                .and_then(|status| status.as_f64())
+                .unwrap_or(0.0) as i64;
+            if !(200..300).contains(&status) {
+                // Best effort: stop the download we will not read.
+                if let Some(body) = promise::get(&response, "body") {
+                    cancel_body_stream(&body);
                 }
-            }));
+                promise::finish(&done_ok, Err(format!("HTTP {status}")));
+                return JsValue::UNDEFINED;
+            }
+            let reader = promise::get(&response, "body")
+                .and_then(|body| promise::call(&body, "getReader", &[]).ok());
+            let Some(reader) = reader else {
+                match promise::call(&response, "text", &[]) {
+                    Ok(body_promise) => {
+                        let done_body = done_ok.clone();
+                        promise::then(
+                            &body_promise,
+                            Box::new(move |body| {
+                                promise::finish(
+                                    &done_body,
+                                    body.as_string()
+                                        .ok_or_else(|| "response was not text".to_owned())
+                                        .and_then(|text| {
+                                            if text.len() <= CAP {
+                                                Ok(text)
+                                            } else {
+                                                Err(format!("response body exceeds {CAP} bytes"))
+                                            }
+                                        }),
+                                );
+                                JsValue::UNDEFINED
+                            }),
+                            Box::new(move |error| {
+                                promise::finish(
+                                    &done_ok,
+                                    Err(format!(
+                                        "HTTP {status} without a readable body: {}",
+                                        promise::error_text(&error)
+                                    )),
+                                );
+                            }),
+                        );
+                    }
+                    Err(message) => promise::finish(&done_ok, Err(message)),
+                }
+                return JsValue::UNDEFINED;
+            };
+            fetch_text_chunk(reader, Rc::new(RefCell::new(Vec::new())), done_ok);
+            JsValue::UNDEFINED
+        }),
+        Box::new(move |error| {
+            promise::finish(
+                &done,
+                Err(format!(
+                    "Could not reach the server: {}",
+                    promise::error_text(&error)
+                )),
+            );
+        }),
+    );
+}
+
+/// One `reader.read()` step of [`fetch_text`]'s capped stream:
+/// appends the chunk when it fits under the cap, cancels the
+/// reader and errors when it does not, and decodes the whole
+/// body as UTF-8 (lossy, like `response.text()` on a UTF-8
+/// catalog; the parser strips a BOM) once the stream ends.
+#[cfg(target_arch = "wasm32")]
+fn fetch_text_chunk(
+    reader: wasm_bindgen::JsValue,
+    bytes: std::rc::Rc<std::cell::RefCell<Vec<u8>>>,
+    done: promise::SharedDone<Result<String, String>>,
+) {
+    use leptos::web_sys::js_sys::Uint8Array;
+    use wasm_bindgen::{JsCast, JsValue};
+
+    const CAP: usize = crate::i18n::MAX_LOCALE_YAML_BYTES;
+    let read_promise = match promise::call(&reader, "read", &[]) {
+        Ok(promise) => promise,
+        Err(message) => {
+            promise::finish(&done, Err(message));
+            return;
+        }
+    };
+    let done_ok = done.clone();
+    promise::then(
+        &read_promise,
+        Box::new(move |chunk| {
+            if promise::get(&chunk, "done")
+                .and_then(|done| done.as_bool())
+                .unwrap_or(false)
+            {
+                let text = String::from_utf8_lossy(&bytes.borrow()).into_owned();
+                promise::finish(&done_ok, Ok(text));
+                return JsValue::UNDEFINED;
+            }
+            let value =
+                promise::get(&chunk, "value").and_then(|value| value.dyn_into::<Uint8Array>().ok());
+            let Some(value) = value else {
+                cancel_body_stream(&reader);
+                promise::finish(&done_ok, Err("response body was not bytes".to_owned()));
+                return JsValue::UNDEFINED;
+            };
+            // The length is checked before the chunk is copied
+            // into Rust memory, so an oversized chunk is refused
+            // without allocating for it here.
+            if !body_chunk_fits(bytes.borrow().len(), value.length() as usize, CAP) {
+                cancel_body_stream(&reader);
+                promise::finish(&done_ok, Err(format!("response body exceeds {CAP} bytes")));
+                return JsValue::UNDEFINED;
+            }
+            bytes.borrow_mut().extend_from_slice(&value.to_vec());
+            fetch_text_chunk(reader, bytes, done_ok);
+            JsValue::UNDEFINED
+        }),
+        Box::new(move |error| {
+            promise::finish(
+                &done,
+                Err(format!(
+                    "could not read the response body: {}",
+                    promise::error_text(&error)
+                )),
+            );
         }),
     );
 }
@@ -21681,6 +21843,21 @@ mod tests {
         data.settings
             .insert("useAITranslationCompletions".into(), json!(true));
         assert!(ai_completions_enabled(&data));
+    }
+
+    #[test]
+    fn body_chunk_fits_caps_the_streamed_locale_fetch() {
+        let cap = crate::i18n::MAX_LOCALE_YAML_BYTES;
+        // Exactly the cap fits (the parser accepts that much);
+        // one byte past it, in one chunk or accumulated, does not.
+        assert!(body_chunk_fits(0, cap, cap));
+        assert!(!body_chunk_fits(0, cap + 1, cap));
+        assert!(body_chunk_fits(cap - 1, 1, cap));
+        assert!(!body_chunk_fits(cap - 1, 2, cap));
+        assert!(body_chunk_fits(cap, 0, cap));
+        assert!(!body_chunk_fits(cap, 1, cap));
+        // A have past the cap fits nothing, without underflow.
+        assert!(!body_chunk_fits(cap + 1, 1, cap));
     }
 
     #[test]

@@ -65,6 +65,30 @@ impl ClientKind {
     }
 }
 
+/// Request-field budgets for hand-built and bridge-supplied values.
+/// The fields are public, so a struct literal bypasses the builders;
+/// [`Client`] validates before either transport (the bridge one has
+/// no total-body cap of its own, unlike [`HttpTransport`]), and the
+/// `validate` methods are public for callers that build a body
+/// themselves. Caps follow the shapes the app already accepts: the
+/// shell/web client-version form, the shell's 256-byte videoId bound,
+/// and short locale/client tokens; a search query gets room for a
+/// long paste without letting a broken bridge copy megabytes into
+/// every request.
+const MAX_CLIENT_VERSION_BYTES: usize = 32;
+const MAX_LOCALE_BYTES: usize = 32;
+const MAX_VIDEO_ID_BYTES: usize = 256;
+const MAX_QUERY_BYTES: usize = 4096;
+const MAX_CAPTION_CLIENT_BYTES: usize = 64;
+
+/// A required request field is missing, malformed, or over its cap.
+/// The value itself is never echoed: it can be session-shaped.
+fn invalid_request(field: &str) -> Error {
+    Error::InvalidRequest(format!(
+        "{field} is missing, malformed, or over its size cap"
+    ))
+}
+
 /// The `context.client` block every Innertube request carries. The values
 /// come from the bridge-created session (`getContext()`); Rust only
 /// serializes them. `visitor_data` links requests to that session, so it
@@ -99,12 +123,45 @@ impl fmt::Debug for ClientContext {
 }
 
 impl ClientContext {
+    /// The session values are bridge products, but a hand-built or
+    /// broken-bridge context must fail here instead of sending a
+    /// malformed or unbounded `clientVersion`/`hl`/`gl` upstream.
+    /// Surrounding whitespace is trimmed (a copy/paste artifact, as
+    /// with tokens); the inside must be the token shape the shell
+    /// and web crate already accept.
+    pub fn validate(&self) -> Result<()> {
+        let version = self.client_version.trim();
+        let segments: Vec<&str> = version.split('.').collect();
+        let version_ok = version.len() <= MAX_CLIENT_VERSION_BYTES
+            && (2..=5).contains(&segments.len())
+            && segments
+                .iter()
+                .all(|segment| !segment.is_empty() && segment.bytes().all(|b| b.is_ascii_digit()));
+        if !version_ok {
+            return Err(invalid_request("clientVersion"));
+        }
+        for (field, value) in [("hl", &self.hl), ("gl", &self.gl)] {
+            let value = value.trim();
+            let locale_ok = !value.is_empty()
+                && value.len() <= MAX_LOCALE_BYTES
+                && value
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_');
+            if !locale_ok {
+                return Err(invalid_request(field));
+            }
+        }
+        Ok(())
+    }
+
     pub fn to_json(&self) -> Value {
         let mut client = Map::new();
         client.insert("clientName".into(), json!(self.client.as_str()));
-        client.insert("clientVersion".into(), json!(self.client_version));
-        client.insert("hl".into(), json!(self.hl));
-        client.insert("gl".into(), json!(self.gl));
+        // Trimmed, as validated, so the body and the version header
+        // the transport derives from it cannot disagree on padding.
+        client.insert("clientVersion".into(), json!(self.client_version.trim()));
+        client.insert("hl".into(), json!(self.hl.trim()));
+        client.insert("gl".into(), json!(self.gl.trim()));
         if let Some(visitor_data) = clean_token(self.visitor_data.as_deref()) {
             client.insert("visitorData".into(), json!(visitor_data));
         }
@@ -160,6 +217,24 @@ impl PlayerRequest {
 
     pub fn has_po_token(&self) -> bool {
         clean_token(self.po_token.as_deref()).is_some()
+    }
+
+    /// A real video ID is 11 token characters; the bound matches
+    /// the shell's `/next` check. Without it the bridge transport
+    /// would carry an unbounded ID the HTTP transport's total-body
+    /// cap alone used to catch.
+    pub fn validate(&self) -> Result<()> {
+        let id_ok = !self.video_id.is_empty()
+            && self.video_id.len() <= MAX_VIDEO_ID_BYTES
+            && !self
+                .video_id
+                .chars()
+                .any(|c| c.is_whitespace() || c.is_control());
+        if id_ok {
+            Ok(())
+        } else {
+            Err(invalid_request("videoId"))
+        }
     }
 
     pub fn endpoint(&self) -> &'static str {
@@ -241,6 +316,19 @@ impl SearchRequest {
         "/search"
     }
 
+    /// Only the query that would actually be sent is bounded: a
+    /// continuation request carries no query, so a stale oversized
+    /// field beside a valid token is not an error. An empty query
+    /// stays allowed, as before; only its size is capped.
+    pub fn validate(&self) -> Result<()> {
+        if clean_token(self.continuation.as_deref()).is_none() && self.query.len() > MAX_QUERY_BYTES
+        {
+            Err(invalid_request("query"))
+        } else {
+            Ok(())
+        }
+    }
+
     pub fn body(&self, context: &ClientContext) -> Value {
         let mut body = Map::new();
         body.insert("context".into(), context.to_json());
@@ -268,6 +356,10 @@ pub trait Transport {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Error {
+    /// A required request field is missing, malformed, or over
+    /// its size cap; nothing was sent. The message names the
+    /// field, never its value.
+    InvalidRequest(String),
     /// The transport itself failed (network, bridge rejection).
     Transport(String),
     /// Innertube answered with its `{ error: { code, message, status } }`
@@ -288,6 +380,9 @@ pub enum Error {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Error::InvalidRequest(message) => {
+                write!(f, "invalid Innertube request: {message}")
+            }
             Error::Transport(message) => write!(f, "Innertube transport failed: {message}"),
             Error::Api { message, .. } => write!(f, "Innertube error: {message}"),
             Error::InvalidResponse(message) => {
@@ -319,7 +414,9 @@ impl Error {
         let backoff = std::time::Duration::from_secs(1u64 << attempt);
         match self {
             Error::Transport(_) => Some(backoff),
-            Error::InvalidResponse(_) => None,
+            // Waiting does not fix a malformed field or an
+            // unparseable shape.
+            Error::InvalidRequest(_) | Error::InvalidResponse(_) => None,
             Error::Api {
                 code,
                 status,
@@ -356,10 +453,12 @@ impl Error {
     /// auth/quota/rate-limit/server API errors are this backend's
     /// own, so the other backend may still answer. A 400/404 API
     /// error indicts the request or the target itself and would
-    /// repeat anywhere, so it is final. Cancellation is the
-    /// caller's signal, not an `Error`, and never falls back.
+    /// repeat anywhere, so it is final, as is a locally rejected
+    /// request field. Cancellation is the caller's signal, not
+    /// an `Error`, and never falls back.
     pub fn retryable_on_other_backend(&self) -> bool {
         match self {
+            Error::InvalidRequest(_) => false,
             Error::Transport(_) | Error::InvalidResponse(_) => true,
             Error::Api { code, status, .. } => {
                 !matches!(code, Some(400 | 404))
@@ -387,6 +486,10 @@ impl<T: Transport> Client<T> {
     }
 
     pub fn video_info(&self, request: &PlayerRequest) -> Result<VideoInfo> {
+        // Validated before either transport: the bridge path has
+        // no total-body cap, so the field caps are its only bound.
+        self.context.validate()?;
+        request.validate()?;
         let raw = self
             .transport
             .post_json(request.endpoint(), &request.body(&self.context))?;
@@ -394,6 +497,8 @@ impl<T: Transport> Client<T> {
     }
 
     pub fn search(&self, request: &SearchRequest) -> Result<SearchPage> {
+        self.context.validate()?;
+        request.validate()?;
         let raw = self
             .transport
             .post_json(request.endpoint(), &request.body(&self.context))?;
@@ -1162,14 +1267,23 @@ impl CaptionTrack {
     /// Caption URL as `prepareCaptionUrls` in `local.js` leaves it:
     /// `potc=1` + `pot` when a token exists, `c` naming the caption
     /// client, and `xosf` removed (it adds subtitle positioning the
-    /// app does not want).
+    /// app does not want). A blank, oversized, or whitespace/control
+    /// `client_name` is omitted like an absent one (real names are
+    /// short tokens: `WEB`, `VISIONOS`) instead of being copied
+    /// unbounded into every caption URL.
     pub fn url_with_po_token(&self, po_token: Option<&str>, client_name: &str) -> String {
         let mut params: Vec<(&str, Option<&str>)> = Vec::new();
         if let Some(token) = clean_token(po_token).filter(|_| po_token_target(&self.base_url)) {
             params.push(("potc", Some("1")));
             params.push(("pot", Some(token)));
         }
-        if !client_name.is_empty() {
+        let client_name = client_name.trim();
+        if !client_name.is_empty()
+            && client_name.len() <= MAX_CAPTION_CLIENT_BYTES
+            && !client_name
+                .chars()
+                .any(|c| c.is_whitespace() || c.is_control())
+        {
             params.push(("c", Some(client_name)));
         }
         params.push(("xosf", None));
@@ -3291,5 +3405,106 @@ mod tests {
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].0, "/player");
         assert_eq!(calls[0].1["videoId"], "jNQXAC9IVRw");
+    }
+
+    #[test]
+    fn malformed_or_oversized_request_fields_fail_before_transport() {
+        let make_client = |context: ClientContext, response: Value| {
+            Client::new(
+                FakeTransport {
+                    calls: RefCell::new(Vec::new()),
+                    response,
+                },
+                context,
+            )
+        };
+        // Context fields: malformed or oversized values are an
+        // honest local error, nothing reaches the (bridge)
+        // transport, and the value is never echoed.
+        for mutate in [
+            |c: &mut ClientContext| c.client_version = "latest".into(),
+            |c: &mut ClientContext| c.client_version = "2.2026\r\nX-Injected: 1".into(),
+            |c: &mut ClientContext| c.client_version = "2.".repeat(20),
+            |c: &mut ClientContext| c.hl = String::new(),
+            |c: &mut ClientContext| c.hl = "secret marker with spaces".into(),
+            |c: &mut ClientContext| c.gl = "U".repeat(MAX_LOCALE_BYTES + 1),
+        ] {
+            let mut bad = context();
+            mutate(&mut bad);
+            let client = make_client(bad, sabr_player_fixture(0));
+            let error = client
+                .video_info(&PlayerRequest::new("jNQXAC9IVRw"))
+                .unwrap_err();
+            assert!(matches!(error, Error::InvalidRequest(_)), "{error}");
+            assert!(!error.to_string().contains("secret"), "{error}");
+            assert_eq!(error.retry_delay(0), None);
+            assert!(!error.retryable_on_other_backend());
+            assert!(client.transport.calls.borrow().is_empty());
+        }
+        // Request fields: the same, on both endpoints.
+        let client = make_client(context(), sabr_player_fixture(0));
+        for video_id in [
+            String::new(),
+            "a b".into(),
+            "a".repeat(MAX_VIDEO_ID_BYTES + 1),
+        ] {
+            assert!(matches!(
+                client.video_info(&PlayerRequest::new(video_id)),
+                Err(Error::InvalidRequest(_))
+            ));
+        }
+        assert!(client.transport.calls.borrow().is_empty());
+        let client = make_client(context(), search_fixture());
+        assert!(matches!(
+            client.search(&SearchRequest::new("q".repeat(MAX_QUERY_BYTES + 1))),
+            Err(Error::InvalidRequest(_))
+        ));
+        assert!(client.transport.calls.borrow().is_empty());
+
+        // Boundary-valid values still go through: a padded
+        // version (sent trimmed), a 256-byte ID, a 4 KiB query,
+        // and a continuation beside a stale oversized query that
+        // is never sent.
+        let mut padded = context();
+        padded.client_version = " 2.20261223.00.00 ".into();
+        padded.hl = "zh-Hans".into();
+        let client = make_client(padded, sabr_player_fixture(0));
+        client
+            .video_info(&PlayerRequest::new("a".repeat(MAX_VIDEO_ID_BYTES)))
+            .unwrap();
+        let calls = client.transport.calls.borrow();
+        assert_eq!(
+            calls[0].1["context"]["client"]["clientVersion"],
+            "2.20261223.00.00"
+        );
+        assert_eq!(calls[0].1["context"]["client"]["hl"], "zh-Hans");
+        drop(calls);
+        let client = make_client(context(), search_fixture());
+        client
+            .search(&SearchRequest::new("q".repeat(MAX_QUERY_BYTES)))
+            .unwrap();
+        let mut continuation = SearchRequest::continuation("continuation-2");
+        continuation.query = "q".repeat(MAX_QUERY_BYTES + 1);
+        client.search(&continuation).unwrap();
+        let calls = client.transport.calls.borrow();
+        assert!(calls[1].1.get("query").is_none());
+        assert_eq!(calls[1].1["continuation"], "continuation-2");
+        drop(calls);
+
+        // Caption client name: valid tokens ride, oversized or
+        // control-bearing ones are omitted, never copied whole.
+        let info = parse_player_response(&sabr_player_fixture(0)).unwrap();
+        let caption = &info.captions[0];
+        assert!(caption
+            .url_with_po_token(None, "VISIONOS")
+            .contains("c=VISIONOS"));
+        for bad in [
+            "c".repeat(MAX_CAPTION_CLIENT_BYTES + 1),
+            "WEB\r\nX: 1".into(),
+        ] {
+            let url = caption.url_with_po_token(None, &bad);
+            assert!(!url.contains("c="), "{url}");
+            assert!(!url.contains("secret"), "{url}");
+        }
     }
 }

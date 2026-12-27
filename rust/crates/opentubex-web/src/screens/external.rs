@@ -149,6 +149,16 @@ fn text(doc: &Value, key: &str) -> String {
         .to_owned()
 }
 
+/// Bidi and invisible format characters that can disguise the
+/// text around them wherever untrusted text is shown.
+fn is_hidden_format(c: char) -> bool {
+    matches!(
+        c,
+        '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+            | '\u{feff}'
+    )
+}
+
 /// Untrusted display text, bounded, as `clean_post_text` in
 /// `extra`: control and bidi-override characters drop (a U+202E
 /// in a title or author name can disguise the text around it),
@@ -158,16 +168,43 @@ fn text(doc: &Value, key: &str) -> String {
 fn clean_display(value: &str, max: usize) -> String {
     value
         .chars()
-        .filter(|c| {
-            (!c.is_control() || matches!(c, '\n' | '\t'))
-                && !matches!(
-                    c,
-                    '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
-                        | '\u{feff}'
-                )
-        })
+        .filter(|c| (!c.is_control() || matches!(c, '\n' | '\t')) && !is_hidden_format(*c))
         .take(max)
         .collect()
+}
+
+/// One line of shell-supplied text (an account name, a sign-in
+/// code or address): cleaned and capped like display text, with
+/// the line breaks `clean_display` keeps for descriptions gone.
+fn clean_shell_line(value: &str, max: usize) -> String {
+    clean_display(value.trim(), max).replace(['\n', '\t'], "")
+}
+
+/// Longest platform id a document may name; the known ids are
+/// a dozen characters, and a longer one is not a platform.
+const MAX_PLATFORM_ID_CHARS: usize = 64;
+
+/// Longest item/channel/playlist/category id a document may
+/// carry (a PeerTube handle with its host is the longest real
+/// shape). Over it the id is dropped whole, never truncated
+/// into a different channel's id, so no giant id reaches a
+/// hash route, a seen key, or a follow list.
+const MAX_EXTERNAL_ID_CHARS: usize = 512;
+
+fn capped_id(value: String, max: usize) -> String {
+    if value.chars().take(max + 1).count() > max {
+        String::new()
+    } else {
+        value
+    }
+}
+
+fn id_text(doc: &Value, key: &str) -> String {
+    capped_id(text(doc, key), MAX_EXTERNAL_ID_CHARS)
+}
+
+fn platform_text(doc: &Value) -> String {
+    capped_id(text(doc, "platform"), MAX_PLATFORM_ID_CHARS)
 }
 
 /// One display field of a platform document: trimmed, cleaned
@@ -217,7 +254,7 @@ pub struct ExternalItem {
 
 impl ExternalItem {
     pub fn from_value(doc: &Value) -> Self {
-        let platform = text(doc, "platform");
+        let platform = platform_text(doc);
         let url = https_url(&text(doc, "url"));
         // A live Twitch item is its channel page (or the embed
         // player naming that channel); a VOD or clip names its
@@ -238,18 +275,18 @@ impl ExternalItem {
             flagged.unwrap_or_else(|| platform == "twitch" && twitch_live_login(&url).is_some());
         Self {
             platform,
-            id: text(doc, "id"),
+            id: id_text(doc, "id"),
             url,
             title: display_text(doc, "title", 500),
             author: display_text(doc, "author", 500),
-            channel_id: text(doc, "channelId"),
+            channel_id: id_text(doc, "channelId"),
             thumbnail: https_url(&text(doc, "thumbnail")),
             published: count(doc, "published"),
             duration: count(doc, "duration"),
             view_count: count(doc, "viewCount"),
             is_live,
             category: display_text(doc, "category", 500),
-            category_id: text(doc, "categoryId"),
+            category_id: id_text(doc, "categoryId"),
         }
     }
 
@@ -274,8 +311,8 @@ pub struct ExternalChannel {
 impl ExternalChannel {
     pub fn from_value(doc: &Value) -> Self {
         Self {
-            platform: text(doc, "platform"),
-            id: text(doc, "id"),
+            platform: platform_text(doc),
+            id: id_text(doc, "id"),
             name: display_text(doc, "name", 500),
             url: https_url(&text(doc, "url")),
             avatar: https_url(&text(doc, "avatar")),
@@ -301,12 +338,12 @@ pub struct ExternalPlaylist {
 impl ExternalPlaylist {
     pub fn from_value(doc: &Value) -> Self {
         Self {
-            platform: text(doc, "platform"),
-            id: text(doc, "id"),
+            platform: platform_text(doc),
+            id: id_text(doc, "id"),
             url: https_url(&text(doc, "url")),
             title: display_text(doc, "title", 500),
             author: display_text(doc, "author", 500),
-            channel_id: text(doc, "channelId"),
+            channel_id: id_text(doc, "channelId"),
             thumbnail: https_url(&text(doc, "thumbnail")),
             item_count: count(doc, "itemCount"),
         }
@@ -328,8 +365,8 @@ pub struct ExternalCategory {
 impl ExternalCategory {
     pub fn from_value(doc: &Value) -> Self {
         Self {
-            platform: text(doc, "platform"),
-            id: text(doc, "id"),
+            platform: platform_text(doc),
+            id: id_text(doc, "id"),
             name: display_text(doc, "name", 500),
             url: https_url(&text(doc, "url")),
             thumbnail: https_url(&text(doc, "thumbnail")),
@@ -420,7 +457,8 @@ pub fn external_media_href(url: &str) -> Option<String> {
         .strip_prefix("https://")
         .or_else(|| url.strip_prefix("http://"))?;
     let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
-    if authority.is_empty()
+    if url.len() > 8192
+        || authority.is_empty()
         || authority.contains(['@', '\\'])
         || url.chars().any(|c| c.is_whitespace() || c.is_control())
     {
@@ -431,7 +469,12 @@ pub fn external_media_href(url: &str) -> Option<String> {
 
 fn external_id_href(route: &str, platform: &str, id: &str) -> Option<String> {
     let (platform, id) = (platform.trim(), id.trim());
-    (!platform.is_empty() && !id.is_empty()).then(|| {
+    // The model fields are public, so the route re-checks the
+    // caps the parsers apply instead of encoding a giant id
+    // into the hash (and from there into history).
+    let fits = platform.chars().take(MAX_PLATFORM_ID_CHARS + 1).count() <= MAX_PLATFORM_ID_CHARS
+        && id.chars().take(MAX_EXTERNAL_ID_CHARS + 1).count() <= MAX_EXTERNAL_ID_CHARS;
+    (fits && !platform.is_empty() && !id.is_empty()).then(|| {
         format!(
             "#/{route}?platform={}&id={}",
             encode_query(platform),
@@ -615,7 +658,7 @@ pub fn mediaccc_conference_from_value(doc: &Value) -> Option<(ExternalChannel, V
 
 /// `parseEvent` in mediaccc.js for a talk its conference lists.
 fn mediaccc_event(event: &Value, channel: &ExternalChannel) -> Option<ExternalItem> {
-    let guid = text(event, "guid");
+    let guid = capped_id(text(event, "guid"), MAX_EXTERNAL_ID_CHARS);
     let url = mediaccc_talk_url(&text(event, "frontend_link"));
     if guid.is_empty() || url.is_empty() {
         return None;
@@ -1238,7 +1281,9 @@ fn emote_choice(emote: Option<&Value>) -> Option<(String, String)> {
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'));
     let name_ok = (1..=100).contains(&name.chars().count())
-        && !name.chars().any(|c| c.is_whitespace() || c == '\\');
+        && !name
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || c == '\\' || is_hidden_format(c));
     (id_ok && name_ok).then(|| (id.to_owned(), name.to_owned()))
 }
 
@@ -1590,6 +1635,28 @@ fn external_fetch_body(status: u16, body: String) -> Result<(u16, String), Strin
     Ok((status, body))
 }
 
+/// One streamed chunk of a plain GET body, refused before it
+/// is appended when it would cross [`MAX_EXTERNAL_FETCH_BYTES`],
+/// so a body with no (or a lying) `Content-Length` is stopped
+/// at the cap instead of materialized whole by `text()` first.
+/// The buffer never grows past the cap.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+fn external_fetch_chunk(body: &mut Vec<u8>, chunk: &[u8]) -> Result<(), String> {
+    if chunk.len() > MAX_EXTERNAL_FETCH_BYTES - body.len() {
+        return Err(format!("response over {MAX_EXTERNAL_FETCH_BYTES} bytes"));
+    }
+    body.extend_from_slice(chunk);
+    Ok(())
+}
+
+/// A streamed body as text. The platforms read here answer
+/// UTF-8; invalid sequences become U+FFFD, as `text()` leaves
+/// them, instead of failing the whole document.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+fn external_fetch_body_bytes(status: u16, body: Vec<u8>) -> Result<(u16, String), String> {
+    Ok((status, String::from_utf8_lossy(&body).into_owned()))
+}
+
 /// The two platforms whose planned GETs cannot run as a plain
 /// webview fetch: SoundCloud's api-v2 needs the web app's
 /// `client_id`, which only the shell scrapes
@@ -1828,11 +1895,11 @@ pub fn fetch_external_shell_get(url: String, done: ExternalFetchDone) -> bool {
 mod shell_fetch {
     use super::{
         bilibili_body_document, bilibili_shell_document, external_fetch_body,
-        external_fetch_declared_too_large, rumble_fetch_step, soundcloud_document,
-        soundcloud_url_with_client_id, ExternalFetchDone, RumbleFetchStep, ShellFetchPlatform,
-        MAX_EXTERNAL_FETCH_BYTES,
+        external_fetch_body_bytes, external_fetch_chunk, external_fetch_declared_too_large,
+        rumble_fetch_step, soundcloud_document, soundcloud_url_with_client_id, ExternalFetchDone,
+        RumbleFetchStep, ShellFetchPlatform, MAX_EXTERNAL_FETCH_BYTES,
     };
-    use leptos::web_sys::js_sys::{Function, Reflect, JSON};
+    use leptos::web_sys::js_sys::{Function, Reflect, Uint8Array, JSON};
     use serde_json::{json, Value};
     use wasm_bindgen::{JsCast, JsValue};
 
@@ -1989,6 +2056,21 @@ mod shell_fetch {
                     );
                     return;
                 }
+                // Stream the body through a reader so the cap
+                // stops it mid-flight; `text()` below is only
+                // the fallback for a response with no readable
+                // stream (no body, or an older webview).
+                let reader =
+                    get(&response, "body").and_then(|body| call(&body, "getReader", &[]).ok());
+                if let Some(reader) = reader {
+                    read_fetch_body(
+                        reader,
+                        status,
+                        done_ok,
+                        std::rc::Rc::new(std::cell::RefCell::new(Vec::new())),
+                    );
+                    return;
+                }
                 match call(&response, "text", &[]) {
                     Ok(body_promise) => {
                         let done_body = done_ok.clone();
@@ -2018,6 +2100,61 @@ mod shell_fetch {
                 }
             }),
             Box::new(move |error| finish(&done, Err(error_text(&error)))),
+        );
+    }
+
+    /// Reads one response body chunk by chunk under the fetch
+    /// cap; crossing it cancels the reader and refuses whole,
+    /// like [`super::external_fetch_body`] does after the fact.
+    fn read_fetch_body(
+        reader: JsValue,
+        status: u16,
+        done: SharedDone<Result<(u16, String), String>>,
+        body: std::rc::Rc<std::cell::RefCell<Vec<u8>>>,
+    ) {
+        let promise = match call(&reader, "read", &[]) {
+            Ok(promise) => promise,
+            Err(message) => {
+                finish(&done, Err(message));
+                return;
+            }
+        };
+        let done_err = done.clone();
+        then(
+            &promise,
+            Box::new(move |result| {
+                if get(&result, "done").and_then(|done| done.as_bool()) == Some(true) {
+                    let body = std::mem::take(&mut *body.borrow_mut());
+                    finish(&done, external_fetch_body_bytes(status, body));
+                    return;
+                }
+                let chunk = get(&result, "value")
+                    .and_then(|value| value.dyn_into::<Uint8Array>().ok())
+                    .map(|chunk| chunk.to_vec());
+                let Some(chunk) = chunk else {
+                    finish(&done, Err(format!("HTTP {status} without a readable body")));
+                    return;
+                };
+                let step = external_fetch_chunk(&mut body.borrow_mut(), &chunk);
+                match step {
+                    Ok(()) => read_fetch_body(reader, status, done, body),
+                    Err(message) => {
+                        if let Ok(cancelled) = call(&reader, "cancel", &[]) {
+                            then(&cancelled, Box::new(|_| {}), Box::new(|_| {}));
+                        }
+                        finish(&done, Err(message));
+                    }
+                }
+            }),
+            Box::new(move |error| {
+                finish(
+                    &done_err,
+                    Err(format!(
+                        "HTTP {status} without a readable body: {}",
+                        error_text(&error)
+                    )),
+                )
+            }),
         );
     }
 
@@ -4260,6 +4397,22 @@ pub struct TwitchSignInPending {
     pub sign_in_url: String,
 }
 
+/// What the pending sign-in shows: the shell's code and address
+/// cleaned and capped like other untrusted text, the address
+/// only when it is a bounded https one. The shown address is
+/// the link target itself, so a bidi character in the shell's
+/// text cannot make the row read as a different site.
+fn twitch_sign_in_pending_display(pending: &TwitchSignInPending) -> (String, String) {
+    let code = clean_shell_line(&pending.user_code, 64);
+    // Overlong is refused, not truncated into a different page.
+    let url = if pending.sign_in_url.trim().chars().take(2049).count() > 2048 {
+        String::new()
+    } else {
+        https_url(&clean_shell_line(&pending.sign_in_url, 2048))
+    };
+    (code, url)
+}
+
 /// One Twitch account action as the shell last left it: busy
 /// while its command is still unanswered, then either settled
 /// clean or carrying the shell's error for the panel to show
@@ -4303,17 +4456,20 @@ impl TwitchActionState {
 /// (plain web, or before the shell answers) is named saved and
 /// not yet verified live, never dressed up as a live session.
 pub fn twitch_account_status_text(name: &str, live_verified: bool) -> String {
+    // The shell hands the name over; it is shown cleaned and
+    // capped, never raw.
+    let name = clean_shell_line(name, 200);
     if live_verified {
         tr_format(
             "Settings.Twitch Account Settings.Signed In As",
             "Signed in to Twitch as {name}",
-            &[("name", name)],
+            &[("name", &name)],
         )
     } else {
         tr_format(
             "Twitch Account.Saved Not Verified",
             "Twitch account saved in this build: {name}. It has not been verified live yet.",
-            &[("name", name)],
+            &[("name", &name)],
         )
     }
 }
@@ -4697,11 +4853,14 @@ pub fn TwitchChatPanel(
         }
     });
     let placeholder = move || match (account.get(), on_send.is_some()) {
-        (Some(account), true) => tr_format(
-            "Twitch Account.Send a Message",
-            "Send a message as {name}",
-            &[("name", &account.name)],
-        ),
+        (Some(account), true) => {
+            let name = clean_shell_line(&account.name, 200);
+            tr_format(
+                "Twitch Account.Send a Message",
+                "Send a message as {name}",
+                &[("name", &name)],
+            )
+        }
         _ => opentubex_core::external_twitch_models::account_gate(
             opentubex_core::external_twitch_models::TwitchAccountAction::SendChatMessage,
             false,
@@ -5418,21 +5577,21 @@ pub fn TwitchAccountPanel(
                                 "Watching and live chat reading need no account. Sending messages and channel points need a Twitch account.",
                             )}
                         </p>
-                        {pending.map(|pending| view! {
+                        {pending.map(|pending| {
+                            let (code, url) = twitch_sign_in_pending_display(&pending);
+                            let link = url.clone();
+                            view! {
                             <p class="twitchAccountPending" role="status">
                                 {tr_format(
                                     "Twitch Account.Sign In Code",
                                     "Enter this code at {url} to finish signing in: {code}",
-                                    &[
-                                        ("url", &pending.sign_in_url),
-                                        ("code", &pending.user_code),
-                                    ],
+                                    &[("url", &url), ("code", &code)],
                                 )}
                             </p>
-                            {(!https_url(&pending.sign_in_url).is_empty()).then(|| view! {
+                            {(!link.is_empty()).then(|| view! {
                                 <p>
-                                    <a href=https_url(&pending.sign_in_url) target="_blank" rel="noreferrer">
-                                        {pending.sign_in_url.clone()}
+                                    <a href=link.clone() target="_blank" rel="noreferrer">
+                                        {link.clone()}
                                     </a>
                                 </p>
                             })}
@@ -5442,6 +5601,7 @@ pub fn TwitchAccountPanel(
                                     "Waiting for approval…",
                                 )}
                             </p>
+                            }
                         })}
                         {(busy && sign_in_pending.get_untracked().is_none()).then(|| view! {
                             <p class="twitchAccountBusy" role="status">
@@ -5532,6 +5692,26 @@ mod tests {
         assert_eq!(
             external_channel_href(" mediaccc ", " 38c3 ").as_deref(),
             Some("#/external-channel?platform=mediaccc&id=38c3")
+        );
+        // At the caps a route still forms; past them the id,
+        // platform, or page address is refused whole instead of
+        // encoding a giant hash.
+        assert!(external_channel_href(
+            &"p".repeat(MAX_PLATFORM_ID_CHARS),
+            &"i".repeat(MAX_EXTERNAL_ID_CHARS)
+        )
+        .is_some());
+        assert_eq!(
+            external_channel_href(&"p".repeat(MAX_PLATFORM_ID_CHARS + 1), "id"),
+            None
+        );
+        assert_eq!(
+            external_playlist_href("twitch", &"i".repeat(MAX_EXTERNAL_ID_CHARS + 1)),
+            None
+        );
+        assert_eq!(
+            external_media_href(&format!("https://example.test/{}", "a".repeat(8192))),
+            None
         );
         assert!(original_link("javascript:alert(1)", "twitch").is_none());
         assert!(original_link("https://user:pw@example.test/", "twitch").is_none());
@@ -5818,6 +5998,24 @@ mod tests {
             external_load_error_text("twitch", "down\u{202e}stream"),
             "downstream"
         );
+
+        // Id fields cap by dropping whole, never truncating
+        // into another channel's id; at the cap they survive.
+        let giant = "i".repeat(MAX_EXTERNAL_ID_CHARS + 1);
+        let item = ExternalItem::from_value(&json!({
+            "platform": "p".repeat(MAX_PLATFORM_ID_CHARS + 1),
+            "id": giant, "channelId": giant, "categoryId": giant
+        }));
+        assert_eq!(item.platform, "");
+        assert_eq!(item.id, "");
+        assert_eq!(item.channel_id, "");
+        assert_eq!(item.category_id, "");
+        let channel = ExternalChannel::from_value(&json!({
+            "platform": "peertube", "id": "i".repeat(MAX_EXTERNAL_ID_CHARS)
+        }));
+        assert_eq!(channel.id.len(), MAX_EXTERNAL_ID_CHARS);
+        assert_eq!(ExternalPlaylist::from_value(&json!({ "id": giant })).id, "");
+        assert_eq!(ExternalCategory::from_value(&json!({ "id": giant })).id, "");
 
         // Chat name/text and reward title/prompt take the same
         // cleaning at their existing caps.
@@ -6341,7 +6539,14 @@ mod tests {
                             "modifications": [{
                                 "emote": { "id": "25_h", "token": "KappaH" },
                                 "modifier": { "id": "H" }
+                            }, {
+                                "emote": { "id": "25_b", "token": "Kappa\u{202e}H" },
+                                "modifier": { "id": "B" }
                             }]
+                        }, {
+                            "isUnlockable": true,
+                            "emote": { "id": "26", "token": "Kap\u{2066}pa" },
+                            "modifications": []
                         }],
                         "customRewards": [
                             { "id": "reward-1", "title": "Hydrate", "prompt": "", "cost": 500,
@@ -6646,6 +6851,52 @@ mod tests {
         )));
         assert!(!external_fetch_declared_too_large(None));
         assert!(!external_fetch_declared_too_large(Some("chunked")));
+        // Streamed chunks stop at the cap before appending, so
+        // the buffer never holds the whole over-cap body.
+        let mut body = vec![b'x'; MAX_EXTERNAL_FETCH_BYTES - 1];
+        assert!(external_fetch_chunk(&mut body, b"y").is_ok());
+        assert_eq!(body.len(), MAX_EXTERNAL_FETCH_BYTES);
+        assert!(external_fetch_chunk(&mut body, b"z").is_err());
+        assert_eq!(body.len(), MAX_EXTERNAL_FETCH_BYTES);
+        assert_eq!(
+            external_fetch_body_bytes(200, b"{\"ok\":true}".to_vec()),
+            Ok((200, "{\"ok\":true}".to_owned()))
+        );
+    }
+
+    #[test]
+    fn shell_sign_in_and_account_text_is_cleaned_and_capped() {
+        let pending = TwitchSignInPending {
+            user_code: " AB\u{202e}CD\nEF ".to_owned(),
+            sign_in_url: "https://www.twitch.tv/activate".to_owned(),
+        };
+        assert_eq!(
+            twitch_sign_in_pending_display(&pending),
+            (
+                "ABCDEF".to_owned(),
+                "https://www.twitch.tv/activate".to_owned()
+            )
+        );
+        // A script or giant shell address shows no link at all,
+        // and an overlong code caps instead of mounting whole.
+        let pending = TwitchSignInPending {
+            user_code: "c".repeat(500),
+            sign_in_url: format!("https://example.test/{}", "a".repeat(4096)),
+        };
+        let (code, url) = twitch_sign_in_pending_display(&pending);
+        assert_eq!(code.len(), 64);
+        assert_eq!(url, "");
+        let pending = TwitchSignInPending {
+            user_code: "ABCD".to_owned(),
+            sign_in_url: "javascript:alert(1)".to_owned(),
+        };
+        assert_eq!(twitch_sign_in_pending_display(&pending).1, "");
+        // The account name rides the same cleaning.
+        let status =
+            twitch_account_status_text(&format!("Na\u{202e}me\n{}", "x".repeat(500)), true);
+        assert!(!status.contains('\u{202e}'), "{status}");
+        assert!(status.contains("Name"), "{status}");
+        assert!(status.chars().count() < 300, "{status}");
     }
 
     #[test]
