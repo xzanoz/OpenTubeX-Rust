@@ -84,6 +84,9 @@ Global:
   Retry: "Saiatu berriro"
   Unknown date: "Data ezezaguna"
   Yesterday: "Atzo"
+  Tab Session Clear Failed: "Ezin izan dira zure gordetako fitxak garbitu, beraz hurrengoan berriro ager daitezke."
+  Tab Session Load Failed: "Ezin izan dira zure gordetako fitxak kargatu, beraz ez dira leheneratu."
+  Tab Session Save Failed: "Ezin izan dira zure irekitako fitxak gorde, beraz baliteke hurrengoan ez leheneratzea."
 Search Listing:
   Label:
     Members Only: Kideentzat soilik

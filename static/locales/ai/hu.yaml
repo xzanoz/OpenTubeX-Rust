@@ -84,6 +84,9 @@ Global:
   Retry: "Újra"
   Unknown date: "Ismeretlen dátum"
   Yesterday: "Tegnap"
+  Tab Session Clear Failed: "A mentett lapjaidat nem sikerült törölni, így legközelebb visszatérhetnek."
+  Tab Session Load Failed: "A mentett lapjaidat nem sikerült betölteni, így nem lettek visszaállítva."
+  Tab Session Save Failed: "A megnyitott lapjaidat nem sikerült menteni, így legközelebb előfordulhat, hogy nem állnak vissza."
 Search Listing:
   Label:
     Members Only: Csak tagoknak

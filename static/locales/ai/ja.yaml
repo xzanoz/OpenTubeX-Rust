@@ -84,6 +84,9 @@ Global:
   Retry: "再試行"
   Unknown date: "不明な日付"
   Yesterday: "昨日"
+  Tab Session Clear Failed: "保存されたタブを消去できなかったため、次回また表示される可能性があります。"
+  Tab Session Load Failed: "保存されたタブを読み込めなかったため、復元されませんでした。"
+  Tab Session Save Failed: "開いているタブを保存できなかったため、次回復元されない可能性があります。"
 Search Listing:
   Label:
     Members Only: メンバー限定

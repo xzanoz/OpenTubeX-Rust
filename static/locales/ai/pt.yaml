@@ -84,6 +84,9 @@ Global:
   Retry: "Tentar novamente"
   Unknown date: "Data desconhecida"
   Yesterday: "Ontem"
+  Tab Session Clear Failed: "Não foi possível limpar os seus separadores guardados, por isso podem voltar da próxima vez."
+  Tab Session Load Failed: "Não foi possível carregar os seus separadores guardados, por isso não foram restaurados."
+  Tab Session Save Failed: "Não foi possível guardar os seus separadores abertos, por isso podem não ser restaurados da próxima vez."
 Search Listing:
   Label:
     Members Only: Apenas para membros

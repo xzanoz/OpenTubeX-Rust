@@ -84,6 +84,9 @@ Global:
   Retry: "Tekrar dene"
   Unknown date: "Bilinmeyen tarih"
   Yesterday: "Dün"
+  Tab Session Clear Failed: "Kaydedilen sekmeleriniz temizlenemedi, bu nedenle bir dahaki sefere geri gelebilirler."
+  Tab Session Load Failed: "Kaydedilen sekmeleriniz yüklenemedi, bu nedenle geri yüklenmediler."
+  Tab Session Save Failed: "Açık sekmeleriniz kaydedilemedi, bu nedenle bir dahaki sefere geri yüklenmeyebilirler."
 Search Listing:
   Label:
     Members Only: Yalnızca üyelere özel

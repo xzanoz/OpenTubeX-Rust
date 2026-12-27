@@ -84,6 +84,9 @@ Global:
   Retry: "Thử lại"
   Unknown date: "Ngày không xác định"
   Yesterday: "Hôm qua"
+  Tab Session Clear Failed: "Không thể xóa các thẻ đã lưu của bạn, vì vậy chúng có thể xuất hiện lại vào lần tới."
+  Tab Session Load Failed: "Không thể tải các thẻ đã lưu của bạn, vì vậy chúng chưa được khôi phục."
+  Tab Session Save Failed: "Không thể lưu các thẻ đang mở của bạn, vì vậy chúng có thể không được khôi phục vào lần tới."
 Search Listing:
   Label:
     Members Only: Chỉ dành cho hội viên

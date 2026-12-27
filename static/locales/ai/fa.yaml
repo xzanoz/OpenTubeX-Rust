@@ -86,6 +86,9 @@ Global:
   Retry: "تلاش دوباره"
   Unknown date: "تاریخ نامشخص"
   Yesterday: "دیروز"
+  Tab Session Clear Failed: "امکان پاک کردن زبانه‌های ذخیره‌شده شما وجود نداشت، بنابراین ممکن است دفعه بعد برگردند."
+  Tab Session Load Failed: "امکان بارگذاری زبانه‌های ذخیره‌شده شما وجود نداشت، بنابراین بازیابی نشدند."
+  Tab Session Save Failed: "امکان ذخیره زبانه‌های باز شما وجود نداشت، بنابراین ممکن است دفعه بعد بازیابی نشوند."
 Search Listing:
   Label:
     Members Only: فقط اعضا

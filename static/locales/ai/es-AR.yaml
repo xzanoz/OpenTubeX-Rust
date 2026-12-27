@@ -86,6 +86,9 @@ Global:
   Retry: "Reintentar"
   Unknown date: "Fecha desconocida"
   Yesterday: "Ayer"
+  Tab Session Clear Failed: "No se pudieron borrar tus pestañas guardadas, así que pueden volver la próxima vez."
+  Tab Session Load Failed: "No se pudieron cargar tus pestañas guardadas, así que no se restauraron."
+  Tab Session Save Failed: "No se pudieron guardar tus pestañas abiertas, así que es posible que no se restauren la próxima vez."
 Search character limit: La consulta de búsqueda supera el límite de {searchCharacterLimit} caracteres
 Search Listing:
   Label:

@@ -84,6 +84,9 @@ Global:
   Retry: "Ceisio eto"
   Unknown date: "Dyddiad anhysbys"
   Yesterday: "Ddoe"
+  Tab Session Clear Failed: "Ni ellid clirio'ch tabiau a gadwyd, felly gallant ddod yn ôl y tro nesaf."
+  Tab Session Load Failed: "Ni ellid llwytho'ch tabiau a gadwyd, felly ni chawsant eu hadfer."
+  Tab Session Save Failed: "Ni ellid cadw'ch tabiau agored, felly efallai na chânt eu hadfer y tro nesaf."
 Search Listing:
   Label:
     Members Only: Aelodau yn unig

@@ -84,6 +84,9 @@ Global:
   Retry: "Prøv igjen"
   Unknown date: "Ukjent dato"
   Yesterday: "I går"
+  Tab Session Clear Failed: "Dei lagra fanene dine kunne ikkje ryddast, så dei kan kome tilbake neste gong."
+  Tab Session Load Failed: "Dei lagra fanene dine kunne ikkje lastast inn, så dei vart ikkje gjenoppretta."
+  Tab Session Save Failed: "Dei opne fanene dine kunne ikkje lagrast, så dei vert kanskje ikkje gjenoppretta neste gong."
 Search Listing:
   Label:
     Members Only: Berre for medlemmer

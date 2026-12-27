@@ -84,6 +84,9 @@ Global:
   Retry: "Skúsiť znova"
   Unknown date: "Neznámy dátum"
   Yesterday: "Včera"
+  Tab Session Clear Failed: "Uložené karty sa nepodarilo vymazať, takže sa nabudúce môžu vrátiť."
+  Tab Session Load Failed: "Uložené karty sa nepodarilo načítať, takže neboli obnovené."
+  Tab Session Save Failed: "Otvorené karty sa nepodarilo uložiť, takže nabudúce nemusia byť obnovené."
 Search Listing:
   Label:
     Members Only: Len pre členov

@@ -84,6 +84,9 @@ Global:
   Retry: "Yritä uudelleen"
   Unknown date: "Tuntematon päivämäärä"
   Yesterday: "Eilen"
+  Tab Session Clear Failed: "Tallennettuja välilehtiäsi ei voitu tyhjentää, joten ne saattavat palata ensi kerralla."
+  Tab Session Load Failed: "Tallennettuja välilehtiäsi ei voitu ladata, joten niitä ei palautettu."
+  Tab Session Save Failed: "Avoimia välilehtiäsi ei voitu tallentaa, joten niitä ei ehkä palauteta ensi kerralla."
 Search Listing:
   Label:
     Members Only: Vain jäsenille

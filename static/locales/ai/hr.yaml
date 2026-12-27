@@ -84,6 +84,9 @@ Global:
   Retry: "Pokušaj ponovno"
   Unknown date: "Nepoznat datum"
   Yesterday: "Jučer"
+  Tab Session Clear Failed: "Tvoje spremljene kartice nije bilo moguće izbrisati, pa se mogu vratiti sljedeći put."
+  Tab Session Load Failed: "Tvoje spremljene kartice nije bilo moguće učitati, pa nisu vraćene."
+  Tab Session Save Failed: "Tvoje otvorene kartice nije bilo moguće spremiti, pa se sljedeći put možda neće vratiti."
 Search Listing:
   Label:
     Members Only: Samo za članove

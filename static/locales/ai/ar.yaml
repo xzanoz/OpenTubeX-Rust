@@ -84,6 +84,9 @@ Global:
   Retry: "إعادة المحاولة"
   Unknown date: "تاريخ غير معروف"
   Yesterday: "أمس"
+  Tab Session Clear Failed: "تعذّر مسح علامات التبويب المحفوظة لديك، لذا قد تعود في المرة المقبلة."
+  Tab Session Load Failed: "تعذّر تحميل علامات التبويب المحفوظة لديك، لذا لم تتم استعادتها."
+  Tab Session Save Failed: "تعذّر حفظ علامات التبويب المفتوحة لديك، لذا قد لا تتم استعادتها في المرة المقبلة."
 Search Listing:
   Label:
     Members Only: الأعضاء فقط

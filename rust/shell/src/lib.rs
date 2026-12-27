@@ -98,6 +98,9 @@ struct AppState {
     /// keyed by window label. The `deep-link` event covers a
     /// running renderer; `deep_link_take` covers one that had
     /// not registered its listener yet (first launch, new window).
+    /// The window-event handler drops the entry when its window
+    /// is destroyed, like `pending_sync_deletions`, so a later
+    /// window reusing the label inherits no link.
     pending_deep_links: Mutex<HashMap<String, String>>,
     /// Sanitized sync-deletion review waiting for each window's
     /// decision, keyed by window label like `pending_deep_links`.
@@ -4362,7 +4365,24 @@ fn deliver_deep_link(app: &tauri::AppHandle, label: &str, url: String) {
     let _ = app.emit_to(label, "deep-link", url);
 }
 
-/// The renderer window a second-instance handoff goes to:
+/// Drops one destroyed window's queued deep link and
+/// sync-deletion prompt, so neither outlives the window it was
+/// queued for. The other windows' entries stay.
+fn drop_destroyed_window_pending(
+    pending_deep_links: &Mutex<HashMap<String, String>>,
+    pending_sync_deletions: &Mutex<HashMap<String, Value>>,
+    label: &str,
+) {
+    if let Ok(mut pending) = pending_deep_links.lock() {
+        pending.remove(label);
+    }
+    if let Ok(mut pending) = pending_sync_deletions.lock() {
+        pending.remove(label);
+    }
+}
+
+/// The renderer window a handoff (second-instance, or an
+/// OS-delivered deep link on macOS) goes to:
 /// `main` while it lives (the behavior before this fallback),
 /// else the oldest surviving `window-<n>`. `main` can be
 /// destroyed while other windows live: `window_close` and the
@@ -4397,7 +4417,7 @@ fn focus_existing_window(app: &tauri::AppHandle) -> Option<String> {
     let Some(label) =
         second_instance_target_label(windows.keys().map(String::as_str)).map(str::to_owned)
     else {
-        eprintln!("OpenTubeX: second-instance handoff dropped: no renderer window is open");
+        eprintln!("OpenTubeX: handoff dropped: no renderer window is open");
         return None;
     };
     // The label came from this map, so the window is in it.
@@ -4444,17 +4464,34 @@ fn handle_second_instance(app: &tauri::AppHandle, args: &[String]) {
 
 /// OS-delivered deep link (macOS/mobile): the new-window
 /// setting opens a window on macOS like second-instance does;
-/// mobile has the one window and stays in main.
+/// mobile has the one window and stays in main. On macOS the
+/// existing-window target (and the fallback when opening a
+/// new window fails) is the same handoff target second-instance
+/// uses: `main` while it lives, else the oldest surviving
+/// renderer, focused. With no renderer open the link is
+/// dropped and logged instead of queued for a destroyed `main`
+/// no renderer can take it from.
 #[cfg(any(target_os = "macos", target_os = "android", target_os = "ios"))]
 fn deliver_os_deep_link(app: &tauri::AppHandle, action: parity_audit::LaunchAction) {
     use parity_audit::LaunchAction;
     match action {
-        LaunchAction::OpenInExisting(url) => deliver_deep_link(app, "main", url),
+        LaunchAction::OpenInExisting(url) => {
+            #[cfg(target_os = "macos")]
+            if let Some(label) = focus_existing_window(app) {
+                deliver_deep_link(app, &label, url);
+            }
+            #[cfg(not(target_os = "macos"))]
+            deliver_deep_link(app, "main", url);
+        }
         LaunchAction::OpenInNewWindow(url) => {
             #[cfg(target_os = "macos")]
             match open_app_window(app, "index.html") {
                 Ok(label) => deliver_deep_link(app, &label, url),
-                Err(_) => deliver_deep_link(app, "main", url),
+                Err(_) => {
+                    if let Some(label) = focus_existing_window(app) {
+                        deliver_deep_link(app, &label, url);
+                    }
+                }
             }
             #[cfg(not(target_os = "macos"))]
             deliver_deep_link(app, "main", url);
@@ -4767,16 +4804,19 @@ pub fn run() {
             // A destroyed window's label can be reused by a
             // later window, which must not inherit (or be
             // able to resolve) the sync-deletion prompt the
-            // closed window was deciding. `Destroyed`, not
+            // closed window was deciding, nor take a deep link
+            // queued for the closed window. `Destroyed`, not
             // `CloseRequested`: a close request can still be
             // prevented, and clearing then would strand the
             // prompt the user is still looking at.
             if matches!(_event, tauri::WindowEvent::Destroyed) {
                 use tauri::Manager as _;
                 if let Some(state) = _window.app_handle().try_state::<AppState>() {
-                    if let Ok(mut pending) = state.pending_sync_deletions.lock() {
-                        pending.remove(_window.label());
-                    }
+                    drop_destroyed_window_pending(
+                        &state.pending_deep_links,
+                        &state.pending_sync_deletions,
+                        _window.label(),
+                    );
                 }
             }
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -5243,6 +5283,36 @@ mod tests {
             None
         );
         assert_eq!(second_instance_target_label([]), None);
+    }
+
+    #[test]
+    fn destroyed_window_pending_entries_are_dropped() {
+        let deep_links = Mutex::new(HashMap::from([
+            ("main".to_string(), "https://example.com/a".to_string()),
+            ("window-1".to_string(), "https://example.com/b".to_string()),
+        ]));
+        let sync_deletions = Mutex::new(HashMap::from([
+            ("main".to_string(), serde_json::json!({"deleted": 1})),
+            ("window-1".to_string(), serde_json::json!({"deleted": 2})),
+        ]));
+        // Only the destroyed label's entries go; the surviving
+        // window keeps its queued link and prompt.
+        drop_destroyed_window_pending(&deep_links, &sync_deletions, "main");
+        assert_eq!(
+            deep_links
+                .lock()
+                .unwrap()
+                .get("window-1")
+                .map(String::as_str),
+            Some("https://example.com/b")
+        );
+        assert!(!deep_links.lock().unwrap().contains_key("main"));
+        assert!(sync_deletions.lock().unwrap().contains_key("window-1"));
+        assert!(!sync_deletions.lock().unwrap().contains_key("main"));
+        // A label with nothing queued is a no-op.
+        drop_destroyed_window_pending(&deep_links, &sync_deletions, "window-9");
+        assert_eq!(deep_links.lock().unwrap().len(), 1);
+        assert_eq!(sync_deletions.lock().unwrap().len(), 1);
     }
 
     #[test]

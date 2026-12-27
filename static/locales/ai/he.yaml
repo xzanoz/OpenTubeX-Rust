@@ -84,6 +84,9 @@ Global:
   Retry: "נסה שוב"
   Unknown date: "תאריך לא ידוע"
   Yesterday: "אתמול"
+  Tab Session Clear Failed: "לא ניתן היה למחוק את הכרטיסיות השמורות שלך, ולכן ייתכן שהן יחזרו בפעם הבאה."
+  Tab Session Load Failed: "לא ניתן היה לטעון את הכרטיסיות השמורות שלך, ולכן הן לא שוחזרו."
+  Tab Session Save Failed: "לא ניתן היה לשמור את הכרטיסיות הפתוחות שלך, ולכן ייתכן שהן לא ישוחזרו בפעם הבאה."
 Search Listing:
   Label:
     Members Only: לחברים בלבד

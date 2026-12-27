@@ -84,6 +84,9 @@ Global:
   Retry: "Încearcă din nou"
   Unknown date: "Dată necunoscută"
   Yesterday: "Ieri"
+  Tab Session Clear Failed: "Filele salvate nu au putut fi șterse, așa că ar putea reapărea data viitoare."
+  Tab Session Load Failed: "Filele salvate nu au putut fi încărcate, așa că nu au fost restaurate."
+  Tab Session Save Failed: "Filele deschise nu au putut fi salvate, așa că s-ar putea să nu fie restaurate data viitoare."
 Search Listing:
   Label:
     Members Only: Numai pentru membri

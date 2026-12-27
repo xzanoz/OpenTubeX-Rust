@@ -111,6 +111,9 @@ Global:
   Retry: "Reprovi"
   Unknown date: "Nekonata dato"
   Yesterday: "Hieraŭ"
+  Tab Session Clear Failed: "Viaj konservitaj langetoj ne povis esti forigitaj, do ili povas reveni venontfoje."
+  Tab Session Load Failed: "Viaj konservitaj langetoj ne povis esti ŝargitaj, do ili ne estis restarigitaj."
+  Tab Session Save Failed: "Viaj malfermitaj langetoj ne povis esti konservitaj, do ili eble ne estos restarigitaj venontfoje."
 Search Bar:
   Use Suggestion: Uzi proponon
   Video Link: "Video: {title}"

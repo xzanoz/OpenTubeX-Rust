@@ -113,6 +113,9 @@ Global:
   Retry: "Probeer weer"
   Unknown date: "Onbekende datum"
   Yesterday: "Gister"
+  Tab Session Clear Failed: "Jou gestoorde oortjies kon nie skoongemaak word nie, sodat hulle volgende keer dalk terugkom."
+  Tab Session Load Failed: "Jou gestoorde oortjies kon nie gelaai word nie, sodat hulle nie herstel is nie."
+  Tab Session Save Failed: "Jou oop oortjies kon nie gestoor word nie, sodat hulle volgende keer dalk nie herstel word nie."
 Search Bar:
   Use Suggestion: Gebruik voorstel
   Open Search Container: Maak soekhouer oop

@@ -83,6 +83,9 @@ Global:
   Retry: "Retry"
   Unknown date: "Unknown date"
   Yesterday: "Yesterday"
+  Tab Session Clear Failed: "Your saved tabs could not be cleared, so they may come back next time."
+  Tab Session Load Failed: "Your saved tabs could not be loaded, so they were not restored."
+  Tab Session Save Failed: "Your open tabs could not be saved, so they may not be restored next time."
 Search Listing:
   Label:
     Members Only: Members only

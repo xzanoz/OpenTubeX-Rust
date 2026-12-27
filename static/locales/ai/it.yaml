@@ -84,6 +84,9 @@ Global:
   Retry: "Riprova"
   Unknown date: "Data sconosciuta"
   Yesterday: "Ieri"
+  Tab Session Clear Failed: "Non è stato possibile cancellare le tue schede salvate, quindi potrebbero ricomparire la prossima volta."
+  Tab Session Load Failed: "Non è stato possibile caricare le tue schede salvate, quindi non sono state ripristinate."
+  Tab Session Save Failed: "Non è stato possibile salvare le tue schede aperte, quindi potrebbero non essere ripristinate la prossima volta."
 Search Listing:
   Label:
     Members Only: Solo membri

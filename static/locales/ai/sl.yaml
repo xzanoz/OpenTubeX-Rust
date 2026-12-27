@@ -83,6 +83,9 @@ Global:
   Retry: "Poskusi znova"
   Unknown date: "Neznan datum"
   Yesterday: "Včeraj"
+  Tab Session Clear Failed: "Shranjene zavihke ni bilo mogoče počistiti, zato se lahko naslednjič znova pojavijo."
+  Tab Session Load Failed: "Shranjene zavihke ni bilo mogoče naložiti, zato niso bili obnovljeni."
+  Tab Session Save Failed: "Odprte zavihke ni bilo mogoče shraniti, zato naslednjič morda ne bodo obnovljeni."
 Search Bar:
   Use Suggestion: Uporabi predlog
   Remove: Odstrani

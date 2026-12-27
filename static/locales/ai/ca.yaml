@@ -88,6 +88,9 @@ Global:
   Retry: "Torna-ho a provar"
   Unknown date: "Data desconeguda"
   Yesterday: "Ahir"
+  Tab Session Clear Failed: "Les vostres pestanyes desades no s'han pogut esborrar, de manera que poden tornar a aparèixer la propera vegada."
+  Tab Session Load Failed: "Les vostres pestanyes desades no s'han pogut carregar, de manera que no s'han restaurat."
+  Tab Session Save Failed: "Les vostres pestanyes obertes no s'han pogut desar, de manera que pot ser que no es restaurin la propera vegada."
 Search Bar:
   Use Suggestion: Utilitza el suggeriment
   Remove: Suprimeix

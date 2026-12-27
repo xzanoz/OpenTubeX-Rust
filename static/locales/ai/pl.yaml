@@ -14,6 +14,9 @@ Global:
   Retry: "Spróbuj ponownie"
   Unknown date: "Nieznana data"
   Yesterday: "Wczoraj"
+  Tab Session Clear Failed: "Nie udało się wyczyścić zapisanych kart, więc mogą wrócić następnym razem."
+  Tab Session Load Failed: "Nie udało się wczytać zapisanych kart, więc nie zostały przywrócone."
+  Tab Session Save Failed: "Nie udało się zapisać otwartych kart, więc następnym razem mogą nie zostać przywrócone."
 Search Listing:
   Label:
     Members Only: Tylko dla wspierających

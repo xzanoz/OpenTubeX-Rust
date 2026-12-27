@@ -84,6 +84,9 @@ Global:
   Retry: "重试"
   Unknown date: "未知日期"
   Yesterday: "昨天"
+  Tab Session Clear Failed: "无法清除你保存的标签页，因此它们下次可能会再次出现。"
+  Tab Session Load Failed: "无法加载你保存的标签页，因此它们未被恢复。"
+  Tab Session Save Failed: "无法保存你打开的标签页，因此它们下次可能不会被恢复。"
 Search Listing:
   Label:
     Members Only: 仅限会员

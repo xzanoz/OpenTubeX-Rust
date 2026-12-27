@@ -84,6 +84,9 @@ Global:
   Retry: "Reyna aftur"
   Unknown date: "Óþekkt dagsetning"
   Yesterday: "Í gær"
+  Tab Session Clear Failed: "Ekki var hægt að hreinsa vistaða flipana þína, svo þeir gætu komið aftur næst."
+  Tab Session Load Failed: "Ekki var hægt að hlaða vistuðu flipunum þínum, svo þeir voru ekki endurheimtir."
+  Tab Session Save Failed: "Ekki var hægt að vista opnu flipana þína, svo þeir verða ef til vill ekki endurheimtir næst."
 Search Listing:
   Label:
     Members Only: Aðeins fyrir meðlimi

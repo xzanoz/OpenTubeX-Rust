@@ -111,6 +111,9 @@ Global:
   Retry: "دوبارہ کوشش کریں"
   Unknown date: "نامعلوم تاریخ"
   Yesterday: "کل"
+  Tab Session Clear Failed: "آپ کے محفوظ کردہ ٹیبز صاف نہیں ہو سکے، اس لیے وہ اگلی بار واپس آ سکتے ہیں۔"
+  Tab Session Load Failed: "آپ کے محفوظ کردہ ٹیبز لوڈ نہیں ہو سکے، اس لیے وہ بحال نہیں ہوئے۔"
+  Tab Session Save Failed: "آپ کے کھلے ٹیبز محفوظ نہیں ہو سکے، اس لیے شاید وہ اگلی بار بحال نہ ہوں۔"
 Search Bar:
   Use Suggestion: تجویز استعمال کریں
   Open Search Container: تلاش کا خانہ کھولیں

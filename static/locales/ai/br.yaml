@@ -84,6 +84,9 @@ Global:
   Retry: "Klask en-dro"
   Unknown date: "Deiziad dianav"
   Yesterday: "Dec’h"
+  Tab Session Clear Failed: "N'eus ket bet gallet diverkañ hoc'h ivinelloù enrollet, neuze e c'hallint dont en-dro ar wezh a zeu."
+  Tab Session Load Failed: "N'eus ket bet gallet kargañ hoc'h ivinelloù enrollet, neuze n'int ket bet assavet."
+  Tab Session Save Failed: "N'eus ket bet gallet enrollañ hoc'h ivinelloù digor, neuze e c'hallint chom hep bezañ assavet ar wezh a zeu."
 Search Listing:
   Label:
     Members Only: "Evit an izili hepken"

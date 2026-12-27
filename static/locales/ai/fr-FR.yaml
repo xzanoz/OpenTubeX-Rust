@@ -57,6 +57,9 @@ Global:
   Retry: "Réessayer"
   Unknown date: "Date inconnue"
   Yesterday: "Hier"
+  Tab Session Clear Failed: "Vos onglets enregistrés n’ont pas pu être effacés, ils risquent donc de réapparaître la prochaine fois."
+  Tab Session Load Failed: "Vos onglets enregistrés n’ont pas pu être chargés, ils n’ont donc pas été restaurés."
+  Tab Session Save Failed: "Vos onglets ouverts n’ont pas pu être enregistrés, ils risquent donc de ne pas être restaurés la prochaine fois."
 Search Listing:
   Label:
     Members Only: Réservé aux membres

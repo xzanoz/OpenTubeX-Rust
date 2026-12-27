@@ -84,6 +84,9 @@ Global:
   Retry: "Bandyti dar kartą"
   Unknown date: "Nežinoma data"
   Yesterday: "Vakar"
+  Tab Session Clear Failed: "Nepavyko išvalyti išsaugotų kortelių, todėl kitą kartą jos gali vėl atsirasti."
+  Tab Session Load Failed: "Nepavyko įkelti išsaugotų kortelių, todėl jos nebuvo atkurtos."
+  Tab Session Save Failed: "Nepavyko išsaugoti atidarytų kortelių, todėl kitą kartą jos gali būti neatkurtos."
 Search Listing:
   Label:
     VR180: VR180

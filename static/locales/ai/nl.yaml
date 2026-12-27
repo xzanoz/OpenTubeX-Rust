@@ -84,6 +84,9 @@ Global:
   Retry: "Opnieuw proberen"
   Unknown date: "Onbekende datum"
   Yesterday: "Gisteren"
+  Tab Session Clear Failed: "Je opgeslagen tabbladen konden niet worden gewist, dus ze kunnen de volgende keer terugkomen."
+  Tab Session Load Failed: "Je opgeslagen tabbladen konden niet worden geladen, dus ze zijn niet hersteld."
+  Tab Session Save Failed: "Je geopende tabbladen konden niet worden opgeslagen, dus ze worden de volgende keer mogelijk niet hersteld."
 Search Listing:
   Label:
     Members Only: Alleen voor leden

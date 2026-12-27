@@ -86,6 +86,9 @@ Global:
   Retry: "Покушај поново"
   Unknown date: "Непознат датум"
   Yesterday: "Јуче"
+  Tab Session Clear Failed: "Сачуване картице није било могуће обрисати, па се могу вратити следећи пут."
+  Tab Session Load Failed: "Сачуване картице није било могуће учитати, па нису враћене."
+  Tab Session Save Failed: "Отворене картице није било могуће сачувати, па се следећи пут можда неће вратити."
 Search Listing:
   Label:
     Members Only: Само за чланове

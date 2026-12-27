@@ -84,6 +84,9 @@ Global:
   Retry: "Yenidən cəhd et"
   Unknown date: "Naməlum tarix"
   Yesterday: "Dünən"
+  Tab Session Clear Failed: "Saxlanmış vərəqlərinizi təmizləmək mümkün olmadı, ona görə də onlar növbəti dəfə geri qayıda bilər."
+  Tab Session Load Failed: "Saxlanmış vərəqlərinizi yükləmək mümkün olmadı, ona görə də onlar bərpa olunmadı."
+  Tab Session Save Failed: "Açıq vərəqlərinizi saxlamaq mümkün olmadı, ona görə də onlar növbəti dəfə bərpa olunmaya bilər."
 Search Listing:
   Label:
     Members Only: Yalnız üzvlər üçün

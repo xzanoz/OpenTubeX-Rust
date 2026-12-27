@@ -84,6 +84,9 @@ Global:
   Retry: "重試"
   Unknown date: "未知日期"
   Yesterday: "昨天"
+  Tab Session Clear Failed: "無法清除你儲存的分頁，因此它們下次可能會再次出現。"
+  Tab Session Load Failed: "無法載入你儲存的分頁，因此它們未被還原。"
+  Tab Session Save Failed: "無法儲存你開啟的分頁，因此它們下次可能不會被還原。"
 Search Listing:
   Label:
     Members Only: 會員專屬

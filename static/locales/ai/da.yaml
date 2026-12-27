@@ -86,6 +86,9 @@ Global:
   Retry: "Prøv igen"
   Unknown date: "Ukendt dato"
   Yesterday: "I går"
+  Tab Session Clear Failed: "Dine gemte faner kunne ikke ryddes, så de kan komme tilbage næste gang."
+  Tab Session Load Failed: "Dine gemte faner kunne ikke indlæses, så de blev ikke gendannet."
+  Tab Session Save Failed: "Dine åbne faner kunne ikke gemmes, så de bliver måske ikke gendannet næste gang."
 Search Listing:
   Label:
     Members Only: Kun for medlemmer

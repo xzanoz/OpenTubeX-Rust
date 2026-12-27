@@ -84,6 +84,9 @@ Global:
   Retry: "Tentar de novo"
   Unknown date: "Data descoñecida"
   Yesterday: "Onte"
+  Tab Session Clear Failed: "Non se puideron borrar as túas lapelas gardadas, así que poden volver a próxima vez."
+  Tab Session Load Failed: "Non se puideron cargar as túas lapelas gardadas, así que non se restauraron."
+  Tab Session Save Failed: "Non se puideron gardar as túas lapelas abertas, así que é posible que non se restauren a próxima vez."
 Search Listing:
   Label:
     Members Only: Só para membros

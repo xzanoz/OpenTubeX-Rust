@@ -19,6 +19,9 @@ Global:
   Retry: "Proovi uuesti"
   Unknown date: "Tundmatu kuupäev"
   Yesterday: "Eile"
+  Tab Session Clear Failed: "Sinu salvestatud vahekaarte ei õnnestunud tühjendada, nii et need võivad järgmisel korral tagasi tulla."
+  Tab Session Load Failed: "Sinu salvestatud vahekaarte ei õnnestunud laadida, nii et neid ei taastatud."
+  Tab Session Save Failed: "Sinu avatud vahekaarte ei õnnestunud salvestada, nii et neid ei pruugita järgmisel korral taastada."
 Stats:
   Left of daily limit: "Sinu päevalimiidist ({limit}) on jäänud {duration}"
   Daily limit reached: "Päevalimiit ({limit}) on täis"
