@@ -12647,12 +12647,16 @@ fn fetch_json_timeout(url: String, timeout_ms: u32, done: promise::Done) {
 }
 
 /// POSTs one Innertube request spec as JSON and reads the JSON
-/// answer, credentials omitted like `localApiFetch`'s web branch
+/// answer as a stream capped at [`MAX_JSON_BODY_BYTES`] (the
+/// shell's 8 MiB Innertube cap; see [`read_capped_body`]),
+/// credentials omitted like `localApiFetch`'s web branch
 /// (the browser extension only lets credential-free requests
 /// read YouTube's responses, and YouTube cookies stay out). A
 /// non-OK status still parses the body: Innertube reports its
 /// `{error}` there, which the document folder turns into the
-/// message. Without the extension a plain web origin is stopped
+/// message; a body over the cap is refused whole instead,
+/// never truncated into a silently wrong document. Without
+/// the extension a plain web origin is stopped
 /// by CORS before any of this, which the caller names.
 #[cfg(target_arch = "wasm32")]
 fn fetch_post_json(request: crate::data::InnertubeRequest, done: promise::Done) {
@@ -12710,39 +12714,34 @@ fn fetch_post_json(request: crate::data::InnertubeRequest, done: promise::Done) 
             let status = promise::get(&response, "status")
                 .and_then(|status| status.as_f64())
                 .unwrap_or(0.0) as i64;
-            match promise::call(&response, "json", &[]) {
-                Ok(body_promise) => {
-                    let done_body = done_ok.clone();
-                    promise::then(
-                        &body_promise,
-                        Box::new(move |body| {
-                            promise::finish(
-                                &done_body,
-                                promise::to_json(&body).and_then(|doc| {
-                                    if (200..300).contains(&status)
-                                        || document_error(&doc).is_some()
-                                    {
-                                        Ok(doc)
-                                    } else {
-                                        Err(format!("Innertube answered HTTP {status}"))
-                                    }
-                                }),
-                            );
-                            JsValue::UNDEFINED
-                        }),
-                        Box::new(move |error| {
-                            promise::finish(
-                                &done_ok,
-                                Err(format!(
-                                    "HTTP {status} without a readable body: {}",
-                                    promise::error_text(&error)
-                                )),
-                            );
+            let done_body = done_ok.clone();
+            read_capped_body(
+                response,
+                status,
+                MAX_JSON_BODY_BYTES,
+                Box::new(move |result| {
+                    promise::finish(
+                        &done_body,
+                        result.and_then(|text| {
+                            body_value("json", &text)
+                                .map_err(|message| {
+                                    format!("HTTP {status} without a readable body: {message}")
+                                })
+                                .and_then(|body| {
+                                    promise::to_json(&body).and_then(|doc| {
+                                        if (200..300).contains(&status)
+                                            || document_error(&doc).is_some()
+                                        {
+                                            Ok(doc)
+                                        } else {
+                                            Err(format!("Innertube answered HTTP {status}"))
+                                        }
+                                    })
+                                })
                         }),
                     );
-                }
-                Err(message) => promise::finish(&done_ok, Err(message)),
-            }
+                }),
+            );
             JsValue::UNDEFINED
         }),
         Box::new(move |error| {

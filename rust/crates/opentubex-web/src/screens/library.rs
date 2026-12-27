@@ -51,23 +51,70 @@ fn number(doc: &Value, key: &str) -> Option<i64> {
     })
 }
 
-fn optional_text(doc: &Value, keys: &[&str]) -> Option<String> {
-    let value = text(doc, keys);
-    let value = value.trim();
-    (!value.is_empty()).then(|| value.to_owned())
-}
-
 /// First usable image URL among the aliases, gated like the
 /// video card's `image_src` (via the model): a blank or unusable
 /// earlier alias falls through instead of shadowing a usable
-/// later one, which `optional_text`'s first-present pick did.
+/// later one, which a first-present pick would not.
 fn optional_image(doc: &Value, keys: &[&str]) -> Option<String> {
     keys.iter().find_map(|key| {
         doc.get(key)
             .and_then(Value::as_str)
+            // A synced document must not mount a megabyte data: URL
+            // or a credentialed authority as an avatar/thumbnail;
+            // over the cap the alias is unusable, like a bad scheme,
+            // so a later usable alias still wins.
+            .filter(|url| url.trim().len() <= 8192)
             .and_then(crate::model::gated_image_url)
     })
 }
+
+/// Bidi and invisible format characters that can disguise the
+/// text around them, as `is_hidden_format` in `home`/`external`.
+fn is_hidden_format(c: char) -> bool {
+    matches!(
+        c,
+        '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+            | '\u{feff}'
+    )
+}
+
+/// Untrusted display text, bounded: control and bidi-override
+/// characters drop (a U+202E in a title or channel name can
+/// disguise the text around it, a newline forges extra lines in
+/// a one-line row or filter option), capped at `max` chars so a
+/// synced/imported document cannot mount a huge text node or
+/// make the name sorts compare megabyte strings per comparison.
+fn clean_display(value: &str, max: usize) -> String {
+    value
+        .chars()
+        .filter(|c| !c.is_control() && !is_hidden_format(*c))
+        .take(max)
+        .collect::<String>()
+        .trim()
+        .to_owned()
+}
+
+fn display_text(doc: &Value, keys: &[&str], max: usize) -> String {
+    clean_display(&text(doc, keys), max)
+}
+
+/// An id from a document, cleaned like display text; over 512
+/// chars it drops whole rather than truncating into a different
+/// record's id, as `capped_id` in `external`.
+fn id_text(doc: &Value, keys: &[&str]) -> String {
+    let id = clean_display(&text(doc, keys), 513);
+    if id.chars().count() > 512 {
+        String::new()
+    } else {
+        id
+    }
+}
+
+/// Most records one library list parses or mounts, as
+/// `MAX_EXTERNAL_LIST` in `external`: a hostile or corrupt sync
+/// document with a million rows must not freeze the screen
+/// sorting, searching, and mounting them all.
+const MAX_LIBRARY_LIST: usize = 10_000;
 
 /// One watch-history record (`timeWatched` is epoch milliseconds).
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -85,7 +132,7 @@ impl HistoryEntry {
         // Cap like the download rows: a synced or imported
         // document is not trusted to keep titles and ids short,
         // and every field mounts in a row or a filter option.
-        let capped = |keys: &[&str]| text(doc, keys).chars().take(255).collect();
+        let capped = |keys: &[&str]| display_text(doc, keys, 255);
         Self {
             video_id: capped(&["videoId"]),
             title: capped(&["title"]),
@@ -111,7 +158,11 @@ pub fn history_from_values(docs: &[Value]) -> Vec<HistoryEntry> {
     // the view later applies.
     let mut entries: Vec<HistoryEntry> = Vec::new();
     let mut positions: std::collections::HashMap<String, usize> = Default::default();
-    for entry in docs.iter().map(HistoryEntry::from_value) {
+    for entry in docs
+        .iter()
+        .take(MAX_LIBRARY_LIST)
+        .map(HistoryEntry::from_value)
+    {
         let id = entry.video_id.trim().to_owned();
         if id.is_empty() {
             continue;
@@ -425,8 +476,8 @@ impl PlaylistSummary {
             });
         let epoch = |key: &str| number(doc, key).filter(|ms| *ms > 0);
         Self {
-            id: text(doc, &["_id", "id"]),
-            name: text(doc, &["playlistName", "name", "title"]),
+            id: id_text(doc, &["_id", "id"]),
+            name: display_text(doc, &["playlistName", "name", "title"], 500),
             video_count,
             protected: doc
                 .get("protected")
@@ -513,6 +564,7 @@ pub fn filter_playlists(playlists: &[PlaylistSummary], query: &str) -> Vec<Playl
 pub fn playlists_from_values(docs: &[Value]) -> Vec<PlaylistSummary> {
     let mut seen = std::collections::HashSet::new();
     docs.iter()
+        .take(MAX_LIBRARY_LIST)
         .map(PlaylistSummary::from_value)
         .filter(|playlist| {
             let id = playlist.id.trim();
@@ -557,12 +609,18 @@ pub struct ChannelSummary {
 impl ChannelSummary {
     pub fn from_value(doc: &Value) -> Self {
         Self {
-            id: text(doc, &["id"]),
-            name: text(doc, &["name"]),
-            handle: optional_text(doc, &["handle"]),
+            id: id_text(doc, &["id"]),
+            name: display_text(doc, &["name"], 500),
+            handle: {
+                let handle = display_text(doc, &["handle"], 255);
+                (!handle.is_empty()).then_some(handle)
+            },
             // YouTube subscriptions use `thumbnail`, followed
-            // platform/RSS channels use `avatar`.
-            thumbnail: optional_text(doc, &["thumbnail", "avatar"]),
+            // platform/RSS channels use `avatar`. Gated like the
+            // playlist thumbnail: a credentialed or `javascript:`
+            // avatar must not reach `src`, and an unusable first
+            // alias falls through to the second.
+            thumbnail: optional_image(doc, &["thumbnail", "avatar"]),
         }
     }
 }
@@ -616,6 +674,7 @@ pub fn channels_from_values(docs: &[Value]) -> Vec<ChannelSummary> {
     let mut seen = std::collections::HashSet::new();
     let mut channels: Vec<ChannelSummary> = docs
         .iter()
+        .take(MAX_LIBRARY_LIST)
         .map(ChannelSummary::from_value)
         .filter(|channel| {
             let id = channel.id.trim();
@@ -637,7 +696,16 @@ use crate::components::video_card::{channel_href, thumbnail_url, watch_href};
 fn status_banner(status: &FeedStatus, has_rows: bool) -> Option<AnyView> {
     match status {
         FeedStatus::Error(message) => {
-            Some(view! { <p class="feed-error" role="alert">{message.clone()}</p> }.into_any())
+            // Shell-supplied text, bounded like home's banner: a
+            // huge or bidi-laden failure string cannot bury the
+            // rows or disguise itself. Lines keep their breaks.
+            let message = message
+                .lines()
+                .map(|line| clean_display(line, 2048))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let message: String = message.chars().take(2048).collect();
+            Some(view! { <p class="feed-error" role="alert">{message}</p> }.into_any())
         }
         FeedStatus::Loading if has_rows => Some(
             view! { <p class="feed-loading" role="status">{tr("Global.Loading", "Loading…")}</p> }
@@ -673,6 +741,8 @@ pub fn History(
     #[prop(optional)] on_remove: Option<Callback<String>>,
     #[prop(default = FeedStatus::Ready)] status: FeedStatus,
 ) -> impl IntoView {
+    let mut entries = entries;
+    entries.truncate(MAX_LIBRARY_LIST);
     let (query, set_query) = signal(String::new());
     let (case_sensitive, set_case_sensitive) = signal(false);
     let (sort, set_sort) = signal("latest_played_first".to_owned());
@@ -782,7 +852,7 @@ pub fn History(
                     <option value="">{tr("History.All Channels", "All channels")}</option>
                     {channels
                         .into_iter()
-                        .map(|(value, name)| view! { <option value=value>{name}</option> })
+                        .map(|(value, name)| view! { <option value=value>{clean_display(&name, 500)}</option> })
                         .collect_view()}
                 </select>
                 <button
@@ -869,18 +939,24 @@ pub fn History(
                         let remove_label = tr_format(
                             "History.Remove from history",
                             "Remove {title} from history",
-                            &[("title", &entry.title)],
+                            &[("title", &clean_display(&entry.title, 500))],
                         );
-                        let title = if entry.title.trim().is_empty() {
-                            entry.video_id.clone()
-                        } else {
-                            entry.title.clone()
-                        };
-                        let author = if entry.author.trim().is_empty() {
-                            entry.author_id.clone()
-                        } else {
-                            entry.author.clone()
-                        };
+                        let title = clean_display(
+                            if entry.title.trim().is_empty() {
+                                &entry.video_id
+                            } else {
+                                &entry.title
+                            },
+                            500,
+                        );
+                        let author = clean_display(
+                            if entry.author.trim().is_empty() {
+                                &entry.author_id
+                            } else {
+                                &entry.author
+                            },
+                            500,
+                        );
                         let author_line = (!author.trim().is_empty()).then(|| {
                             match channel_href(&entry.author_id) {
                                 Some(href) => {
@@ -961,10 +1037,10 @@ pub fn History(
                     on:click=move |_| {
                         if filtered {
                             set_search_limit
-                                .update(|limit| *limit += HISTORY_PAGE_SIZE);
+                                .update(|limit| *limit = limit.saturating_add(HISTORY_PAGE_SIZE));
                         } else {
                             set_data_limit
-                                .update(|limit| *limit += HISTORY_PAGE_SIZE);
+                                .update(|limit| *limit = limit.saturating_add(HISTORY_PAGE_SIZE));
                         }
                     }
                 >
@@ -996,7 +1072,11 @@ pub fn UserPlaylists(
     let mut seen = std::collections::HashSet::new();
     let playlists: Vec<PlaylistSummary> = playlists
         .into_iter()
-        .filter(|playlist| !playlist.id.trim().is_empty() && seen.insert(playlist.id.clone()))
+        .filter(|playlist| {
+            let id = playlist.id.trim();
+            !id.is_empty() && seen.insert(id.to_owned())
+        })
+        .take(MAX_LIBRARY_LIST)
         .collect();
     let total = playlists.len();
     let busy = status == FeedStatus::Loading;
@@ -1072,15 +1152,18 @@ pub fn UserPlaylists(
         view! {
             <ul>
                 {shown.into_iter().map(|playlist| {
-                    let name = if playlist.name.trim().is_empty() {
-                        playlist.id.clone()
-                    } else {
-                        playlist.name.clone()
-                    };
+                    let name = clean_display(
+                        if playlist.name.trim().is_empty() {
+                            &playlist.id
+                        } else {
+                            &playlist.name
+                        },
+                        500,
+                    );
                     view! {
                         <li class="playlist-item">
                             <a class="info" href=playlist_href(&playlist.id)>
-                                {playlist.thumbnail.map(|src| view! {
+                                {playlist.thumbnail.as_deref().and_then(crate::model::gated_image_url).map(|src| view! {
                                     <span class="videoThumbnail">
                                         <img
                                             class="thumbnailImage"
@@ -1126,7 +1209,11 @@ pub fn SubscribedChannels(
     let mut seen = std::collections::HashSet::new();
     let channels: Vec<ChannelSummary> = channels
         .into_iter()
-        .filter(|channel| !channel.id.trim().is_empty() && seen.insert(channel.id.clone()))
+        .filter(|channel| {
+            let id = channel.id.trim();
+            !id.is_empty() && seen.insert(id.to_owned())
+        })
+        .take(MAX_LIBRARY_LIST)
         .collect();
     let total = channels.len();
     let busy = status == FeedStatus::Loading;
@@ -1196,15 +1283,18 @@ pub fn SubscribedChannels(
         view! {
             <ul class="channel-grid">
                 {shown.into_iter().map(|channel| {
-                    let name = if channel.name.trim().is_empty() {
-                        channel.id.clone()
-                    } else {
-                        channel.name.clone()
-                    };
+                    let name = clean_display(
+                        if channel.name.trim().is_empty() {
+                            &channel.id
+                        } else {
+                            &channel.name
+                        },
+                        500,
+                    );
                     view! {
                         <li>
                             <a class="channel" href=channel_href(&channel.id)>
-                                {channel.thumbnail.map(|src| view! {
+                                {channel.thumbnail.as_deref().and_then(crate::model::gated_image_url).map(|src| view! {
                                     <img
                                         class="channel-avatar"
                                         src=src
@@ -1214,7 +1304,7 @@ pub fn SubscribedChannels(
                                     />
                                 })}
                                 <span class="name" dir="auto">{name}</span>
-                                {channel.handle.map(|handle| view! {
+                                {channel.handle.as_deref().map(|handle| clean_display(handle, 255)).filter(|handle| !handle.is_empty()).map(|handle| view! {
                                     <span class="handle" dir="auto">{handle}</span>
                                 })}
                             </a>
@@ -1712,5 +1802,57 @@ mod tests {
         assert_eq!(parsed.video_id.chars().count(), 255);
         assert_eq!(parsed.title.chars().count(), 255);
         assert_eq!(watched_time_label(i64::MAX, i64::MAX).len(), 5);
+    }
+
+    #[test]
+    fn library_documents_clean_cap_and_gate_display_fields() {
+        // Bidi/control characters drop and names cap, in history,
+        // playlist, and channel documents alike.
+        let history = HistoryEntry::from_value(&json!({
+            "videoId": "v1", "title": format!("Ti\u{202e}tle\n{}", "x".repeat(400)),
+            "author": "Chan\u{2066}nel", "authorId": "UC1"
+        }));
+        assert!(!history.title.contains('\u{202e}'));
+        assert!(!history.title.contains('\n'));
+        assert_eq!(history.title.chars().count(), 255);
+        assert_eq!(history.author, "Channel");
+
+        let playlists = playlists_from_values(&[
+            json!({ "_id": "p1", "playlistName": format!("Mix\u{202e}{}", "y".repeat(600)) }),
+            // An over-long id drops whole, never truncates into
+            // another playlist's id.
+            json!({ "_id": "p".repeat(600), "playlistName": "Huge id" }),
+        ]);
+        assert_eq!(playlists.len(), 1);
+        assert_eq!(playlists[0].name.chars().count(), 500);
+        assert!(!playlists[0].name.contains('\u{202e}'));
+
+        // A credentialed or script avatar never reaches `src`;
+        // the usable `avatar` alias wins instead, and a relative
+        // avatar still passes the gate.
+        let channels = channels_from_values(&[
+            json!({
+                "id": "UC1", "name": "A\u{202e}nn", "handle": "@a\n nn",
+                "thumbnail": "https://user:pw@example.test/a.jpg",
+                "avatar": "https://example.test/a.jpg"
+            }),
+            json!({ "id": "UC2", "name": "Bob", "thumbnail": "javascript:alert(1)" }),
+            json!({ "id": "c".repeat(600), "name": "Huge id" }),
+        ]);
+        assert_eq!(channels.len(), 2);
+        assert_eq!(channels[0].name, "Ann");
+        assert_eq!(channels[0].handle.as_deref(), Some("@a nn"));
+        assert_eq!(
+            channels[0].thumbnail.as_deref(),
+            Some("https://example.test/a.jpg")
+        );
+        assert_eq!(channels[1].thumbnail, None);
+
+        // Lists cap before sorting/mounting.
+        let docs: Vec<Value> = (0..MAX_LIBRARY_LIST + 5)
+            .map(|i| json!({ "id": format!("UC{i}"), "name": format!("C{i}") }))
+            .collect();
+        assert_eq!(channels_from_values(&docs).len(), MAX_LIBRARY_LIST);
+        assert_eq!(clean_display("a\u{202e}b", 500), "ab");
     }
 }

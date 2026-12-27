@@ -1029,6 +1029,28 @@ fn valid_innertube_token(token: &str) -> bool {
         && !token.chars().any(|c| c.is_whitespace() || c.is_control())
 }
 
+/// An optional opaque field (`browseId`, `params`, `visitorData`,
+/// `poToken`, `clientName`) worth forwarding: absent is fine, but a
+/// present one must be a non-empty string within `max` bytes with
+/// no whitespace or controls, the shape the web/net builders emit
+/// (net `clean_token` caps tokens at 16 KiB, web caps search
+/// `params` at 4096, net caps a client name at 64, and IDs follow
+/// the shell's 256-byte `videoId` bound). The error names the
+/// field, never echoes its value.
+fn validate_innertube_field(value: Option<&Value>, field: &str, max: usize) -> Result<(), String> {
+    match value {
+        None => Ok(()),
+        Some(Value::String(text))
+            if !text.is_empty()
+                && text.len() <= max
+                && !text.chars().any(|c| c.is_whitespace() || c.is_control()) =>
+        {
+            Ok(())
+        }
+        Some(_) => Err(format!("invalid Innertube {field}")),
+    }
+}
+
 /// Per-endpoint body fields, checked before anything is sent so a
 /// malformed request fails here instead of upstream: a
 /// `continuation` on any endpoint must be a valid token, `/next`
@@ -1038,15 +1060,37 @@ fn valid_innertube_token(token: &str) -> bool {
 /// `/search` go through the net crate's own request `validate`
 /// (the shell posts the renderer's body directly, so without
 /// this it would bypass the checks `Client::player`/`search`
-/// run); `/browse` has no net request type, so its fields ride
-/// under the total-body cap. Errors name the field, never echo
-/// its value.
+/// run); `/browse` has no net request type, so its `browseId`
+/// and `params` are bounded here, as are `/search` `params` and
+/// the player attestation fields (`poToken`,
+/// `signatureTimestamp`) wherever they ride. Errors name the
+/// field, never echo its value.
 fn validate_innertube_body(endpoint: &str, body: &Value) -> Result<(), String> {
     let continuation = match body.get("continuation") {
         None => None,
         Some(Value::String(token)) if valid_innertube_token(token) => Some(token),
         Some(_) => return Err("invalid Innertube continuation token".to_string()),
     };
+    // Attestation fields are optional, but a present container
+    // must carry a usable value: net/web omit an empty PO token
+    // or zero timestamp rather than claim attestation the
+    // request does not have.
+    if let Some(dimensions) = body.get("serviceIntegrityDimensions") {
+        match dimensions.get("poToken") {
+            Some(po_token) => validate_innertube_field(Some(po_token), "poToken", 16 * 1024)?,
+            None => return Err("invalid Innertube poToken".to_string()),
+        }
+    }
+    if let Some(playback) = body.get("playbackContext") {
+        let content = playback
+            .get("contentPlaybackContext")
+            .ok_or_else(|| "invalid Innertube signatureTimestamp".to_string())?;
+        if let Some(timestamp) = content.get("signatureTimestamp") {
+            if !timestamp.as_u64().is_some_and(|stamp| stamp > 0) {
+                return Err("invalid Innertube signatureTimestamp".to_string());
+            }
+        }
+    }
     match endpoint {
         "/next" => {
             let video_id_ok = match body.get("videoId") {
@@ -1077,7 +1121,19 @@ fn validate_innertube_body(endpoint: &str, body: &Value) -> Result<(), String> {
                 .map_err(|e| e.to_string()),
             _ => Err("invalid Innertube videoId".to_string()),
         },
+        "/browse" => {
+            validate_innertube_field(body.get("browseId"), "browseId", 256)?;
+            validate_innertube_field(body.get("params"), "params", 4096)?;
+            // A continuation page carries only the token, like
+            // `/next`; a first page must name its destination.
+            if body.get("browseId").is_some() || continuation.is_some() {
+                Ok(())
+            } else {
+                Err("Innertube browse body needs browseId or continuation".to_string())
+            }
+        }
         "/search" => {
+            validate_innertube_field(body.get("params"), "params", 4096)?;
             let query = match body.get("query") {
                 None => "",
                 Some(Value::String(query)) => query,
@@ -1159,12 +1215,36 @@ fn stamp_client_version(body: &mut Value, injected: Option<&str>) -> Result<(), 
 /// would. Every body the web crate builds carries string
 /// `hl`/`gl`; a missing or non-string one fails as missing.
 /// `clientName` rides as sent (names past the net enum, e.g.
-/// `WEB_REMIX`, stay allowed), so the kind here is a placeholder
-/// `validate` does not read. The error names the field only.
+/// `WEB_REMIX`, stay allowed) within the net crate's 64-byte
+/// client-name bound and token charset, and `visitorData`
+/// within its 16 KiB token bound, so the kind here is a
+/// placeholder `validate` does not read. The error names the
+/// field only.
 fn validate_innertube_context(body: &Value) -> Result<(), String> {
     let client = body
         .get("context")
         .and_then(|context| context.get("client"));
+    validate_innertube_field(
+        client.and_then(|client| client.get("visitorData")),
+        "visitorData",
+        16 * 1024,
+    )?;
+    validate_innertube_field(
+        client.and_then(|client| client.get("clientName")),
+        "clientName",
+        64,
+    )?;
+    if let Some(name) = client
+        .and_then(|client| client.get("clientName"))
+        .and_then(Value::as_str)
+    {
+        if !name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+        {
+            return Err("invalid Innertube clientName".to_string());
+        }
+    }
     let field = |name: &str| {
         client
             .and_then(|client| client.get(name))
@@ -7143,6 +7223,95 @@ mod tests {
             validate_innertube_body("/search", &serde_json::json!({"continuation": "tok"})).is_ok()
         );
         assert!(validate_innertube_body("/search", &serde_json::json!({"query": 7})).is_err());
+        // Browse/search opaque fields and the player attestation
+        // fields are capped per field (browseId 256 like videoId,
+        // params 4096 like web search, poToken 16 KiB like net
+        // tokens), a browse first page needs browseId or a
+        // continuation, and signatureTimestamp is a positive
+        // integer. Errors name the field, never echo its value.
+        assert!(validate_innertube_body(
+            "/browse",
+            &serde_json::json!({"browseId": "UCSMOQeBJ2RAnuFungnQOxLg", "params": "EgZ2aWRlb3PyBgQKAjoA"})
+        )
+        .is_ok());
+        assert!(validate_innertube_body(
+            "/browse",
+            &serde_json::json!({"browseId": "x".repeat(256), "params": "p".repeat(4096)})
+        )
+        .is_ok());
+        assert!(
+            validate_innertube_body("/browse", &serde_json::json!({"continuation": "tok"})).is_ok()
+        );
+        assert!(validate_innertube_body("/browse", &serde_json::json!({})).is_err());
+        for bad in [
+            serde_json::json!({"browseId": ""}),
+            serde_json::json!({"browseId": "a b"}),
+            serde_json::json!({"browseId": "x".repeat(257)}),
+            serde_json::json!({"browseId": 7}),
+            serde_json::json!({"browseId": "UCabc", "params": ""}),
+            serde_json::json!({"browseId": "UCabc", "params": "a b"}),
+            serde_json::json!({"browseId": "UCabc", "params": "p".repeat(4097)}),
+            serde_json::json!({"browseId": "UCabc", "params": 7}),
+        ] {
+            assert!(validate_innertube_body("/browse", &bad).is_err(), "{bad}");
+        }
+        assert!(validate_innertube_body(
+            "/search",
+            &serde_json::json!({"query": "lofi", "params": "EgIQAQ=="})
+        )
+        .is_ok());
+        for bad in [
+            serde_json::json!({"query": "lofi", "params": ""}),
+            serde_json::json!({"query": "lofi", "params": "p".repeat(4097)}),
+            serde_json::json!({"continuation": "tok", "params": "a b"}),
+        ] {
+            assert!(validate_innertube_body("/search", &bad).is_err(), "{bad}");
+        }
+        let attested = |po_token: Value, timestamp: Value| {
+            serde_json::json!({
+                "videoId": "abc123",
+                "serviceIntegrityDimensions": {"poToken": po_token},
+                "playbackContext": {"contentPlaybackContext": {
+                    "signatureTimestamp": timestamp
+                }},
+            })
+        };
+        assert!(validate_innertube_body(
+            "/player",
+            &attested(
+                serde_json::json!("t".repeat(16 * 1024)),
+                serde_json::json!(19900)
+            )
+        )
+        .is_ok());
+        for bad in [
+            attested(serde_json::json!(""), serde_json::json!(19900)),
+            attested(serde_json::json!("a b"), serde_json::json!(19900)),
+            attested(
+                serde_json::json!("t".repeat(16 * 1024 + 1)),
+                serde_json::json!(19900),
+            ),
+            attested(serde_json::json!(7), serde_json::json!(19900)),
+            attested(serde_json::json!("tok"), serde_json::json!(0)),
+            attested(serde_json::json!("tok"), serde_json::json!(-1)),
+            attested(serde_json::json!("tok"), serde_json::json!(19900.5)),
+            attested(serde_json::json!("tok"), serde_json::json!("19900")),
+            serde_json::json!({"videoId": "abc123", "serviceIntegrityDimensions": {}}),
+            serde_json::json!({"videoId": "abc123", "serviceIntegrityDimensions": "tok"}),
+            serde_json::json!({"videoId": "abc123", "playbackContext": {}}),
+        ] {
+            assert!(validate_innertube_body("/player", &bad).is_err(), "{bad}");
+        }
+        let error =
+            validate_innertube_body("/browse", &serde_json::json!({"browseId": "sekret id"}))
+                .unwrap_err();
+        assert!(!error.contains("sekret"), "{error}");
+        let error = validate_innertube_body(
+            "/player",
+            &attested(serde_json::json!("sekret token"), serde_json::json!(19900)),
+        )
+        .unwrap_err();
+        assert!(!error.contains("sekret"), "{error}");
         assert_eq!(validate_api_key(None).unwrap(), None);
         assert_eq!(validate_api_key(Some("  ".into())).unwrap(), None);
         assert!(validate_api_key(Some("AIzaSyA-1_2".into())).is_ok());
@@ -7275,6 +7444,48 @@ mod tests {
         let error = validate_innertube_context(&context_body(
             serde_json::json!("sekret hl"),
             serde_json::json!("US"),
+        ))
+        .unwrap_err();
+        assert!(!error.contains("sekret"), "{error}");
+        // clientName stays open past the net enum but bounded
+        // (64-byte token charset); visitorData is an optional
+        // 16 KiB token. Neither error echoes the value.
+        let named_body = |client_name: Value, visitor_data: Value| {
+            serde_json::json!({"context": {"client": {
+                "clientName": client_name,
+                "clientVersion": "2.20261223.01.00",
+                "hl": "en",
+                "gl": "US",
+                "visitorData": visitor_data,
+            }}})
+        };
+        assert!(validate_innertube_context(&named_body(
+            serde_json::json!("TVHTML5_SIMPLY_EMBEDDED_PLAYER"),
+            serde_json::json!("v".repeat(16 * 1024)),
+        ))
+        .is_ok());
+        for bad in [
+            named_body(serde_json::json!(""), serde_json::json!("visitor")),
+            named_body(serde_json::json!("WEB REMIX"), serde_json::json!("visitor")),
+            named_body(serde_json::json!("WEB;evil"), serde_json::json!("visitor")),
+            named_body(
+                serde_json::json!("c".repeat(65)),
+                serde_json::json!("visitor"),
+            ),
+            named_body(serde_json::json!(7), serde_json::json!("visitor")),
+            named_body(serde_json::json!("WEB"), serde_json::json!("")),
+            named_body(serde_json::json!("WEB"), serde_json::json!("a b")),
+            named_body(
+                serde_json::json!("WEB"),
+                serde_json::json!("v".repeat(16 * 1024 + 1)),
+            ),
+            named_body(serde_json::json!("WEB"), serde_json::json!(7)),
+        ] {
+            assert!(validate_innertube_context(&bad).is_err(), "{bad}");
+        }
+        let error = validate_innertube_context(&named_body(
+            serde_json::json!("WEB"),
+            serde_json::json!("sekret visitor"),
         ))
         .unwrap_err();
         assert!(!error.contains("sekret"), "{error}");
