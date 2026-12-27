@@ -211,6 +211,24 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
 
+    // A fixed settle is not enough on a loaded runner: if the
+    // assert below panics inside the scope, the scope joins the
+    // worker thread, whose controlled tasks block forever, and
+    // the whole test job hangs until its timeout. Wait for the
+    // started count instead, with a generous deadline.
+    fn wait_for_started(controlled: &Controlled, count: usize) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while controlled.started().len() < count {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "only {:?} started, wanted {count}",
+                controlled.started()
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        settle();
+    }
+
     fn sorted(mut values: Vec<String>) -> Vec<String> {
         values.sort();
         values
@@ -240,7 +258,7 @@ mod tests {
                     |value| value.split('/').next().unwrap().to_string(),
                 )
             });
-            settle();
+            wait_for_started(&controlled, 5);
             // Two from each server, within the overall limit
             assert_eq!(
                 sorted(controlled.started()),
@@ -254,7 +272,7 @@ mod tests {
             settle();
             assert_eq!(controlled.started().len(), 5);
             controlled.finish("stuck/1");
-            settle();
+            wait_for_started(&controlled, 6);
             assert_eq!(controlled.started()[5..], ["stuck/3"]);
 
             for value in ["fast/2", "stuck/2", "stuck/3"] {
@@ -288,11 +306,11 @@ mod tests {
                     |value| value.split('/').next().unwrap().to_string(),
                 )
             });
-            settle();
+            wait_for_started(&controlled, 2);
             assert_eq!(controlled.started(), ["server-0/1", "server-1/1"]);
 
             controlled.finish("server-0/1");
-            settle();
+            wait_for_started(&controlled, 3);
             assert_eq!(
                 controlled.started(),
                 ["server-0/1", "server-1/1", "server-2/1"]

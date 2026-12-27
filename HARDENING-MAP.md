@@ -70,7 +70,7 @@ Status: `belum` belum disentuh, `jalan` sedang dikerjakan,
 | Shell yt-dlp/context menu | selesai | 26 Des 2026 | deny flag berbahaya, gerbang context menu renderer, cap 32GiB. Antre: simulate/dump family |
 | Live chat/Twitch/notes/stats | antre | 27 Des 2026 | panel live+replay wiring, allowlist shell, notes/stats. Antre: verifikasi browser/Tauri. Menunggu CI hijau |
 | CSS/layout mobile+desktop | selesai | 26 Des 2026 | `cbd42107` + `89473ed3`. Verifikasi visual browser masih perlu |
-| CI/build/deploy | antre | 26 Des 2026 | deadline smoke, PNG truncat, session iOS OSError polling aman, Android fallback timeout python. Menunggu CI hijau |
+| CI/build/deploy | antre | 26 Des 2026 | deadline smoke, PNG truncat, session iOS OSError polling aman, Android fallback timeout python. Menunggu CI hijau | | 27 Des 2026: tes for_each_concurrently settle tetap 50ms bisa panik di runner sibuk lalu scope join menggantung sampai timeout job 15 menit; diganti wait_for_started deadline 30 detik. Shell fmt manifest terpisah wajib dicek sebelum push.
 
 ## Buku catatan peninjau
 
