@@ -108,6 +108,7 @@ Global:
   Shell Action Failed: "Den handlingen kunne ikke fullføres av shellen."
   Sync Deletion Choice Failed: "Valget ditt om sletting ved synkronisering kunne ikke sendes til shellen, så det ble ikke brukt og kan bli spurt om igjen."
   Tray Setting Failed: "Den innstillingen for systemstatusfeltet kunne ikke brukes av shellen, så systemstatusfeltet følger den kanskje ikke ennå."
+  Tab Limit Reached: "Fanegrensen er nådd ({count} faner). Lukk en fane for å åpne en annen."
 Search Listing:
   Label:
     Members Only: Bare for medlemmer

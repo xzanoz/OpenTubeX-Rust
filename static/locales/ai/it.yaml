@@ -108,6 +108,7 @@ Global:
   Shell Action Failed: "La shell non ha potuto completare quell'azione."
   Sync Deletion Choice Failed: "Non è stato possibile inviare alla shell la tua scelta sull'eliminazione della sincronizzazione, quindi non è stata applicata e potrebbe esserti chiesta di nuovo."
   Tray Setting Failed: "La shell non ha potuto applicare quell'impostazione dell'area di notifica, quindi l'area di notifica potrebbe non seguirla ancora."
+  Tab Limit Reached: "Limite di schede raggiunto ({count} schede). Chiudi una scheda per aprirne un’altra."
 Search Listing:
   Label:
     Members Only: Solo membri

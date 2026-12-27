@@ -61,6 +61,7 @@ Global:
   Shell Action Failed: "Tindakan itu tidak dapat diselesaikan oleh shell."
   Sync Deletion Choice Failed: "Pilihan penghapusan sinkronisasi Anda tidak dapat dikirim ke shell, sehingga tidak diterapkan dan mungkin ditanyakan lagi."
   Tray Setting Failed: "Pengaturan baki sistem itu tidak dapat diterapkan oleh shell, sehingga baki sistem mungkin belum mengikutinya."
+  Tab Limit Reached: "Batas tab tercapai ({count} tab). Tutup satu tab untuk membuka tab lain."
   Tab Watch: "Tonton {id}"
   Untitled: "Tanpa judul"
   Views: "kali ditonton"

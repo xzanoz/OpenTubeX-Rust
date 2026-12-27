@@ -108,6 +108,7 @@ Global:
   Shell Action Failed: "לא ניתן היה להשלים את הפעולה הזו באמצעות shell."
   Sync Deletion Choice Failed: "לא ניתן היה לשלוח ל־shell את בחירתך בנוגע למחיקת הסנכרון, כך שהיא לא הוחלה וייתכן שתישאל שוב."
   Tray Setting Failed: "לא ניתן היה להחיל את הגדרת מגש המערכת הזו באמצעות shell, כך שמגש המערכת עשוי עדיין לא לפעול לפיה."
+  Tab Limit Reached: "הושגה מגבלת הלשוניות ({count} לשוניות). יש לסגור לשונית כדי לפתוח אחרת."
 Search Listing:
   Label:
     Members Only: לחברים בלבד

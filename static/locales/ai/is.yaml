@@ -108,6 +108,7 @@ Global:
   Shell Action Failed: "Ekki var hægt að ljúka þeirri aðgerð með shellinu."
   Sync Deletion Choice Failed: "Ekki var hægt að senda val þitt um samstillingareyðingu til shellsins, svo það var ekki notað og gæti verið spurt aftur."
   Tray Setting Failed: "Ekki var hægt að nota þá stillingu kerfisbakkans með shellinu, svo kerfisbakkinn gæti enn ekki fylgt henni."
+  Tab Limit Reached: "Flipamörkum náð ({count} flipar). Lokaðu flipa til að opna annan."
 Search Listing:
   Label:
     Members Only: Aðeins fyrir meðlimi

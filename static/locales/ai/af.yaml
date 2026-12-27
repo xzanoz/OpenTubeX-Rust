@@ -137,6 +137,7 @@ Global:
   Shell Action Failed: "Daardie handeling kon nie deur die shell voltooi word nie."
   Sync Deletion Choice Failed: "Jou keuse oor sinkronisasieverwydering kon nie na die shell gestuur word nie, sodat dit nie toegepas is nie en dalk weer gevra kan word."
   Tray Setting Failed: "Daardie stelselbakinstelling kon nie deur die shell toegepas word nie, sodat die stelselbak dit dalk nog nie volg nie."
+  Tab Limit Reached: "Oortjielimiet bereik ({count} oortjies). Maak 'n oortjie toe om 'n ander oop te maak."
 Search Bar:
   Use Suggestion: Gebruik voorstel
   Open Search Container: Maak soekhouer oop

@@ -108,6 +108,7 @@ Global:
   Shell Action Failed: "تعذّر على shell إكمال ذلك الإجراء."
   Sync Deletion Choice Failed: "تعذّر إرسال اختيارك بشأن حذف المزامنة إلى shell، لذا لم يُطبَّق وقد يُطلب منك مرة أخرى."
   Tray Setting Failed: "تعذّر على shell تطبيق إعداد علبة النظام ذلك، لذا قد لا تتبعه علبة النظام بعد."
+  Tab Limit Reached: "تم الوصول إلى حد علامات التبويب ({count} علامة تبويب). أغلق علامة تبويب لفتح علامة أخرى."
 Search Listing:
   Label:
     Members Only: الأعضاء فقط

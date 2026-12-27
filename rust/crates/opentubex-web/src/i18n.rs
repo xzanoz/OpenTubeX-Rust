@@ -1328,17 +1328,17 @@ Wrapped: 'first part
                 .unwrap_or_else(|e| panic!("read {code}.yaml: {e}"))
         };
         let en = Locale::from_yaml("en-US", &read("en-US"));
-        assert_eq!(en.messages.len(), 4841);
+        assert_eq!(en.messages.len(), 4842);
         assert_eq!(
             en.get("Global.Counts.View Count"),
             Some("1 view | {count} views")
         );
         let id = Locale::from_yaml("id", &read("id")).with_fallback(en.clone());
-        assert_eq!(id.messages.len(), 1137);
+        assert_eq!(id.messages.len(), 1138);
         assert_eq!(id.t("History.History"), "Riwayat");
         assert_eq!(id.t("Locale Name"), "Bahasa Indonesia");
         let de = Locale::from_yaml("de-DE", &read("de-DE"));
-        assert_eq!(de.messages.len(), 4841);
+        assert_eq!(de.messages.len(), 4842);
         let pl = Locale::from_yaml("pl", &read("pl"));
         assert_eq!(pl.messages.len(), 1824);
         assert_eq!(
@@ -1359,6 +1359,7 @@ Wrapped: 'first part
             "Global.Tab Session Clear Failed",
             "Global.Tab Session Load Failed",
             "Global.Tab Session Save Failed",
+            "Global.Tab Limit Reached",
             "Global.Tray Setting Failed",
             "Global.Skip to main content",
             "Channel.Posts.Poll",

@@ -108,6 +108,7 @@ Global:
   Shell Action Failed: "Die actie kon niet door de shell worden voltooid."
   Sync Deletion Choice Failed: "Je keuze over het verwijderen bij synchronisatie kon niet naar de shell worden gestuurd, dus die is niet toegepast en kan opnieuw worden gevraagd."
   Tray Setting Failed: "Die instelling voor het systeemvak kon niet door de shell worden toegepast, dus het systeemvak volgt die mogelijk nog niet."
+  Tab Limit Reached: "Tabbladlimiet bereikt ({count} tabbladen). Sluit een tabblad om een ander te openen."
 Search Listing:
   Label:
     Members Only: Alleen voor leden

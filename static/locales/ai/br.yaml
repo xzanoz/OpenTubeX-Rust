@@ -108,6 +108,7 @@ Global:
   Shell Action Failed: "N'eus ket bet gallet ar shell echuiñ an ober-se."
   Sync Deletion Choice Failed: "N'eus ket bet gallet kas ho tibab a-zivout dilemel ar sinkronizadur d'ar shell, neuze n'eo ket bet lakaet e pleustr ha gallout a ra bezañ goulennet adarre."
   Tray Setting Failed: "N'eus ket bet gallet ar shell lakaat e pleustr arventenn-se ar maez reizhiad, neuze e c'hall ar maez reizhiad chom hep heuliañ anezhi c'hoazh."
+  Tab Limit Reached: "Tizhet eo bevenn an ivinelloù ({count} ivinell). Serrit un ivinell evit digeriñ unan all."
 Search Listing:
   Label:
     Members Only: "Evit an izili hepken"

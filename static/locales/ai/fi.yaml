@@ -108,6 +108,7 @@ Global:
   Shell Action Failed: "Shell ei voinut suorittaa tuota toimintoa loppuun."
   Sync Deletion Choice Failed: "Synkronoinnin poistovalintaasi ei voitu lähettää shellille, joten sitä ei otettu käyttöön ja sitä voidaan kysyä uudelleen."
   Tray Setting Failed: "Shell ei voinut ottaa käyttöön tuota ilmoitusalueen asetusta, joten ilmoitusalue ei ehkä vielä noudata sitä."
+  Tab Limit Reached: "Välilehtien enimmäismäärä on saavutettu ({count} välilehteä). Sulje välilehti avataksesi toisen."
 Search Listing:
   Label:
     Members Only: Vain jäsenille

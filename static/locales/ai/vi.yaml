@@ -108,6 +108,7 @@ Global:
   Shell Action Failed: "Shell không thể hoàn thành hành động đó."
   Sync Deletion Choice Failed: "Không thể gửi lựa chọn xóa đồng bộ của bạn tới shell, vì vậy lựa chọn đó chưa được áp dụng và có thể được hỏi lại."
   Tray Setting Failed: "Shell không thể áp dụng cài đặt khay hệ thống đó, vì vậy khay hệ thống có thể chưa tuân theo cài đặt đó."
+  Tab Limit Reached: "Đã đạt giới hạn thẻ ({count} thẻ). Đóng một thẻ để mở thẻ khác."
 Search Listing:
   Label:
     Members Only: Chỉ dành cho hội viên

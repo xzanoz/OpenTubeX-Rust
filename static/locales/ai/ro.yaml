@@ -108,6 +108,7 @@ Global:
   Shell Action Failed: "Acea acțiune nu a putut fi finalizată de shell."
   Sync Deletion Choice Failed: "Alegerea ta privind ștergerea sincronizării nu a putut fi trimisă către shell, așa că nu a fost aplicată și poate fi cerută din nou."
   Tray Setting Failed: "Acea setare a zonei de notificare nu a putut fi aplicată de shell, așa că zona de notificare s-ar putea să nu o urmeze încă."
+  Tab Limit Reached: "Limita de file a fost atinsă ({count} file). Închide o filă pentru a deschide alta."
 Search Listing:
   Label:
     Members Only: Numai pentru membri

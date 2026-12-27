@@ -135,6 +135,7 @@ Global:
   Shell Action Failed: "وہ عمل shell کے ذریعے مکمل نہیں ہو سکا۔"
   Sync Deletion Choice Failed: "ہم وقتی حذف کے بارے میں آپ کا انتخاب shell کو نہیں بھیجا جا سکا، اس لیے وہ لاگو نہیں ہوا اور دوبارہ پوچھا جا سکتا ہے۔"
   Tray Setting Failed: "سسٹم ٹرے کی وہ ترتیب shell کے ذریعے لاگو نہیں ہو سکی، اس لیے سسٹم ٹرے ابھی اس کی پیروی نہیں کر سکتی۔"
+  Tab Limit Reached: "ٹیب کی حد تک پہنچ گئے ہیں ({count} ٹیبز)۔ دوسری ٹیب کھولنے کے لیے ایک ٹیب بند کریں۔"
 Search Bar:
   Use Suggestion: تجویز استعمال کریں
   Open Search Container: تلاش کا خانہ کھولیں

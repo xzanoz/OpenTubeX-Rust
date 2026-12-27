@@ -112,6 +112,7 @@ Global:
   Shell Action Failed: "El shell no ha pogut completar aquesta acció."
   Sync Deletion Choice Failed: "No s'ha pogut enviar al shell la vostra elecció sobre l'eliminació de la sincronització, de manera que no s'ha aplicat i es pot tornar a demanar."
   Tray Setting Failed: "El shell no ha pogut aplicar aquest ajust de la safata del sistema, de manera que la safata potser encara no el segueix."
+  Tab Limit Reached: "S'ha assolit el límit de pestanyes ({count} pestanyes). Tanca una pestanya per obrir-ne una altra."
 Search Bar:
   Use Suggestion: Utilitza el suggeriment
   Remove: Suprimeix

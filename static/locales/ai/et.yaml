@@ -43,6 +43,7 @@ Global:
   Shell Action Failed: "Shell ei saanud seda toimingut lõpule viia."
   Sync Deletion Choice Failed: "Teie sünkroonimiskustutuse valikut ei saanud shelli saata, seega seda ei rakendatud ja seda võidakse uuesti küsida."
   Tray Setting Failed: "Seda süsteemisalve sätet ei saanud shell rakendada, seega ei pruugi süsteemisalv seda veel järgida."
+  Tab Limit Reached: "Vahekaartide piir on saavutatud ({count} vahekaarti). Teise avamiseks sulgege vahekaart."
 Stats:
   Left of daily limit: "Sinu päevalimiidist ({limit}) on jäänud {duration}"
   Daily limit reached: "Päevalimiit ({limit}) on täis"

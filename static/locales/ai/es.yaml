@@ -49,6 +49,7 @@ Global:
   Shell Action Failed: "El shell no pudo completar esa acción."
   Sync Deletion Choice Failed: "No se pudo enviar al shell tu elección sobre la eliminación de la sincronización, así que no se aplicó y puede que se te vuelva a preguntar."
   Tray Setting Failed: "El shell no pudo aplicar ese ajuste de la bandeja del sistema, así que la bandeja puede que todavía no lo siga."
+  Tab Limit Reached: "Se alcanzó el límite de pestañas ({count} pestañas). Cierra una pestaña para abrir otra."
 Search Listing:
   Label:
     Members Only: Solo para miembros

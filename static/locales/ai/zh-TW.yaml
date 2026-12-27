@@ -108,6 +108,7 @@ Global:
   Shell Action Failed: "Shell 無法完成該操作。"
   Sync Deletion Choice Failed: "無法將你的同步刪除選擇傳送到 Shell，因此該選擇未被套用，可能會再次詢問。"
   Tray Setting Failed: "Shell 無法套用該系統匣設定，因此系統匣可能尚未遵循該設定。"
+  Tab Limit Reached: "已達到分頁上限（{count} 個分頁）。請關閉一個分頁以開啟另一個。"
 Search Listing:
   Label:
     Members Only: 會員專屬

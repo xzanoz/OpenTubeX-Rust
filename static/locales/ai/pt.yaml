@@ -108,6 +108,7 @@ Global:
   Shell Action Failed: "O shell não conseguiu concluir essa ação."
   Sync Deletion Choice Failed: "Não foi possível enviar ao shell a sua escolha sobre a eliminação da sincronização, pelo que não foi aplicada e poderá ser perguntada novamente."
   Tray Setting Failed: "O shell não conseguiu aplicar essa definição da área de notificação, pelo que a área de notificação pode ainda não a seguir."
+  Tab Limit Reached: "Limite de separadores atingido ({count} separadores). Feche um separador para abrir outro."
 Search Listing:
   Label:
     Members Only: Apenas para membros

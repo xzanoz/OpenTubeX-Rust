@@ -110,6 +110,7 @@ Global:
   Shell Action Failed: "آن اقدام توسط shell تکمیل نشد."
   Sync Deletion Choice Failed: "انتخاب شما درباره حذف همگام‌سازی به shell ارسال نشد، بنابراین اعمال نشد و ممکن است دوباره پرسیده شود."
   Tray Setting Failed: "آن تنظیم سینی سیستم توسط shell اعمال نشد، بنابراین سینی سیستم ممکن است هنوز از آن پیروی نکند."
+  Tab Limit Reached: "به محدودیت برگه‌ها رسیدید ({count} برگه). برای باز کردن برگه‌ای دیگر، یک برگه را ببندید."
 Search Listing:
   Label:
     Members Only: فقط اعضا

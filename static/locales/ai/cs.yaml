@@ -108,6 +108,7 @@ Global:
   Shell Action Failed: "Tuto akci se shellu nepodařilo dokončit."
   Sync Deletion Choice Failed: "Vaši volbu týkající se mazání při synchronizaci se nepodařilo odeslat do shellu, takže nebyla použita a může být vyžádána znovu."
   Tray Setting Failed: "Toto nastavení oznamovací oblasti se shellu nepodařilo použít, takže oznamovací oblast se jím zatím nemusí řídit."
+  Tab Limit Reached: "Byl dosažen limit karet ({count} karet). Zavřete kartu, abyste mohli otevřít další."
 Search Listing:
   Label:
     Members Only: Pouze pro členy

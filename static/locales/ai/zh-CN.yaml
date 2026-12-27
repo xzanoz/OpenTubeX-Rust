@@ -108,6 +108,7 @@ Global:
   Shell Action Failed: "Shell 无法完成该操作。"
   Sync Deletion Choice Failed: "无法将你的同步删除选择发送到 Shell，因此该选择未被应用，可能会再次询问。"
   Tray Setting Failed: "Shell 无法应用该系统托盘设置，因此托盘可能尚未遵循该设置。"
+  Tab Limit Reached: "已达到标签页上限（{count} 个标签页）。请关闭一个标签页以打开另一个。"
 Search Listing:
   Label:
     Members Only: 仅限会员

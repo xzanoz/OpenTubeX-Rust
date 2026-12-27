@@ -108,6 +108,7 @@ Global:
   Shell Action Failed: "Shellak ezin izan du ekintza hori burutu."
   Sync Deletion Choice Failed: "Ezin izan da sinkronizazioa ezabatzeari buruzko zure aukera shell-era bidali, beraz ez da aplikatu eta berriro galde daiteke."
   Tray Setting Failed: "Shellak ezin izan du sistemaren erretiluaren ezarpen hori aplikatu, beraz erretiluak agian oraindik ez du jarraitzen."
+  Tab Limit Reached: "Fitxen muga lortu da ({count} fitxa). Itxi fitxa bat beste bat irekitzeko."
 Search Listing:
   Label:
     Members Only: Kideentzat soilik

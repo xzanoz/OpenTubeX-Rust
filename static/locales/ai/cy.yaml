@@ -108,6 +108,7 @@ Global:
   Shell Action Failed: "Ni allai'r shell gwblhau'r weithred honno."
   Sync Deletion Choice Failed: "Ni ellid anfon eich dewis ynghylch dileu wrth gysoni at y shell, felly ni chafodd ei gymhwyso ac efallai y gofynnir eto."
   Tray Setting Failed: "Ni allai'r shell gymhwyso'r gosodiad hambwrdd system hwnnw, felly efallai nad yw'r hambwrdd yn ei ddilyn eto."
+  Tab Limit Reached: "Cyrhaeddwyd terfyn y tabiau ({count} tab). Caewch dab i agor un arall."
 Search Listing:
   Label:
     Members Only: Aelodau yn unig

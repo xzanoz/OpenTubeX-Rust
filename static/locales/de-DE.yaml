@@ -93,6 +93,7 @@ Global:
   Shell Action Failed: "Diese Aktion konnte von der Shell nicht abgeschlossen werden."
   Sync Deletion Choice Failed: "Deine Auswahl zum Löschen bei der Synchronisierung konnte nicht an die Shell gesendet werden, sodass sie nicht angewendet wurde und möglicherweise erneut abgefragt wird."
   Tray Setting Failed: "Diese Einstellung für den Infobereich konnte von der Shell nicht angewendet werden, sodass der Infobereich ihr möglicherweise noch nicht folgt."
+  Tab Limit Reached: "Tab-Limit erreicht ({count} Tabs). Schließe einen Tab, um einen anderen zu öffnen."
   Tab Watch: "Ansehen {id}"
   Untitled: "Ohne Titel"
   Views: "Aufrufe"

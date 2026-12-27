@@ -3291,6 +3291,24 @@ fn apply_pending_watch(data: &mut AppData, pending: &PendingWatch) -> bool {
     changed
 }
 
+/// The document a queued save writes: the newest base signal
+/// with the pending watch extras still unmerged at flush
+/// time. Both `queue_save` callers read through this, so
+/// whichever queued last in the one-slot queue writes a
+/// superset of the other instead of dropping the pending
+/// notes/stats (or newer base changes) the replaced save
+/// carried. After `merge_pending_watch` the pending slot is
+/// empty and the base already carries the extras, so a save
+/// flushed then counts nothing twice.
+fn document_with_pending(mut document: AppData, pending: &PendingWatch) -> AppData {
+    apply_pending_watch(&mut document, pending);
+    document
+}
+
+fn current_pending_watch() -> PendingWatch {
+    PENDING_WATCH.with(|slot| slot.borrow().clone())
+}
+
 /// Persists pending watch extras without touching the data
 /// signal, so playback is not remounted by its own statistics.
 /// Only where the save effect would run (`persist_enabled`):
@@ -3304,7 +3322,7 @@ fn persist_pending_watch(
     if !persist_enabled {
         return;
     }
-    let pending = PENDING_WATCH.with(|slot| slot.borrow().clone());
+    let pending = current_pending_watch();
     if pending.is_empty() {
         return;
     }
@@ -3314,9 +3332,11 @@ fn persist_pending_watch(
         // called saved, or flushed watch seconds, must not
         // vanish on a full/blocked store without a word. The
         // queue holds one save, so whichever of this and the
-        // effect queued last reports for both documents.
+        // effect queued last reports for both documents; the
+        // read is lazy (newest base + pending at flush), not
+        // this gate's snapshot, so it cannot go stale either.
         crate::persist::queue_save(
-            move || document,
+            move || document_with_pending(data.get_untracked(), &current_pending_watch()),
             move |outcome| {
                 persist_status.set(match outcome {
                     crate::persist::SaveOutcome::Saved => None,
@@ -16485,10 +16505,14 @@ pub fn AppShell(#[prop(optional)] data: Option<AppData>) -> impl IntoView {
             }
             // Track data changes without cloning/encoding per
             // change; queue_save debounces bursts into one
-            // encode + write and flushes on page hide.
+            // encode + write and flushes on page hide. The
+            // read folds in the still-unmerged pending watch
+            // extras, so this save replacing a queued
+            // pending-watch save (or flushing after one) never
+            // writes a document without their notes/stats.
             data.with(|_| ());
             crate::persist::queue_save(
-                move || data.get_untracked(),
+                move || document_with_pending(data.get_untracked(), &current_pending_watch()),
                 move |outcome| {
                     persist_status.set(match outcome {
                         crate::persist::SaveOutcome::Saved => None,
@@ -20612,6 +20636,50 @@ mod tests {
             .insert("enableWatchStats".to_owned(), json!(false));
         assert!(!record_watch_stats(&mut data, "2026-12-26", 5, None));
         assert_eq!(stats_days(&data)[0].seconds, 30);
+    }
+
+    #[test]
+    fn document_with_pending_keeps_latest_base_and_pending_extras() {
+        // The one-slot save queue keeps only the last queued
+        // read, so that read must carry both the newest base
+        // change and the still-unmerged pending note/stats,
+        // whichever caller queued it.
+        let mut base = AppData::default();
+        base.settings.insert("volume".to_owned(), json!(0.5));
+        let pending = PendingWatch {
+            video_id: "v1".to_owned(),
+            channel_id: "chan1".to_owned(),
+            channel_name: "Chan".to_owned(),
+            incognito: false,
+            notes: vec![TimestampNote {
+                id: "note-1".to_owned(),
+                video_id: "v1".to_owned(),
+                external_url: String::new(),
+                title: "Title".to_owned(),
+                channel_name: "Chan".to_owned(),
+                thumbnail: String::new(),
+                seconds: 42,
+                text: "here".to_owned(),
+                created_at_ms: 1_000,
+                updated_at_ms: 1_000,
+            }],
+            stats: vec![("2026-12-26".to_owned(), 30, None)],
+        };
+        let document = document_with_pending(base, &pending);
+        assert_eq!(document.setting("volume"), Some(&json!(0.5)));
+        let notes = normalize_timestamp_notes(document.setting("timestampNotes").unwrap());
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].id, "note-1");
+        assert_eq!(stats_days(&document)[0].seconds, 30);
+        // After the merge the pending slot is empty and the
+        // base carries the extras, so the next queued read
+        // counts the stats once, not twice.
+        let merged = document_with_pending(document, &PendingWatch::default());
+        assert_eq!(stats_days(&merged)[0].seconds, 30);
+        assert_eq!(
+            normalize_timestamp_notes(merged.setting("timestampNotes").unwrap()).len(),
+            1
+        );
     }
 
     #[test]

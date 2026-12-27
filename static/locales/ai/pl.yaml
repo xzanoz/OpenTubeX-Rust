@@ -38,6 +38,7 @@ Global:
   Shell Action Failed: "Shell nie mógł ukończyć tej czynności."
   Sync Deletion Choice Failed: "Nie udało się wysłać do shella Twojego wyboru dotyczącego usuwania synchronizacji, więc nie został zastosowany i pytanie może zostać zadane ponownie."
   Tray Setting Failed: "Shell nie mógł zastosować tego ustawienia zasobnika systemowego, więc zasobnik może go jeszcze nie uwzględniać."
+  Tab Limit Reached: "Osiągnięto limit kart ({count} kart). Zamknij kartę, aby otworzyć kolejną."
 Search Listing:
   Label:
     Members Only: Tylko dla wspierających

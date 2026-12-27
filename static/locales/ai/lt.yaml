@@ -108,6 +108,7 @@ Global:
   Shell Action Failed: "To veiksmo shell negalėjo užbaigti."
   Sync Deletion Choice Failed: "Jūsų pasirinkimo dėl sinchronizavimo trynimo nepavyko išsiųsti į shell, todėl jis nebuvo pritaikytas ir gali būti paklaustas dar kartą."
   Tray Setting Failed: "To sistemos dėklo nustatymo shell negalėjo pritaikyti, todėl dėklas gali jo dar nesilaikyti."
+  Tab Limit Reached: "Pasiektas skirtukų limitas ({count} skirtukų). Uždarykite skirtuką, kad atidarytumėte kitą."
 Search Listing:
   Label:
     VR180: VR180

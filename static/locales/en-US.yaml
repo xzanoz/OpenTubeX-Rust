@@ -200,6 +200,7 @@ Global:
   Shell Action Failed: "That action could not be completed by the shell."
   Sync Deletion Choice Failed: "Your sync deletion choice could not be sent to the shell, so it was not applied and may be asked again."
   Tray Setting Failed: "That tray setting could not be applied by the shell, so the tray may not follow it yet."
+  Tab Limit Reached: "Tab limit reached ({count} tabs). Close a tab to open another."
   Tab Watch: "Watch {id}"
   Untitled: "Untitled"
   Views: "views"

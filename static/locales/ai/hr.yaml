@@ -108,6 +108,7 @@ Global:
   Shell Action Failed: "Tu radnju shell nije mogao dovršiti."
   Sync Deletion Choice Failed: "Vaš izbor o brisanju sinkronizacije nije se mogao poslati shellu, pa nije primijenjen i može se ponovno zatražiti."
   Tray Setting Failed: "Tu postavku sistemske trake shell nije mogao primijeniti, pa je sistemska traka možda još ne prati."
+  Tab Limit Reached: "Dosegnuto je ograničenje kartica ({count} kartica). Zatvorite karticu da biste otvorili drugu."
 Search Listing:
   Label:
     Members Only: Samo za članove

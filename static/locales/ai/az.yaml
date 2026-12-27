@@ -108,6 +108,7 @@ Global:
   Shell Action Failed: "Həmin əməliyyatı shell tamamlaya bilmədi."
   Sync Deletion Choice Failed: "Sinxronizasiya silmə seçiminizi shell-ə göndərmək mümkün olmadı, ona görə tətbiq edilmədi və yenidən soruşula bilər."
   Tray Setting Failed: "Sistem sahəsi parametrini shell tətbiq edə bilmədi, ona görə sistem sahəsi hələ ona əməl etməyə bilər."
+  Tab Limit Reached: "Vərəq limitinə çatıldı ({count} vərəq). Başqa vərəq açmaq üçün bir vərəqi bağlayın."
 Search Listing:
   Label:
     Members Only: Yalnız üzvlər üçün

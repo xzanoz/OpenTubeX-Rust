@@ -4878,6 +4878,41 @@ impl PendingSyncDeletions {
         }
     }
 
+    /// Confirms an emitted prompt is still this generation's
+    /// waiting (or already taken) review in a live window.
+    /// `deliver_sync_deletion` emits outside the pending lock,
+    /// so the window can be destroyed while the emit runs:
+    /// the cleanup then removes the slot, or the label leaves
+    /// the registry before the cleanup gets the lock, and an
+    /// emit that still reported success reached no renderer
+    /// that can decide it. Reporting that delivery as raised
+    /// would leave the merge waiting on a review that no
+    /// longer exists; instead the prompt is dropped (only
+    /// this generation, like `remove_queued`) and the caller
+    /// hears the delivery failed, so it can raise the review
+    /// again elsewhere. A prompt already taken confirms
+    /// without the registry check: the renderer plainly
+    /// received it and its resolve is what took it.
+    /// `registered` is called with the pending lock held,
+    /// like `queue`'s.
+    fn confirm_delivered(
+        &mut self,
+        label: &str,
+        generation: u64,
+        registered: impl FnOnce() -> bool,
+    ) -> bool {
+        let confirmed = match self.slots.get(label) {
+            Some(slot) if slot.generation == generation => {
+                slot.prompt.is_none() || registered()
+            }
+            _ => false,
+        };
+        if !confirmed {
+            self.remove_queued(label, generation);
+        }
+        confirmed
+    }
+
     /// Puts a taken prompt back after its decision failed to
     /// persist, under its original generation, but only into
     /// its own still-empty slot: a newer prompt delivered
@@ -4961,7 +4996,20 @@ fn deliver_sync_deletion(app: &tauri::AppHandle, label: &str, prompt: &Value) ->
         }
         return false;
     }
-    true
+    // A successful emit is not yet a raised review: the
+    // window may have been destroyed while the emit ran, in
+    // which case the cleanup removed the pending entry (or
+    // the label left the registry ahead of it) and no
+    // renderer can decide this prompt. Confirm this
+    // generation still waits in a live window before
+    // reporting the delivery, so the merge re-raises the
+    // review instead of waiting on one that is gone.
+    match state.pending_sync_deletions.lock() {
+        Ok(mut pending) => pending.confirm_delivered(label, generation, || {
+            app.get_webview_window(label).is_some()
+        }),
+        Err(_) => false,
+    }
 }
 
 /// The persisted record of one deletion-review decision, or
@@ -4978,6 +5026,56 @@ fn sync_deletion_decision(choice: &str, prompt: Value, decided_at: u64) -> Optio
         "decidedAt": decided_at,
         "prompt": prompt,
     }))
+}
+
+/// Takes `label`'s pending review and persists its decision
+/// through `write`; see `sync_deletion_resolve`.
+fn resolve_sync_deletion(
+    pending: &Mutex<PendingSyncDeletions>,
+    label: &str,
+    choice: &str,
+    decided_at: u64,
+    write: impl FnOnce(&Value) -> std::io::Result<()>,
+    registered: impl FnOnce() -> bool,
+) -> Result<bool, String> {
+    // Validate before taking the pending review, so a malformed
+    // choice cannot consume the prompt the user is deciding.
+    if !matches!(choice, "keep" | "delete" | "dismiss") {
+        return Err("unknown sync deletion choice".to_string());
+    }
+    // Hold the pending lock across the take and the decision
+    // write, like `tab_session_save` holds the claim lock
+    // across its write: the decision file is one global
+    // record, so releasing the lock between take and rename
+    // would let a newer prompt queue (the taken slot looks
+    // empty), be decided, and land its decision first, only
+    // for this older write to rename over it and resurrect a
+    // superseded choice. The same hold keeps another
+    // window's resolve and the destroy cleanup behind this
+    // write, so decisions land in take order and the slot
+    // this resolve requeues into on failure is still its
+    // own. A window destroyed while the write runs is told
+    // apart by the registry check in `requeue`, called under
+    // the same lock: the label leaves the registry before
+    // the `Destroyed` handlers run, so the cleanup waiting
+    // on this lock removes the tombstone afterwards and the
+    // prompt neither strands under the dead label nor
+    // resurrects under a reused one. The write error is
+    // returned either way, so the caller still learns this
+    // decision never landed.
+    let mut pending = pending
+        .lock()
+        .map_err(|_| "sync deletion state unavailable".to_string())?;
+    let taken = pending
+        .take(label)
+        .ok_or_else(|| "no sync deletion review pending".to_string())?;
+    let decision = sync_deletion_decision(choice, taken.prompt.clone(), decided_at)
+        .ok_or_else(|| "unknown sync deletion choice".to_string())?;
+    if let Err(error) = write(&decision) {
+        pending.requeue(label, taken, registered);
+        return Err(error.to_string());
+    }
+    Ok(true)
 }
 
 /// Records the calling window's deletion-review choice
@@ -5000,23 +5098,10 @@ fn sync_deletion_resolve(
 ) -> Result<bool, String> {
     use tauri::Manager as _;
     require_renderer(&window)?;
-    // Validate before taking the pending review, so a malformed
-    // choice cannot consume the prompt the user is deciding.
-    if !matches!(choice.as_str(), "keep" | "delete" | "dismiss") {
-        return Err("unknown sync deletion choice".to_string());
-    }
-    let taken = state
-        .pending_sync_deletions
-        .lock()
-        .map_err(|_| "sync deletion state unavailable".to_string())?
-        .take(window.label())
-        .ok_or_else(|| "no sync deletion review pending".to_string())?;
     let decided_at = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|elapsed| elapsed.as_secs())
         .unwrap_or(0);
-    let decision = sync_deletion_decision(&choice, taken.prompt.clone(), decided_at)
-        .ok_or_else(|| "unknown sync deletion choice".to_string())?;
     let path = state.data_dir.join("sync-deletion-decision.json");
     // Per-window tmp name, like the tab session: two windows
     // resolving at once do not rename each other's file.
@@ -5024,30 +5109,17 @@ fn sync_deletion_resolve(
         "sync-deletion-decision-{}.json.tmp",
         window.label()
     ));
-    let written =
-        std::fs::write(&tmp, decision.to_string()).and_then(|()| std::fs::rename(&tmp, &path));
-    if let Err(error) = written {
-        // The decision did not land, so the review stays
-        // pending instead of being silently dropped, unless
-        // it was superseded while the write ran: requeue only
-        // into this generation's own slot, so a new review
-        // delivered meanwhile keeps the slot whether it still
-        // waits or was already resolved, and a window
-        // destroyed meanwhile took the slot with it, so the
-        // prompt cannot strand under the dead label or
-        // resurrect under a reused one. Identical contents do
-        // not make the newer review this one. The registry
-        // check runs under the pending lock, like `queue`'s.
-        // The write error below is returned either way, so the
-        // caller still learns this decision never landed.
-        if let Ok(mut pending) = state.pending_sync_deletions.lock() {
-            pending.requeue(window.label(), taken, || {
-                app.get_webview_window(window.label()).is_some()
-            });
-        }
-        return Err(error.to_string());
-    }
-    Ok(true)
+    resolve_sync_deletion(
+        &state.pending_sync_deletions,
+        window.label(),
+        &choice,
+        decided_at,
+        |decision| {
+            std::fs::write(&tmp, decision.to_string())
+                .and_then(|()| std::fs::rename(&tmp, &path))
+        },
+        || app.get_webview_window(window.label()).is_some(),
+    )
 }
 
 /// The published app handle plus handoffs queued before setup
@@ -5857,6 +5929,153 @@ mod tests {
         sync_deletions.slots.remove("window-1");
         assert!(!sync_deletions.requeue("window-1", retaken, || true));
         assert!(sync_deletions.slots.is_empty());
+    }
+
+    #[test]
+    fn pending_sync_deletion_delivery_confirm_needs_live_slot() {
+        let mut sync_deletions = PendingSyncDeletions::default();
+        let prompt = serde_json::json!({"collection": "history", "deleted": 1});
+        let generation = sync_deletions
+            .queue("window-1", prompt.clone(), || true)
+            .expect("queued prompt");
+        // Still waiting in a live window: the delivery stands.
+        assert!(sync_deletions.confirm_delivered("window-1", generation, || true));
+        // Destroyed while the emit ran, cleanup not yet run:
+        // the label is out of the registry, so the delivery
+        // fails and its prompt goes with it instead of
+        // blocking the next review for the label.
+        assert!(!sync_deletions.confirm_delivered("window-1", generation, || false));
+        assert!(sync_deletions.slots.is_empty());
+        let generation = sync_deletions
+            .queue("window-1", prompt.clone(), || true)
+            .expect("queued prompt after failed delivery");
+
+        // Already taken by a resolve: the renderer received
+        // it, so the delivery stands even if the window has
+        // since left the registry.
+        let taken = sync_deletions.take("window-1").expect("queued prompt");
+        assert_eq!(taken.generation, generation);
+        assert!(sync_deletions.confirm_delivered("window-1", generation, || false));
+
+        // Destroyed while the emit ran, cleanup already run:
+        // the slot is gone and the delivery fails, so the
+        // review is re-raised instead of waited on forever.
+        let generation = sync_deletions
+            .queue("window-1", prompt.clone(), || true)
+            .expect("queued prompt");
+        sync_deletions.slots.remove("window-1");
+        assert!(!sync_deletions.confirm_delivered("window-1", generation, || true));
+
+        // A newer identical prompt took the slot meanwhile:
+        // confirming the old generation fails and leaves the
+        // newer review waiting.
+        let old_generation = sync_deletions
+            .queue("window-1", prompt.clone(), || true)
+            .expect("queued prompt");
+        sync_deletions.take("window-1").expect("queued prompt");
+        let new_generation = sync_deletions
+            .queue("window-1", prompt.clone(), || true)
+            .expect("queued prompt");
+        assert!(!sync_deletions.confirm_delivered("window-1", old_generation, || true));
+        assert!(sync_deletions.confirm_delivered("window-1", new_generation, || true));
+        assert_eq!(
+            sync_deletions
+                .slots
+                .get("window-1")
+                .and_then(|slot| slot.prompt.as_ref()),
+            Some(&prompt)
+        );
+    }
+
+    #[test]
+    fn sync_deletion_resolve_holds_pending_lock_across_write() {
+        let mut sync_deletions = PendingSyncDeletions::default();
+        let prompt = serde_json::json!({"collection": "history", "deleted": 1});
+        sync_deletions
+            .queue("window-1", prompt.clone(), || true)
+            .expect("queued prompt");
+        let pending = Mutex::new(sync_deletions);
+
+        // A malformed choice does not consume the prompt, and
+        // a window with nothing pending cannot resolve.
+        assert!(resolve_sync_deletion(
+            &pending,
+            "window-1",
+            "Keep",
+            42,
+            |_| Ok(()),
+            || true
+        )
+        .is_err());
+        assert!(resolve_sync_deletion(
+            &pending,
+            "window-2",
+            "keep",
+            42,
+            |_| Ok(()),
+            || true
+        )
+        .is_err());
+
+        // During the decision write the pending lock is held,
+        // so no newer prompt can queue into the taken slot,
+        // no other resolve can take, and no destroy cleanup
+        // can slip in: a newer decision cannot land first
+        // and then be renamed over by this older one.
+        let written = resolve_sync_deletion(
+            &pending,
+            "window-1",
+            "delete",
+            42,
+            |decision| {
+                assert!(pending.try_lock().is_err());
+                assert_eq!(decision["choice"], "delete");
+                assert_eq!(decision["prompt"], prompt);
+                Ok(())
+            },
+            || true,
+        );
+        assert_eq!(written, Ok(true));
+        // The slot is free for the next review afterwards.
+        assert!(pending
+            .lock()
+            .unwrap()
+            .queue("window-1", prompt.clone(), || true)
+            .is_some());
+
+        // A failed write requeues the same generation while
+        // the window lives, and drops the prompt when the
+        // window was destroyed during the write, leaving the
+        // label free for a fresh review either way.
+        let failed = resolve_sync_deletion(
+            &pending,
+            "window-1",
+            "keep",
+            43,
+            |_| Err(std::io::Error::other("disk full")),
+            || true,
+        );
+        assert!(failed.is_err());
+        assert!(pending
+            .lock()
+            .unwrap()
+            .slots
+            .get("window-1")
+            .is_some_and(|slot| slot.prompt.is_some()));
+        let failed = resolve_sync_deletion(
+            &pending,
+            "window-1",
+            "keep",
+            44,
+            |_| Err(std::io::Error::other("disk full")),
+            || false,
+        );
+        assert!(failed.is_err());
+        assert!(pending
+            .lock()
+            .unwrap()
+            .queue("window-1", prompt, || true)
+            .is_some());
     }
 
     #[cfg(not(any(target_os = "android", target_os = "ios")))]

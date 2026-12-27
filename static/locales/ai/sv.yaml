@@ -108,6 +108,7 @@ Global:
   Shell Action Failed: "Den åtgärden kunde inte slutföras av shellen."
   Sync Deletion Choice Failed: "Ditt val om radering vid synkronisering kunde inte skickas till shellen, så det tillämpades inte och kan frågas igen."
   Tray Setting Failed: "Den inställningen för systemfältet kunde inte tillämpas av shellen, så systemfältet följer den kanske inte ännu."
+  Tab Limit Reached: "Flikgränsen har nåtts ({count} flikar). Stäng en flik för att öppna en annan."
 Search Listing:
   Label:
     Members Only: Endast medlemmar

@@ -135,6 +135,7 @@ Global:
   Shell Action Failed: "Tiu ago ne povis esti kompletigita de la shell."
   Sync Deletion Choice Failed: "Via elekto pri sinkroniga forigo ne povis esti sendita al la shell, do ĝi ne estis aplikita kaj povas esti petita denove."
   Tray Setting Failed: "Tiu agordo de la taskopleto ne povis esti aplikita de la shell, do la taskopleto eble ankoraŭ ne sekvas ĝin."
+  Tab Limit Reached: "Atingita limo de langetoj ({count} langetoj). Fermu langeton por malfermi alian."
 Search Bar:
   Use Suggestion: Uzi proponon
   Video Link: "Video: {title}"

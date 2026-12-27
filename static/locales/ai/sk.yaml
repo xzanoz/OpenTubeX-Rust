@@ -108,6 +108,7 @@ Global:
   Shell Action Failed: "Túto akciu sa shellu nepodarilo dokončiť."
   Sync Deletion Choice Failed: "Vašu voľbu týkajúcu sa mazania pri synchronizácii sa nepodarilo odoslať do shellu, takže nebola použitá a môže byť vyžiadaná znova."
   Tray Setting Failed: "Toto nastavenie systémovej lišty sa shellu nepodarilo použiť, takže systémová lišta sa ním zatiaľ nemusí riadiť."
+  Tab Limit Reached: "Dosiahol sa limit kariet ({count} kariet). Zavrite kartu, aby ste mohli otvoriť ďalšiu."
 Search Listing:
   Label:
     Members Only: Len pre členov

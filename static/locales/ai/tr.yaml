@@ -108,6 +108,7 @@ Global:
   Shell Action Failed: "Bu eylem shell tarafından tamamlanamadı."
   Sync Deletion Choice Failed: "Senkronizasyon silme seçiminiz shell'e gönderilemedi, bu nedenle uygulanmadı ve yeniden sorulabilir."
   Tray Setting Failed: "Bu sistem tepsisi ayarı shell tarafından uygulanamadı, bu nedenle sistem tepsisi henüz buna uymayabilir."
+  Tab Limit Reached: "Sekme sınırına ulaşıldı ({count} sekme). Başka bir sekme açmak için bir sekmeyi kapatın."
 Search Listing:
   Label:
     Members Only: Yalnızca üyelere özel

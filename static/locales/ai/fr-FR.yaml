@@ -81,6 +81,7 @@ Global:
   Shell Action Failed: "Cette action n'a pas pu être terminée par le shell."
   Sync Deletion Choice Failed: "Votre choix concernant la suppression de synchronisation n'a pas pu être envoyé au shell, il n'a donc pas été appliqué et pourra vous être redemandé."
   Tray Setting Failed: "Ce réglage de la zone de notification n'a pas pu être appliqué par le shell, la zone de notification ne le suit donc peut-être pas encore."
+  Tab Limit Reached: "Limite d’onglets atteinte ({count} onglets). Fermez un onglet pour en ouvrir un autre."
 Search Listing:
   Label:
     Members Only: Réservé aux membres
