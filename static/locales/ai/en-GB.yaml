@@ -3710,6 +3710,10 @@ Twitch Page:
   Offline: "Offline"
   No Followed Channels: "You don't follow any Twitch channels yet."
   No Followed Channels Live: "None of the channels you follow are live right now."
+  Categories: "Categories"
+  No Live Streams: "No live streams right now."
+  Title: "Twitch"
+  Viewers: "viewers"
 New Incognito Tab: New Incognito Tab
 Incognito Tab: Incognito tab
 Text Translation:
@@ -3850,6 +3854,12 @@ Twitch Account:
   Rewards Not Wired: "Channel points are not wired up in this build yet."
   Saved Not Verified: "Twitch account saved in this build: {name}. It has not been verified live yet."
   Send Not Wired: "Sending chat messages is not wired up in this build yet."
+  Sending: "Sending…"
+  Sign In Code: "Enter this code at {url} to finish signing in: {code}"
+  Sign In Not Wired: "Twitch sign-in is not wired up in this build yet."
+  Signed Out Note: "Watching and live chat reading need no account. Sending messages and channel points need a Twitch account."
+  Waiting For Approval: "Waiting for approval…"
+  Working: "Working…"
 Twitch Chat:
   Reply To: 'Reply to {name}'
   Replying To: 'Replying to {name}'
@@ -3936,6 +3946,9 @@ Twitch Chat:
   Edit Translation: "Edit the translation"
   Edited Translation Hint: "Your edited translation is sent as it is."
   Translation Preview Hint YouTube: "Send translates your message with YouTube and shows it here. Press Send again to send it."
+  Connected: "Connected to live chat."
+  Connecting: "Connecting to chat…"
+  Reconnecting: "Chat disconnected. Reconnecting…"
 Emote Picker:
   Emotes: Emotes
   Search Emotes: Search emotes
@@ -4008,3 +4021,24 @@ Player:
   SABR PO token re-mint scheduled: "PO token re-mint scheduled"
   SABR PO token mint retries exhausted: "PO token mint retries exhausted"
   SABR active: "SABR active"
+  Attestation Failed: "Playback attestation failed, so no PO-token mint is available for this video. Failure code:"
+  Attestation Retry Later: "Leave and reopen this video to try again."
+  Loop chapter: "Loop chapter"
+  Plain Web Fallback: "The plain web build cannot play this video's main stream, so a fallback stream is playing instead. The desktop app plays the main stream."
+  Plain Web Unavailable: "The plain web build cannot play this video's main stream, and it has no fallback stream, so it cannot play here. The desktop app can play it."
+  Play Now: "Play Now"
+  Playback Helper Fallback: "This build's playback helper is not working, so a fallback stream is playing instead of the main one."
+  Playback Helper Unavailable: "This build's playback helper is not working, and this video has no fallback stream, so it cannot play here. The desktop app can play it."
+  Playback failed: "Playback failed"
+  Playing without a PO token: "Playing without a PO token"
+  Previous chapter: "Previous chapter"
+  Restart chapter: "Restart chapter"
+
+External:
+  Media player: "Media player"
+  Media player on platform: "Media player on {platform}"
+  Open the original page: "Open the original page"
+  Playback not wired: "Playback is not wired up in this build yet."
+  Playback requested: "Playback requested."
+  Playback unavailable: "This media cannot be played in this build yet."
+  Stream could not be loaded: "The stream could not be loaded here."

@@ -3895,6 +3895,10 @@ Twitch Page:
   Offline: "Izvan mreže"
   No Followed Channels: "Još ne pratite nijedan Twitch kanal."
   No Followed Channels Live: "Nijedan od kanala koje pratite trenutačno nije uživo."
+  Categories: "Kategorije"
+  No Live Streams: "Trenutačno nema prijenosa uživo."
+  Title: "Twitch"
+  Viewers: "gledatelja"
 New Incognito Tab: Nova anonimna kartica
 Incognito Tab: Anonimna kartica
 Text Translation:
@@ -4035,6 +4039,12 @@ Twitch Account:
   Rewards Not Wired: "Bodovi kanala još nisu povezani u ovoj verziji."
   Saved Not Verified: "Račun Twitch spremljen u ovoj verziji: {name}. Još nije provjeren uživo."
   Send Not Wired: "Slanje poruka u chatu još nije povezano u ovoj verziji."
+  Sending: "Slanje…"
+  Sign In Code: "Unesite ovaj kod na {url} za dovršetak prijave: {code}"
+  Sign In Not Wired: "Prijava na Twitch još nije povezana u ovoj verziji."
+  Signed Out Note: "Gledanje i čitanje chata uživo ne zahtijevaju račun. Slanje poruka i bodovi kanala zahtijevaju račun Twitch."
+  Waiting For Approval: "Čekanje odobrenja…"
+  Working: "Rad…"
 Twitch Chat:
   Reply To: 'Odgovori korisniku {name}'
   Replying To: 'Odgovor korisniku {name}'
@@ -4121,6 +4131,9 @@ Twitch Chat:
   Edit Translation: "Uredi prijevod"
   Edited Translation Hint: "Tvoj uređeni prijevod šalje se takav kakav jest."
   Translation Preview Hint YouTube: "Pošalji prevodi vašu poruku pomoću YouTubea i prikazuje je ovdje. Ponovno pritisnite Pošalji da biste je poslali."
+  Connected: "Povezano s chatom uživo."
+  Connecting: "Povezivanje s chatom…"
+  Reconnecting: "Chat je prekinut. Ponovno povezivanje…"
 Emote Picker:
   Emotes: Emotikoni
   Search Emotes: Pretraži emotikone
@@ -4171,3 +4184,24 @@ Player:
   SABR PO token re-mint scheduled: "Ponovno stvaranje PO tokena zakazano"
   SABR PO token mint retries exhausted: "Pokušaji stvaranja PO tokena iscrpljeni"
   SABR active: "SABR aktivan"
+  Attestation Failed: "Atestacija reprodukcije nije uspjela, pa za ovaj video nije dostupno stvaranje PO tokena. Kod pogreške:"
+  Attestation Retry Later: "Izađite i ponovno otvorite ovaj video za novi pokušaj."
+  Loop chapter: "Ponovi poglavlje"
+  Plain Web Fallback: "Obična web verzija ne može reproducirati glavni tok ovog videa, pa se umjesto njega reproducira rezervni tok. Aplikacija za računalo reproducira glavni tok."
+  Plain Web Unavailable: "Obična web verzija ne može reproducirati glavni tok ovog videa i nema rezervni tok, pa se ovdje ne može reproducirati. Aplikacija za računalo ga može reproducirati."
+  Play Now: "Reproduciraj sada"
+  Playback Helper Fallback: "Pomoćnik reprodukcije ove verzije ne radi, pa se umjesto glavnog reproducira rezervni tok."
+  Playback Helper Unavailable: "Pomoćnik reprodukcije ove verzije ne radi, a ovaj video nema rezervni tok, pa se ovdje ne može reproducirati. Aplikacija za računalo ga može reproducirati."
+  Playback failed: "Reprodukcija nije uspjela"
+  Playing without a PO token: "Reprodukcija bez PO tokena"
+  Previous chapter: "Prethodno poglavlje"
+  Restart chapter: "Ponovno pokreni poglavlje"
+
+External:
+  Media player: "Medijski reproduktor"
+  Media player on platform: "Medijski reproduktor na platformi {platform}"
+  Open the original page: "Otvori izvornu stranicu"
+  Playback not wired: "Reprodukcija još nije povezana u ovoj verziji."
+  Playback requested: "Reprodukcija je zatražena."
+  Playback unavailable: "Ovaj medij još nije moguće reproducirati u ovoj verziji."
+  Stream could not be loaded: "Tok nije moguće učitati ovdje."

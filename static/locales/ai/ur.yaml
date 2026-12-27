@@ -3931,6 +3931,10 @@ Twitch Page:
   Offline: "آف لائن"
   No Followed Channels: "آپ ابھی تک کسی Twitch چینل کو فالو نہیں کرتے۔"
   No Followed Channels Live: "آپ کے فالو کردہ چینلز میں سے کوئی بھی اس وقت لائیو نہیں ہے۔"
+  Categories: "زمرے"
+  No Live Streams: "اس وقت کوئی لائیو اسٹریم نہیں۔"
+  Title: "Twitch"
+  Viewers: "ناظرین"
 New Incognito Tab: نیا پوشیدگی ٹیب
 Incognito Tab: پوشیدگی ٹیب
 Text Translation:
@@ -4071,6 +4075,12 @@ Twitch Account:
   Rewards Not Wired: "چینل پوائنٹس اس بلڈ میں ابھی منسلک نہیں ہیں۔"
   Saved Not Verified: "اس بلڈ میں محفوظ Twitch اکاؤنٹ: {name}۔ اس کی ابھی لائیو تصدیق نہیں ہوئی۔"
   Send Not Wired: "چیٹ پیغامات بھیجنا اس بلڈ میں ابھی منسلک نہیں ہے۔"
+  Sending: "بھیجا جا رہا ہے…"
+  Sign In Code: "سائن ان مکمل کرنے کے لیے یہ کوڈ {url} پر درج کریں: {code}"
+  Sign In Not Wired: "Twitch سائن ان اس بلڈ میں ابھی منسلک نہیں ہے۔"
+  Signed Out Note: "دیکھنے اور لائیو چیٹ پڑھنے کے لیے اکاؤنٹ درکار نہیں۔ پیغامات بھیجنے اور چینل پوائنٹس کے لیے Twitch اکاؤنٹ درکار ہے۔"
+  Waiting For Approval: "منظوری کا انتظار ہے…"
+  Working: "کام ہو رہا ہے…"
 Twitch Chat:
   Reply To: '{name} کو جواب دیں'
   Replying To: '{name} کو جواب'
@@ -4157,6 +4167,9 @@ Twitch Chat:
   Edit Translation: "ترجمے میں ترمیم کریں"
   Edited Translation Hint: "آپ کا ترمیم شدہ ترجمہ جیسا ہے ویسا ہی بھیجا جاتا ہے۔"
   Translation Preview Hint YouTube: "بھیجیں آپ کے پیغام کا YouTube سے ترجمہ کر کے اسے یہاں دکھاتا ہے۔ اسے بھیجنے کے لیے دوبارہ بھیجیں دبائیں۔"
+  Connected: "لائیو چیٹ سے منسلک ہو گیا۔"
+  Connecting: "چیٹ سے منسلک ہو رہا ہے…"
+  Reconnecting: "چیٹ منقطع ہو گئی۔ دوبارہ منسلک ہو رہا ہے…"
 Emote Picker:
   Emotes: ایموٹس
   Search Emotes: ایموٹس تلاش کریں
@@ -4207,3 +4220,24 @@ Player:
   SABR PO token re-mint scheduled: "PO ٹوکن دوبارہ بنانا طے ہے"
   SABR PO token mint retries exhausted: "PO ٹوکن بنانے کی کوششیں ختم ہو گئیں"
   SABR active: "SABR فعال ہے"
+  Attestation Failed: "پلے بیک کی تصدیق ناکام ہو گئی، اس لیے اس ویڈیو کے لیے PO ٹوکن بنانا دستیاب نہیں۔ ناکامی کا کوڈ:"
+  Attestation Retry Later: "دوبارہ کوشش کے لیے اس ویڈیو سے نکل کر اسے دوبارہ کھولیں۔"
+  Loop chapter: "باب دہرائیں"
+  Plain Web Fallback: "سادہ ویب بلڈ اس ویڈیو کی مرکزی اسٹریم نہیں چلا سکتا، اس لیے اس کی جگہ متبادل اسٹریم چل رہی ہے۔ ڈیسک ٹاپ ایپ مرکزی اسٹریم چلاتی ہے۔"
+  Plain Web Unavailable: "سادہ ویب بلڈ اس ویڈیو کی مرکزی اسٹریم نہیں چلا سکتا اور اس کی کوئی متبادل اسٹریم نہیں، اس لیے یہ یہاں نہیں چل سکتی۔ ڈیسک ٹاپ ایپ اسے چلا سکتی ہے۔"
+  Play Now: "ابھی چلائیں"
+  Playback Helper Fallback: "اس بلڈ کا پلے بیک معاون کام نہیں کر رہا، اس لیے مرکزی اسٹریم کی جگہ متبادل اسٹریم چل رہی ہے۔"
+  Playback Helper Unavailable: "اس بلڈ کا پلے بیک معاون کام نہیں کر رہا اور اس ویڈیو کی کوئی متبادل اسٹریم نہیں، اس لیے یہ یہاں نہیں چل سکتی۔ ڈیسک ٹاپ ایپ اسے چلا سکتی ہے۔"
+  Playback failed: "پلے بیک ناکام ہو گیا"
+  Playing without a PO token: "PO ٹوکن کے بغیر چل رہا ہے"
+  Previous chapter: "پچھلا باب"
+  Restart chapter: "باب دوبارہ شروع کریں"
+
+External:
+  Media player: "میڈیا پلیئر"
+  Media player on platform: "{platform} پر میڈیا پلیئر"
+  Open the original page: "اصل صفحہ کھولیں"
+  Playback not wired: "پلے بیک اس بلڈ میں ابھی منسلک نہیں ہے۔"
+  Playback requested: "پلے بیک کی درخواست کی گئی۔"
+  Playback unavailable: "یہ میڈیا اس بلڈ میں ابھی نہیں چلایا جا سکتا۔"
+  Stream could not be loaded: "اسٹریم یہاں لوڈ نہیں ہو سکی۔"

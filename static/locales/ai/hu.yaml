@@ -3861,6 +3861,10 @@ Twitch Page:
   Offline: "Offline"
   No Followed Channels: "Még nem követsz egyetlen Twitch-csatornát sem."
   No Followed Channels Live: "Egyik követett csatornád sem élő most."
+  Categories: "Kategóriák"
+  No Live Streams: "Jelenleg nincsenek élő közvetítések."
+  Title: "Twitch"
+  Viewers: "néző"
 New Incognito Tab: Új inkognitólap
 Incognito Tab: Inkognitólap
 Text Translation:
@@ -4001,6 +4005,12 @@ Twitch Account:
   Rewards Not Wired: "A csatornapontok még nincsenek bekötve ebben a verzióban."
   Saved Not Verified: "Ebben a verzióban mentett Twitch-fiók: {name}. Még nem lett élőben ellenőrizve."
   Send Not Wired: "A chatüzenetek küldése még nincs bekötve ebben a verzióban."
+  Sending: "Küldés…"
+  Sign In Code: "Add meg ezt a kódot a(z) {url} címen a bejelentkezés befejezéséhez: {code}"
+  Sign In Not Wired: "A Twitch-bejelentkezés még nincs bekötve ebben a verzióban."
+  Signed Out Note: "A nézéshez és az élő chat olvasásához nem kell fiók. Az üzenetküldéshez és a csatornapontokhoz Twitch-fiók kell."
+  Waiting For Approval: "Jóváhagyásra vár…"
+  Working: "Dolgozik…"
 Twitch Chat:
   Reply To: 'Válasz neki: {name}'
   Replying To: 'Válasz neki: {name}'
@@ -4087,6 +4097,9 @@ Twitch Chat:
   Edit Translation: "Fordítás szerkesztése"
   Edited Translation Hint: "A szerkesztett fordításod úgy lesz elküldve, ahogy van."
   Translation Preview Hint YouTube: "A Küldés lefordítja az üzenetét a YouTube-bal, és itt megjeleníti. Az elküldéshez nyomja meg újra a Küldés gombot."
+  Connected: "Csatlakozva az élő chathez."
+  Connecting: "Csatlakozás a chathez…"
+  Reconnecting: "A chat megszakadt. Újracsatlakozás…"
 Emote Picker:
   Emotes: Emote-ok
   Search Emotes: Emote-ok keresése
@@ -4137,3 +4150,24 @@ Player:
   SABR PO token re-mint scheduled: "PO-token újralétrehozása ütemezve"
   SABR PO token mint retries exhausted: "A PO-token létrehozási kísérletek kimerültek"
   SABR active: "SABR aktív"
+  Attestation Failed: "A lejátszási attesztáció sikertelen, ezért ehhez a videóhoz nem érhető el PO-token létrehozása. Hibakód:"
+  Attestation Retry Later: "Lépj ki, és nyisd meg újra ezt a videót az újrapróbáláshoz."
+  Loop chapter: "Fejezet ismétlése"
+  Plain Web Fallback: "Az egyszerű webes verzió nem tudja lejátszani ennek a videónak a fő folyamát, ezért tartalékfolyam játszódik le helyette. Az asztali alkalmazás a fő folyamot játssza le."
+  Plain Web Unavailable: "Az egyszerű webes verzió nem tudja lejátszani ennek a videónak a fő folyamát, és nincs tartalékfolyama, ezért itt nem játszható le. Az asztali alkalmazás le tudja játszani."
+  Play Now: "Lejátszás most"
+  Playback Helper Fallback: "Ennek a verziónak a lejátszási segítője nem működik, ezért a fő folyam helyett tartalékfolyam játszódik le."
+  Playback Helper Unavailable: "Ennek a verziónak a lejátszási segítője nem működik, és ennek a videónak nincs tartalékfolyama, ezért itt nem játszható le. Az asztali alkalmazás le tudja játszani."
+  Playback failed: "A lejátszás sikertelen"
+  Playing without a PO token: "Lejátszás PO-token nélkül"
+  Previous chapter: "Előző fejezet"
+  Restart chapter: "Fejezet újraindítása"
+
+External:
+  Media player: "Médialejátszó"
+  Media player on platform: "Médialejátszó a(z) {platform} platformon"
+  Open the original page: "Az eredeti oldal megnyitása"
+  Playback not wired: "A lejátszás még nincs bekötve ebben a verzióban."
+  Playback requested: "Lejátszás kérve."
+  Playback unavailable: "Ez a média még nem játszható le ebben a verzióban."
+  Stream could not be loaded: "A folyamot nem lehetett betölteni itt."

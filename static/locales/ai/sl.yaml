@@ -4446,6 +4446,10 @@ Twitch Page:
   Offline: "Brez povezave"
   No Followed Channels: "Ne sledite še nobenemu kanalu Twitch."
   No Followed Channels Live: "Noben od kanalov, ki jim sledite, trenutno ne oddaja v živo."
+  Categories: "Kategorije"
+  No Live Streams: "Trenutno ni prenosov v živo."
+  Title: "Twitch"
+  Viewers: "gledalcev"
 Text Translation:
   Translating, please wait: Prevajanje. Počakajte …
   Translation failed: Prevajanje ni uspelo
@@ -4580,6 +4584,12 @@ Twitch Account:
   Rewards Not Wired: "Točke kanala v tej različici še niso povezane."
   Saved Not Verified: "Račun Twitch shranjen v tej različici: {name}. Še ni bil preverjen v živo."
   Send Not Wired: "Pošiljanje sporočil v klepetu v tej različici še ni povezano."
+  Sending: "Pošiljanje…"
+  Sign In Code: "Vnesite to kodo na {url}, da dokončate prijavo: {code}"
+  Sign In Not Wired: "Prijava v Twitch v tej različici še ni povezana."
+  Signed Out Note: "Ogled in branje klepeta v živo ne potrebujeta računa. Pošiljanje sporočil in točke kanala potrebujejo račun Twitch."
+  Waiting For Approval: "Čakanje na odobritev…"
+  Working: "Delo…"
 Twitch Chat:
   Reply To: 'Odgovori uporabniku {name}'
   Replying To: 'Odgovor uporabniku {name}'
@@ -4666,6 +4676,9 @@ Twitch Chat:
   Edit Translation: "Uredi prevod"
   Edited Translation Hint: "Tvoj urejeni prevod je poslan tak, kot je."
   Translation Preview Hint YouTube: "Pošlji prevede vaše sporočilo z YouTubom in ga prikaže tukaj. Za pošiljanje znova pritisnite Pošlji."
+  Connected: "Povezano s klepetom v živo."
+  Connecting: "Povezovanje s klepetom…"
+  Reconnecting: "Klepet se je prekinil. Ponovno povezovanje…"
 Emote Picker:
   Emotes: Emotikoni
   Search Emotes: Iskanje emotikonov
@@ -4714,3 +4727,24 @@ Player:
   SABR PO token re-mint scheduled: "Ponovno ustvarjanje žetona PO načrtovano"
   SABR PO token mint retries exhausted: "Poskusi ustvarjanja žetona PO izčrpani"
   SABR active: "SABR aktiven"
+  Attestation Failed: "Atestacija predvajanja ni uspela, zato ustvarjanje žetona PO za ta videoposnetek ni na voljo. Koda napake:"
+  Attestation Retry Later: "Zapustite in znova odprite ta videoposnetek za nov poskus."
+  Loop chapter: "Ponovi poglavje"
+  Plain Web Fallback: "Navadna spletna različica ne more predvajati glavnega toka tega videoposnetka, zato se namesto njega predvaja nadomestni tok. Namizna aplikacija predvaja glavni tok."
+  Plain Web Unavailable: "Navadna spletna različica ne more predvajati glavnega toka tega videoposnetka in nima nadomestnega toka, zato ga tu ni mogoče predvajati. Namizna aplikacija ga lahko predvaja."
+  Play Now: "Predvajaj zdaj"
+  Playback Helper Fallback: "Pomočnik predvajanja te različice ne deluje, zato se namesto glavnega predvaja nadomestni tok."
+  Playback Helper Unavailable: "Pomočnik predvajanja te različice ne deluje, ta videoposnetek pa nima nadomestnega toka, zato ga tu ni mogoče predvajati. Namizna aplikacija ga lahko predvaja."
+  Playback failed: "Predvajanje ni uspelo"
+  Playing without a PO token: "Predvajanje brez žetona PO"
+  Previous chapter: "Prejšnje poglavje"
+  Restart chapter: "Znova zaženi poglavje"
+
+External:
+  Media player: "Predvajalnik medijev"
+  Media player on platform: "Predvajalnik medijev na {platform}"
+  Open the original page: "Odpri izvorno stran"
+  Playback not wired: "Predvajanje v tej različici še ni povezano."
+  Playback requested: "Predvajanje zahtevano."
+  Playback unavailable: "Tega medija v tej različici še ni mogoče predvajati."
+  Stream could not be loaded: "Toka tu ni bilo mogoče naložiti."

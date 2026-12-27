@@ -3870,6 +3870,10 @@ Twitch Page:
   Offline: "Lineaz kanpo"
   No Followed Channels: "Oraindik ez duzu Twitch kanalik jarraitzen."
   No Followed Channels Live: "Jarraitzen dituzun kanaletatik bat ere ez dago zuzenean orain."
+  Categories: "Kategoriak"
+  No Live Streams: "Ez dago zuzeneko emanaldirik orain."
+  Title: "Twitch"
+  Viewers: "ikusle"
 New Incognito Tab: Ezkutuko fitxa berria
 Incognito Tab: Ezkutuko fitxa
 Text Translation:
@@ -4010,6 +4014,12 @@ Twitch Account:
   Rewards Not Wired: "Kanaleko puntuak oraindik ez daude konektatuta bertsio honetan."
   Saved Not Verified: "Twitch kontua bertsio honetan gordeta: {name}. Oraindik ez da zuzenean egiaztatu."
   Send Not Wired: "Txat-mezuak bidaltzea oraindik ez dago konektatuta bertsio honetan."
+  Sending: "Bidaltzen…"
+  Sign In Code: "Sartu kode hau {url} helbidean saioa hastea amaitzeko: {code}"
+  Sign In Not Wired: "Twitch-en saioa hastea oraindik ez dago konektatuta bertsio honetan."
+  Signed Out Note: "Ikusteak eta zuzeneko txata irakurtzeak ez dute konturik behar. Mezuak bidaltzeak eta kanaleko puntuek Twitch kontua behar dute."
+  Waiting For Approval: "Onarpenaren zain…"
+  Working: "Lanean…"
 Twitch Chat:
   Reply To: 'Erantzun {name}(r)i'
   Replying To: '{name}(r)i erantzuten'
@@ -4096,6 +4106,9 @@ Twitch Chat:
   Edit Translation: "Editatu itzulpena"
   Edited Translation Hint: "Editatutako itzulpena dagoen bezala bidaltzen da."
   Translation Preview Hint YouTube: "Bidali botoiak zure mezua YouTube-rekin itzultzen du eta hemen erakusten du. Sakatu berriro Bidali hura bidaltzeko."
+  Connected: "Zuzeneko txatera konektatuta."
+  Connecting: "Txatera konektatzen…"
+  Reconnecting: "Txata deskonektatu da. Berriro konektatzen…"
 Emote Picker:
   Emotes: Emoteak
   Search Emotes: Bilatu emoteak
@@ -4146,3 +4159,24 @@ Player:
   SABR PO token re-mint scheduled: "PO tokena berriro sortzea programatuta"
   SABR PO token mint retries exhausted: "PO tokena sortzeko saiakerak agortuta"
   SABR active: "SABR aktibo"
+  Attestation Failed: "Erreprodukzioaren egiaztapenak huts egin du, beraz ez dago PO tokena sortzerik bideo honetarako. Akats-kodea:"
+  Attestation Retry Later: "Irten eta ireki berriro bideo hau berriro saiatzeko."
+  Loop chapter: "Errepikatu kapitulua"
+  Plain Web Fallback: "Web-bertsio arruntak ezin du bideo honen fluxu nagusia erreproduzitu, beraz ordezko fluxu bat erreproduzitzen da. Mahaigaineko aplikazioak fluxu nagusia erreproduzitzen du."
+  Plain Web Unavailable: "Web-bertsio arruntak ezin du bideo honen fluxu nagusia erreproduzitu eta ez du ordezko fluxurik, beraz ezin da hemen erreproduzitu. Mahaigaineko aplikazioak erreproduzitu dezake."
+  Play Now: "Erreproduzitu orain"
+  Playback Helper Fallback: "Bertsio honetako erreprodukzio-laguntzaileak ez du funtzionatzen, beraz ordezko fluxu bat erreproduzitzen da nagusiaren ordez."
+  Playback Helper Unavailable: "Bertsio honetako erreprodukzio-laguntzaileak ez du funtzionatzen eta bideo honek ez du ordezko fluxurik, beraz ezin da hemen erreproduzitu. Mahaigaineko aplikazioak erreproduzitu dezake."
+  Playback failed: "Erreprodukzioak huts egin du"
+  Playing without a PO token: "PO tokenik gabe erreproduzitzen"
+  Previous chapter: "Aurreko kapitulua"
+  Restart chapter: "Berrabiarazi kapitulua"
+
+External:
+  Media player: "Multimedia-erreproduzitzailea"
+  Media player on platform: "Multimedia-erreproduzitzailea {platform} plataforman"
+  Open the original page: "Ireki jatorrizko orria"
+  Playback not wired: "Erreprodukzioa oraindik ez dago konektatuta bertsio honetan."
+  Playback requested: "Erreprodukzioa eskatu da."
+  Playback unavailable: "Multimedia hau oraindik ezin da erreproduzitu bertsio honetan."
+  Stream could not be loaded: "Ezin izan da fluxua hemen kargatu."

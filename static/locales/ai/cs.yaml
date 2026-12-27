@@ -3860,6 +3860,10 @@ Twitch Page:
   Offline: "Offline"
   No Followed Channels: "Zatím nesledujete žádné kanály na Twitchi."
   No Followed Channels Live: "Žádný ze sledovaných kanálů právě nevysílá živě."
+  Categories: "Kategorie"
+  No Live Streams: "Právě teď nejsou žádné živé streamy."
+  Title: "Twitch"
+  Viewers: "diváků"
 New Incognito Tab: Nová anonymní karta
 Incognito Tab: Anonymní karta
 Text Translation:
@@ -4000,6 +4004,12 @@ Twitch Account:
   Rewards Not Wired: "Body kanálu v tomto sestavení ještě nejsou zapojeny."
   Saved Not Verified: "Účet Twitch uložený v tomto sestavení: {name}. Zatím nebyl ověřen naživo."
   Send Not Wired: "Odesílání zpráv v chatu v tomto sestavení ještě není zapojeno."
+  Sending: "Odesílání…"
+  Sign In Code: "Zadejte tento kód na {url} pro dokončení přihlášení: {code}"
+  Sign In Not Wired: "Přihlášení do Twitche v tomto sestavení ještě není zapojeno."
+  Signed Out Note: "Sledování a čtení živého chatu nevyžadují účet. Odesílání zpráv a body kanálu vyžadují účet Twitch."
+  Waiting For Approval: "Čekání na schválení…"
+  Working: "Pracuje se…"
 Twitch Chat:
   Reply To: 'Odpovědět uživateli {name}'
   Replying To: 'Odpověď pro {name}'
@@ -4086,6 +4096,9 @@ Twitch Chat:
   Edit Translation: "Upravit překlad"
   Edited Translation Hint: "Upravený překlad se odešle tak, jak je."
   Translation Preview Hint YouTube: "Odeslat přeloží vaši zprávu pomocí YouTube a zobrazí ji zde. Dalším stisknutím Odeslat ji odešlete."
+  Connected: "Připojeno k živému chatu."
+  Connecting: "Připojování k chatu…"
+  Reconnecting: "Chat byl odpojen. Znovu se připojuje…"
 Emote Picker:
   Emotes: Emoty
   Search Emotes: Hledat emoty
@@ -4136,3 +4149,24 @@ Player:
   SABR PO token re-mint scheduled: "Opětovné vytvoření tokenu PO naplánováno"
   SABR PO token mint retries exhausted: "Pokusy o vytvoření tokenu PO vyčerpány"
   SABR active: "SABR aktivní"
+  Attestation Failed: "Atestace přehrávání selhala, takže pro toto video není k dispozici vytvoření PO tokenu. Kód chyby:"
+  Attestation Retry Later: "Odejděte z tohoto videa a znovu ho otevřete pro další pokus."
+  Loop chapter: "Opakovat kapitolu"
+  Plain Web Fallback: "Obyčejné webové sestavení nemůže přehrát hlavní stream tohoto videa, takže se místo něj přehrává záložní stream. Desktopová aplikace přehrává hlavní stream."
+  Plain Web Unavailable: "Obyčejné webové sestavení nemůže přehrát hlavní stream tohoto videa a nemá žádný záložní stream, takže zde nemůže hrát. Desktopová aplikace ho přehrát může."
+  Play Now: "Přehrát nyní"
+  Playback Helper Fallback: "Pomocník přehrávání tohoto sestavení nefunguje, takže se místo hlavního přehrává záložní stream."
+  Playback Helper Unavailable: "Pomocník přehrávání tohoto sestavení nefunguje a toto video nemá žádný záložní stream, takže zde nemůže hrát. Desktopová aplikace ho přehrát může."
+  Playback failed: "Přehrávání selhalo"
+  Playing without a PO token: "Přehrávání bez PO tokenu"
+  Previous chapter: "Předchozí kapitola"
+  Restart chapter: "Restartovat kapitolu"
+
+External:
+  Media player: "Přehrávač médií"
+  Media player on platform: "Přehrávač médií na {platform}"
+  Open the original page: "Otevřít původní stránku"
+  Playback not wired: "Přehrávání v tomto sestavení ještě není zapojeno."
+  Playback requested: "Přehrávání bylo vyžádáno."
+  Playback unavailable: "Toto médium v tomto sestavení ještě nelze přehrát."
+  Stream could not be loaded: "Stream zde nešlo načíst."

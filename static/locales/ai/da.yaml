@@ -3957,6 +3957,10 @@ Twitch Page:
   Offline: "Offline"
   No Followed Channels: "Du følger ikke nogen Twitch-kanaler endnu."
   No Followed Channels Live: "Ingen af de kanaler, du følger, er live lige nu."
+  Categories: "Kategorier"
+  No Live Streams: "Ingen livestreams lige nu."
+  Title: "Twitch"
+  Viewers: "seere"
 New Incognito Tab: Ny inkognitofane
 Incognito Tab: Inkognitofane
 Text Translation:
@@ -4097,6 +4101,12 @@ Twitch Account:
   Rewards Not Wired: "Kanalpoint er endnu ikke tilsluttet i denne version."
   Saved Not Verified: "Twitch-konto gemt i denne version: {name}. Den er endnu ikke verificeret live."
   Send Not Wired: "At sende chatbeskeder er endnu ikke tilsluttet i denne version."
+  Sending: "Sender…"
+  Sign In Code: "Indtast denne kode på {url} for at fuldføre login: {code}"
+  Sign In Not Wired: "Twitch-login er endnu ikke tilsluttet i denne version."
+  Signed Out Note: "At se og læse livechat kræver ingen konto. At sende beskeder og kanalpoint kræver en Twitch-konto."
+  Waiting For Approval: "Venter på godkendelse…"
+  Working: "Arbejder…"
 Twitch Chat:
   Reply To: 'Svar {name}'
   Replying To: 'Svarer {name}'
@@ -4183,6 +4193,9 @@ Twitch Chat:
   Edit Translation: "Rediger oversættelsen"
   Edited Translation Hint: "Din redigerede oversættelse sendes, som den er."
   Translation Preview Hint YouTube: "Send oversætter din besked med YouTube og viser den her. Tryk på Send igen for at sende den."
+  Connected: "Forbundet til livechatten."
+  Connecting: "Forbinder til chatten…"
+  Reconnecting: "Chatten blev afbrudt. Genforbinder…"
 Emote Picker:
   Emotes: Emotes
   Search Emotes: Søg i emotes
@@ -4233,3 +4246,24 @@ Player:
   SABR PO token re-mint scheduled: "Genoprettelse af PO-token planlagt"
   SABR PO token mint retries exhausted: "Forsøg på at oprette PO-token opbrugt"
   SABR active: "SABR aktiv"
+  Attestation Failed: "Afspilningsattesteringen mislykkedes, så der er ingen PO-token-udstedelse til denne video. Fejlkode:"
+  Attestation Retry Later: "Forlad og genåbn denne video for at prøve igen."
+  Loop chapter: "Gentag kapitel"
+  Plain Web Fallback: "Den almindelige webversion kan ikke afspille denne videos hovedstrøm, så en reservestrøm afspilles i stedet. Desktopappen afspiller hovedstrømmen."
+  Plain Web Unavailable: "Den almindelige webversion kan ikke afspille denne videos hovedstrøm og har ingen reservestrøm, så den kan ikke afspilles her. Desktopappen kan afspille den."
+  Play Now: "Afspil nu"
+  Playback Helper Fallback: "Denne versions afspilningshjælper virker ikke, så en reservestrøm afspilles i stedet for hovedstrømmen."
+  Playback Helper Unavailable: "Denne versions afspilningshjælper virker ikke, og denne video har ingen reservestrøm, så den kan ikke afspilles her. Desktopappen kan afspille den."
+  Playback failed: "Afspilning mislykkedes"
+  Playing without a PO token: "Afspiller uden PO-token"
+  Previous chapter: "Forrige kapitel"
+  Restart chapter: "Genstart kapitel"
+
+External:
+  Media player: "Medieafspiller"
+  Media player on platform: "Medieafspiller på {platform}"
+  Open the original page: "Åbn den oprindelige side"
+  Playback not wired: "Afspilning er endnu ikke tilsluttet i denne version."
+  Playback requested: "Afspilning anmodet."
+  Playback unavailable: "Dette medie kan endnu ikke afspilles i denne version."
+  Stream could not be loaded: "Strømmen kunne ikke indlæses her."

@@ -3852,6 +3852,10 @@ Twitch Page:
   Offline: "Offline"
   No Followed Channels: "Ainda não segue nenhum canal do Twitch."
   No Followed Channels Live: "Nenhum dos canais que segue está em direto neste momento."
+  Categories: "Categorias"
+  No Live Streams: "Sem transmissões em direto agora."
+  Title: "Twitch"
+  Viewers: "espectadores"
 New Incognito Tab: Novo separador de navegação anónima
 Incognito Tab: Separador de navegação anónima
 Text Translation:
@@ -3992,6 +3996,12 @@ Twitch Account:
   Rewards Not Wired: "Os pontos do canal ainda não estão ligados nesta versão."
   Saved Not Verified: "Conta Twitch guardada nesta versão: {name}. Ainda não foi verificada em direto."
   Send Not Wired: "Enviar mensagens de chat ainda não está ligado nesta versão."
+  Sending: "A enviar…"
+  Sign In Code: "Introduza este código em {url} para concluir o início de sessão: {code}"
+  Sign In Not Wired: "O início de sessão no Twitch ainda não está ligado nesta versão."
+  Signed Out Note: "Ver e ler o chat em direto não precisa de conta. Enviar mensagens e os pontos do canal precisam de uma conta Twitch."
+  Waiting For Approval: "A aguardar aprovação…"
+  Working: "A trabalhar…"
 Twitch Chat:
   Reply To: 'Responder a {name}'
   Replying To: 'Em resposta a {name}'
@@ -4078,6 +4088,9 @@ Twitch Chat:
   Edit Translation: "Editar a tradução"
   Edited Translation Hint: "A sua tradução editada é enviada tal como está."
   Translation Preview Hint YouTube: "Enviar traduz a sua mensagem com o YouTube e mostra-a aqui. Prima Enviar novamente para a enviar."
+  Connected: "Ligado ao chat em direto."
+  Connecting: "A ligar ao chat…"
+  Reconnecting: "O chat desligou-se. A religar…"
 Emote Picker:
   Emotes: Emotes
   Search Emotes: Pesquisar emotes
@@ -4135,3 +4148,24 @@ Player:
   SABR PO token re-mint scheduled: "Regeração do token PO agendada"
   SABR PO token mint retries exhausted: "Tentativas de gerar o token PO esgotadas"
   SABR active: "SABR ativo"
+  Attestation Failed: "A atestação de reprodução falhou, por isso não há criação de token PO disponível para este vídeo. Código de erro:"
+  Attestation Retry Later: "Saia e reabra este vídeo para tentar novamente."
+  Loop chapter: "Repetir capítulo"
+  Plain Web Fallback: "A versão web normal não consegue reproduzir o fluxo principal deste vídeo, por isso está a reproduzir um fluxo alternativo. A aplicação de computador reproduz o fluxo principal."
+  Plain Web Unavailable: "A versão web normal não consegue reproduzir o fluxo principal deste vídeo e não tem fluxo alternativo, por isso não pode ser reproduzido aqui. A aplicação de computador pode reproduzi-lo."
+  Play Now: "Reproduzir agora"
+  Playback Helper Fallback: "O assistente de reprodução desta versão não funciona, por isso está a reproduzir um fluxo alternativo em vez do principal."
+  Playback Helper Unavailable: "O assistente de reprodução desta versão não funciona e este vídeo não tem fluxo alternativo, por isso não pode ser reproduzido aqui. A aplicação de computador pode reproduzi-lo."
+  Playback failed: "A reprodução falhou"
+  Playing without a PO token: "A reproduzir sem token PO"
+  Previous chapter: "Capítulo anterior"
+  Restart chapter: "Reiniciar capítulo"
+
+External:
+  Media player: "Leitor multimédia"
+  Media player on platform: "Leitor multimédia em {platform}"
+  Open the original page: "Abrir a página original"
+  Playback not wired: "A reprodução ainda não está ligada nesta versão."
+  Playback requested: "Reprodução pedida."
+  Playback unavailable: "Este conteúdo ainda não pode ser reproduzido nesta versão."
+  Stream could not be loaded: "Não foi possível carregar o fluxo aqui."

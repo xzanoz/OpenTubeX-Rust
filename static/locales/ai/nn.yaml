@@ -4256,6 +4256,10 @@ Twitch Page:
   Offline: "Fråkopla"
   No Followed Channels: "Du fylgjer ingen Twitch-kanalar enno."
   No Followed Channels Live: "Ingen av kanalane du fylgjer, er direkte akkurat no."
+  Categories: "Kategoriar"
+  No Live Streams: "Ingen livestraumar akkurat no."
+  Title: "Twitch"
+  Viewers: "sjåarar"
 New Incognito Tab: Ny inkognitofane
 Incognito Tab: Inkognitofane
 Text Translation:
@@ -4396,6 +4400,12 @@ Twitch Account:
   Rewards Not Wired: "Kanalpoeng er ikkje kopla til i denne versjonen enno."
   Saved Not Verified: "Twitch-konto lagra i denne versjonen: {name}. Han er enno ikkje stadfesta direkte."
   Send Not Wired: "Å sende chatmeldingar er ikkje kopla til i denne versjonen enno."
+  Sending: "Sender…"
+  Sign In Code: "Skriv inn denne koden på {url} for å fullføre pålogginga: {code}"
+  Sign In Not Wired: "Twitch-pålogging er ikkje kopla til i denne versjonen enno."
+  Signed Out Note: "Å sjå på og lese livechat krev ingen konto. Å sende meldingar og kanalpoeng krev ein Twitch-konto."
+  Waiting For Approval: "Ventar på godkjenning…"
+  Working: "Arbeider…"
 Twitch Chat:
   Reply To: 'Svar {name}'
   Replying To: 'Svarar {name}'
@@ -4482,6 +4492,9 @@ Twitch Chat:
   Edit Translation: "Rediger omsetjinga"
   Edited Translation Hint: "Den redigerte omsetjinga di vert send som ho er."
   Translation Preview Hint YouTube: "Send omset meldinga di med YouTube og viser ho her. Trykk på Send igjen for å senda ho."
+  Connected: "Kopla til livechatten."
+  Connecting: "Koplar til chatten…"
+  Reconnecting: "Chatten vart kopla frå. Koplar til igjen…"
 Emote Picker:
   Emotes: Emotes
   Search Emotes: Søk etter emotes
@@ -4530,3 +4543,24 @@ Player:
   SABR PO token re-mint scheduled: "Ny oppretting av PO-token planlagd"
   SABR PO token mint retries exhausted: "Forsøk på å opprette PO-token oppbrukte"
   SABR active: "SABR aktiv"
+  Attestation Failed: "Avspelingsattesteringa mislukkast, så inga PO-token-utferding er tilgjengeleg for denne videoen. Feilkode:"
+  Attestation Retry Later: "Gå ut og opne denne videoen igjen for å prøve på nytt."
+  Loop chapter: "Gjenta kapittel"
+  Plain Web Fallback: "Den vanlege nettversjonen kan ikkje spele av hovudstraumen til denne videoen, så ein reservestraum vert spelt av i staden. Skrivebordsappen spelar av hovudstraumen."
+  Plain Web Unavailable: "Den vanlege nettversjonen kan ikkje spele av hovudstraumen til denne videoen og har ingen reservestraum, så han kan ikkje spelast av her. Skrivebordsappen kan spele han av."
+  Play Now: "Spel av no"
+  Playback Helper Fallback: "Avspelingshjelparen i denne versjonen fungerer ikkje, så ein reservestraum vert spelt av i staden for hovudstraumen."
+  Playback Helper Unavailable: "Avspelingshjelparen i denne versjonen fungerer ikkje, og denne videoen har ingen reservestraum, så han kan ikkje spelast av her. Skrivebordsappen kan spele han av."
+  Playback failed: "Avspelinga mislukkast"
+  Playing without a PO token: "Spelar av utan PO-token"
+  Previous chapter: "Førre kapittel"
+  Restart chapter: "Start kapittelet på nytt"
+
+External:
+  Media player: "Mediespelar"
+  Media player on platform: "Mediespelar på {platform}"
+  Open the original page: "Opne den opphavlege sida"
+  Playback not wired: "Avspeling er ikkje kopla til i denne versjonen enno."
+  Playback requested: "Avspeling førespurt."
+  Playback unavailable: "Dette mediet kan ikkje spelast av i denne versjonen enno."
+  Stream could not be loaded: "Straumen kunne ikkje lastast her."

@@ -3924,6 +3924,10 @@ Twitch Page:
   Offline: "غير متصل"
   No Followed Channels: "لا تتابع أي قنوات على Twitch بعد."
   No Followed Channels Live: "لا توجد قناة من القنوات التي تتابعها تبث مباشرةً الآن."
+  Categories: "الفئات"
+  No Live Streams: "لا توجد بثوث مباشرة الآن."
+  Title: "Twitch"
+  Viewers: "مشاهد"
 New Incognito Tab: علامة تبويب جديدة للتصفح المتخفي
 Incognito Tab: علامة تبويب للتصفح المتخفي
 Text Translation:
@@ -4064,6 +4068,12 @@ Twitch Account:
   Rewards Not Wired: "نقاط القناة غير موصلة بعد في هذا الإصدار."
   Saved Not Verified: "تم حفظ حساب Twitch في هذا الإصدار: {name}. لم يتم التحقق منه مباشرة بعد."
   Send Not Wired: "إرسال رسائل الدردشة غير موصل بعد في هذا الإصدار."
+  Sending: "جارٍ الإرسال…"
+  Sign In Code: "أدخل هذا الرمز في {url} لإنهاء تسجيل الدخول: {code}"
+  Sign In Not Wired: "تسجيل الدخول إلى Twitch غير موصل بعد في هذا الإصدار."
+  Signed Out Note: "لا تحتاج المشاهدة وقراءة الدردشة المباشرة إلى حساب. يحتاج إرسال الرسائل ونقاط القناة إلى حساب Twitch."
+  Waiting For Approval: "بانتظار الموافقة…"
+  Working: "جارٍ العمل…"
 Twitch Chat:
   Reply To: 'الرد على {name}'
   Replying To: 'رد على {name}'
@@ -4150,6 +4160,9 @@ Twitch Chat:
   Edit Translation: "تعديل الترجمة"
   Edited Translation Hint: "تُرسَل ترجمتك المعدّلة كما هي."
   Translation Preview Hint YouTube: "يترجم الإرسال رسالتك باستخدام YouTube ويعرضها هنا. اضغط على إرسال مرة أخرى لإرسالها."
+  Connected: "متصل بالدردشة المباشرة."
+  Connecting: "جارٍ الاتصال بالدردشة…"
+  Reconnecting: "انقطعت الدردشة. جارٍ إعادة الاتصال…"
 Emote Picker:
   Emotes: الرموز التعبيرية
   Search Emotes: البحث في الرموز التعبيرية
@@ -4200,3 +4213,24 @@ Player:
   SABR PO token re-mint scheduled: "تمت جدولة إعادة إنشاء رمز PO"
   SABR PO token mint retries exhausted: "استُنفدت محاولات إنشاء رمز PO"
   SABR active: "SABR نشط"
+  Attestation Failed: "فشل إثبات التشغيل، لذا لا يتوفر إنشاء رمز PO لهذا الفيديو. رمز الفشل:"
+  Attestation Retry Later: "غادر هذا الفيديو وأعد فتحه للمحاولة مرة أخرى."
+  Loop chapter: "تكرار الفصل"
+  Plain Web Fallback: "لا يستطيع إصدار الويب العادي تشغيل البث الرئيسي لهذا الفيديو، لذا يُشغَّل بث بديل بدلًا منه. يشغّل تطبيق سطح المكتب البث الرئيسي."
+  Plain Web Unavailable: "لا يستطيع إصدار الويب العادي تشغيل البث الرئيسي لهذا الفيديو، وليس لديه بث بديل، لذا لا يمكن تشغيله هنا. يستطيع تطبيق سطح المكتب تشغيله."
+  Play Now: "تشغيل الآن"
+  Playback Helper Fallback: "مساعد التشغيل في هذا الإصدار لا يعمل، لذا يُشغَّل بث بديل بدلًا من الرئيسي."
+  Playback Helper Unavailable: "مساعد التشغيل في هذا الإصدار لا يعمل، وليس لهذا الفيديو بث بديل، لذا لا يمكن تشغيله هنا. يستطيع تطبيق سطح المكتب تشغيله."
+  Playback failed: "فشل التشغيل"
+  Playing without a PO token: "التشغيل دون رمز PO"
+  Previous chapter: "الفصل السابق"
+  Restart chapter: "إعادة بدء الفصل"
+
+External:
+  Media player: "مشغّل الوسائط"
+  Media player on platform: "مشغّل الوسائط على {platform}"
+  Open the original page: "فتح الصفحة الأصلية"
+  Playback not wired: "التشغيل غير موصل بعد في هذا الإصدار."
+  Playback requested: "تم طلب التشغيل."
+  Playback unavailable: "لا يمكن تشغيل هذه الوسائط في هذا الإصدار بعد."
+  Stream could not be loaded: "تعذّر تحميل البث هنا."

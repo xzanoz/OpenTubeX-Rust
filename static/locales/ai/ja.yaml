@@ -3860,6 +3860,10 @@ Twitch Page:
   Offline: "オフライン"
   No Followed Channels: "まだ Twitch チャンネルをフォローしていません。"
   No Followed Channels Live: "フォロー中のチャンネルで現在ライブ配信中のものはありません。"
+  Categories: "カテゴリ"
+  No Live Streams: "現在ライブ配信はありません。"
+  Title: "Twitch"
+  Viewers: "人の視聴者"
 New Incognito Tab: 新しいシークレット タブ
 Incognito Tab: シークレット タブ
 Text Translation:
@@ -4000,6 +4004,12 @@ Twitch Account:
   Rewards Not Wired: "チャンネルポイントはこのビルドではまだ接続されていません。"
   Saved Not Verified: "このビルドに保存された Twitch アカウント: {name}。まだライブで確認されていません。"
   Send Not Wired: "チャットメッセージの送信はこのビルドではまだ接続されていません。"
+  Sending: "送信しています…"
+  Sign In Code: "サインインを完了するには、{url} でこのコードを入力してください: {code}"
+  Sign In Not Wired: "Twitch へのサインインはこのビルドではまだ接続されていません。"
+  Signed Out Note: "視聴とライブチャットの閲覧にはアカウントは不要です。メッセージの送信とチャンネルポイントには Twitch アカウントが必要です。"
+  Waiting For Approval: "承認を待っています…"
+  Working: "処理しています…"
 Twitch Chat:
   Reply To: '{name} に返信'
   Replying To: '{name} への返信'
@@ -4086,6 +4096,9 @@ Twitch Chat:
   Edit Translation: "翻訳を編集"
   Edited Translation Hint: "編集した翻訳はそのまま送信されます。"
   Translation Preview Hint YouTube: "送信すると、メッセージが YouTube で翻訳されてここに表示されます。もう一度送信すると送られます。"
+  Connected: "ライブチャットに接続しました。"
+  Connecting: "チャットに接続しています…"
+  Reconnecting: "チャットが切断されました。再接続しています…"
 Emote Picker:
   Emotes: エモート
   Search Emotes: エモートを検索
@@ -4136,3 +4149,24 @@ Player:
   SABR PO token re-mint scheduled: "POトークンの再生成が予定されています"
   SABR PO token mint retries exhausted: "POトークン生成の再試行回数が上限に達しました"
   SABR active: "SABR有効"
+  Attestation Failed: "再生アテステーションに失敗したため、この動画では PO トークンの発行を利用できません。失敗コード:"
+  Attestation Retry Later: "この動画を閉じて開き直すと、もう一度試せます。"
+  Loop chapter: "チャプターを繰り返す"
+  Plain Web Fallback: "通常の Web ビルドではこの動画のメイン ストリームを再生できないため、代わりにフォールバック ストリームを再生しています。デスクトップ アプリではメイン ストリームを再生します。"
+  Plain Web Unavailable: "通常の Web ビルドではこの動画のメイン ストリームを再生できず、フォールバック ストリームもないため、ここでは再生できません。デスクトップ アプリでは再生できます。"
+  Play Now: "今すぐ再生"
+  Playback Helper Fallback: "このビルドの再生ヘルパーが動作していないため、メイン ストリームの代わりにフォールバック ストリームを再生しています。"
+  Playback Helper Unavailable: "このビルドの再生ヘルパーが動作しておらず、この動画にはフォールバック ストリームもないため、ここでは再生できません。デスクトップ アプリでは再生できます。"
+  Playback failed: "再生に失敗しました"
+  Playing without a PO token: "PO トークンなしで再生しています"
+  Previous chapter: "前のチャプター"
+  Restart chapter: "チャプターを最初から再生"
+
+External:
+  Media player: "メディア プレーヤー"
+  Media player on platform: "{platform} のメディア プレーヤー"
+  Open the original page: "元のページを開く"
+  Playback not wired: "再生はこのビルドではまだ接続されていません。"
+  Playback requested: "再生が要求されました。"
+  Playback unavailable: "このメディアはこのビルドではまだ再生できません。"
+  Stream could not be loaded: "ここではストリームを読み込めませんでした。"

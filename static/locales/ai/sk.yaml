@@ -3860,6 +3860,10 @@ Twitch Page:
   Offline: "Offline"
   No Followed Channels: "Zatiaľ nesledujete žiadne kanály na Twitchi."
   No Followed Channels Live: "Žiadny zo sledovaných kanálov práve nevysiela naživo."
+  Categories: "Kategórie"
+  No Live Streams: "Práve teraz nie sú žiadne živé prenosy."
+  Title: "Twitch"
+  Viewers: "divákov"
 New Incognito Tab: Nová karta inkognito
 Incognito Tab: Karta inkognito
 Text Translation:
@@ -4000,6 +4004,12 @@ Twitch Account:
   Rewards Not Wired: "Body kanála v tomto zostavení ešte nie sú zapojené."
   Saved Not Verified: "Účet Twitch uložený v tomto zostavení: {name}. Zatiaľ nebol overený naživo."
   Send Not Wired: "Odosielanie správ v chate v tomto zostavení ešte nie je zapojené."
+  Sending: "Odosielanie…"
+  Sign In Code: "Zadajte tento kód na {url} na dokončenie prihlásenia: {code}"
+  Sign In Not Wired: "Prihlásenie do Twitchu v tomto zostavení ešte nie je zapojené."
+  Signed Out Note: "Sledovanie a čítanie živého chatu nevyžadujú účet. Odosielanie správ a body kanála vyžadujú účet Twitch."
+  Waiting For Approval: "Čakanie na schválenie…"
+  Working: "Pracuje sa…"
 Twitch Chat:
   Reply To: 'Odpovedať používateľovi {name}'
   Replying To: 'Odpoveď pre {name}'
@@ -4086,6 +4096,9 @@ Twitch Chat:
   Edit Translation: "Upraviť preklad"
   Edited Translation Hint: "Upravený preklad sa odošle tak, ako je."
   Translation Preview Hint YouTube: "Odoslať preloží vašu správu pomocou YouTube a zobrazí ju tu. Ďalším stlačením Odoslať ju odošlete."
+  Connected: "Pripojené k živému chatu."
+  Connecting: "Pripájanie k chatu…"
+  Reconnecting: "Chat sa odpojil. Znova sa pripája…"
 Emote Picker:
   Emotes: Emoty
   Search Emotes: Hľadať emoty
@@ -4136,3 +4149,24 @@ Player:
   SABR PO token re-mint scheduled: "Opätovné vytvorenie tokenu PO naplánované"
   SABR PO token mint retries exhausted: "Pokusy o vytvorenie tokenu PO vyčerpané"
   SABR active: "SABR aktívny"
+  Attestation Failed: "Atestácia prehrávania zlyhala, takže pre toto video nie je k dispozícii vytvorenie PO tokenu. Kód chyby:"
+  Attestation Retry Later: "Odíďte z tohto videa a znova ho otvorte na ďalší pokus."
+  Loop chapter: "Opakovať kapitolu"
+  Plain Web Fallback: "Obyčajné webové zostavenie nemôže prehrať hlavný prúd tohto videa, takže sa namiesto neho prehráva záložný prúd. Desktopová aplikácia prehráva hlavný prúd."
+  Plain Web Unavailable: "Obyčajné webové zostavenie nemôže prehrať hlavný prúd tohto videa a nemá žiadny záložný prúd, takže tu nemôže hrať. Desktopová aplikácia ho prehrať môže."
+  Play Now: "Prehrať teraz"
+  Playback Helper Fallback: "Pomocník prehrávania tohto zostavenia nefunguje, takže sa namiesto hlavného prehráva záložný prúd."
+  Playback Helper Unavailable: "Pomocník prehrávania tohto zostavenia nefunguje a toto video nemá žiadny záložný prúd, takže tu nemôže hrať. Desktopová aplikácia ho prehrať môže."
+  Playback failed: "Prehrávanie zlyhalo"
+  Playing without a PO token: "Prehrávanie bez PO tokenu"
+  Previous chapter: "Predchádzajúca kapitola"
+  Restart chapter: "Reštartovať kapitolu"
+
+External:
+  Media player: "Prehrávač médií"
+  Media player on platform: "Prehrávač médií na {platform}"
+  Open the original page: "Otvoriť pôvodnú stránku"
+  Playback not wired: "Prehrávanie v tomto zostavení ešte nie je zapojené."
+  Playback requested: "Prehrávanie bolo vyžiadané."
+  Playback unavailable: "Toto médium v tomto zostavení ešte nemožno prehrať."
+  Stream could not be loaded: "Prúd tu nebolo možné načítať."

@@ -3860,6 +3860,10 @@ Twitch Page:
   Offline: "Offline"
   No Followed Channels: "Du följer inga Twitch-kanaler än."
   No Followed Channels Live: "Ingen av kanalerna du följer sänder live just nu."
+  Categories: "Kategorier"
+  No Live Streams: "Inga liveströmmar just nu."
+  Title: "Twitch"
+  Viewers: "tittare"
 New Incognito Tab: Ny inkognitoflik
 Incognito Tab: Inkognitoflik
 Text Translation:
@@ -4000,6 +4004,12 @@ Twitch Account:
   Rewards Not Wired: "Kanalpoäng är inte anslutna i den här versionen än."
   Saved Not Verified: "Twitch-konto sparat i den här versionen: {name}. Det har ännu inte verifierats live."
   Send Not Wired: "Att skicka chattmeddelanden är inte anslutet i den här versionen än."
+  Sending: "Skickar…"
+  Sign In Code: "Ange den här koden på {url} för att slutföra inloggningen: {code}"
+  Sign In Not Wired: "Twitch-inloggning är inte ansluten i den här versionen än."
+  Signed Out Note: "Att titta och läsa livechatten kräver inget konto. Att skicka meddelanden och kanalpoäng kräver ett Twitch-konto."
+  Waiting For Approval: "Väntar på godkännande…"
+  Working: "Arbetar…"
 Twitch Chat:
   Reply To: 'Svara {name}'
   Replying To: 'Svarar {name}'
@@ -4086,6 +4096,9 @@ Twitch Chat:
   Edit Translation: "Redigera översättningen"
   Edited Translation Hint: "Din redigerade översättning skickas som den är."
   Translation Preview Hint YouTube: "Skicka översätter ditt meddelande med YouTube och visar det här. Tryck på Skicka igen för att skicka det."
+  Connected: "Ansluten till livechatten."
+  Connecting: "Ansluter till chatten…"
+  Reconnecting: "Chatten kopplades från. Återansluter…"
 Emote Picker:
   Emotes: Emotes
   Search Emotes: Sök emotes
@@ -4136,3 +4149,24 @@ Player:
   SABR PO token re-mint scheduled: "Återskapande av PO-token schemalagt"
   SABR PO token mint retries exhausted: "Försök att skapa PO-token slut"
   SABR active: "SABR aktiv"
+  Attestation Failed: "Uppspelningsattesteringen misslyckades, så ingen PO-tokenutfärdning är tillgänglig för den här videon. Felkod:"
+  Attestation Retry Later: "Lämna och öppna den här videon igen för att försöka igen."
+  Loop chapter: "Upprepa kapitel"
+  Plain Web Fallback: "Den vanliga webbversionen kan inte spela upp den här videons huvudström, så en reservström spelas upp i stället. Skrivbordsappen spelar upp huvudströmmen."
+  Plain Web Unavailable: "Den vanliga webbversionen kan inte spela upp den här videons huvudström och har ingen reservström, så den kan inte spelas upp här. Skrivbordsappen kan spela upp den."
+  Play Now: "Spela upp nu"
+  Playback Helper Fallback: "Den här versionens uppspelningshjälp fungerar inte, så en reservström spelas upp i stället för huvudströmmen."
+  Playback Helper Unavailable: "Den här versionens uppspelningshjälp fungerar inte och den här videon har ingen reservström, så den kan inte spelas upp här. Skrivbordsappen kan spela upp den."
+  Playback failed: "Uppspelningen misslyckades"
+  Playing without a PO token: "Spelar upp utan PO-token"
+  Previous chapter: "Föregående kapitel"
+  Restart chapter: "Starta om kapitel"
+
+External:
+  Media player: "Mediespelare"
+  Media player on platform: "Mediespelare på {platform}"
+  Open the original page: "Öppna originalsidan"
+  Playback not wired: "Uppspelning är inte ansluten i den här versionen än."
+  Playback requested: "Uppspelning begärd."
+  Playback unavailable: "Denna media kan inte spelas upp i den här versionen än."
+  Stream could not be loaded: "Strömmen kunde inte laddas här."

@@ -3962,6 +3962,10 @@ Twitch Page:
   Offline: "Не ў сетцы"
   No Followed Channels: "Вы яшчэ не сочыце ні за адным каналам Twitch."
   No Followed Channels Live: "Ніводзін з каналаў, за якімі вы сочыце, зараз не ў эфіры."
+  Categories: "Катэгорыі"
+  No Live Streams: "Зараз няма жывых трансляцый."
+  Title: "Twitch"
+  Viewers: "гледачоў"
 New Incognito Tab: Новая ўкладка інкогніта
 Incognito Tab: Укладка інкогніта
 Text Translation:
@@ -4102,6 +4106,12 @@ Twitch Account:
   Rewards Not Wired: "Балы канала яшчэ не падключаны ў гэтай зборцы."
   Saved Not Verified: "Уліковы запіс Twitch захаваны ў гэтай зборцы: {name}. Ён яшчэ не правераны ўжывую."
   Send Not Wired: "Адпраўка паведамленняў у чат яшчэ не падключана ў гэтай зборцы."
+  Sending: "Адпраўка…"
+  Sign In Code: "Увядзіце гэты код на {url}, каб завяршыць уваход: {code}"
+  Sign In Not Wired: "Уваход у Twitch яшчэ не падключаны ў гэтай зборцы."
+  Signed Out Note: "Для прагляду і чытання жывога чата ўліковы запіс не патрэбны. Для адпраўкі паведамленняў і балаў канала патрэбны ўліковы запіс Twitch."
+  Waiting For Approval: "Чаканне ўхвалення…"
+  Working: "Праца…"
 Twitch Chat:
   Reply To: 'Адказаць {name}'
   Replying To: 'Адказ {name}'
@@ -4188,6 +4198,9 @@ Twitch Chat:
   Edit Translation: "Рэдагаваць пераклад"
   Edited Translation Hint: "Ваш адрэдагаваны пераклад адпраўляецца як ёсць."
   Translation Preview Hint YouTube: "«Адправіць» перакладае ваша паведамленне з дапамогай YouTube і паказвае яго тут. Націсніце «Адправіць» яшчэ раз, каб адправіць яго."
+  Connected: "Падключана да жывога чата."
+  Connecting: "Падключэнне да чата…"
+  Reconnecting: "Чат адключаны. Паўторнае падключэнне…"
 Emote Picker:
   Emotes: Эмоўты
   Search Emotes: Пошук эмоўтаў
@@ -4238,3 +4251,24 @@ Player:
   SABR PO token re-mint scheduled: "Паўторнае стварэнне PO-токена запланавана"
   SABR PO token mint retries exhausted: "Спробы стварэння PO-токена вычарпаны"
   SABR active: "SABR актыўны"
+  Attestation Failed: "Атэстацыя прайгравання не ўдалася, таму стварэнне PO-токена для гэтага відэа недаступна. Код памылкі:"
+  Attestation Retry Later: "Выйдзіце з гэтага відэа і адкрыйце яго зноў, каб паўтарыць спробу."
+  Loop chapter: "Паўтараць раздзел"
+  Plain Web Fallback: "Звычайная вэб-зборка не можа прайграць асноўны паток гэтага відэа, таму замест яго прайграецца запасны паток. Настольная праграма прайграе асноўны паток."
+  Plain Web Unavailable: "Звычайная вэб-зборка не можа прайграць асноўны паток гэтага відэа і не мае запаснога патоку, таму яно не можа прайгравацца тут. Настольная праграма можа яго прайграць."
+  Play Now: "Прайграць зараз"
+  Playback Helper Fallback: "Памочнік прайгравання гэтай зборкі не працуе, таму замест асноўнага прайграецца запасны паток."
+  Playback Helper Unavailable: "Памочнік прайгравання гэтай зборкі не працуе, а ў гэтага відэа няма запаснога патоку, таму яно не можа прайгравацца тут. Настольная праграма можа яго прайграць."
+  Playback failed: "Прайграванне не ўдалося"
+  Playing without a PO token: "Прайграванне без PO-токена"
+  Previous chapter: "Папярэдні раздзел"
+  Restart chapter: "Пачаць раздзел спачатку"
+
+External:
+  Media player: "Медыяпрайгравальнік"
+  Media player on platform: "Медыяпрайгравальнік на {platform}"
+  Open the original page: "Адкрыць арыгінальную старонку"
+  Playback not wired: "Прайграванне яшчэ не падключана ў гэтай зборцы."
+  Playback requested: "Прайграванне запытана."
+  Playback unavailable: "Гэта медыя яшчэ не можа прайгравацца ў гэтай зборцы."
+  Stream could not be loaded: "Паток не ўдалося загрузіць тут."

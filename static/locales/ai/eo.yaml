@@ -3859,6 +3859,10 @@ Twitch Page:
   Offline: "Nekonektita"
   No Followed Channels: "Vi ankoraŭ sekvas neniun Twitch-kanalon."
   No Followed Channels Live: "Neniu el la kanaloj, kiujn vi sekvas, nun elsendas rekte."
+  Categories: "Kategorioj"
+  No Live Streams: "Neniuj vivaj elsendoj nun."
+  Title: "Twitch"
+  Viewers: "spektantoj"
 New Incognito Tab: Nova inkognita langeto
 Incognito Tab: Inkognita langeto
 Text Translation:
@@ -3999,6 +4003,12 @@ Twitch Account:
   Rewards Not Wired: "Kanalpoentoj ankoraŭ ne estas konektitaj en ĉi tiu versio."
   Saved Not Verified: "Konto de Twitch konservita en ĉi tiu versio: {name}. Ĝi ankoraŭ ne estas vive kontrolita."
   Send Not Wired: "Sendi babilmesaĝojn ankoraŭ ne estas konektita en ĉi tiu versio."
+  Sending: "Sendas…"
+  Sign In Code: "Enigu ĉi tiun kodon ĉe {url} por fini ensaluton: {code}"
+  Sign In Not Wired: "Ensaluto al Twitch ankoraŭ ne estas konektita en ĉi tiu versio."
+  Signed Out Note: "Rigardado kaj legado de viva babilejo ne bezonas konton. Sendado de mesaĝoj kaj kanalpoentoj bezonas konton de Twitch."
+  Waiting For Approval: "Atendas aprobon…"
+  Working: "Laboras…"
 Twitch Chat:
   Reply To: 'Respondi al {name}'
   Replying To: 'Respondo al {name}'
@@ -4085,6 +4095,9 @@ Twitch Chat:
   Edit Translation: "Redakti la tradukon"
   Edited Translation Hint: "Via redaktita traduko estas sendata tia, kia ĝi estas."
   Translation Preview Hint YouTube: "Sendi tradukas vian mesaĝon per YouTube kaj montras ĝin ĉi tie. Premu Sendi denove por sendi ĝin."
+  Connected: "Konektita al la viva babilejo."
+  Connecting: "Konektas al la babilejo…"
+  Reconnecting: "La babilejo malkonektiĝis. Rekonektas…"
 Emote Picker:
   Emotes: Emociaĵoj
   Search Emotes: Serĉi emociaĵojn
@@ -4135,3 +4148,24 @@ Player:
   SABR PO token re-mint scheduled: "Rekreado de PO-ĵetono planita"
   SABR PO token mint retries exhausted: "Provoj krei PO-ĵetonon elĉerpitaj"
   SABR active: "SABR aktiva"
+  Attestation Failed: "Atesto de ludado malsukcesis, do neniu kreado de PO-ĵetono disponeblas por ĉi tiu video. Erarkodo:"
+  Attestation Retry Later: "Eliru kaj remalfermu ĉi tiun videon por provi denove."
+  Loop chapter: "Ripeti ĉapitron"
+  Plain Web Fallback: "La simpla retversio ne povas ludi la ĉefan fluon de ĉi tiu video, do rezerva fluo ludas anstataŭe. La labortabla aplikaĵo ludas la ĉefan fluon."
+  Plain Web Unavailable: "La simpla retversio ne povas ludi la ĉefan fluon de ĉi tiu video kaj havas neniun rezervan fluon, do ĝi ne povas ludi ĉi tie. La labortabla aplikaĵo povas ludi ĝin."
+  Play Now: "Ludi nun"
+  Playback Helper Fallback: "La ludhelpilo de ĉi tiu versio ne funkcias, do rezerva fluo ludas anstataŭ la ĉefa."
+  Playback Helper Unavailable: "La ludhelpilo de ĉi tiu versio ne funkcias kaj ĉi tiu video havas neniun rezervan fluon, do ĝi ne povas ludi ĉi tie. La labortabla aplikaĵo povas ludi ĝin."
+  Playback failed: "Ludado malsukcesis"
+  Playing without a PO token: "Ludas sen PO-ĵetono"
+  Previous chapter: "Antaŭa ĉapitro"
+  Restart chapter: "Restartigi ĉapitron"
+
+External:
+  Media player: "Mediludilo"
+  Media player on platform: "Mediludilo en {platform}"
+  Open the original page: "Malfermi la originalan paĝon"
+  Playback not wired: "Ludado ankoraŭ ne estas konektita en ĉi tiu versio."
+  Playback requested: "Ludado petita."
+  Playback unavailable: "Ĉi tiu medio ankoraŭ ne povas esti ludata en ĉi tiu versio."
+  Stream could not be loaded: "La fluo ne povis esti ŝargita ĉi tie."

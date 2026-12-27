@@ -3869,6 +3869,10 @@ Twitch Page:
   Offline: "Oflayn"
   No Followed Channels: "Hələ heç bir Twitch kanalını izləmirsiniz."
   No Followed Channels Live: "İzlədiyiniz kanalların heç biri hazırda canlı yayında deyil."
+  Categories: "Kateqoriyalar"
+  No Live Streams: "Hazırda canlı yayım yoxdur."
+  Title: "Twitch"
+  Viewers: "izləyici"
 New Incognito Tab: Yeni gizli vərəq
 Incognito Tab: Gizli vərəq
 Text Translation:
@@ -4009,6 +4013,12 @@ Twitch Account:
   Rewards Not Wired: "Kanal xalları bu versiyada hələ qoşulmayıb."
   Saved Not Verified: "Twitch hesabı bu versiyada saxlanıldı: {name}. Hələ canlı yoxlanılmayıb."
   Send Not Wired: "Söhbət mesajları göndərmək bu versiyada hələ qoşulmayıb."
+  Sending: "Göndərilir…"
+  Sign In Code: "Daxil olmağı bitirmək üçün bu kodu {url} ünvanında daxil edin: {code}"
+  Sign In Not Wired: "Twitch-ə daxil olmaq bu versiyada hələ qoşulmayıb."
+  Signed Out Note: "İzləmək və canlı söhbəti oxumaq hesab tələb etmir. Mesaj göndərmək və kanal xalları Twitch hesabı tələb edir."
+  Waiting For Approval: "Təsdiq gözlənilir…"
+  Working: "İşləyir…"
 Twitch Chat:
   Reply To: '{name} istifadəçisinə cavab ver'
   Replying To: '{name} istifadəçisinə cavab'
@@ -4095,6 +4105,9 @@ Twitch Chat:
   Edit Translation: "Tərcüməni redaktə et"
   Edited Translation Hint: "Redaktə etdiyin tərcümə olduğu kimi göndərilir."
   Translation Preview Hint YouTube: "Göndər mesajınızı YouTube ilə tərcümə edib burada göstərir. Göndərmək üçün yenidən Göndər düyməsini basın."
+  Connected: "Canlı söhbətə qoşuldu."
+  Connecting: "Söhbətə qoşulur…"
+  Reconnecting: "Söhbət kəsildi. Yenidən qoşulur…"
 Emote Picker:
   Emotes: Emoutlar
   Search Emotes: Emoutları axtar
@@ -4145,3 +4158,24 @@ Player:
   SABR PO token re-mint scheduled: "PO tokeninin yenidən yaradılması planlaşdırıldı"
   SABR PO token mint retries exhausted: "PO tokeni yaratmaq cəhdləri tükəndi"
   SABR active: "SABR aktivdir"
+  Attestation Failed: "Oynatma təsdiqi uğursuz oldu, ona görə bu video üçün PO-token yaradılması mövcud deyil. Xəta kodu:"
+  Attestation Retry Later: "Yenidən cəhd etmək üçün bu videodan çıxıb yenidən açın."
+  Loop chapter: "Fəsli təkrarla"
+  Plain Web Fallback: "Adi veb versiya bu videonun əsas axınını oynada bilmir, ona görə əvəzinə ehtiyat axın oynadılır. Masaüstü tətbiq əsas axını oynadır."
+  Plain Web Unavailable: "Adi veb versiya bu videonun əsas axınını oynada bilmir və ehtiyat axını yoxdur, ona görə burada oynadıla bilməz. Masaüstü tətbiq onu oynada bilər."
+  Play Now: "İndi oynat"
+  Playback Helper Fallback: "Bu versiyanın oynatma köməkçisi işləmir, ona görə əsas axın əvəzinə ehtiyat axın oynadılır."
+  Playback Helper Unavailable: "Bu versiyanın oynatma köməkçisi işləmir və bu videonun ehtiyat axını yoxdur, ona görə burada oynadıla bilməz. Masaüstü tətbiq onu oynada bilər."
+  Playback failed: "Oynatma uğursuz oldu"
+  Playing without a PO token: "PO-token olmadan oynadılır"
+  Previous chapter: "Əvvəlki fəsil"
+  Restart chapter: "Fəsli yenidən başlat"
+
+External:
+  Media player: "Media pleyeri"
+  Media player on platform: "{platform} üzərində media pleyeri"
+  Open the original page: "Orijinal səhifəni aç"
+  Playback not wired: "Oynatma bu versiyada hələ qoşulmayıb."
+  Playback requested: "Oynatma istəndi."
+  Playback unavailable: "Bu media bu versiyada hələ oynadıla bilməz."
+  Stream could not be loaded: "Axın burada yüklənə bilmədi."

@@ -3876,6 +3876,10 @@ Twitch Page:
   Offline: "Ótengd"
   No Followed Channels: "Þú fylgist ekki enn með neinum Twitch-rásum."
   No Followed Channels Live: "Engin af rásunum sem þú fylgist með er í beinni núna."
+  Categories: "Flokkar"
+  No Live Streams: "Engar beinar útsendingar núna."
+  Title: "Twitch"
+  Viewers: "áhorfendur"
 New Incognito Tab: Nýr huliðsflipi
 Incognito Tab: Huliðsflipi
 Text Translation:
@@ -4016,6 +4020,12 @@ Twitch Account:
   Rewards Not Wired: "Rásarstig eru ekki enn tengd í þessari útgáfu."
   Saved Not Verified: "Twitch-reikningur vistaður í þessari útgáfu: {name}. Hann hefur ekki enn verið staðfestur í beinni útsendingu."
   Send Not Wired: "Að senda spjallskilaboð er ekki enn tengt í þessari útgáfu."
+  Sending: "Sendi…"
+  Sign In Code: "Sláðu inn þennan kóða á {url} til að ljúka innskráningu: {code}"
+  Sign In Not Wired: "Twitch-innskráning er ekki enn tengd í þessari útgáfu."
+  Signed Out Note: "Áhorf og lestur á spjalli í beinni þarf engan reikning. Að senda skilaboð og rásarstig þarf Twitch-reikning."
+  Waiting For Approval: "Bíð eftir samþykki…"
+  Working: "Vinn…"
 Twitch Chat:
   Reply To: 'Svara {name}'
   Replying To: 'Svar til {name}'
@@ -4102,6 +4112,9 @@ Twitch Chat:
   Edit Translation: "Breyta þýðingunni"
   Edited Translation Hint: "Breytta þýðingin þín er send eins og hún er."
   Translation Preview Hint YouTube: "Senda þýðir skilaboðin þín með YouTube og sýnir þau hér. Ýttu aftur á Senda til að senda þau."
+  Connected: "Tengt spjalli í beinni."
+  Connecting: "Tengi spjall…"
+  Reconnecting: "Spjallið rofnaði. Tengist aftur…"
 Emote Picker:
   Emotes: Tjáknmyndir
   Search Emotes: Leita í tjáknmyndum
@@ -4152,3 +4165,24 @@ Player:
   SABR PO token re-mint scheduled: "Endurgerð PO-tákns áætluð"
   SABR PO token mint retries exhausted: "Tilraunir til að búa til PO-tákn uppurnar"
   SABR active: "SABR virkt"
+  Attestation Failed: "Staðfesting spilunar mistókst, svo engin PO-tokena-gerð er tiltæk fyrir þetta myndband. Villukóði:"
+  Attestation Retry Later: "Farðu út og opnaðu þetta myndband aftur til að reyna aftur."
+  Loop chapter: "Endurtaka kafla"
+  Plain Web Fallback: "Venjulega vefútgáfan getur ekki spilað aðalstraum þessa myndbands, svo varastraumur spilar í staðinn. Skrifborðsforritið spilar aðalstrauminn."
+  Plain Web Unavailable: "Venjulega vefútgáfan getur ekki spilað aðalstraum þessa myndbands og hefur engan varastraum, svo það getur ekki spilað hér. Skrifborðsforritið getur spilað það."
+  Play Now: "Spila núna"
+  Playback Helper Fallback: "Spilunarhjálp þessarar útgáfu virkar ekki, svo varastraumur spilar í stað aðalstraumsins."
+  Playback Helper Unavailable: "Spilunarhjálp þessarar útgáfu virkar ekki og þetta myndband hefur engan varastraum, svo það getur ekki spilað hér. Skrifborðsforritið getur spilað það."
+  Playback failed: "Spilun mistókst"
+  Playing without a PO token: "Spila án PO-tokena"
+  Previous chapter: "Fyrri kafli"
+  Restart chapter: "Endurræsa kafla"
+
+External:
+  Media player: "Miðlaspilari"
+  Media player on platform: "Miðlaspilari á {platform}"
+  Open the original page: "Opna upprunalegu síðuna"
+  Playback not wired: "Spilun er ekki enn tengd í þessari útgáfu."
+  Playback requested: "Spilun beðin."
+  Playback unavailable: "Þennan miðil er ekki enn hægt að spila í þessari útgáfu."
+  Stream could not be loaded: "Ekki var hægt að hlaða straumnum hér."

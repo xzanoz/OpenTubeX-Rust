@@ -3860,6 +3860,10 @@ Twitch Page:
   Offline: "Çevrimdışı"
   No Followed Channels: "Henüz hiçbir Twitch kanalını takip etmiyorsunuz."
   No Followed Channels Live: "Takip ettiğiniz kanalların hiçbiri şu anda canlı yayında değil."
+  Categories: "Kategoriler"
+  No Live Streams: "Şu anda canlı yayın yok."
+  Title: "Twitch"
+  Viewers: "izleyici"
 New Incognito Tab: Yeni Gizli Sekme
 Incognito Tab: Gizli sekme
 Text Translation:
@@ -4000,6 +4004,12 @@ Twitch Account:
   Rewards Not Wired: "Kanal puanları bu sürümde henüz bağlı değil."
   Saved Not Verified: "Bu sürümde kaydedilen Twitch hesabı: {name}. Henüz canlı olarak doğrulanmadı."
   Send Not Wired: "Sohbet mesajı göndermek bu sürümde henüz bağlı değil."
+  Sending: "Gönderiliyor…"
+  Sign In Code: "Girişi tamamlamak için bu kodu {url} adresine girin: {code}"
+  Sign In Not Wired: "Twitch girişi bu sürümde henüz bağlı değil."
+  Signed Out Note: "İzlemek ve canlı sohbeti okumak hesap gerektirmez. Mesaj göndermek ve kanal puanları Twitch hesabı gerektirir."
+  Waiting For Approval: "Onay bekleniyor…"
+  Working: "Çalışıyor…"
 Twitch Chat:
   Reply To: '{name} kullanıcısını yanıtla'
   Replying To: '{name} kullanıcısına yanıt'
@@ -4086,6 +4096,9 @@ Twitch Chat:
   Edit Translation: "Çeviriyi düzenle"
   Edited Translation Hint: "Düzenlediğiniz çeviri olduğu gibi gönderilir."
   Translation Preview Hint YouTube: "Gönder, mesajınızı YouTube ile çevirip burada gösterir. Göndermek için Gönder'e tekrar basın."
+  Connected: "Canlı sohbete bağlandı."
+  Connecting: "Sohbete bağlanılıyor…"
+  Reconnecting: "Sohbet bağlantısı kesildi. Yeniden bağlanılıyor…"
 Emote Picker:
   Emotes: Emote'lar
   Search Emotes: Emote ara
@@ -4136,3 +4149,24 @@ Player:
   SABR PO token re-mint scheduled: "PO jetonunun yeniden oluşturulması planlandı"
   SABR PO token mint retries exhausted: "PO jetonu oluşturma denemeleri tükendi"
   SABR active: "SABR etkin"
+  Attestation Failed: "Oynatma doğrulaması başarısız oldu, bu yüzden bu video için PO jetonu oluşturma kullanılamıyor. Hata kodu:"
+  Attestation Retry Later: "Tekrar denemek için bu videodan çıkıp yeniden açın."
+  Loop chapter: "Bölümü tekrarla"
+  Plain Web Fallback: "Düz web sürümü bu videonun ana akışını oynatamıyor, bu yüzden onun yerine yedek akış oynatılıyor. Masaüstü uygulaması ana akışı oynatır."
+  Plain Web Unavailable: "Düz web sürümü bu videonun ana akışını oynatamıyor ve yedek akışı yok, bu yüzden burada oynatılamıyor. Masaüstü uygulaması onu oynatabilir."
+  Play Now: "Şimdi oynat"
+  Playback Helper Fallback: "Bu sürümün oynatma yardımcısı çalışmıyor, bu yüzden ana akış yerine yedek akış oynatılıyor."
+  Playback Helper Unavailable: "Bu sürümün oynatma yardımcısı çalışmıyor ve bu videonun yedek akışı yok, bu yüzden burada oynatılamıyor. Masaüstü uygulaması onu oynatabilir."
+  Playback failed: "Oynatma başarısız oldu"
+  Playing without a PO token: "PO jetonu olmadan oynatılıyor"
+  Previous chapter: "Önceki bölüm"
+  Restart chapter: "Bölümü yeniden başlat"
+
+External:
+  Media player: "Ortam oynatıcı"
+  Media player on platform: "{platform} üzerinde ortam oynatıcı"
+  Open the original page: "Orijinal sayfayı aç"
+  Playback not wired: "Oynatma bu sürümde henüz bağlı değil."
+  Playback requested: "Oynatma istendi."
+  Playback unavailable: "Bu ortam bu sürümde henüz oynatılamıyor."
+  Stream could not be loaded: "Akış burada yüklenemedi."

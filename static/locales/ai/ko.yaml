@@ -4317,6 +4317,10 @@ Twitch Page:
   Offline: "오프라인"
   No Followed Channels: "아직 팔로우한 Twitch 채널이 없습니다."
   No Followed Channels Live: "팔로우한 채널 중 지금 생방송 중인 채널이 없습니다."
+  Categories: "카테고리"
+  No Live Streams: "현재 라이브 스트림이 없습니다."
+  Title: "Twitch"
+  Viewers: "명의 시청자"
 New Incognito Tab: 새 시크릿 탭
 Incognito Tab: 시크릿 탭
 Text Translation:
@@ -4457,6 +4461,12 @@ Twitch Account:
   Rewards Not Wired: "채널 포인트는 이 빌드에서 아직 연결되지 않았습니다."
   Saved Not Verified: "이 빌드에 저장된 Twitch 계정: {name}. 아직 실시간으로 확인되지 않았습니다."
   Send Not Wired: "채팅 메시지 보내기는 이 빌드에서 아직 연결되지 않았습니다."
+  Sending: "보내는 중…"
+  Sign In Code: "로그인을 완료하려면 {url}에 이 코드를 입력하세요: {code}"
+  Sign In Not Wired: "Twitch 로그인은 이 빌드에서 아직 연결되지 않았습니다."
+  Signed Out Note: "시청과 라이브 채팅 읽기는 계정이 필요 없습니다. 메시지 보내기와 채널 포인트는 Twitch 계정이 필요합니다."
+  Waiting For Approval: "승인 대기 중…"
+  Working: "작업 중…"
 Twitch Chat:
   Reply To: '{name}님에게 답장'
   Replying To: '{name}님에게 답장 중'
@@ -4543,6 +4553,9 @@ Twitch Chat:
   Edit Translation: "번역 편집"
   Edited Translation Hint: "편집한 번역은 그대로 전송됩니다."
   Translation Preview Hint YouTube: "보내기를 누르면 YouTube로 메시지를 번역해 여기에 표시합니다. 보내려면 보내기를 다시 누르세요."
+  Connected: "라이브 채팅에 연결되었습니다."
+  Connecting: "채팅에 연결 중…"
+  Reconnecting: "채팅 연결이 끊겼습니다. 다시 연결 중…"
 Emote Picker:
   Emotes: 이모트
   Search Emotes: 이모트 검색
@@ -4591,3 +4604,24 @@ Player:
   SABR PO token re-mint scheduled: "PO 토큰 재생성 예약됨"
   SABR PO token mint retries exhausted: "PO 토큰 생성 재시도 횟수 소진"
   SABR active: "SABR 활성"
+  Attestation Failed: "재생 인증에 실패하여 이 동영상에서는 PO 토큰 발급을 사용할 수 없습니다. 실패 코드:"
+  Attestation Retry Later: "이 동영상을 나가서 다시 열면 다시 시도할 수 있습니다."
+  Loop chapter: "챕터 반복"
+  Plain Web Fallback: "일반 웹 빌드는 이 동영상의 메인 스트림을 재생할 수 없어 대신 대체 스트림을 재생하고 있습니다. 데스크톱 앱은 메인 스트림을 재생합니다."
+  Plain Web Unavailable: "일반 웹 빌드는 이 동영상의 메인 스트림을 재생할 수 없고 대체 스트림도 없어 여기서 재생할 수 없습니다. 데스크톱 앱에서는 재생할 수 있습니다."
+  Play Now: "지금 재생"
+  Playback Helper Fallback: "이 빌드의 재생 도우미가 작동하지 않아 메인 스트림 대신 대체 스트림을 재생하고 있습니다."
+  Playback Helper Unavailable: "이 빌드의 재생 도우미가 작동하지 않고 이 동영상에 대체 스트림도 없어 여기서 재생할 수 없습니다. 데스크톱 앱에서는 재생할 수 있습니다."
+  Playback failed: "재생 실패"
+  Playing without a PO token: "PO 토큰 없이 재생 중"
+  Previous chapter: "이전 챕터"
+  Restart chapter: "챕터 다시 시작"
+
+External:
+  Media player: "미디어 플레이어"
+  Media player on platform: "{platform}의 미디어 플레이어"
+  Open the original page: "원본 페이지 열기"
+  Playback not wired: "재생은 이 빌드에서 아직 연결되지 않았습니다."
+  Playback requested: "재생이 요청되었습니다."
+  Playback unavailable: "이 미디어는 이 빌드에서 아직 재생할 수 없습니다."
+  Stream could not be loaded: "여기서는 스트림을 불러올 수 없었습니다."

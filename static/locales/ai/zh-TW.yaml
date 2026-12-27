@@ -3863,6 +3863,10 @@ Twitch Page:
   Offline: "離線"
   No Followed Channels: "你還沒有追隨任何 Twitch 頻道。"
   No Followed Channels Live: "你追隨的頻道目前都沒有在直播。"
+  Categories: "分類"
+  No Live Streams: "目前沒有直播。"
+  Title: "Twitch"
+  Viewers: "位觀眾"
 New Incognito Tab: 新增無痕分頁
 Incognito Tab: 無痕分頁
 Text Translation:
@@ -4003,6 +4007,12 @@ Twitch Account:
   Rewards Not Wired: "頻道點數在此版本中尚未接通。"
   Saved Not Verified: "此版本中儲存的 Twitch 帳戶：{name}。尚未即時驗證。"
   Send Not Wired: "傳送聊天訊息在此版本中尚未接通。"
+  Sending: "正在傳送…"
+  Sign In Code: "在 {url} 輸入此代碼以完成登入：{code}"
+  Sign In Not Wired: "Twitch 登入在此版本中尚未接通。"
+  Signed Out Note: "觀看和閱讀直播聊天不需要帳戶。傳送訊息和頻道點數需要 Twitch 帳戶。"
+  Waiting For Approval: "正在等待核准…"
+  Working: "正在處理…"
 Twitch Chat:
   Reply To: '回覆 {name}'
   Replying To: '回覆 {name}'
@@ -4089,6 +4099,9 @@ Twitch Chat:
   Edit Translation: "編輯譯文"
   Edited Translation Hint: "你編輯過的譯文會照原樣傳送。"
   Translation Preview Hint YouTube: "「傳送」會用 YouTube 翻譯你的訊息並顯示在這裡。再按一次「傳送」即可送出。"
+  Connected: "已連接到直播聊天。"
+  Connecting: "正在連接聊天…"
+  Reconnecting: "聊天已中斷。正在重新連接…"
 Emote Picker:
   Emotes: 表情符號
   Search Emotes: 搜尋表情符號
@@ -4139,3 +4152,24 @@ Player:
   SABR PO token re-mint scheduled: "已排程重新產生 PO 權杖"
   SABR PO token mint retries exhausted: "PO 權杖產生重試次數已用盡"
   SABR active: "SABR 已啟用"
+  Attestation Failed: "播放認證失敗，因此此影片無法產生 PO 權杖。失敗代碼："
+  Attestation Retry Later: "離開並重新開啟此影片以重試。"
+  Loop chapter: "循環章節"
+  Plain Web Fallback: "普通網頁版無法播放此影片的主串流，因此正在播放備用串流。桌面應用程式可播放主串流。"
+  Plain Web Unavailable: "普通網頁版無法播放此影片的主串流，且沒有備用串流，因此無法在此播放。桌面應用程式可以播放。"
+  Play Now: "立即播放"
+  Playback Helper Fallback: "此版本的播放輔助程式無法運作，因此正在播放備用串流而非主串流。"
+  Playback Helper Unavailable: "此版本的播放輔助程式無法運作，且此影片沒有備用串流，因此無法在此播放。桌面應用程式可以播放。"
+  Playback failed: "播放失敗"
+  Playing without a PO token: "正在無 PO 權杖播放"
+  Previous chapter: "上一章節"
+  Restart chapter: "重新開始章節"
+
+External:
+  Media player: "媒體播放器"
+  Media player on platform: "{platform} 上的媒體播放器"
+  Open the original page: "開啟原始頁面"
+  Playback not wired: "播放在此版本中尚未接通。"
+  Playback requested: "已要求播放。"
+  Playback unavailable: "此媒體在此版本中尚無法播放。"
+  Stream could not be loaded: "無法在此載入串流。"

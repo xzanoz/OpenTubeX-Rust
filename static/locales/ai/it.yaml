@@ -3860,6 +3860,10 @@ Twitch Page:
   Offline: "Offline"
   No Followed Channels: "Non segui ancora nessun canale Twitch."
   No Followed Channels Live: "Nessuno dei canali che segui è in diretta al momento."
+  Categories: "Categorie"
+  No Live Streams: "Nessuna diretta al momento."
+  Title: "Twitch"
+  Viewers: "spettatori"
 New Incognito Tab: Nuova scheda in incognito
 Incognito Tab: Scheda in incognito
 Text Translation:
@@ -4000,6 +4004,12 @@ Twitch Account:
   Rewards Not Wired: "I punti canale non sono ancora collegati in questa versione."
   Saved Not Verified: "Account Twitch salvato in questa versione: {name}. Non è ancora stato verificato dal vivo."
   Send Not Wired: "L'invio di messaggi in chat non è ancora collegato in questa versione."
+  Sending: "Invio…"
+  Sign In Code: "Inserisci questo codice su {url} per completare l'accesso: {code}"
+  Sign In Not Wired: "L'accesso a Twitch non è ancora collegato in questa versione."
+  Signed Out Note: "Guardare e leggere la chat dal vivo non richiede un account. Inviare messaggi e i punti canale richiedono un account Twitch."
+  Waiting For Approval: "In attesa di approvazione…"
+  Working: "Elaborazione…"
 Twitch Chat:
   Reply To: 'Rispondi a {name}'
   Replying To: 'In risposta a {name}'
@@ -4086,6 +4096,9 @@ Twitch Chat:
   Edit Translation: "Modifica la traduzione"
   Edited Translation Hint: "La tua traduzione modificata viene inviata così com'è."
   Translation Preview Hint YouTube: "Invia traduce il tuo messaggio con YouTube e lo mostra qui. Premi di nuovo Invia per inviarlo."
+  Connected: "Connesso alla chat dal vivo."
+  Connecting: "Connessione alla chat…"
+  Reconnecting: "La chat si è disconnessa. Riconnessione…"
 Emote Picker:
   Emotes: Emote
   Search Emotes: Cerca emote
@@ -4136,3 +4149,24 @@ Player:
   SABR PO token re-mint scheduled: "Rigenerazione token PO programmata"
   SABR PO token mint retries exhausted: "Tentativi di generazione del token PO esauriti"
   SABR active: "SABR attivo"
+  Attestation Failed: "L'attestazione di riproduzione non è riuscita, quindi non è disponibile la creazione di un token PO per questo video. Codice di errore:"
+  Attestation Retry Later: "Esci e riapri questo video per riprovare."
+  Loop chapter: "Ripeti capitolo"
+  Plain Web Fallback: "La versione web semplice non può riprodurre il flusso principale di questo video, quindi viene riprodotto un flusso di riserva. L'app desktop riproduce il flusso principale."
+  Plain Web Unavailable: "La versione web semplice non può riprodurre il flusso principale di questo video e non ha un flusso di riserva, quindi non può essere riprodotto qui. L'app desktop può riprodurlo."
+  Play Now: "Riproduci ora"
+  Playback Helper Fallback: "L'assistente di riproduzione di questa versione non funziona, quindi viene riprodotto un flusso di riserva invece di quello principale."
+  Playback Helper Unavailable: "L'assistente di riproduzione di questa versione non funziona e questo video non ha un flusso di riserva, quindi non può essere riprodotto qui. L'app desktop può riprodurlo."
+  Playback failed: "Riproduzione non riuscita"
+  Playing without a PO token: "Riproduzione senza token PO"
+  Previous chapter: "Capitolo precedente"
+  Restart chapter: "Riavvia capitolo"
+
+External:
+  Media player: "Lettore multimediale"
+  Media player on platform: "Lettore multimediale su {platform}"
+  Open the original page: "Apri la pagina originale"
+  Playback not wired: "La riproduzione non è ancora collegata in questa versione."
+  Playback requested: "Riproduzione richiesta."
+  Playback unavailable: "Questo contenuto non può ancora essere riprodotto in questa versione."
+  Stream could not be loaded: "Impossibile caricare il flusso qui."

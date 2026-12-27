@@ -3958,6 +3958,10 @@ Twitch Page:
   Offline: "آفلاین"
   No Followed Channels: "هنوز هیچ کانال Twitch را دنبال نمی‌کنید."
   No Followed Channels Live: "هیچ‌کدام از کانال‌هایی که دنبال می‌کنید اکنون پخش زنده ندارند."
+  Categories: "دسته‌ها"
+  No Live Streams: "در حال حاضر پخش زنده‌ای نیست."
+  Title: "Twitch"
+  Viewers: "بیننده"
 New Incognito Tab: زبانه ناشناس جدید
 Incognito Tab: زبانه ناشناس
 Text Translation:
@@ -4098,6 +4102,12 @@ Twitch Account:
   Rewards Not Wired: "امتیاز کانال هنوز در این نسخه متصل نیست."
   Saved Not Verified: "حساب Twitch در این نسخه ذخیره شد: {name}. هنوز به‌صورت زنده تأیید نشده است."
   Send Not Wired: "ارسال پیام‌های گفتگو هنوز در این نسخه متصل نیست."
+  Sending: "در حال ارسال…"
+  Sign In Code: "این کد را در {url} وارد کنید تا ورود کامل شود: {code}"
+  Sign In Not Wired: "ورود به Twitch هنوز در این نسخه متصل نیست."
+  Signed Out Note: "تماشا و خواندن گفتگوی زنده به حساب نیاز ندارد. ارسال پیام و امتیاز کانال به حساب Twitch نیاز دارد."
+  Waiting For Approval: "در انتظار تأیید…"
+  Working: "در حال کار…"
 Twitch Chat:
   Reply To: 'پاسخ به {name}'
   Replying To: 'در پاسخ به {name}'
@@ -4184,6 +4194,9 @@ Twitch Chat:
   Edit Translation: "ویرایش ترجمه"
   Edited Translation Hint: "ترجمهٔ ویرایش‌شدهٔ شما همان‌طور که هست فرستاده می‌شود."
   Translation Preview Hint YouTube: "ارسال، پیام شما را با YouTube ترجمه می‌کند و اینجا نشان می‌دهد. برای ارسال آن دوباره ارسال را بزنید."
+  Connected: "به گفتگوی زنده متصل شد."
+  Connecting: "در حال اتصال به گفتگو…"
+  Reconnecting: "گفتگو قطع شد. در حال اتصال دوباره…"
 Emote Picker:
   Emotes: شکلک‌ها
   Search Emotes: جستجوی شکلک‌ها
@@ -4234,3 +4247,24 @@ Player:
   SABR PO token re-mint scheduled: "ساخت دوباره توکن PO برنامه‌ریزی شد"
   SABR PO token mint retries exhausted: "تلاش‌های ساخت توکن PO تمام شد"
   SABR active: "SABR فعال است"
+  Attestation Failed: "تأیید پخش ناموفق بود، پس ساخت توکن PO برای این ویدیو در دسترس نیست. کد خطا:"
+  Attestation Retry Later: "از این ویدیو خارج شوید و دوباره آن را باز کنید تا دوباره تلاش کنید."
+  Loop chapter: "تکرار فصل"
+  Plain Web Fallback: "نسخه وب ساده نمی‌تواند جریان اصلی این ویدیو را پخش کند، پس جریان جایگزین پخش می‌شود. برنامه دسکتاپ جریان اصلی را پخش می‌کند."
+  Plain Web Unavailable: "نسخه وب ساده نمی‌تواند جریان اصلی این ویدیو را پخش کند و جریان جایگزینی ندارد، پس اینجا قابل پخش نیست. برنامه دسکتاپ می‌تواند آن را پخش کند."
+  Play Now: "پخش کن"
+  Playback Helper Fallback: "دستیار پخش این نسخه کار نمی‌کند، پس جریان جایگزین به‌جای جریان اصلی پخش می‌شود."
+  Playback Helper Unavailable: "دستیار پخش این نسخه کار نمی‌کند و این ویدیو جریان جایگزینی ندارد، پس اینجا قابل پخش نیست. برنامه دسکتاپ می‌تواند آن را پخش کند."
+  Playback failed: "پخش ناموفق بود"
+  Playing without a PO token: "پخش بدون توکن PO"
+  Previous chapter: "فصل قبلی"
+  Restart chapter: "شروع دوباره فصل"
+
+External:
+  Media player: "پخش‌کننده رسانه"
+  Media player on platform: "پخش‌کننده رسانه در {platform}"
+  Open the original page: "باز کردن صفحه اصلی"
+  Playback not wired: "پخش هنوز در این نسخه متصل نیست."
+  Playback requested: "پخش درخواست شد."
+  Playback unavailable: "این رسانه هنوز در این نسخه قابل پخش نیست."
+  Stream could not be loaded: "جریان اینجا بارگذاری نشد."

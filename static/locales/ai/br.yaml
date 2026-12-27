@@ -3871,6 +3871,10 @@ Twitch Page:
   Offline: "Ezlinenn"
   No Followed Channels: "N'heuliit chadenn Twitch ebet c'hoazh."
   No Followed Channels Live: "Chadenn ebet eus ar re a heuliit n'emañ war-eeun bremañ."
+  Categories: "Rummadoù"
+  No Live Streams: "N'eus skignadenn war-eeun ebet bremañ."
+  Title: "Twitch"
+  Viewers: "sellerien"
 New Incognito Tab: Ivinell kuzh nevez
 Incognito Tab: Ivinell kuzh
 Text Translation:
@@ -4011,6 +4015,12 @@ Twitch Account:
   Rewards Not Wired: "N'int ket kevreet poentoù ar chadenn er stumm-mañ c'hoazh."
   Saved Not Verified: "Enrollet eo kont Twitch er stumm-mañ: {name}. N'eo ket bet gwiriet war-eeun c'hoazh."
   Send Not Wired: "N'eo ket kevreet kas kemennadennoù kaozeal er stumm-mañ c'hoazh."
+  Sending: "O kas…"
+  Sign In Code: "Lakait ar c'hod-mañ war {url} evit echuiñ ar c'hennaskañ: {code}"
+  Sign In Not Wired: "N'eo ket kevreet kennaskañ Twitch er stumm-mañ c'hoazh."
+  Signed Out Note: "N'eus ket ezhomm kont evit sellet ha lenn ar gaoz war-eeun. Ezhomm ez eus ur gont Twitch evit kas kemennadennoù ha poentoù ar chadenn."
+  Waiting For Approval: "O c'hortoz an asant…"
+  Working: "O labourat…"
 Twitch Chat:
   Reply To: 'Respont da {name}'
   Replying To: 'O respont da {name}'
@@ -4097,6 +4107,9 @@ Twitch Chat:
   Edit Translation: "Kemmañ an droidigezh"
   Edited Translation Hint: "Kaset e vez ho troidigezh kemmet evel m'emañ."
   Translation Preview Hint YouTube: "Kas a dro ho kemennadenn gant YouTube hag he diskouez amañ. Pouezit war Kas en-dro evit he c'has."
+  Connected: "Kevreet ouzh ar gaoz war-eeun."
+  Connecting: "O kevreañ ouzh ar gaoz…"
+  Reconnecting: "Digevreet eo ar gaoz. O adkevreañ…"
 Emote Picker:
   Emotes: Emojioù
   Search Emotes: Klask emojioù
@@ -4147,3 +4160,24 @@ Player:
   SABR PO token re-mint scheduled: "Adgrouiñ jedouer PO programmet"
   SABR PO token mint retries exhausted: "Diviet eo an esaeoù krouiñ jedouer PO"
   SABR active: "SABR oberiant"
+  Attestation Failed: "C'hwitet eo testeni al lenn, n'eus ket a grouiñ PO-token evit ar video-mañ. Kod ar fazi:"
+  Attestation Retry Later: "Kuitait ha digorit ar video-mañ en-dro evit klask adarre."
+  Loop chapter: "Adlenn ar pennad"
+  Plain Web Fallback: "Ne c'hell ket ar stumm web boas lenn red pennañ ar video-mañ, neuze e vez lennet ur red skoazell en e lec'h. Lenn a ra an arload burev ar red pennañ."
+  Plain Web Unavailable: "Ne c'hell ket ar stumm web boas lenn red pennañ ar video-mañ ha n'eus red skoazell ebet, neuze ne c'hell ket bezañ lennet amañ. Gallout a ra an arload burev e lenn."
+  Play Now: "Lenn bremañ"
+  Playback Helper Fallback: "Ne labour ket skoazeller lenn ar stumm-mañ, neuze e vez lennet ur red skoazell e-lec'h ar red pennañ."
+  Playback Helper Unavailable: "Ne labour ket skoazeller lenn ar stumm-mañ ha n'eus red skoazell ebet gant ar video-mañ, neuze ne c'hell ket bezañ lennet amañ. Gallout a ra an arload burev e lenn."
+  Playback failed: "C'hwitet eo al lenn"
+  Playing without a PO token: "O lenn hep PO-token"
+  Previous chapter: "Pennad a-raok"
+  Restart chapter: "Adkregiñ ar pennad"
+
+External:
+  Media player: "Lenner media"
+  Media player on platform: "Lenner media war {platform}"
+  Open the original page: "Digeriñ ar bajenn orin"
+  Playback not wired: "N'eo ket kevreet al lenn er stumm-mañ c'hoazh."
+  Playback requested: "Goulennet eo al lenn."
+  Playback unavailable: "Ne c'hell ket ar media-mañ bezañ lennet er stumm-mañ c'hoazh."
+  Stream could not be loaded: "N'eo ket bet gallet kargañ ar red amañ."

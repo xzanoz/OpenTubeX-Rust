@@ -3878,6 +3878,10 @@ Twitch Page:
   Offline: "Ngoại tuyến"
   No Followed Channels: "Bạn chưa theo dõi kênh Twitch nào."
   No Followed Channels Live: "Không có kênh nào bạn theo dõi đang phát trực tiếp lúc này."
+  Categories: "Danh mục"
+  No Live Streams: "Hiện không có luồng trực tiếp nào."
+  Title: "Twitch"
+  Viewers: "người xem"
 New Incognito Tab: Thẻ ẩn danh mới
 Incognito Tab: Thẻ ẩn danh
 Text Translation:
@@ -4018,6 +4022,12 @@ Twitch Account:
   Rewards Not Wired: "Điểm kênh chưa được kết nối trong bản dựng này."
   Saved Not Verified: "Tài khoản Twitch đã lưu trong bản dựng này: {name}. Tài khoản chưa được xác minh trực tiếp."
   Send Not Wired: "Gửi tin nhắn trò chuyện chưa được kết nối trong bản dựng này."
+  Sending: "Đang gửi…"
+  Sign In Code: "Nhập mã này tại {url} để hoàn tất đăng nhập: {code}"
+  Sign In Not Wired: "Đăng nhập Twitch chưa được kết nối trong bản dựng này."
+  Signed Out Note: "Xem và đọc trò chuyện trực tiếp không cần tài khoản. Gửi tin nhắn và điểm kênh cần tài khoản Twitch."
+  Waiting For Approval: "Đang chờ phê duyệt…"
+  Working: "Đang làm việc…"
 Twitch Chat:
   Reply To: 'Trả lời {name}'
   Replying To: 'Đang trả lời {name}'
@@ -4104,6 +4114,9 @@ Twitch Chat:
   Edit Translation: "Chỉnh sửa bản dịch"
   Edited Translation Hint: "Bản dịch bạn đã chỉnh sửa sẽ được gửi nguyên trạng."
   Translation Preview Hint YouTube: "Gửi sẽ dịch tin nhắn của bạn bằng YouTube và hiển thị tại đây. Nhấn Gửi lần nữa để gửi tin nhắn."
+  Connected: "Đã kết nối với trò chuyện trực tiếp."
+  Connecting: "Đang kết nối với trò chuyện…"
+  Reconnecting: "Trò chuyện đã ngắt kết nối. Đang kết nối lại…"
 Emote Picker:
   Emotes: Biểu tượng cảm xúc
   Search Emotes: Tìm biểu tượng cảm xúc
@@ -4154,3 +4167,24 @@ Player:
   SABR PO token re-mint scheduled: "Đã lên lịch tạo lại mã thông báo PO"
   SABR PO token mint retries exhausted: "Đã hết số lần thử tạo mã thông báo PO"
   SABR active: "SABR đang hoạt động"
+  Attestation Failed: "Chứng thực phát lại thất bại, nên không thể tạo mã thông báo PO cho video này. Mã lỗi:"
+  Attestation Retry Later: "Thoát và mở lại video này để thử lại."
+  Loop chapter: "Lặp lại chương"
+  Plain Web Fallback: "Bản dựng web thông thường không thể phát luồng chính của video này, nên luồng dự phòng đang phát thay thế. Ứng dụng máy tính để bàn phát luồng chính."
+  Plain Web Unavailable: "Bản dựng web thông thường không thể phát luồng chính của video này và không có luồng dự phòng, nên không thể phát tại đây. Ứng dụng máy tính để bàn có thể phát."
+  Play Now: "Phát ngay"
+  Playback Helper Fallback: "Trợ lý phát lại của bản dựng này không hoạt động, nên luồng dự phòng đang phát thay cho luồng chính."
+  Playback Helper Unavailable: "Trợ lý phát lại của bản dựng này không hoạt động và video này không có luồng dự phòng, nên không thể phát tại đây. Ứng dụng máy tính để bàn có thể phát."
+  Playback failed: "Phát lại thất bại"
+  Playing without a PO token: "Đang phát không có mã thông báo PO"
+  Previous chapter: "Chương trước"
+  Restart chapter: "Khởi động lại chương"
+
+External:
+  Media player: "Trình phát phương tiện"
+  Media player on platform: "Trình phát phương tiện trên {platform}"
+  Open the original page: "Mở trang gốc"
+  Playback not wired: "Phát lại chưa được kết nối trong bản dựng này."
+  Playback requested: "Đã yêu cầu phát lại."
+  Playback unavailable: "Phương tiện này chưa thể phát trong bản dựng này."
+  Stream could not be loaded: "Không thể tải luồng tại đây."

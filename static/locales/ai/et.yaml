@@ -3766,6 +3766,10 @@ Twitch Page:
   Offline: "Võrguühenduseta"
   No Followed Channels: "Sa ei jälgi veel ühtegi Twitchi kanalit."
   No Followed Channels Live: "Ükski sinu jälgitavatest kanalitest pole praegu otse-eetris."
+  Categories: "Kategooriad"
+  No Live Streams: "Praegu pole otseülekandeid."
+  Title: "Twitch"
+  Viewers: "vaatajat"
 Text Translation:
   Translating, please wait: Tõlkimine, palun oota
   Translation failed: Tõlge nurjus
@@ -3904,6 +3908,12 @@ Twitch Account:
   Rewards Not Wired: "Kanalipunktid pole selles versioonis veel ühendatud."
   Saved Not Verified: "Twitchi konto selles versioonis salvestatud: {name}. Seda pole veel otse kinnitatud."
   Send Not Wired: "Vestlussõnumite saatmine pole selles versioonis veel ühendatud."
+  Sending: "Saatmine…"
+  Sign In Code: "Sisestage sisselogimise lõpetamiseks see kood aadressil {url}: {code}"
+  Sign In Not Wired: "Twitchi sisselogimine pole selles versioonis veel ühendatud."
+  Signed Out Note: "Vaatamine ja otsevestluse lugemine ei vaja kontot. Sõnumite saatmine ja kanalipunktid vajavad Twitchi kontot."
+  Waiting For Approval: "Kinnituse ootamine…"
+  Working: "Töötamine…"
 Twitch Chat:
   Reply To: 'Vasta kasutajale {name}'
   Replying To: 'Vastus kasutajale {name}'
@@ -3990,6 +4000,9 @@ Twitch Chat:
   Edit Translation: "Muuda tõlget"
   Edited Translation Hint: "Sinu muudetud tõlge saadetakse nii, nagu see on."
   Translation Preview Hint YouTube: "Saada tõlgib sinu sõnumi YouTube'iga ja näitab seda siin. Selle saatmiseks vajuta uuesti Saada."
+  Connected: "Otsevestlusega ühendatud."
+  Connecting: "Vestlusega ühendamine…"
+  Reconnecting: "Vestlus katkes. Ühendamine uuesti…"
 Emote Picker:
   Emotes: Emotikonid
   Search Emotes: Otsi emotikone
@@ -4048,3 +4061,24 @@ Player:
   SABR PO token re-mint scheduled: "PO-tokeni uuesti loomine ajastatud"
   SABR PO token mint retries exhausted: "PO-tokeni loomise katsed ammendatud"
   SABR active: "SABR aktiivne"
+  Attestation Failed: "Taasesituse atesteerimine ebaõnnestus, seega pole selle video jaoks PO-tokeni loomist saadaval. Veakood:"
+  Attestation Retry Later: "Väljuge ja avage see video uuesti, et uuesti proovida."
+  Loop chapter: "Korda peatükki"
+  Plain Web Fallback: "Tavaline veebiversioon ei saa selle video põhivoogu esitada, seega esitatakse selle asemel varuvoogu. Töölauarakendus esitab põhivoogu."
+  Plain Web Unavailable: "Tavaline veebiversioon ei saa selle video põhivoogu esitada ja sellel pole varuvoogu, seega ei saa seda siin esitada. Töölauarakendus saab seda esitada."
+  Play Now: "Esita kohe"
+  Playback Helper Fallback: "Selle versiooni taasesitusabiline ei tööta, seega esitatakse põhivoo asemel varuvoogu."
+  Playback Helper Unavailable: "Selle versiooni taasesitusabiline ei tööta ja sellel videol pole varuvoogu, seega ei saa seda siin esitada. Töölauarakendus saab seda esitada."
+  Playback failed: "Taasesitus ebaõnnestus"
+  Playing without a PO token: "Esitamine ilma PO-tokenita"
+  Previous chapter: "Eelmine peatükk"
+  Restart chapter: "Alusta peatükki uuesti"
+
+External:
+  Media player: "Meediapleier"
+  Media player on platform: "Meediapleier platvormil {platform}"
+  Open the original page: "Ava algne leht"
+  Playback not wired: "Taasesitus pole selles versioonis veel ühendatud."
+  Playback requested: "Taasesitus taotletud."
+  Playback unavailable: "Seda meediat ei saa selles versioonis veel esitada."
+  Stream could not be loaded: "Voogu ei saanud siin laadida."

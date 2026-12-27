@@ -3869,6 +3869,10 @@ Twitch Page:
   Offline: "Offline"
   No Followed Channels: "Et seuraa vielä yhtään Twitch-kanavaa."
   No Followed Channels Live: "Yksikään seuraamistasi kanavista ei ole juuri nyt livenä."
+  Categories: "Luokat"
+  No Live Streams: "Ei live-striimejä juuri nyt."
+  Title: "Twitch"
+  Viewers: "katsojaa"
 New Incognito Tab: Uusi incognito-välilehti
 Incognito Tab: Incognito-välilehti
 Text Translation:
@@ -4009,6 +4013,12 @@ Twitch Account:
   Rewards Not Wired: "Kanavapisteitä ei ole vielä kytketty tässä versiossa."
   Saved Not Verified: "Twitch-tili tallennettu tässä versiossa: {name}. Sitä ei ole vielä vahvistettu livenä."
   Send Not Wired: "Chat-viestien lähettämistä ei ole vielä kytketty tässä versiossa."
+  Sending: "Lähetetään…"
+  Sign In Code: "Syötä tämä koodi osoitteessa {url} kirjautumisen viimeistelemiseksi: {code}"
+  Sign In Not Wired: "Twitch-kirjautumista ei ole vielä kytketty tässä versiossa."
+  Signed Out Note: "Katsominen ja live-chatin lukeminen eivät tarvitse tiliä. Viestien lähettäminen ja kanavapisteet tarvitsevat Twitch-tilin."
+  Waiting For Approval: "Odotetaan hyväksyntää…"
+  Working: "Työskennellään…"
 Twitch Chat:
   Reply To: 'Vastaa käyttäjälle {name}'
   Replying To: 'Vastaus käyttäjälle {name}'
@@ -4095,6 +4105,9 @@ Twitch Chat:
   Edit Translation: "Muokkaa käännöstä"
   Edited Translation Hint: "Muokattu käännöksesi lähetetään sellaisenaan."
   Translation Preview Hint YouTube: "Lähetä kääntää viestisi YouTubella ja näyttää sen tässä. Lähetä se painamalla Lähetä uudelleen."
+  Connected: "Yhdistetty live-chatiin."
+  Connecting: "Yhdistetään chatiin…"
+  Reconnecting: "Chat katkesi. Yhdistetään uudelleen…"
 Emote Picker:
   Emotes: Hymiöt
   Search Emotes: Hae hymiöitä
@@ -4145,3 +4158,24 @@ Player:
   SABR PO token re-mint scheduled: "PO-tunnuksen uudelleenluonti ajoitettu"
   SABR PO token mint retries exhausted: "PO-tunnuksen luontiyritykset käytetty loppuun"
   SABR active: "SABR aktiivinen"
+  Attestation Failed: "Toiston vahvistus epäonnistui, joten PO-tokenin luontia ei ole saatavilla tälle videolle. Virhekoodi:"
+  Attestation Retry Later: "Poistu ja avaa tämä video uudelleen yrittääksesi uudelleen."
+  Loop chapter: "Toista luku"
+  Plain Web Fallback: "Tavallinen verkkoversio ei voi toistaa tämän videon päävirtaa, joten sen sijaan toistetaan varavirtaa. Työpöytäsovellus toistaa päävirran."
+  Plain Web Unavailable: "Tavallinen verkkoversio ei voi toistaa tämän videon päävirtaa eikä sillä ole varavirtaa, joten sitä ei voi toistaa täällä. Työpöytäsovellus voi toistaa sen."
+  Play Now: "Toista nyt"
+  Playback Helper Fallback: "Tämän version toistoapu ei toimi, joten päävirran sijaan toistetaan varavirtaa."
+  Playback Helper Unavailable: "Tämän version toistoapu ei toimi eikä tällä videolla ole varavirtaa, joten sitä ei voi toistaa täällä. Työpöytäsovellus voi toistaa sen."
+  Playback failed: "Toisto epäonnistui"
+  Playing without a PO token: "Toistetaan ilman PO-tokenia"
+  Previous chapter: "Edellinen luku"
+  Restart chapter: "Aloita luku uudelleen"
+
+External:
+  Media player: "Mediasoitin"
+  Media player on platform: "Mediasoitin alustalla {platform}"
+  Open the original page: "Avaa alkuperäinen sivu"
+  Playback not wired: "Toistoa ei ole vielä kytketty tässä versiossa."
+  Playback requested: "Toisto pyydetty."
+  Playback unavailable: "Tätä mediaa ei voi vielä toistaa tässä versiossa."
+  Stream could not be loaded: "Virtaa ei voitu ladata täällä."

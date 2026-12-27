@@ -3862,6 +3862,10 @@ Twitch Page:
   Offline: "Не в мережі"
   No Followed Channels: "Ви ще не відстежуєте жодного каналу Twitch."
   No Followed Channels Live: "Жоден із каналів, які ви відстежуєте, зараз не веде трансляцію."
+  Categories: "Категорії"
+  No Live Streams: "Зараз немає прямих трансляцій."
+  Title: "Twitch"
+  Viewers: "глядачів"
 New Incognito Tab: Нова вкладка в режимі анонімного перегляду
 Incognito Tab: Вкладка в режимі анонімного перегляду
 Text Translation:
@@ -4002,6 +4006,12 @@ Twitch Account:
   Rewards Not Wired: "Бали каналу ще не підключено в цій збірці."
   Saved Not Verified: "Обліковий запис Twitch збережено в цій збірці: {name}. Його ще не перевірено наживо."
   Send Not Wired: "Надсилання повідомлень чату ще не підключено в цій збірці."
+  Sending: "Надсилання…"
+  Sign In Code: "Введіть цей код на {url}, щоб завершити вхід: {code}"
+  Sign In Not Wired: "Вхід у Twitch ще не підключено в цій збірці."
+  Signed Out Note: "Для перегляду й читання живого чату обліковий запис не потрібен. Для надсилання повідомлень і балів каналу потрібен обліковий запис Twitch."
+  Waiting For Approval: "Очікування схвалення…"
+  Working: "Робота…"
 Twitch Chat:
   Reply To: 'Відповісти {name}'
   Replying To: 'Відповідь {name}'
@@ -4088,6 +4098,9 @@ Twitch Chat:
   Edit Translation: "Редагувати переклад"
   Edited Translation Hint: "Ваш відредагований переклад надсилається як є."
   Translation Preview Hint YouTube: "«Надіслати» перекладає ваше повідомлення за допомогою YouTube і показує його тут. Натисніть «Надіслати» ще раз, щоб надіслати його."
+  Connected: "Підключено до живого чату."
+  Connecting: "Підключення до чату…"
+  Reconnecting: "Чат відключився. Повторне підключення…"
 Emote Picker:
   Emotes: Емоути
   Search Emotes: Пошук емоутів
@@ -4138,3 +4151,24 @@ Player:
   SABR PO token re-mint scheduled: "Повторне створення PO-токена заплановано"
   SABR PO token mint retries exhausted: "Спроби створення PO-токена вичерпано"
   SABR active: "SABR активний"
+  Attestation Failed: "Атестація відтворення не вдалася, тому створення PO-токена для цього відео недоступне. Код помилки:"
+  Attestation Retry Later: "Вийдіть і знову відкрийте це відео, щоб спробувати ще раз."
+  Loop chapter: "Повторювати розділ"
+  Plain Web Fallback: "Звичайна вебзбірка не може відтворити основний потік цього відео, тому замість нього відтворюється запасний потік. Настільний застосунок відтворює основний потік."
+  Plain Web Unavailable: "Звичайна вебзбірка не може відтворити основний потік цього відео й не має запасного потоку, тому тут його відтворити не можна. Настільний застосунок може його відтворити."
+  Play Now: "Відтворити зараз"
+  Playback Helper Fallback: "Помічник відтворення цієї збірки не працює, тому замість основного відтворюється запасний потік."
+  Playback Helper Unavailable: "Помічник відтворення цієї збірки не працює, а це відео не має запасного потоку, тому тут його відтворити не можна. Настільний застосунок може його відтворити."
+  Playback failed: "Відтворення не вдалося"
+  Playing without a PO token: "Відтворення без PO-токена"
+  Previous chapter: "Попередній розділ"
+  Restart chapter: "Почати розділ спочатку"
+
+External:
+  Media player: "Медіаплеєр"
+  Media player on platform: "Медіаплеєр на {platform}"
+  Open the original page: "Відкрити вихідну сторінку"
+  Playback not wired: "Відтворення ще не підключено в цій збірці."
+  Playback requested: "Відтворення запитано."
+  Playback unavailable: "Це медіа ще не можна відтворити в цій збірці."
+  Stream could not be loaded: "Потік не вдалося завантажити тут."

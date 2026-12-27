@@ -3949,6 +3949,10 @@ Twitch Page:
   Offline: "Ван мреже"
   No Followed Channels: "Још не пратите ниједан Twitch канал."
   No Followed Channels Live: "Ниједан од канала које пратите тренутно није уживо."
+  Categories: "Категорије"
+  No Live Streams: "Тренутно нема преноса уживо."
+  Title: "Twitch"
+  Viewers: "гледалаца"
 New Incognito Tab: Нова картица без архивирања
 Incognito Tab: Картица без архивирања
 Text Translation:
@@ -4089,6 +4093,12 @@ Twitch Account:
   Rewards Not Wired: "Поени канала још нису повезани у овој верзији."
   Saved Not Verified: "Налог Twitch сачуван у овој верзији: {name}. Још није проверен уживо."
   Send Not Wired: "Слање порука у ћаскању још није повезано у овој верзији."
+  Sending: "Слање…"
+  Sign In Code: "Унесите овај код на {url} да завршите пријаву: {code}"
+  Sign In Not Wired: "Пријава на Twitch још није повезана у овој верзији."
+  Signed Out Note: "Гледање и читање ћаскања уживо не захтевају налог. Слање порука и поени канала захтевају налог Twitch."
+  Waiting For Approval: "Чекање одобрења…"
+  Working: "Рад…"
 Twitch Chat:
   Reply To: 'Одговори кориснику {name}'
   Replying To: 'Одговор кориснику {name}'
@@ -4175,6 +4185,9 @@ Twitch Chat:
   Edit Translation: "Уреди превод"
   Edited Translation Hint: "Твој уређени превод шаље се онакав какав јесте."
   Translation Preview Hint YouTube: "„Пошаљи“ преводи вашу поруку помоћу YouTube-а и приказује је овде. Поново притисните „Пошаљи“ да бисте је послали."
+  Connected: "Повезано са ћаскањем уживо."
+  Connecting: "Повезивање са ћаскањем…"
+  Reconnecting: "Ћаскање је прекинуто. Поново повезивање…"
 Emote Picker:
   Emotes: Емотикони
   Search Emotes: Претражи емотиконе
@@ -4225,3 +4238,24 @@ Player:
   SABR PO token re-mint scheduled: "Поново прављење PO токена заказано"
   SABR PO token mint retries exhausted: "Покушаји прављења PO токена исцрпљени"
   SABR active: "SABR активан"
+  Attestation Failed: "Атестација репродукције није успела, па за овај видео није доступно стварање PO токена. Код грешке:"
+  Attestation Retry Later: "Изађите и поново отворите овај видео за нови покушај."
+  Loop chapter: "Понови поглавље"
+  Plain Web Fallback: "Обична веб верзија не може да репродукује главни ток овог видеа, па се уместо њега репродукује резервни ток. Десктоп апликација репродукује главни ток."
+  Plain Web Unavailable: "Обична веб верзија не може да репродукује главни ток овог видеа и нема резервни ток, па се овде не може репродуковати. Десктоп апликација га може репродуковати."
+  Play Now: "Репродукуј сада"
+  Playback Helper Fallback: "Помоћник репродукције ове верзије не ради, па се уместо главног репродукује резервни ток."
+  Playback Helper Unavailable: "Помоћник репродукције ове верзије не ради, а овај видео нема резервни ток, па се овде не може репродуковати. Десктоп апликација га може репродуковати."
+  Playback failed: "Репродукција није успела"
+  Playing without a PO token: "Репродукција без PO токена"
+  Previous chapter: "Претходно поглавље"
+  Restart chapter: "Поново покрени поглавље"
+
+External:
+  Media player: "Медијски плејер"
+  Media player on platform: "Медијски плејер на платформи {platform}"
+  Open the original page: "Отвори изворну страницу"
+  Playback not wired: "Репродукција још није повезана у овој верзији."
+  Playback requested: "Репродукција је затражена."
+  Playback unavailable: "Овај медиј још није могуће репродуковати у овој верзији."
+  Stream could not be loaded: "Ток није могуће учитати овде."

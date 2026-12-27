@@ -3121,6 +3121,10 @@ Twitch Page:
   Offline: "Offline"
   No Followed Channels: "Nie obserwujesz jeszcze żadnych kanałów na Twitchu."
   No Followed Channels Live: "Żaden z obserwowanych kanałów nie nadaje teraz na żywo."
+  Categories: "Kategorie"
+  No Live Streams: "Brak transmisji na żywo w tej chwili."
+  Title: "Twitch"
+  Viewers: "widzów"
 New Incognito Tab: Nowa karta incognito
 Incognito Tab: Karta incognito
 Text Translation:
@@ -3261,6 +3265,12 @@ Twitch Account:
   Rewards Not Wired: "Punkty kanału nie są jeszcze podłączone w tej wersji."
   Saved Not Verified: "Konto Twitch zapisane w tej wersji: {name}. Nie zostało jeszcze zweryfikowane na żywo."
   Send Not Wired: "Wysyłanie wiadomości czatu nie jest jeszcze podłączone w tej wersji."
+  Sending: "Wysyłanie…"
+  Sign In Code: "Wpisz ten kod na {url}, aby dokończyć logowanie: {code}"
+  Sign In Not Wired: "Logowanie do Twitcha nie jest jeszcze podłączone w tej wersji."
+  Signed Out Note: "Oglądanie i czytanie czatu na żywo nie wymaga konta. Wysyłanie wiadomości i punkty kanału wymagają konta Twitch."
+  Waiting For Approval: "Oczekiwanie na zatwierdzenie…"
+  Working: "Praca…"
 Twitch Chat:
   Reply To: 'Odpowiedz użytkownikowi {name}'
   Replying To: 'Odpowiedź do {name}'
@@ -3347,6 +3357,9 @@ Twitch Chat:
   Edit Translation: "Edytuj tłumaczenie"
   Edited Translation Hint: "Twoje edytowane tłumaczenie zostanie wysłane bez zmian."
   Translation Preview Hint YouTube: "Wyślij tłumaczy wiadomość przez YouTube i pokazuje ją tutaj. Naciśnij Wyślij ponownie, aby ją wysłać."
+  Connected: "Połączono z czatem na żywo."
+  Connecting: "Łączenie z czatem…"
+  Reconnecting: "Czat został rozłączony. Ponowne łączenie…"
 Emote Picker:
   Emotes: Emotki
   Search Emotes: Szukaj emotek
@@ -3389,3 +3402,24 @@ Player:
   SABR PO token re-mint scheduled: "Zaplanowano ponowne utworzenie tokenu PO"
   SABR PO token mint retries exhausted: "Wyczerpano próby utworzenia tokenu PO"
   SABR active: "SABR aktywny"
+  Attestation Failed: "Atestacja odtwarzania nie powiodła się, więc dla tego filmu nie ma tworzenia tokenu PO. Kod błędu:"
+  Attestation Retry Later: "Wyjdź i otwórz ponownie ten film, aby spróbować jeszcze raz."
+  Loop chapter: "Powtarzaj rozdział"
+  Plain Web Fallback: "Zwykła wersja internetowa nie może odtworzyć głównego strumienia tego filmu, więc zamiast niego odtwarzany jest strumień zapasowy. Aplikacja desktopowa odtwarza główny strumień."
+  Plain Web Unavailable: "Zwykła wersja internetowa nie może odtworzyć głównego strumienia tego filmu i nie ma strumienia zapasowego, więc nie można go tu odtworzyć. Aplikacja desktopowa może go odtworzyć."
+  Play Now: "Odtwórz teraz"
+  Playback Helper Fallback: "Pomocnik odtwarzania tej wersji nie działa, więc zamiast głównego odtwarzany jest strumień zapasowy."
+  Playback Helper Unavailable: "Pomocnik odtwarzania tej wersji nie działa, a ten film nie ma strumienia zapasowego, więc nie można go tu odtworzyć. Aplikacja desktopowa może go odtworzyć."
+  Playback failed: "Odtwarzanie nie powiodło się"
+  Playing without a PO token: "Odtwarzanie bez tokenu PO"
+  Previous chapter: "Poprzedni rozdział"
+  Restart chapter: "Uruchom rozdział ponownie"
+
+External:
+  Media player: "Odtwarzacz multimediów"
+  Media player on platform: "Odtwarzacz multimediów na {platform}"
+  Open the original page: "Otwórz oryginalną stronę"
+  Playback not wired: "Odtwarzanie nie jest jeszcze podłączone w tej wersji."
+  Playback requested: "Poproszono o odtwarzanie."
+  Playback unavailable: "Tego medium nie można jeszcze odtworzyć w tej wersji."
+  Stream could not be loaded: "Nie udało się tu wczytać strumienia."

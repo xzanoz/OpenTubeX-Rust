@@ -93,6 +93,7 @@ Global:
   Untitled: "Ohne Titel"
   Views: "Aufrufe"
 Search / Go to URL: Suchen / URL öffnen
+Search: "Suche"
   # In Filter Button
 Search Filters:
   Possible Age Restriction Hint: "YouTube hat diese Suchanfrage möglicherweise mit einer Altersbeschränkung versehen."
@@ -351,6 +352,7 @@ Subscriptions:
     Follow Settings: Einstellungen zum Folgen
     Play Live Streams Automatically: Livestreams automatisch abspielen
     Play Live Streams Automatically Description: Spielt sie stumm in einem Hintergrund-Tab ab, solange OpenTubeX läuft, auch aus dem Infobereich, damit dein Twitch-Konto seine Zuschauerserien behält.
+  Short: "Abos"
 Trending:
   Trending: Trends
   Trending Tabs: Trends-Tabs
@@ -359,6 +361,7 @@ Trending:
   Sports: Sport
   Load Error: Trends konnten nicht geladen werden.
   Unsupported Backend: Trends benötigen die lokale API. Wähle die lokale API aus oder aktiviere den Backend-Fallback.
+  No trending videos: "Keine Trendvideos"
 Most Popular: Am beliebtesten
 Playlists: Playlists
 User Playlists:
@@ -506,6 +509,8 @@ User Playlists:
   YouTube Invalid Characters: "YouTube erlaubt {characters} nicht in Playlist-Namen und -Beschreibungen."
   Restore Default Thumbnail: "Standard-Vorschaubild wiederherstellen"
   This playlist is private or does not exist.: Diese Wiedergabeliste ist privat oder existiert nicht.
+  No playlists yet: "Noch keine Playlists."
+  Play all: "Alle abspielen"
 Timestamp Notes:
   Notes: Notizen
   Timestamp Notes: Zeitstempel-Notizen
@@ -575,6 +580,8 @@ Removed Videos:
     Private: '{channel} hat ein Video privat gestellt'
     Unlisted: '{channel} hat ein Video auf nicht gelistet gestellt'
     Unavailable: 'Ein Video von {channel} ist nicht mehr verfügbar'
+  Any time: "Beliebige Zeit"
+  Last year: "Letztes Jahr"
 History:
   From Date: 'Von'
   To Date: 'Bis'
@@ -627,6 +634,7 @@ History:
   All Time: Gesamter Zeitraum
   Custom: Benutzerdefiniert
   History Older Than Days Removed: Der Wiedergabeverlauf, der älter als {days} Tage ist, wurde gelöscht
+  Remove from history: "{title} aus dem Verlauf entfernen"
 Most Popular Feed Empty: Der Feed „Am beliebtesten“ dieser Invidious-Instanz ist leer.
 Most Popular Load Error: Der Feed „Am beliebtesten“ konnte nicht geladen werden.
 Settings:
@@ -1043,6 +1051,10 @@ Settings:
       In-App Only: Nur in der App
       System Only: Nur System
       Off: Aus
+    "Could not load Invidious instances: {error}": "Öffentliche Invidious-Instanzen konnten nicht geladen werden: {error}"
+    Invidious instance list not loaded: "Die Liste der öffentlichen Invidious-Instanzen ist nicht geladen. Gib stattdessen eine Instanzadresse ein."
+    Loading Invidious instances: "Öffentliche Invidious-Instanzen werden geladen"
+    No public Invidious instances: "Es wurden keine nutzbaren öffentlichen Invidious-Instanzen aufgeführt. Gib stattdessen eine Instanzadresse ein."
   Theme Settings:
     Sections:
       Interface: "Oberfläche"
@@ -1984,6 +1996,7 @@ Settings:
     Channel playback speeds imported: 'Wiedergabegeschwindigkeit von {count} Kanal importiert | Wiedergabegeschwindigkeiten von {count} Kanälen importiert'
     Channels not found: '{count} Kanal wurde nicht gefunden | {count} Kanäle wurden nicht gefunden'
     Setting object has insufficient data, skipping item: Das Objekt enthält unzureichende Daten, Element wird übersprungen
+    No Matching Channels: "Keine Kanäle entsprechen deiner Suche"
   Distraction Free Settings:
     Digital Wellbeing:
       Count Watch Time From: "Wiedergabezeit zählen von"
@@ -2733,6 +2746,7 @@ Settings:
     Newer Sync Data: Die Synchronisierungsdaten wurden von einer neueren OpenTubeX-Version gespeichert. Aktualisiere OpenTubeX auf diesem Gerät, um zu synchronisieren.
     Server Update Required: "Aktualisiere diesen Server, um verschlüsselte Live-Synchronisierung zu unterstützen."
     Signed Out After Restore: Die Synchronisierung wurde abgemeldet, weil diese App-Daten aus einer Sicherung oder von einem anderen Gerät wiederhergestellt wurden. Melde dich erneut an, um dieses Gerät zu synchronisieren.
+    Comparison Code Check: "Prüfe, ob das andere Gerät denselben Vergleichscode zeigt. Genehmige nur, wenn er übereinstimmt."
   Search Settings: Einstellungen durchsuchen
   No Settings Found: Keine Einstellungen gefunden
   Advanced Options: "Erweiterte Optionen"
@@ -2801,6 +2815,7 @@ Settings:
       Enable Sync: "andere geräte, handy, smartphone, computer"
     Data Settings:
       Export backup: "auf neues gerät umziehen, sichern, daten sichern"
+  Settings panels: "Einstellungsbereiche"
 About:
   #On About page
   About: Über
@@ -2838,6 +2853,9 @@ About:
   Community: Community
   Contribute: Mitwirken
   Matrix: Matrix
+  App Name: "OpenTubeX"
+  Commit Prefix: "Commit: "
+  Version: "v{version} Beta"
 Channel:
   Subscription settings: Abo-Einstellungen
   Subscription settings subscribed elsewhere: 'Abo-Einstellungen (abonniert in {profiles})'
@@ -2914,6 +2932,8 @@ Channel:
     Viewing Posts Only Supported By Invidious: Das Anzeigen von Beiträgen wird nur von Invidious unterstützt. Gehe zum Tab „Beiträge“ eines Kanals, um dort Inhalte ohne Invidious anzuzeigen.
     Correct: "Richtig"
     Incorrect: "Falsch"
+    Poll: "Umfrage"
+    Quiz: "Quiz"
   Live:
     Live: Live
     This channel does not currently have any live streams: Dieser Kanal hat derzeit keine Livestreams
@@ -2941,6 +2961,8 @@ Channel:
   Shows:
     Shows: Shows
     This channel does not currently have any shows: Dieser Kanal hat derzeit keine Shows
+  Channel tabs: "Kanal-Registerkarten"
+  Followers: "Follower"
 Video:
   Video Title Unavailable: Videotitel nicht verfügbar
   Live videos cannot be marked as watched: 'Livestreams und anstehende Videos können erst nach ihrem Ende als angesehen markiert werden'
@@ -3775,6 +3797,12 @@ Profile:
   The selected image could not be loaded: Das ausgewählte Bild konnte nicht geladen werden
   Theme Color: Designfarbe
   Go To Profile Manager: Zum Profil Manager wechseln
+  Background: "Hintergrund: {color}"
+  Main suffix: " (Hauptprofil)"
+  Name: "Name: {name}"
+  No profiles: "Keine Profile"
+  Search subscriptions: "Abos durchsuchen"
+  Text: "Text: {color}"
 The playlist has been reversed: Die Playlist wurde umgedreht
 Download From Site: Von der Website herunterladen
 Update With Package Manager: 'Mit {packageManager} aktualisieren:'
@@ -4092,6 +4120,7 @@ Channels:
   Unsubscribe Selected Prompt: '1 Kanal deabonnieren? | {count} Kanäle deabonnieren?'
   Selected Channels Hidden: '1 davon wird mit der aktuellen Suche, dem Filter oder der Gruppe nicht angezeigt. | {count} davon werden mit der aktuellen Suche, dem Filter oder der Gruppe nicht angezeigt.'
   Unsubscribed From Channels: '1 Kanal deabonniert | {count} Kanäle deabonniert'
+  No subscribed channels yet: "Noch keine abonnierten Kanäle."
 Subscription Groups:
   Groups: Gruppen
   All: Alle
@@ -4561,6 +4590,8 @@ Stats:
   Minutes: '{minutes} min'
   Hours: '{hours} h'
   Hours and minutes: '{hours} h {minutes} min'
+  Breakdown Title: "Aufschlüsselung"
+  Range: "Zeitraum"
 CommandPalette:
   Title: Befehlspalette
   Open: Befehlspalette öffnen
@@ -4647,6 +4678,7 @@ Downloads:
     Empty: yt-dlp hat noch nichts ausgegeben.
     Unavailable: Dieses Protokoll ist nicht mehr verfügbar. OpenTubeX behält Protokolle nur, bis es geschlossen wird.
     Copied: Protokoll kopiert
+    Hide: "Protokoll ausblenden"
   Queued: In Warteschlange
   Queued Position: 'Position in Warteschlange: {position}'
   Waiting for Unmetered Network: Wartet auf ein ungetaktetes Netzwerk
@@ -4765,6 +4797,17 @@ Downloads:
   Automatic Download Failed: Automatischer Download fehlgeschlagen
   Automatic Download Could Not Start: Der automatische Download von „{title}“ konnte nicht gestartet werden.
   Automatic Download Skipped: Von Filtern für automatische Downloads übersprungen
+  File Actions Unavailable: "In der Web-Version nicht verfügbar; dafür ist die Desktop-App nötig."
+  File Actions Unavailable Note: "Fortsetzen, Protokoll anzeigen, Im Ordner anzeigen und Datei entfernen brauchen die Desktop-App und sind in der Web-Version nicht verfügbar."
+  File Removed: "Datei entfernt."
+  Interrupted: "Unterbrochen"
+  No Such Download: "Die Shell hat keinen Download mit dieser ID."
+  Opened In Folder: "Im Dateimanager geöffnet."
+  Remove File Confirm: "Die heruntergeladene Datei von der Festplatte entfernen? Das kann nicht rückgängig gemacht werden."
+  Resume Requested: "Fortsetzen angefordert. Es geht weiter, sobald ein Download-Platz frei ist."
+  Still Interrupted: "Der Download ist immer noch unterbrochen."
+  Still Paused: "Der Download ist immer noch pausiert."
+  Working: "Wird ausgeführt…"
 Color Picker:
   Hue: Farbton
   Opacity: Deckkraft
@@ -5155,6 +5198,22 @@ Twitch Account:
   Redeem Failed: "Belohnung konnte nicht eingelöst werden: {error}"
   Reward Redeemed: "{reward} eingelöst"
   Emote Unlocked: "Emote {emote} freigeschaltet"
+  Action Failed: "{action} fehlgeschlagen. Versuche es erneut."
+  Follow Local Note: "Abgemeldet wird Folgen nur in der Liste dieser App gespeichert."
+  Follow Not Wired: "Kanälen zu folgen ist in diesem Build noch nicht eingerichtet."
+  Follow State Unknown: "Es ist noch nicht bekannt, ob du diesem Kanal folgst."
+  Follow Working: "Folgen wird aktualisiert…"
+  Loading Rewards: "Kanalpunkte werden geladen…"
+  Redeeming: "Wird eingelöst…"
+  Rewards Not Wired: "Kanalpunkte sind in diesem Build noch nicht eingerichtet."
+  Saved Not Verified: "Twitch-Konto in diesem Build gespeichert: {name}. Es wurde noch nicht live verifiziert."
+  Send Not Wired: "Chatnachrichten zu senden ist in diesem Build noch nicht eingerichtet."
+  Sending: "Wird gesendet…"
+  Sign In Code: "Gib diesen Code unter {url} ein, um die Anmeldung abzuschließen: {code}"
+  Sign In Not Wired: "Die Twitch-Anmeldung ist in diesem Build noch nicht eingerichtet."
+  Signed Out Note: "Zum Ansehen und Lesen des Live-Chats ist kein Konto nötig. Zum Senden von Nachrichten und für Kanalpunkte ist ein Twitch-Konto nötig."
+  Waiting For Approval: "Warten auf Genehmigung…"
+  Working: "Wird ausgeführt…"
 Twitch Chat:
   Reply To: "{name} antworten"
   Replying To: "Antwort an {name}"
@@ -5241,6 +5300,9 @@ Twitch Chat:
   Edit Translation: "Übersetzung bearbeiten"
   Edited Translation Hint: "Deine bearbeitete Übersetzung wird so gesendet, wie sie ist."
   Translation Preview Hint YouTube: "Senden übersetzt deine Nachricht mit YouTube und zeigt sie hier an. Drücke erneut auf Senden, um sie zu senden."
+  Connected: "Mit dem Live-Chat verbunden."
+  Connecting: "Verbindung zum Chat wird hergestellt…"
+  Reconnecting: "Chat getrennt. Verbindung wird erneut hergestellt…"
 Twitch Page:
   Twitch: "Twitch"
   Search: "Twitch durchsuchen"
@@ -5249,6 +5311,10 @@ Twitch Page:
   Offline: "Offline"
   No Followed Channels: "Du folgst noch keinen Twitch-Kanälen."
   No Followed Channels Live: "Keiner der Kanäle, denen du folgst, ist gerade live."
+  Categories: "Kategorien"
+  No Live Streams: "Gerade gibt es keine Livestreams."
+  Title: "Twitch"
+  Viewers: "Zuschauende"
 Text Translation:
   Translating, please wait: Wird übersetzt, bitte warten
   Translation failed: Text konnte nicht übersetzt werden
@@ -5297,3 +5363,12 @@ Player:
   Playing without a PO token: "Wiedergabe ohne PO-Token"
   Previous chapter: "Vorheriges Kapitel"
   Restart chapter: "Kapitel neu starten"
+
+External:
+  Media player: "Medienplayer"
+  Media player on platform: "Medienplayer auf {platform}"
+  Open the original page: "Originalseite öffnen"
+  Playback not wired: "Die Wiedergabe ist in diesem Build noch nicht eingerichtet."
+  Playback requested: "Wiedergabe angefordert."
+  Playback unavailable: "Diese Medien können in diesem Build noch nicht abgespielt werden."
+  Stream could not be loaded: "Der Stream konnte hier nicht geladen werden."

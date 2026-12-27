@@ -3864,6 +3864,10 @@ Twitch Page:
   Offline: "Frakoblet"
   No Followed Channels: "Du følger ingen Twitch-kanaler ennå."
   No Followed Channels Live: "Ingen av kanalene du følger, er direkte akkurat nå."
+  Categories: "Kategorier"
+  No Live Streams: "Ingen livestrømmer akkurat nå."
+  Title: "Twitch"
+  Viewers: "seere"
 New Incognito Tab: Ny inkognitofane
 Incognito Tab: Inkognitofane
 Text Translation:
@@ -4004,6 +4008,12 @@ Twitch Account:
   Rewards Not Wired: "Kanalpoeng er ikke koblet til i denne versjonen ennå."
   Saved Not Verified: "Twitch-konto lagret i denne versjonen: {name}. Den er ennå ikke bekreftet direkte."
   Send Not Wired: "Å sende chatmeldinger er ikke koblet til i denne versjonen ennå."
+  Sending: "Sender…"
+  Sign In Code: "Skriv inn denne koden på {url} for å fullføre påloggingen: {code}"
+  Sign In Not Wired: "Twitch-pålogging er ikke koblet til i denne versjonen ennå."
+  Signed Out Note: "Å se på og lese livechat krever ingen konto. Å sende meldinger og kanalpoeng krever en Twitch-konto."
+  Waiting For Approval: "Venter på godkjenning…"
+  Working: "Arbeider…"
 Twitch Chat:
   Reply To: 'Svar {name}'
   Replying To: 'Svarer {name}'
@@ -4090,6 +4100,9 @@ Twitch Chat:
   Edit Translation: "Rediger oversettelsen"
   Edited Translation Hint: "Den redigerte oversettelsen din sendes som den er."
   Translation Preview Hint YouTube: "Send oversetter meldingen din med YouTube og viser den her. Trykk på Send igjen for å sende den."
+  Connected: "Koblet til livechatten."
+  Connecting: "Kobler til chatten…"
+  Reconnecting: "Chatten ble koblet fra. Kobler til igjen…"
 Emote Picker:
   Emotes: Emotes
   Search Emotes: Søk etter emotes
@@ -4140,3 +4153,24 @@ Player:
   SABR PO token re-mint scheduled: "Ny oppretting av PO-token planlagt"
   SABR PO token mint retries exhausted: "Forsøk på å opprette PO-token oppbrukt"
   SABR active: "SABR aktiv"
+  Attestation Failed: "Avspillingsattesteringen mislyktes, så ingen PO-token-utstedelse er tilgjengelig for denne videoen. Feilkode:"
+  Attestation Retry Later: "Gå ut og åpne denne videoen igjen for å prøve på nytt."
+  Loop chapter: "Gjenta kapittel"
+  Plain Web Fallback: "Den vanlige nettversjonen kan ikke spille av hovedstrømmen til denne videoen, så en reservestrøm spilles av i stedet. Skrivebordsappen spiller av hovedstrømmen."
+  Plain Web Unavailable: "Den vanlige nettversjonen kan ikke spille av hovedstrømmen til denne videoen og har ingen reservestrøm, så den kan ikke spilles av her. Skrivebordsappen kan spille den av."
+  Play Now: "Spill av nå"
+  Playback Helper Fallback: "Avspillingshjelperen i denne versjonen fungerer ikke, så en reservestrøm spilles av i stedet for hovedstrømmen."
+  Playback Helper Unavailable: "Avspillingshjelperen i denne versjonen fungerer ikke, og denne videoen har ingen reservestrøm, så den kan ikke spilles av her. Skrivebordsappen kan spille den av."
+  Playback failed: "Avspillingen mislyktes"
+  Playing without a PO token: "Spiller av uten PO-token"
+  Previous chapter: "Forrige kapittel"
+  Restart chapter: "Start kapittelet på nytt"
+
+External:
+  Media player: "Mediespiller"
+  Media player on platform: "Mediespiller på {platform}"
+  Open the original page: "Åpne den opprinnelige siden"
+  Playback not wired: "Avspilling er ikke koblet til i denne versjonen ennå."
+  Playback requested: "Avspilling forespurt."
+  Playback unavailable: "Dette mediet kan ikke spilles av i denne versjonen ennå."
+  Stream could not be loaded: "Strømmen kunne ikke lastes her."

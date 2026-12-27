@@ -4070,6 +4070,10 @@ Twitch Page:
   Offline: "Vanlyn"
   No Followed Channels: "Jy volg nog geen Twitch-kanale nie."
   No Followed Channels Live: "Geen van die kanale wat jy volg is nou regstreeks nie."
+  Categories: "Kategorieë"
+  No Live Streams: "Geen regstreekse strome tans nie."
+  Title: "Twitch"
+  Viewers: "kykers"
 New Incognito Tab: Nuwe incognito-oortjie
 Incognito Tab: Incognito-oortjie
 Text Translation:
@@ -4210,6 +4214,12 @@ Twitch Account:
   Rewards Not Wired: "Kanaalpunte is nog nie in hierdie bou gekoppel nie."
   Saved Not Verified: "Twitch-rekening in hierdie bou gestoor: {name}. Dit is nog nie regstreeks geverifieer nie."
   Send Not Wired: "Om kletsboodskappe te stuur is nog nie in hierdie bou gekoppel nie."
+  Sending: "Stuur…"
+  Sign In Code: "Voer hierdie kode by {url} in om aanmelding te voltooi: {code}"
+  Sign In Not Wired: "Twitch-aanmelding is nog nie in hierdie bou gekoppel nie."
+  Signed Out Note: "Om te kyk en regstreekse klets te lees het geen rekening nodig nie. Om boodskappe te stuur en kanaalpunte het 'n Twitch-rekening nodig."
+  Waiting For Approval: "Wag vir goedkeuring…"
+  Working: "Werk…"
 Twitch Chat:
   Reply To: 'Antwoord {name}'
   Replying To: 'Antwoord aan {name}'
@@ -4296,6 +4306,9 @@ Twitch Chat:
   Edit Translation: "Wysig die vertaling"
   Edited Translation Hint: "Jou gewysigde vertaling word gestuur soos dit is."
   Translation Preview Hint YouTube: "Stuur vertaal jou boodskap met YouTube en wys dit hier. Druk weer Stuur om dit te stuur."
+  Connected: "Aan regstreekse klets gekoppel."
+  Connecting: "Koppel aan klets…"
+  Reconnecting: "Klets ontkoppel. Koppel weer…"
 Emote Picker:
   Emotes: Emotes
   Search Emotes: Soek emotes
@@ -4346,3 +4359,24 @@ Player:
   SABR PO token re-mint scheduled: "Hermunting van PO-token geskeduleer"
   SABR PO token mint retries exhausted: "Pogings om PO-token te munt uitgeput"
   SABR active: "SABR aktief"
+  Attestation Failed: "Afspeel-attestasie het misluk, dus is geen PO-token-uitreiking vir hierdie video beskikbaar nie. Foutkode:"
+  Attestation Retry Later: "Verlaat en heropen hierdie video om weer te probeer."
+  Loop chapter: "Herhaal hoofstuk"
+  Plain Web Fallback: "Die gewone webbou kan nie hierdie video se hoofstroom speel nie, dus speel 'n terugvalstroom in plaas daarvan. Die rekenaarprogram speel die hoofstroom."
+  Plain Web Unavailable: "Die gewone webbou kan nie hierdie video se hoofstroom speel nie en het geen terugvalstroom nie, dus kan dit nie hier speel nie. Die rekenaarprogram kan dit speel."
+  Play Now: "Speel nou"
+  Playback Helper Fallback: "Hierdie bou se afspeelhulp werk nie, dus speel 'n terugvalstroom in plaas van die hoofstroom."
+  Playback Helper Unavailable: "Hierdie bou se afspeelhulp werk nie en hierdie video het geen terugvalstroom nie, dus kan dit nie hier speel nie. Die rekenaarprogram kan dit speel."
+  Playback failed: "Afspeel het misluk"
+  Playing without a PO token: "Speel sonder 'n PO-token"
+  Previous chapter: "Vorige hoofstuk"
+  Restart chapter: "Herbegin hoofstuk"
+
+External:
+  Media player: "Mediaspeler"
+  Media player on platform: "Mediaspeler op {platform}"
+  Open the original page: "Open die oorspronklike bladsy"
+  Playback not wired: "Afspeel is nog nie in hierdie bou gekoppel nie."
+  Playback requested: "Afspeel aangevra."
+  Playback unavailable: "Hierdie media kan nog nie in hierdie bou gespeel word nie."
+  Stream could not be loaded: "Die stroom kon nie hier gelaai word nie."

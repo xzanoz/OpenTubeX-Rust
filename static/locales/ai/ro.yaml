@@ -3865,6 +3865,10 @@ Twitch Page:
   Offline: "Offline"
   No Followed Channels: "Încă nu urmărești niciun canal Twitch."
   No Followed Channels Live: "Niciunul dintre canalele pe care le urmărești nu este live acum."
+  Categories: "Categorii"
+  No Live Streams: "Nicio transmisiune live acum."
+  Title: "Twitch"
+  Viewers: "spectatori"
 New Incognito Tab: Filă incognito nouă
 Incognito Tab: Filă incognito
 Text Translation:
@@ -4005,6 +4009,12 @@ Twitch Account:
   Rewards Not Wired: "Punctele de canal nu sunt încă conectate în această versiune."
   Saved Not Verified: "Cont Twitch salvat în această versiune: {name}. Nu a fost încă verificat live."
   Send Not Wired: "Trimiterea mesajelor de chat nu este încă conectată în această versiune."
+  Sending: "Se trimite…"
+  Sign In Code: "Introduceți acest cod la {url} pentru a finaliza autentificarea: {code}"
+  Sign In Not Wired: "Autentificarea Twitch nu este încă conectată în această versiune."
+  Signed Out Note: "Vizionarea și citirea chatului live nu necesită cont. Trimiterea mesajelor și punctele de canal necesită un cont Twitch."
+  Waiting For Approval: "Se așteaptă aprobarea…"
+  Working: "Se lucrează…"
 Twitch Chat:
   Reply To: 'Răspunde lui {name}'
   Replying To: 'Răspuns pentru {name}'
@@ -4091,6 +4101,9 @@ Twitch Chat:
   Edit Translation: "Editează traducerea"
   Edited Translation Hint: "Traducerea editată este trimisă așa cum este."
   Translation Preview Hint YouTube: "Trimite traduce mesajul cu YouTube și îl afișează aici. Apasă din nou Trimite pentru a-l trimite."
+  Connected: "Conectat la chatul live."
+  Connecting: "Conectare la chat…"
+  Reconnecting: "Chatul s-a deconectat. Reconectare…"
 Emote Picker:
   Emotes: Emoticoane
   Search Emotes: Caută emoticoane
@@ -4141,3 +4154,24 @@ Player:
   SABR PO token re-mint scheduled: "Regenerarea tokenului PO programată"
   SABR PO token mint retries exhausted: "Încercările de generare a tokenului PO epuizate"
   SABR active: "SABR activ"
+  Attestation Failed: "Atestarea redării a eșuat, deci nu există creare de token PO disponibilă pentru acest videoclip. Cod de eroare:"
+  Attestation Retry Later: "Ieșiți și redeschideți acest videoclip pentru a încerca din nou."
+  Loop chapter: "Repetă capitolul"
+  Plain Web Fallback: "Versiunea web obișnuită nu poate reda fluxul principal al acestui videoclip, așa că se redă un flux de rezervă. Aplicația desktop redă fluxul principal."
+  Plain Web Unavailable: "Versiunea web obișnuită nu poate reda fluxul principal al acestui videoclip și nu are flux de rezervă, așa că nu poate fi redat aici. Aplicația desktop îl poate reda."
+  Play Now: "Redă acum"
+  Playback Helper Fallback: "Asistentul de redare al acestei versiuni nu funcționează, așa că se redă un flux de rezervă în locul celui principal."
+  Playback Helper Unavailable: "Asistentul de redare al acestei versiuni nu funcționează, iar acest videoclip nu are flux de rezervă, așa că nu poate fi redat aici. Aplicația desktop îl poate reda."
+  Playback failed: "Redarea a eșuat"
+  Playing without a PO token: "Redare fără token PO"
+  Previous chapter: "Capitolul anterior"
+  Restart chapter: "Repornește capitolul"
+
+External:
+  Media player: "Player media"
+  Media player on platform: "Player media pe {platform}"
+  Open the original page: "Deschide pagina originală"
+  Playback not wired: "Redarea nu este încă conectată în această versiune."
+  Playback requested: "Redare solicitată."
+  Playback unavailable: "Acest conținut media nu poate fi încă redat în această versiune."
+  Stream could not be loaded: "Fluxul nu a putut fi încărcat aici."

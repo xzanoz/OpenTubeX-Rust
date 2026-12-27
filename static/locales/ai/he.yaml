@@ -3924,6 +3924,10 @@ Twitch Page:
   Offline: "לא מחובר"
   No Followed Channels: "אינך עוקב עדיין אחר ערוצי Twitch."
   No Followed Channels Live: "אף אחד מהערוצים שבמעקב שלך אינו משדר בשידור חי כרגע."
+  Categories: "קטגוריות"
+  No Live Streams: "אין שידורים חיים כרגע."
+  Title: "Twitch"
+  Viewers: "צופים"
 New Incognito Tab: כרטיסיית גלישה בסתר חדשה
 Incognito Tab: כרטיסיית גלישה בסתר
 Text Translation:
@@ -4064,6 +4068,12 @@ Twitch Account:
   Rewards Not Wired: "נקודות הערוץ עדיין לא מחוברות בגרסה זו."
   Saved Not Verified: "חשבון Twitch נשמר בגרסה זו: {name}. הוא עדיין לא אומת בשידור חי."
   Send Not Wired: "שליחת הודעות צ׳אט עדיין לא מחוברת בגרסה זו."
+  Sending: "שולח…"
+  Sign In Code: "הזן קוד זה ב-{url} כדי לסיים את הכניסה: {code}"
+  Sign In Not Wired: "הכניסה ל-Twitch עדיין לא מחוברת בגרסה זו."
+  Signed Out Note: "צפייה וקריאת צ׳אט חי אינן דורשות חשבון. שליחת הודעות ונקודות ערוץ דורשות חשבון Twitch."
+  Waiting For Approval: "ממתין לאישור…"
+  Working: "עובד…"
 Twitch Chat:
   Reply To: 'להשיב ל־{name}'
   Replying To: 'בתגובה ל־{name}'
@@ -4150,6 +4160,9 @@ Twitch Chat:
   Edit Translation: "עריכת התרגום"
   Edited Translation Hint: "התרגום הערוך שלך נשלח כפי שהוא."
   Translation Preview Hint YouTube: "שליחה מתרגמת את ההודעה שלך באמצעות YouTube ומציגה אותה כאן. יש ללחוץ שוב על שליחה כדי לשלוח אותה."
+  Connected: "מחובר לצ׳אט החי."
+  Connecting: "מתחבר לצ׳אט…"
+  Reconnecting: "הצ׳אט נותק. מתחבר מחדש…"
 Emote Picker:
   Emotes: אימוטים
   Search Emotes: חיפוש אימוטים
@@ -4200,3 +4213,24 @@ Player:
   SABR PO token re-mint scheduled: "יצירה מחדש של אסימון PO תוזמנה"
   SABR PO token mint retries exhausted: "מוצו הניסיונות ליצור אסימון PO"
   SABR active: "SABR פעיל"
+  Attestation Failed: "אישור ההפעלה נכשל, ולכן אין יצירת אסימון PO זמינה לסרטון זה. קוד כשל:"
+  Attestation Retry Later: "צא ופתח מחדש סרטון זה כדי לנסות שוב."
+  Loop chapter: "חזור על הפרק"
+  Plain Web Fallback: "גרסת הרשת הפשוטה אינה יכולה להפעיל את הזרם הראשי של סרטון זה, ולכן מופעל זרם חלופי. אפליקציית שולחן העבודה מפעילה את הזרם הראשי."
+  Plain Web Unavailable: "גרסת הרשת הפשוטה אינה יכולה להפעיל את הזרם הראשי של סרטון זה ואין לה זרם חלופי, ולכן אי אפשר להפעילו כאן. אפליקציית שולחן העבודה יכולה להפעילו."
+  Play Now: "הפעל עכשיו"
+  Playback Helper Fallback: "עוזר ההפעלה של גרסה זו אינו פועל, ולכן מופעל זרם חלופי במקום הראשי."
+  Playback Helper Unavailable: "עוזר ההפעלה של גרסה זו אינו פועל ולסרטון זה אין זרם חלופי, ולכן אי אפשר להפעילו כאן. אפליקציית שולחן העבודה יכולה להפעילו."
+  Playback failed: "ההפעלה נכשלה"
+  Playing without a PO token: "מפעיל ללא אסימון PO"
+  Previous chapter: "הפרק הקודם"
+  Restart chapter: "התחל את הפרק מחדש"
+
+External:
+  Media player: "נגן מדיה"
+  Media player on platform: "נגן מדיה ב-{platform}"
+  Open the original page: "פתח את הדף המקורי"
+  Playback not wired: "ההפעלה עדיין לא מחוברת בגרסה זו."
+  Playback requested: "ההפעלה התבקשה."
+  Playback unavailable: "מדיה זו עדיין לא ניתנת להפעלה בגרסה זו."
+  Stream could not be loaded: "לא ניתן לטעון את הזרם כאן."

@@ -4363,6 +4363,10 @@ Twitch Page:
   Offline: "Neprisijungę"
   No Followed Channels: "Dar nesekate nė vieno „Twitch“ kanalo."
   No Followed Channels Live: "Nė vienas jūsų sekamas kanalas šiuo metu netransliuoja tiesiogiai."
+  Categories: "Kategorijos"
+  No Live Streams: "Šiuo metu nėra tiesioginių transliacijų."
+  Title: "Twitch"
+  Viewers: "žiūrovų"
 New Incognito Tab: Nauja inkognito kortelė
 Incognito Tab: Inkognito kortelė
 Text Translation:
@@ -4503,6 +4507,12 @@ Twitch Account:
   Rewards Not Wired: "Kanalo taškai šiame leidime dar neprijungti."
   Saved Not Verified: "„Twitch“ paskyra išsaugota šiame leidime: {name}. Ji dar nepatikrinta tiesiogiai."
   Send Not Wired: "Pokalbių žinučių siuntimas šiame leidime dar neprijungtas."
+  Sending: "Siunčiama…"
+  Sign In Code: "Įveskite šį kodą adresu {url}, kad užbaigtumėte prisijungimą: {code}"
+  Sign In Not Wired: "Prisijungimas prie „Twitch“ šiame leidime dar neprijungtas."
+  Signed Out Note: "Žiūrėjimui ir tiesioginio pokalbio skaitymui paskyros nereikia. Žinučių siuntimui ir kanalo taškams reikia „Twitch“ paskyros."
+  Waiting For Approval: "Laukiama patvirtinimo…"
+  Working: "Dirbama…"
 Twitch Chat:
   Reply To: 'Atsakyti {name}'
   Replying To: 'Atsakymas {name}'
@@ -4589,6 +4599,9 @@ Twitch Chat:
   Edit Translation: "Redaguoti vertimą"
   Edited Translation Hint: "Jūsų redaguotas vertimas siunčiamas toks, koks yra."
   Translation Preview Hint YouTube: "Siųsti išverčia jūsų žinutę naudojant YouTube ir parodo ją čia. Norėdami ją išsiųsti, dar kartą paspauskite Siųsti."
+  Connected: "Prisijungta prie tiesioginio pokalbio."
+  Connecting: "Jungiamasi prie pokalbio…"
+  Reconnecting: "Pokalbis atsijungė. Jungiamasi iš naujo…"
 Emote Picker:
   Emotes: Jaustukai
   Search Emotes: Ieškoti jaustukų
@@ -4637,3 +4650,24 @@ Player:
   SABR PO token re-mint scheduled: "Suplanuotas pakartotinis PO žetono kūrimas"
   SABR PO token mint retries exhausted: "PO žetono kūrimo bandymai išnaudoti"
   SABR active: "SABR aktyvus"
+  Attestation Failed: "Atkūrimo atestacija nepavyko, todėl šiam vaizdo įrašui PO žetono kūrimas nepasiekiamas. Klaidos kodas:"
+  Attestation Retry Later: "Išeikite ir vėl atidarykite šį vaizdo įrašą, kad bandytumėte dar kartą."
+  Loop chapter: "Kartoti skyrių"
+  Plain Web Fallback: "Paprastas žiniatinklio leidimas negali atkurti pagrindinio šio vaizdo įrašo srauto, todėl vietoj jo atkuriamas atsarginis srautas. Stalinė programėlė atkuria pagrindinį srautą."
+  Plain Web Unavailable: "Paprastas žiniatinklio leidimas negali atkurti pagrindinio šio vaizdo įrašo srauto ir neturi atsarginio srauto, todėl čia atkurti negalima. Stalinė programėlė jį atkurti gali."
+  Play Now: "Atkurti dabar"
+  Playback Helper Fallback: "Šio leidimo atkūrimo pagalbininkas neveikia, todėl vietoj pagrindinio atkuriamas atsarginis srautas."
+  Playback Helper Unavailable: "Šio leidimo atkūrimo pagalbininkas neveikia, o šis vaizdo įrašas neturi atsarginio srauto, todėl čia atkurti negalima. Stalinė programėlė jį atkurti gali."
+  Playback failed: "Atkūrimas nepavyko"
+  Playing without a PO token: "Atkuriama be PO žetono"
+  Previous chapter: "Ankstesnis skyrius"
+  Restart chapter: "Pradėti skyrių iš naujo"
+
+External:
+  Media player: "Medijos grotuvas"
+  Media player on platform: "Medijos grotuvas platformoje {platform}"
+  Open the original page: "Atidaryti originalų puslapį"
+  Playback not wired: "Atkūrimas šiame leidime dar neprijungtas."
+  Playback requested: "Atkūrimas užklaustas."
+  Playback unavailable: "Šios medijos šiame leidime dar negalima atkurti."
+  Stream could not be loaded: "Srauto čia įkelti nepavyko."

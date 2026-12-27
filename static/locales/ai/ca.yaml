@@ -4511,6 +4511,10 @@ Twitch Page:
   Offline: "Fora de línia"
   No Followed Channels: "Encara no segueixes cap canal de Twitch."
   No Followed Channels Live: "Cap dels canals que segueixes està en directe ara mateix."
+  Categories: "Categories"
+  No Live Streams: "Ara mateix no hi ha emissions en directe."
+  Title: "Twitch"
+  Viewers: "espectadors"
 New Incognito Tab: Pestanya d’incògnit nova
 Incognito Tab: Pestanya d’incògnit
 Text Translation:
@@ -4647,6 +4651,12 @@ Twitch Account:
   Rewards Not Wired: "Els punts del canal encara no estan connectats en aquesta versió."
   Saved Not Verified: "Compte de Twitch desat en aquesta versió: {name}. Encara no s'ha verificat en directe."
   Send Not Wired: "Enviar missatges de xat encara no està connectat en aquesta versió."
+  Sending: "S'està enviant…"
+  Sign In Code: "Introduïu aquest codi a {url} per acabar d'iniciar la sessió: {code}"
+  Sign In Not Wired: "L'inici de sessió a Twitch encara no està connectat en aquesta versió."
+  Signed Out Note: "Mirar i llegir el xat en directe no necessita cap compte. Enviar missatges i els punts del canal necessiten un compte de Twitch."
+  Waiting For Approval: "S'espera l'aprovació…"
+  Working: "S'està treballant…"
 Twitch Chat:
   Reply To: 'Respon a {name}'
   Replying To: 'En resposta a {name}'
@@ -4733,6 +4743,9 @@ Twitch Chat:
   Edit Translation: "Edita la traducció"
   Edited Translation Hint: "La traducció editada s'envia tal com és."
   Translation Preview Hint YouTube: "Envia tradueix el missatge amb YouTube i el mostra aquí. Torneu a prémer Envia per enviar-lo."
+  Connected: "Connectat al xat en directe."
+  Connecting: "S'està connectant al xat…"
+  Reconnecting: "El xat s'ha desconnectat. S'està reconnectant…"
 Emote Picker:
   Emotes: Emotes
   Search Emotes: Cerca emotes
@@ -4781,3 +4794,24 @@ Player:
   SABR PO token re-mint scheduled: "Regeneració del token PO programada"
   SABR PO token mint retries exhausted: "S'han esgotat els intents de generar el token PO"
   SABR active: "SABR actiu"
+  Attestation Failed: "L'attestació de reproducció ha fallat, de manera que no hi ha creació de token PO disponible per a aquest vídeo. Codi d'error:"
+  Attestation Retry Later: "Sortiu i torneu a obrir aquest vídeo per tornar-ho a provar."
+  Loop chapter: "Repeteix el capítol"
+  Plain Web Fallback: "La versió web normal no pot reproduir el flux principal d'aquest vídeo, de manera que es reprodueix un flux de reserva. L'aplicació d'escriptori reprodueix el flux principal."
+  Plain Web Unavailable: "La versió web normal no pot reproduir el flux principal d'aquest vídeo i no té cap flux de reserva, de manera que no es pot reproduir aquí. L'aplicació d'escriptori el pot reproduir."
+  Play Now: "Reprodueix ara"
+  Playback Helper Fallback: "L'assistent de reproducció d'aquesta versió no funciona, de manera que es reprodueix un flux de reserva en lloc del principal."
+  Playback Helper Unavailable: "L'assistent de reproducció d'aquesta versió no funciona i aquest vídeo no té cap flux de reserva, de manera que no es pot reproduir aquí. L'aplicació d'escriptori el pot reproduir."
+  Playback failed: "La reproducció ha fallat"
+  Playing without a PO token: "S'està reproduint sense token PO"
+  Previous chapter: "Capítol anterior"
+  Restart chapter: "Reinicia el capítol"
+
+External:
+  Media player: "Reproductor multimèdia"
+  Media player on platform: "Reproductor multimèdia a {platform}"
+  Open the original page: "Obre la pàgina original"
+  Playback not wired: "La reproducció encara no està connectada en aquesta versió."
+  Playback requested: "S'ha demanat la reproducció."
+  Playback unavailable: "Aquest contingut encara no es pot reproduir en aquesta versió."
+  Stream could not be loaded: "No s'ha pogut carregar el flux aquí."

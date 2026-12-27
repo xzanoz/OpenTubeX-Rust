@@ -3831,6 +3831,10 @@ Twitch Page:
   Offline: "Hors ligne"
   No Followed Channels: "Vous ne suivez encore aucune chaîne Twitch."
   No Followed Channels Live: "Aucune des chaînes que vous suivez n'est en direct pour le moment."
+  Categories: "Catégories"
+  No Live Streams: "Aucun direct pour le moment."
+  Title: "Twitch"
+  Viewers: "spectateurs"
 Text Translation:
   Translating, please wait: Traduction en cours, veuillez patienter
   Translation failed: Échec de la traduction
@@ -3969,6 +3973,12 @@ Twitch Account:
   Rewards Not Wired: "Les points de chaîne ne sont pas encore branchés dans cette version."
   Saved Not Verified: "Compte Twitch enregistré dans cette version : {name}. Il n'a pas encore été vérifié en direct."
   Send Not Wired: "L'envoi de messages de chat n'est pas encore branché dans cette version."
+  Sending: "Envoi…"
+  Sign In Code: "Saisissez ce code sur {url} pour terminer la connexion : {code}"
+  Sign In Not Wired: "La connexion à Twitch n'est pas encore branchée dans cette version."
+  Signed Out Note: "Regarder et lire le chat en direct ne nécessite aucun compte. L'envoi de messages et les points de chaîne nécessitent un compte Twitch."
+  Waiting For Approval: "En attente d'approbation…"
+  Working: "En cours…"
 Twitch Chat:
   Reply To: 'Répondre à {name}'
   Replying To: 'En réponse à {name}'
@@ -4055,6 +4065,9 @@ Twitch Chat:
   Edit Translation: "Modifier la traduction"
   Edited Translation Hint: "Votre traduction modifiée est envoyée telle quelle."
   Translation Preview Hint YouTube: "Envoyer traduit votre message avec YouTube et l’affiche ici. Appuyez de nouveau sur Envoyer pour l’envoyer."
+  Connected: "Connecté au chat en direct."
+  Connecting: "Connexion au chat…"
+  Reconnecting: "Le chat a été déconnecté. Reconnexion…"
 Emote Picker:
   Emotes: Émoticônes
   Search Emotes: Rechercher des émoticônes
@@ -4105,3 +4118,24 @@ Player:
   SABR PO token re-mint scheduled: "Régénération du jeton PO programmée"
   SABR PO token mint retries exhausted: "Tentatives de génération du jeton PO épuisées"
   SABR active: "SABR actif"
+  Attestation Failed: "L'attestation de lecture a échoué, aucune création de jeton PO n'est donc disponible pour cette vidéo. Code d'échec :"
+  Attestation Retry Later: "Quittez et rouvrez cette vidéo pour réessayer."
+  Loop chapter: "Répéter le chapitre"
+  Plain Web Fallback: "La version web simple ne peut pas lire le flux principal de cette vidéo, un flux de secours est donc lu à la place. L'application de bureau lit le flux principal."
+  Plain Web Unavailable: "La version web simple ne peut pas lire le flux principal de cette vidéo et n'a aucun flux de secours, elle ne peut donc pas être lue ici. L'application de bureau peut la lire."
+  Play Now: "Lire maintenant"
+  Playback Helper Fallback: "L'assistant de lecture de cette version ne fonctionne pas, un flux de secours est donc lu à la place du principal."
+  Playback Helper Unavailable: "L'assistant de lecture de cette version ne fonctionne pas et cette vidéo n'a aucun flux de secours, elle ne peut donc pas être lue ici. L'application de bureau peut la lire."
+  Playback failed: "Échec de la lecture"
+  Playing without a PO token: "Lecture sans jeton PO"
+  Previous chapter: "Chapitre précédent"
+  Restart chapter: "Recommencer le chapitre"
+
+External:
+  Media player: "Lecteur multimédia"
+  Media player on platform: "Lecteur multimédia sur {platform}"
+  Open the original page: "Ouvrir la page d'origine"
+  Playback not wired: "La lecture n'est pas encore branchée dans cette version."
+  Playback requested: "Lecture demandée."
+  Playback unavailable: "Ce média ne peut pas encore être lu dans cette version."
+  Stream could not be loaded: "Le flux n'a pas pu être chargé ici."

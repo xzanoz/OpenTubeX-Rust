@@ -3899,6 +3899,10 @@ Twitch Page:
   Offline: "All-lein"
   No Followed Channels: "Dydych chi ddim yn dilyn unrhyw sianeli Twitch eto."
   No Followed Channels Live: "Does dim un o'r sianeli rydych chi'n eu dilyn yn fyw ar hyn o bryd."
+  Categories: "Categorïau"
+  No Live Streams: "Dim ffrydiau byw ar hyn o bryd."
+  Title: "Twitch"
+  Viewers: "gwylwyr"
 New Incognito Tab: Tab incognito newydd
 Incognito Tab: Tab incognito
 Text Translation:
@@ -4039,6 +4043,12 @@ Twitch Account:
   Rewards Not Wired: "Nid yw pwyntiau sianel wedi'u cysylltu yn y fersiwn hon eto."
   Saved Not Verified: "Cyfrif Twitch wedi'i gadw yn y fersiwn hon: {name}. Nid yw wedi'i ddilysu'n fyw eto."
   Send Not Wired: "Nid yw anfon negeseuon sgwrsio wedi'i gysylltu yn y fersiwn hon eto."
+  Sending: "Yn anfon…"
+  Sign In Code: "Rhowch y cod hwn yn {url} i orffen mewngofnodi: {code}"
+  Sign In Not Wired: "Nid yw mewngofnodi Twitch wedi'i gysylltu yn y fersiwn hon eto."
+  Signed Out Note: "Nid oes angen cyfrif i wylio a darllen y sgwrs fyw. Mae angen cyfrif Twitch i anfon negeseuon a phwyntiau sianel."
+  Waiting For Approval: "Yn aros am gymeradwyaeth…"
+  Working: "Yn gweithio…"
 Twitch Chat:
   Reply To: 'Ateb {name}'
   Replying To: 'Yn ateb {name}'
@@ -4125,6 +4135,9 @@ Twitch Chat:
   Edit Translation: "Golygu'r cyfieithiad"
   Edited Translation Hint: "Caiff eich cyfieithiad wedi'i olygu ei anfon fel y mae."
   Translation Preview Hint YouTube: "Mae Anfon yn cyfieithu eich neges gyda YouTube ac yn ei dangos yma. Pwyswch Anfon eto i'w hanfon."
+  Connected: "Wedi cysylltu â'r sgwrs fyw."
+  Connecting: "Yn cysylltu â'r sgwrs…"
+  Reconnecting: "Mae'r sgwrs wedi datgysylltu. Yn ailgysylltu…"
 Emote Picker:
   Emotes: Emotes
   Search Emotes: Chwilio am emotes
@@ -4175,3 +4188,24 @@ Player:
   SABR PO token re-mint scheduled: "Ail-greu tocyn PO wedi'i drefnu"
   SABR PO token mint retries exhausted: "Ymdrechion creu tocyn PO wedi'u dihysbyddu"
   SABR active: "SABR yn weithredol"
+  Attestation Failed: "Methodd ardystiad chwarae, felly nid oes creu tocyn PO ar gael ar gyfer y fideo hwn. Cod methiant:"
+  Attestation Retry Later: "Gadewch ac ailagorwch y fideo hwn i roi cynnig arall arni."
+  Loop chapter: "Ailchwarae'r bennod"
+  Plain Web Fallback: "Ni all y fersiwn we syml chwarae prif ffrwd y fideo hwn, felly mae ffrwd wrth gefn yn chwarae yn ei lle. Mae ap y bwrdd gwaith yn chwarae'r brif ffrwd."
+  Plain Web Unavailable: "Ni all y fersiwn we syml chwarae prif ffrwd y fideo hwn, ac nid oes ganddi ffrwd wrth gefn, felly ni all chwarae yma. Gall ap y bwrdd gwaith ei chwarae."
+  Play Now: "Chwarae nawr"
+  Playback Helper Fallback: "Nid yw cynorthwyydd chwarae'r fersiwn hon yn gweithio, felly mae ffrwd wrth gefn yn chwarae yn lle'r brif un."
+  Playback Helper Unavailable: "Nid yw cynorthwyydd chwarae'r fersiwn hon yn gweithio, ac nid oes ffrwd wrth gefn gan y fideo hwn, felly ni all chwarae yma. Gall ap y bwrdd gwaith ei chwarae."
+  Playback failed: "Methodd chwarae"
+  Playing without a PO token: "Yn chwarae heb docyn PO"
+  Previous chapter: "Pennod flaenorol"
+  Restart chapter: "Ailddechrau'r bennod"
+
+External:
+  Media player: "Chwaraewr cyfryngau"
+  Media player on platform: "Chwaraewr cyfryngau ar {platform}"
+  Open the original page: "Agor y dudalen wreiddiol"
+  Playback not wired: "Nid yw chwarae wedi'i gysylltu yn y fersiwn hon eto."
+  Playback requested: "Gofynnwyd am chwarae."
+  Playback unavailable: "Ni ellir chwarae'r cyfrwng hwn yn y fersiwn hon eto."
+  Stream could not be loaded: "Ni ellid llwytho'r ffrwd yma."

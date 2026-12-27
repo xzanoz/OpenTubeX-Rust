@@ -3933,6 +3933,10 @@ Twitch Page:
   Offline: "Offline"
   No Followed Channels: "Je volgt nog geen Twitch-kanalen."
   No Followed Channels Live: "Geen van de kanalen die je volgt is nu live."
+  Categories: "Categorieën"
+  No Live Streams: "Geen livestreams op dit moment."
+  Title: "Twitch"
+  Viewers: "kijkers"
 New Incognito Tab: Nieuw incognitotabblad
 Incognito Tab: Incognitotabblad
 Text Translation:
@@ -4073,6 +4077,12 @@ Twitch Account:
   Rewards Not Wired: "Kanaalpunten zijn in deze build nog niet aangesloten."
   Saved Not Verified: "Twitch-account opgeslagen in deze build: {name}. Het is nog niet live geverifieerd."
   Send Not Wired: "Chatberichten verzenden is in deze build nog niet aangesloten."
+  Sending: "Verzenden…"
+  Sign In Code: "Voer deze code in op {url} om het inloggen af te ronden: {code}"
+  Sign In Not Wired: "Inloggen bij Twitch is in deze build nog niet aangesloten."
+  Signed Out Note: "Kijken en livechat lezen hebben geen account nodig. Berichten verzenden en kanaalpunten hebben een Twitch-account nodig."
+  Waiting For Approval: "Wachten op goedkeuring…"
+  Working: "Bezig…"
 Twitch Chat:
   Reply To: 'Beantwoorden: {name}'
   Replying To: 'Antwoord aan {name}'
@@ -4159,6 +4169,9 @@ Twitch Chat:
   Edit Translation: "De vertaling bewerken"
   Edited Translation Hint: "Je bewerkte vertaling wordt verzonden zoals ze is."
   Translation Preview Hint YouTube: "Verzenden vertaalt je bericht met YouTube en toont het hier. Druk nogmaals op Verzenden om het te versturen."
+  Connected: "Verbonden met livechat."
+  Connecting: "Verbinden met chat…"
+  Reconnecting: "Chat verbroken. Opnieuw verbinden…"
 Emote Picker:
   Emotes: Emotes
   Search Emotes: Emotes zoeken
@@ -4209,3 +4222,24 @@ Player:
   SABR PO token re-mint scheduled: "Opnieuw aanmaken van PO-token gepland"
   SABR PO token mint retries exhausted: "Pogingen om PO-token aan te maken uitgeput"
   SABR active: "SABR actief"
+  Attestation Failed: "Afspeelattestatie is mislukt, dus er is geen PO-tokenuitgifte beschikbaar voor deze video. Foutcode:"
+  Attestation Retry Later: "Verlaat deze video en open hem opnieuw om het opnieuw te proberen."
+  Loop chapter: "Hoofdstuk herhalen"
+  Plain Web Fallback: "De gewone webbuild kan de hoofdstroom van deze video niet afspelen, dus wordt in plaats daarvan een reservestroom afgespeeld. De desktopapp speelt de hoofdstroom af."
+  Plain Web Unavailable: "De gewone webbuild kan de hoofdstroom van deze video niet afspelen en heeft geen reservestroom, dus kan hij hier niet worden afgespeeld. De desktopapp kan hem afspelen."
+  Play Now: "Nu afspelen"
+  Playback Helper Fallback: "De afspeelhulp van deze build werkt niet, dus wordt in plaats van de hoofdstroom een reservestroom afgespeeld."
+  Playback Helper Unavailable: "De afspeelhulp van deze build werkt niet en deze video heeft geen reservestroom, dus kan hij hier niet worden afgespeeld. De desktopapp kan hem afspelen."
+  Playback failed: "Afspelen mislukt"
+  Playing without a PO token: "Afspelen zonder PO-token"
+  Previous chapter: "Vorig hoofdstuk"
+  Restart chapter: "Hoofdstuk herstarten"
+
+External:
+  Media player: "Mediaspeler"
+  Media player on platform: "Mediaspeler op {platform}"
+  Open the original page: "Open de originele pagina"
+  Playback not wired: "Afspelen is in deze build nog niet aangesloten."
+  Playback requested: "Afspelen aangevraagd."
+  Playback unavailable: "Deze media kan in deze build nog niet worden afgespeeld."
+  Stream could not be loaded: "De stroom kon hier niet worden geladen."
