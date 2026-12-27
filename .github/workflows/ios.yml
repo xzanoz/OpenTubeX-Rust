@@ -313,10 +313,14 @@ jobs:
         path: ${{ runner.temp }}/ios-flaky.json
         if-no-files-found: ignore
         retention-days: 7
+    # Skipped when the test step never ran: there are no results to
+    # redact, and failing on the missing paths would add a second
+    # failure and block the upload below. When the tests did run
+    # (passed, failed or cancelled), redaction still always runs.
     - name: Hide the YouTube proxy's address in the test results
       timeout-minutes: 10
       id: redact-proxy
-      if: ${{ always() && steps.youtube_proxy.outcome == 'success' }}
+      if: ${{ always() && steps.youtube_proxy.outcome == 'success' && steps.simulator-tests.outcome != 'skipped' }}
       env:
         PROXY_HOST: ${{ vars.YOUTUBE_PROXY_HOST }}
       run: |

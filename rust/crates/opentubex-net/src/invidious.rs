@@ -32,7 +32,7 @@ pub trait Transport {
     ) -> std::result::Result<Value, HttpError>;
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub enum HttpError {
     /// `fetch` rejected: DNS, connection, CORS. The JS `TypeError` case.
     Network(String),
@@ -45,9 +45,27 @@ pub enum HttpError {
     InvalidJson(String),
 }
 
+/// Redacted: causes can echo the request URL (instance credentials
+/// included) and the error body is instance-supplied JSON, so
+/// `Debug` reports only the variant and status.
+impl fmt::Debug for HttpError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            HttpError::Network(_) => f.debug_tuple("Network").field(&"<redacted>").finish(),
+            HttpError::Aborted => f.write_str("Aborted"),
+            HttpError::Status { status, json } => f
+                .debug_struct("Status")
+                .field("status", status)
+                .field("json", &json.as_ref().map(|_| "<redacted>"))
+                .finish(),
+            HttpError::InvalidJson(_) => f.debug_tuple("InvalidJson").field(&"<redacted>").finish(),
+        }
+    }
+}
+
 /// Errors as the renderer surfaces them. `message_key` gives the i18n key the
 /// JS builds the message from; `instance` and `status` are its parameters.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub enum InvidiousError {
     /// No instance configured (`Invidious.Errors.Not configured`).
     NotConfigured {
@@ -74,6 +92,55 @@ pub enum InvidiousError {
     Aborted,
 }
 
+/// Redacted: the instance URL can carry credentials (userinfo, a
+/// secret path prefix, a query token) and causes can echo it, so
+/// `Debug` reports only the variant and status. The values
+/// themselves are unchanged for `message_key` parameters.
+impl fmt::Debug for InvidiousError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            InvidiousError::NotConfigured { .. } => f
+                .debug_struct("NotConfigured")
+                .field("instance", &"<redacted>")
+                .finish(),
+            InvidiousError::Unreachable { .. } => f
+                .debug_struct("Unreachable")
+                .field("instance", &"<redacted>")
+                .field("cause", &"<redacted>")
+                .finish(),
+            InvidiousError::ServerError { status, .. } => f
+                .debug_struct("ServerError")
+                .field("instance", &"<redacted>")
+                .field("status", status)
+                .finish(),
+            InvidiousError::InvalidResponse { .. } => f
+                .debug_struct("InvalidResponse")
+                .field("instance", &"<redacted>")
+                .field("cause", &"<redacted>")
+                .finish(),
+            InvidiousError::Api(_) => f.debug_tuple("Api").field(&"<redacted>").finish(),
+            InvidiousError::Aborted => f.write_str("Aborted"),
+        }
+    }
+}
+
+/// Scheme and host of an instance URL for `Display`: userinfo, path,
+/// query, and fragment can all carry credentials, so they never
+/// print. Anything that is not an absolute URL prints redacted.
+fn instance_origin(instance: &str) -> String {
+    let Some((origin, _)) = split_origin(instance) else {
+        return "<redacted>".to_string();
+    };
+    let Some((scheme, authority)) = origin.split_once("://") else {
+        return "<redacted>".to_string();
+    };
+    let host = authority.rsplit('@').next().unwrap_or(authority);
+    if host.is_empty() {
+        return "<redacted>".to_string();
+    }
+    format!("{scheme}://{host}")
+}
+
 impl InvidiousError {
     pub fn message_key(&self, is_web: bool) -> &'static str {
         match self {
@@ -98,14 +165,26 @@ impl fmt::Display for InvidiousError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             InvidiousError::NotConfigured { .. } => write!(f, "no Invidious instance configured"),
-            InvidiousError::Unreachable { instance, cause } => {
-                write!(f, "instance {instance} unreachable: {cause}")
+            // Only the instance origin prints, and the cause never
+            // does: both can carry the instance's credentials. The
+            // `Api` message stays as-is; the renderer shows it, and
+            // callers match on its text.
+            InvidiousError::Unreachable { instance, .. } => {
+                write!(f, "instance {} unreachable", instance_origin(instance))
             }
             InvidiousError::ServerError { instance, status } => {
-                write!(f, "instance {instance} answered HTTP {status}")
+                write!(
+                    f,
+                    "instance {} answered HTTP {status}",
+                    instance_origin(instance)
+                )
             }
-            InvidiousError::InvalidResponse { instance, cause } => {
-                write!(f, "instance {instance} sent a non-JSON response: {cause}")
+            InvidiousError::InvalidResponse { instance, .. } => {
+                write!(
+                    f,
+                    "instance {} sent a non-JSON response",
+                    instance_origin(instance)
+                )
             }
             InvidiousError::Api(message) => write!(f, "{message}"),
             InvidiousError::Aborted => write!(f, "request aborted"),
@@ -865,12 +944,24 @@ pub struct SearchSettings {
     pub features: Vec<String>,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct SearchResults {
     /// `None` when the instance answered `null`, as the JS reports it.
     pub results: Option<Vec<Value>>,
     pub valid_results_count: usize,
     pub raw_results_count: usize,
+}
+
+/// Redacted: result entries are instance-supplied JSON (stream and
+/// thumbnail URLs included), so `Debug` reports only their count.
+impl fmt::Debug for SearchResults {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SearchResults")
+            .field("results_len", &self.results.as_ref().map(Vec::len))
+            .field("valid_results_count", &self.valid_results_count)
+            .field("raw_results_count", &self.raw_results_count)
+            .finish()
+    }
 }
 
 fn duration_param(duration: &str) -> &'static str {
@@ -2446,5 +2537,79 @@ mod tests {
         assert_eq!(legacy["width"], json!(640));
         assert_eq!(legacy["height"], json!(360));
         assert_eq!(legacy["bitrate"], json!(500000));
+    }
+
+    #[test]
+    fn error_and_search_debug_and_display_are_redacted() {
+        // Credentials ride in the instance userinfo, path, and query,
+        // and the cause echoes the full URL back.
+        let instance =
+            "https://user:secret-marker@invidious.example/secret-marker?key=secret-marker";
+        let cause = format!("fetch failed for {instance}/api/v1/videos");
+        let errors = [
+            InvidiousError::NotConfigured {
+                instance: instance.to_string(),
+            },
+            InvidiousError::Unreachable {
+                instance: instance.to_string(),
+                cause: cause.clone(),
+            },
+            InvidiousError::ServerError {
+                instance: instance.to_string(),
+                status: 502,
+            },
+            InvidiousError::InvalidResponse {
+                instance: instance.to_string(),
+                cause,
+            },
+            InvidiousError::Api("secret-marker".to_string()),
+        ];
+        for error in &errors {
+            let printed = format!("{error:?}");
+            assert!(!printed.contains("secret-marker"), "{printed}");
+        }
+        // Display keeps the origin and status, never the rest. The
+        // Api message is the renderer's own text and stays as-is.
+        for error in &errors[..4] {
+            let printed = error.to_string();
+            assert!(!printed.contains("secret-marker"), "{printed}");
+        }
+        assert_eq!(
+            errors[1].to_string(),
+            "instance https://invidious.example unreachable"
+        );
+        assert_eq!(
+            errors[2].to_string(),
+            "instance https://invidious.example answered HTTP 502"
+        );
+        assert_eq!(errors[4].to_string(), "secret-marker");
+        // Values are unchanged for message_key parameters.
+        assert!(matches!(
+            &errors[1],
+            InvidiousError::Unreachable { instance: kept, .. } if kept == instance
+        ));
+
+        let http_errors = [
+            HttpError::Network("secret-marker".to_string()),
+            HttpError::Status {
+                status: 500,
+                json: Some(json!({ "error": "secret-marker" })),
+            },
+            HttpError::InvalidJson("secret-marker".to_string()),
+        ];
+        for error in &http_errors {
+            let printed = format!("{error:?}");
+            assert!(!printed.contains("secret-marker"), "{printed}");
+        }
+        assert!(format!("{:?}", http_errors[1]).contains("500"));
+
+        let results = SearchResults {
+            results: Some(vec![json!({ "url": "https://x.test/?key=secret-marker" })]),
+            valid_results_count: 1,
+            raw_results_count: 1,
+        };
+        let printed = format!("{results:?}");
+        assert!(!printed.contains("secret-marker"), "{printed}");
+        assert!(printed.contains("results_len: Some(1)"), "{printed}");
     }
 }

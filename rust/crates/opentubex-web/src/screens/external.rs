@@ -149,6 +149,33 @@ fn text(doc: &Value, key: &str) -> String {
         .to_owned()
 }
 
+/// Untrusted display text, bounded, as `clean_post_text` in
+/// `extra`: control and bidi-override characters drop (a U+202E
+/// in a title or author name can disguise the text around it),
+/// newlines and tabs survive for descriptions, and the length
+/// caps at `max` chars so one hostile document cannot mount a
+/// huge text node.
+fn clean_display(value: &str, max: usize) -> String {
+    value
+        .chars()
+        .filter(|c| {
+            (!c.is_control() || matches!(c, '\n' | '\t'))
+                && !matches!(
+                    c,
+                    '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+                        | '\u{feff}'
+                )
+        })
+        .take(max)
+        .collect()
+}
+
+/// One display field of a platform document: trimmed, cleaned
+/// and capped like the text the other screens render.
+fn display_text(doc: &Value, key: &str, max: usize) -> String {
+    clean_display(&text(doc, key), max)
+}
+
 /// `count` in `src/platforms/normalize.js`: a finite, non-negative
 /// number, nothing else.
 fn count(doc: &Value, key: &str) -> Option<i64> {
@@ -213,15 +240,15 @@ impl ExternalItem {
             platform,
             id: text(doc, "id"),
             url,
-            title: text(doc, "title"),
-            author: text(doc, "author"),
+            title: display_text(doc, "title", 500),
+            author: display_text(doc, "author", 500),
             channel_id: text(doc, "channelId"),
             thumbnail: https_url(&text(doc, "thumbnail")),
             published: count(doc, "published"),
             duration: count(doc, "duration"),
             view_count: count(doc, "viewCount"),
             is_live,
-            category: text(doc, "category"),
+            category: display_text(doc, "category", 500),
             category_id: text(doc, "categoryId"),
         }
     }
@@ -249,10 +276,10 @@ impl ExternalChannel {
         Self {
             platform: text(doc, "platform"),
             id: text(doc, "id"),
-            name: text(doc, "name"),
+            name: display_text(doc, "name", 500),
             url: https_url(&text(doc, "url")),
             avatar: https_url(&text(doc, "avatar")),
-            description: text(doc, "description"),
+            description: display_text(doc, "description", 5000),
             follower_count: count(doc, "followerCount"),
         }
     }
@@ -277,8 +304,8 @@ impl ExternalPlaylist {
             platform: text(doc, "platform"),
             id: text(doc, "id"),
             url: https_url(&text(doc, "url")),
-            title: text(doc, "title"),
-            author: text(doc, "author"),
+            title: display_text(doc, "title", 500),
+            author: display_text(doc, "author", 500),
             channel_id: text(doc, "channelId"),
             thumbnail: https_url(&text(doc, "thumbnail")),
             item_count: count(doc, "itemCount"),
@@ -303,36 +330,65 @@ impl ExternalCategory {
         Self {
             platform: text(doc, "platform"),
             id: text(doc, "id"),
-            name: text(doc, "name"),
+            name: display_text(doc, "name", 500),
             url: https_url(&text(doc, "url")),
             thumbnail: https_url(&text(doc, "thumbnail")),
             viewer_count: count(doc, "viewerCount"),
-            description: text(doc, "description"),
+            description: display_text(doc, "description", 5000),
         }
     }
 }
 
+/// Most entries one external list document may mount, the feed
+/// cap: a fetch body is byte-capped, but millions of empty
+/// objects still fit it, and each would mount a card.
+const MAX_EXTERNAL_LIST: usize = 10_000;
+
 pub fn items_from_value(doc: &Value) -> Vec<ExternalItem> {
     doc.as_array()
-        .map(|items| items.iter().map(ExternalItem::from_value).collect())
+        .map(|items| {
+            items
+                .iter()
+                .take(MAX_EXTERNAL_LIST)
+                .map(ExternalItem::from_value)
+                .collect()
+        })
         .unwrap_or_default()
 }
 
 pub fn categories_from_value(doc: &Value) -> Vec<ExternalCategory> {
     doc.as_array()
-        .map(|items| items.iter().map(ExternalCategory::from_value).collect())
+        .map(|items| {
+            items
+                .iter()
+                .take(MAX_EXTERNAL_LIST)
+                .map(ExternalCategory::from_value)
+                .collect()
+        })
         .unwrap_or_default()
 }
 
 pub fn channels_from_value(doc: &Value) -> Vec<ExternalChannel> {
     doc.as_array()
-        .map(|items| items.iter().map(ExternalChannel::from_value).collect())
+        .map(|items| {
+            items
+                .iter()
+                .take(MAX_EXTERNAL_LIST)
+                .map(ExternalChannel::from_value)
+                .collect()
+        })
         .unwrap_or_default()
 }
 
 pub fn playlists_from_value(doc: &Value) -> Vec<ExternalPlaylist> {
     doc.as_array()
-        .map(|items| items.iter().map(ExternalPlaylist::from_value).collect())
+        .map(|items| {
+            items
+                .iter()
+                .take(MAX_EXTERNAL_LIST)
+                .map(ExternalPlaylist::from_value)
+                .collect()
+        })
         .unwrap_or_default()
 }
 
@@ -527,7 +583,7 @@ pub fn mediaccc_conference_from_value(doc: &Value) -> Option<(ExternalChannel, V
     let channel = ExternalChannel {
         platform: "mediaccc".to_owned(),
         name: {
-            let title = text(doc, "title");
+            let title = display_text(doc, "title", 500);
             if title.is_empty() {
                 acronym.clone()
             } else {
@@ -536,7 +592,7 @@ pub fn mediaccc_conference_from_value(doc: &Value) -> Option<(ExternalChannel, V
         },
         url: format!("https://media.ccc.de/c/{}", encode_query(&acronym)),
         avatar: https_url(&text(doc, "logo_url")),
-        description: text(doc, "description"),
+        description: display_text(doc, "description", 5000),
         id: acronym,
         follower_count: None,
     };
@@ -546,6 +602,7 @@ pub fn mediaccc_conference_from_value(doc: &Value) -> Option<(ExternalChannel, V
         .map(|events| {
             events
                 .iter()
+                .take(MAX_EXTERNAL_LIST)
                 .filter_map(|event| mediaccc_event(event, &channel))
                 .collect()
         })
@@ -564,11 +621,11 @@ fn mediaccc_event(event: &Value, channel: &ExternalChannel) -> Option<ExternalIt
         return None;
     }
     let author = if channel.name.is_empty() {
-        text(event, "conference_title")
+        display_text(event, "conference_title", 500)
     } else {
         channel.name.clone()
     };
-    let title = text(event, "title");
+    let title = display_text(event, "title", 500);
     Some(ExternalItem {
         platform: "mediaccc".to_owned(),
         id: guid,
@@ -1040,7 +1097,7 @@ pub fn parse_twitch_chat_message(line: &str, now_ms: i64) -> Option<TwitchChatMe
     }
     let (tags, login, text, action) = chat::parse_irc_message(line)?;
     let cap = |value: String, max: usize| value.chars().take(max).collect::<String>();
-    let text = cap(text, 2000);
+    let text = clean_display(&text, 2000);
     let login = cap(login, 64);
     let tag = |key: &str| chat::tag_value(&tags, key);
     let name = {
@@ -1061,14 +1118,14 @@ pub fn parse_twitch_chat_message(line: &str, now_ms: i64) -> Option<TwitchChatMe
     Some(TwitchChatMessage {
         id: cap(chat::sender_id(&tags, &name, &text), 512),
         login,
-        name: cap(name, 200),
+        name: clean_display(&name, 200),
         text,
         action,
         reply: chat::parse_reply(&tags).map(|mut reply| {
             reply.id = cap(reply.id, 512);
             reply.login = cap(reply.login, 64);
-            reply.name = cap(reply.name, 200);
-            reply.text = cap(reply.text, 2000);
+            reply.name = clean_display(&reply.name, 200);
+            reply.text = clean_display(&reply.text, 2000);
             reply.thread_id = cap(reply.thread_id, 512);
             reply
         }),
@@ -1295,12 +1352,14 @@ pub fn twitch_channel_rewards_from_value(doc: &Value) -> Option<TwitchChannelRew
         rewards.push(TwitchReward {
             kind: "custom".to_owned(),
             id: id.to_owned(),
-            title: title.to_owned(),
-            prompt: reward
-                .get("prompt")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_owned(),
+            title: clean_display(title, 500),
+            prompt: clean_display(
+                reward
+                    .get("prompt")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default(),
+                1000,
+            ),
             cost,
             needs_text: flag(reward, "isUserInputRequired"),
             needs_emote: false,
@@ -1384,12 +1443,14 @@ pub fn twitch_channel_rewards_from_value(doc: &Value) -> Option<TwitchChannelRew
     Some(TwitchChannelRewards {
         channel_id: channel_id.to_owned(),
         balance,
-        points_name: settings
-            .get("name")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .unwrap_or_default()
-            .to_owned(),
+        points_name: clean_display(
+            settings
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or_default(),
+            500,
+        ),
         points_image: reward_image(settings.get("image")),
         rewards,
         emotes,
@@ -2157,7 +2218,7 @@ pub fn external_load_error_text(platform: &str, message: &str) -> String {
     let message = message.trim();
     if !message.is_empty() {
         // A server or shell error body is not a screenful.
-        return message.chars().take(500).collect();
+        return clean_display(message, 500);
     }
     let platform = platform.trim();
     if platform.is_empty() {
@@ -2262,7 +2323,7 @@ fn load_more_view(
     on_load_more: Option<Callback<()>>,
     shown: usize,
 ) -> Option<impl IntoView> {
-    let load_error = load_error.trim().to_owned();
+    let load_error = clean_display(load_error.trim(), 500);
     let load_more = external_load_more_visible(
         has_more,
         !load_error.is_empty(),
@@ -2489,7 +2550,13 @@ impl ExternalCard {
 
 pub fn cards_from_value(doc: &Value) -> Vec<ExternalCard> {
     doc.as_array()
-        .map(|items| items.iter().filter_map(ExternalCard::from_value).collect())
+        .map(|items| {
+            items
+                .iter()
+                .take(MAX_EXTERNAL_LIST)
+                .filter_map(ExternalCard::from_value)
+                .collect()
+        })
         .unwrap_or_default()
 }
 
@@ -3146,7 +3213,7 @@ pub fn bilibili_live_hls_url(doc: &Value) -> Result<String, String> {
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|message| !message.is_empty())
-            .map(|message| message.chars().take(200).collect::<String>());
+            .map(|message| clean_display(message, 200));
         return Err(match message {
             Some(message) => format!("Bilibili live API refused the stream: {message}"),
             None => format!("Bilibili live API refused the stream (code {code})"),
@@ -3888,7 +3955,9 @@ pub fn ExternalMediaScreen(
                             .into_any()
                         }
                         ExternalPlayState::Error(message) => view! {
-                            <p class="externalPlayError" role="alert">{message}</p>
+                            <p class="externalPlayError" role="alert">
+                                {clean_display(&message, 500)}
+                            </p>
                         }
                         .into_any(),
                     }}
@@ -4224,7 +4293,7 @@ impl TwitchActionState {
                 &[("action", action)],
             )
         } else {
-            message.chars().take(500).collect()
+            clean_display(message, 500)
         });
     }
 }
@@ -5713,6 +5782,72 @@ mod tests {
         assert_eq!(item.view_count, None);
         assert!(item.is_live);
         assert_eq!(item.play_href(), None);
+    }
+
+    #[test]
+    fn external_lists_and_display_text_are_capped_and_clean() {
+        // A byte-capped fetch body still fits millions of empty
+        // objects; the list parsers mount at most the feed cap.
+        let many = Value::Array(vec![json!({}); MAX_EXTERNAL_LIST + 5]);
+        assert_eq!(items_from_value(&many).len(), MAX_EXTERNAL_LIST);
+        assert_eq!(categories_from_value(&many).len(), MAX_EXTERNAL_LIST);
+        assert_eq!(channels_from_value(&many).len(), MAX_EXTERNAL_LIST);
+        assert_eq!(playlists_from_value(&many).len(), MAX_EXTERNAL_LIST);
+        let cards = Value::Array(vec![
+            json!({ "kind": "item", "item": {} });
+            MAX_EXTERNAL_LIST + 5
+        ]);
+        assert_eq!(cards_from_value(&cards).len(), MAX_EXTERNAL_LIST);
+
+        // Display fields drop bidi/control characters (a U+202E
+        // in a title disguises the text around it) and cap,
+        // while description newlines survive.
+        let long = format!("\u{202e}{}", "x".repeat(600));
+        let item = ExternalItem::from_value(&json!({
+            "title": long, "author": "A\u{2066}B\u{7}C", "category": "Games\u{202e}"
+        }));
+        assert_eq!(item.title, "x".repeat(500));
+        assert_eq!(item.author, "ABC");
+        assert_eq!(item.category, "Games");
+        let channel = ExternalChannel::from_value(&json!({
+            "name": "Chan\u{202e}", "description": "a\nb\u{202e}c\u{7}d"
+        }));
+        assert_eq!(channel.name, "Chan");
+        assert_eq!(channel.description, "a\nbcd");
+        assert_eq!(
+            external_load_error_text("twitch", "down\u{202e}stream"),
+            "downstream"
+        );
+
+        // Chat name/text and reward title/prompt take the same
+        // cleaning at their existing caps.
+        let message = parse_twitch_chat_message(
+            "@display-name=View\u{202e}er;id=abc :viewer!viewer@viewer.tmi.twitch.tv PRIVMSG #example :hi\u{2066}there",
+            99,
+        )
+        .unwrap();
+        assert_eq!(message.name, "Viewer");
+        assert_eq!(message.text, "hithere");
+        let rewards = twitch_channel_rewards_from_value(&json!({
+            "data": { "user": {
+                "id": "7",
+                "channel": {
+                    "communityPointsSettings": {
+                        "isEnabled": true,
+                        "name": "Coins\u{202e}",
+                        "customRewards": [{
+                            "id": "reward-1", "title": "Hydrate\u{202e}",
+                            "prompt": "Drink\u{7} water", "cost": 500,
+                            "isEnabled": true, "pricingType": "POINTS"
+                        }]
+                    }
+                }
+            } }
+        }))
+        .unwrap();
+        assert_eq!(rewards.points_name, "Coins");
+        assert_eq!(rewards.rewards[0].title, "Hydrate");
+        assert_eq!(rewards.rewards[0].prompt, "Drink water");
     }
 
     #[test]
