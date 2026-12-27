@@ -182,6 +182,57 @@ async function bilibili(request, url) {
   return passThrough({ status: response.status, body })
 }
 
+// --- Bilibili stream --------------------------------------------
+
+// The progressive MP4 the playurl API names lives on a CDN
+// that answers 403 unless the request carries a bilibili.com
+// referer, which a browser cannot forge (and the external
+// player iframe shows a warning screen instead of many
+// videos). This route forwards the stream server-side with
+// that referer and passes Range through for seeking. Only
+// Bilibili CDN hosts and .mp4 paths are relayed.
+async function bilibiliStream(request, url) {
+  const target = url.searchParams.get('url') ?? ''
+  let parsed
+  try {
+    parsed = new URL(target)
+  } catch {
+    return jsonError(404, 'not relayed')
+  }
+  const host = parsed.hostname
+  const cdn =
+    host.endsWith('.bilivideo.com') ||
+    (host.startsWith('upos-') && host.endsWith('.akamaized.net'))
+  if (
+    request.method !== 'GET' ||
+    url.pathname !== '/bilibili-stream' ||
+    parsed.protocol !== 'https:' ||
+    !cdn ||
+    !parsed.pathname.endsWith('.mp4')
+  ) {
+    return jsonError(404, 'not relayed')
+  }
+  const headers = {
+    'User-Agent': USER_AGENT,
+    Referer: 'https://www.bilibili.com/',
+  }
+  const range = request.headers.get('Range')
+  if (range) headers.Range = range
+  const response = await fetch(parsed, { headers, redirect: 'follow' })
+  const out = new Headers()
+  for (const name of [
+    'Content-Type',
+    'Content-Length',
+    'Content-Range',
+    'Accept-Ranges',
+  ]) {
+    const value = response.headers.get(name)
+    if (value) out.set(name, value)
+  }
+  out.set('Cache-Control', 'no-store')
+  return new Response(response.body, { status: response.status, headers: out })
+}
+
 // --- Odysee -----------------------------------------------------
 
 const ODYSEE_METHODS = new Set(['claim_search', 'resolve'])
@@ -250,6 +301,9 @@ export default {
       }
       if (url.pathname.startsWith('/bilibili-api/')) {
         return await bilibili(request, url)
+      }
+      if (url.pathname === '/bilibili-stream') {
+        return await bilibiliStream(request, url)
       }
       if (url.pathname.startsWith('/odysee-api/')) {
         return await odysee(request, url)

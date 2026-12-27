@@ -319,6 +319,11 @@ pub enum Destination {
     /// live page. Watching needs no account; an account only
     /// adds follow, chat, rewards, and private playlists.
     Platform(String),
+    /// The "Platform lain" menu itself (`#/external-home`
+    /// without a platform, `#/platform`): every platform one
+    /// tap away, so a shared bare link lands somewhere real
+    /// instead of the unsupported page.
+    PlatformMenu,
     Unknown(String),
 }
 
@@ -352,7 +357,7 @@ pub fn screen_for_destination(destination: &Destination) -> Screen {
         Destination::Route(route) => screen_for_route(route),
         Destination::About => Screen::About,
         Destination::Downloads => Screen::Downloads,
-        Destination::Platform(_) => Screen::External,
+        Destination::Platform(_) | Destination::PlatformMenu => Screen::External,
         Destination::Unknown(_) => Screen::Unsupported,
     }
 }
@@ -408,7 +413,9 @@ pub fn platform_nav_items() -> Vec<(&'static str, Destination)> {
 pub fn is_platform_destination(destination: &Destination) -> bool {
     matches!(
         destination,
-        Destination::Platform(_) | Destination::Route(Route::External(_))
+        Destination::Platform(_)
+            | Destination::PlatformMenu
+            | Destination::Route(Route::External(_))
     )
 }
 
@@ -433,6 +440,11 @@ pub fn destination_from_hash(hash: &str) -> Destination {
     }
     match parse_route(hash) {
         Some(route) => Destination::Route(route),
+        // A bare external-home link names no platform; it is
+        // the menu link that gets shared, so it opens the menu.
+        None if matches!(path.trim_matches('/'), "external-home" | "platform") => {
+            Destination::PlatformMenu
+        }
         None => Destination::Unknown(hash.to_owned()),
     }
 }
@@ -446,6 +458,7 @@ pub fn hash_for_destination(destination: &Destination) -> String {
         Destination::About => "#/about".to_owned(),
         Destination::Downloads => "#/downloads".to_owned(),
         Destination::Platform(id) => format!("#/platform/{id}"),
+        Destination::PlatformMenu => "#/external-home".to_owned(),
         Destination::Unknown(hash) => hash.clone(),
     }
 }
@@ -765,6 +778,7 @@ fn tab_title(destination: &Destination) -> String {
             .iter()
             .find(|meta| meta.id == id)
             .map_or_else(|| id.clone(), |meta| meta.name.to_owned()),
+        Destination::PlatformMenu => PLATFORM_MENU_LABEL.to_owned(),
         Destination::Unknown(hash) => hash.clone(),
     }
 }
@@ -976,6 +990,7 @@ fn restorable_url(url: &str) -> bool {
             | Destination::About
             | Destination::Downloads
             | Destination::Platform(_)
+            | Destination::PlatformMenu
     )
 }
 
@@ -11067,6 +11082,37 @@ fn platform_followed_channels(data: &AppData, platform: &str) -> Vec<(String, St
 /// live page. The note states the account rule plainly:
 /// watching needs no account; signing in only adds follow,
 /// chat, rewards, and private playlists.
+/// The "Platform lain" menu page: every external platform as
+/// one button, YouTube staying in front in the navigation.
+fn platform_menu_view(navigate: Callback<Destination>) -> AnyView {
+    view! {
+        <section class="platform-page">
+            <h1>{crate::i18n::tr("Platforms.Other Platforms", PLATFORM_MENU_LABEL)}</h1>
+            <p class="platform-note">
+                "Watching needs no account. An account is optional, for account follows, chat, rewards, and private playlists."
+            </p>
+            <ul class="platform-channels">
+                {platform_nav_items()
+                    .into_iter()
+                    .map(|(name, destination)| {
+                        view! {
+                            <li>
+                                <button
+                                    type="button"
+                                    on:click=move |_| navigate.run(destination.clone())
+                                >
+                                    {name}
+                                </button>
+                            </li>
+                        }
+                    })
+                    .collect_view()}
+            </ul>
+        </section>
+    }
+    .into_any()
+}
+
 fn platform_view(
     platform: String,
     data: RwSignal<AppData>,
@@ -11229,6 +11275,7 @@ fn external_view(
             view! {
                 <ExternalMediaScreen
                     item=item
+                    plain_web=!in_tauri_shell()
                     start_seconds=start_seconds
                     parent_host=window_hostname()
                     on_player_bridge=external_bridge_callback()
@@ -13952,6 +13999,7 @@ fn render_destination(
             .into_any()
         }
         Destination::Platform(platform) => platform_view(platform, data, navigate),
+        Destination::PlatformMenu => platform_menu_view(navigate),
         Destination::Unknown(hash) => view! {
             <section class="unsupported">
                 <h2>"Unsupported page"</h2>
@@ -15475,9 +15523,10 @@ impl Destination {
     fn into_route(self) -> Route {
         match self {
             Destination::Route(route) => route,
-            Destination::About | Destination::Downloads | Destination::Platform(_) => {
-                Route::RedirectRoot
-            }
+            Destination::About
+            | Destination::Downloads
+            | Destination::Platform(_)
+            | Destination::PlatformMenu => Route::RedirectRoot,
             Destination::Unknown(_) => Route::Default,
         }
     }
@@ -19212,6 +19261,15 @@ mod tests {
         assert_eq!(
             destination_from_hash("#/settings/profile"),
             Destination::Route(Route::RedirectRoot)
+        );
+        // A bare external-home link opens the platform menu.
+        assert_eq!(
+            destination_from_hash("#/external-home"),
+            Destination::PlatformMenu
+        );
+        assert_eq!(
+            hash_for_destination(&Destination::PlatformMenu),
+            "#/external-home"
         );
         assert_eq!(destination_from_hash("#/about"), Destination::About);
         assert_eq!(destination_from_hash("#/downloads"), Destination::Downloads);

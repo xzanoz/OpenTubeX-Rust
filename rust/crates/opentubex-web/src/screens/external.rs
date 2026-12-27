@@ -1884,6 +1884,108 @@ fn bilibili_relay_document(status: u16, body: &str) -> Result<Value, String> {
     bilibili_body_document(status, body)
 }
 
+/// The BV id a Bilibili video page names, or `None` for live
+/// rooms and anything else. The external player iframe is not
+/// used on the plain web: it answers many videos with a
+/// Chinese warning screen instead of the video (verified
+/// 27 Dec 2026), so the media page plays the progressive MP4
+/// the playurl API names, through the stream relay below.
+pub fn bilibili_bvid(url: &str) -> Option<String> {
+    let page = site_page(url, false, |host| {
+        matches!(host, "bilibili.com" | "www.bilibili.com")
+    })?;
+    let id = page.pathname.strip_prefix("/video/")?.trim_end_matches('/');
+    (id.starts_with("BV") && id.len() <= 32 && id.bytes().all(|byte| byte.is_ascii_alphanumeric()))
+        .then(|| id.to_owned())
+}
+
+/// One planned Bilibili GET for the web player's two calls:
+/// pagelist names the cid, part title, duration, and first
+/// frame; playurl names the progressive MP4. Both ride the
+/// same proxy/shell path as every other Bilibili GET.
+pub fn bilibili_pagelist_url(bvid: &str) -> String {
+    format!("https://api.bilibili.com/x/player/pagelist?bvid={bvid}")
+}
+
+pub fn bilibili_playurl_url(bvid: &str, cid: u64) -> String {
+    format!(
+        "https://api.bilibili.com/x/player/playurl?bvid={bvid}&cid={cid}\
+         &qn=64&platform=html5&high_quality=1"
+    )
+}
+
+/// What pagelist says about the first part.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BilibiliPart {
+    pub cid: u64,
+    pub title: String,
+    pub duration_seconds: Option<i64>,
+    pub poster: String,
+}
+
+pub fn bilibili_part(doc: &Value) -> Result<BilibiliPart, String> {
+    if doc.get("code").and_then(Value::as_i64) != Some(0) {
+        return Err("Bilibili returned no such video.".to_owned());
+    }
+    let part = doc
+        .get("data")
+        .and_then(Value::as_array)
+        .and_then(|parts| parts.first())
+        .ok_or_else(|| "Bilibili returned no such video.".to_owned())?;
+    let cid = part
+        .get("cid")
+        .and_then(Value::as_u64)
+        .filter(|cid| *cid > 0)
+        .ok_or_else(|| "Bilibili returned no such video.".to_owned())?;
+    Ok(BilibiliPart {
+        cid,
+        title: clean_display(part.get("part").and_then(Value::as_str).unwrap_or(""), 500),
+        duration_seconds: part
+            .get("duration")
+            .and_then(Value::as_i64)
+            .filter(|duration| *duration > 0),
+        poster: opentubex_core::bilibili::image_url(
+            part.get("first_frame").and_then(Value::as_str),
+            opentubex_core::bilibili::THUMBNAIL_SIZE,
+        ),
+    })
+}
+
+/// The progressive MP4 a playurl answer names. Only the
+/// Bilibili CDN hosts the stream relay forwards are accepted,
+/// so a doctored answer cannot point the relay elsewhere.
+pub fn bilibili_stream_url(doc: &Value) -> Result<String, String> {
+    if doc.get("code").and_then(Value::as_i64) != Some(0) {
+        return Err("Bilibili would not name a stream for this video.".to_owned());
+    }
+    let url = doc
+        .get("data")
+        .and_then(|data| data.get("durl"))
+        .and_then(Value::as_array)
+        .and_then(|durl| durl.first())
+        .and_then(|first| first.get("url"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let page = site_page(url, false, |host| {
+        host.ends_with(".bilivideo.com")
+            || (host.starts_with("upos-") && host.ends_with(".akamaized.net"))
+    })
+    .filter(|page| page.pathname.ends_with(".mp4"));
+    match page {
+        Some(_) => Ok(url.to_owned()),
+        None => Err("Bilibili would not name a stream for this video.".to_owned()),
+    }
+}
+
+/// The same-origin stream relay address for one Bilibili CDN
+/// MP4. The CDN answers 403 unless the request carries a
+/// bilibili.com referer, which a browser cannot forge, so the
+/// relay forwards server-side with that referer and passes
+/// Range through for seeking.
+pub fn bilibili_stream_relay_url(url: &str) -> String {
+    format!("/bilibili-stream?url={}", encode_query(url))
+}
+
 /// The same-origin relay address for one planned Odysee
 /// JSON-RPC POST, or `None` for anything else. The public
 /// proxy's preflight answer carries no
@@ -2740,7 +2842,7 @@ pub fn ExternalItemCard(item: ExternalItem) -> impl IntoView {
         <article class="externalItemCard">
             {(!thumbnail.is_empty()).then(|| {
                 let thumb = view! {
-                    <img class="externalThumb" src=thumbnail.clone() alt="" loading="lazy" />
+                    <img class="externalThumb" src=thumbnail.clone() alt="" loading="lazy" referrerpolicy="no-referrer" />
                 };
                 match play.clone() {
                     Some(href) => view! {
@@ -2919,7 +3021,8 @@ fn card_thumb(href: &Option<String>, src: &str, label: &str, class: &'static str
     if src.is_empty() {
         return ().into_any();
     }
-    let thumb = view! { <img class=class src=src alt="" loading="lazy" /> };
+    let thumb =
+        view! { <img class=class src=src alt="" loading="lazy" referrerpolicy="no-referrer" /> };
     match href {
         Some(href) => view! {
             <a href=href.clone() aria-label=label.to_owned()>{thumb}</a>
@@ -3142,7 +3245,7 @@ pub fn ExternalChannelScreen(
                 </p>
             })}
             {(!https_url(&channel.avatar).is_empty()).then(|| view! {
-                <img class="externalAvatar" src=https_url(&channel.avatar) alt="" loading="lazy" />
+                <img class="externalAvatar" src=https_url(&channel.avatar) alt="" loading="lazy" referrerpolicy="no-referrer" />
             })}
             {channel.follower_count.map(|followers| view! {
                 <p class="externalFollowers">
@@ -3215,7 +3318,7 @@ pub fn ExternalPlaylistScreen(
             <h2>{heading.clone()}</h2>
             <p class="externalPlatform">{platform_name(&playlist.platform).to_owned()}</p>
             {(!https_url(&playlist.thumbnail).is_empty()).then(|| view! {
-                <img class="externalThumb" src=https_url(&playlist.thumbnail) alt="" loading="lazy" />
+                <img class="externalThumb" src=https_url(&playlist.thumbnail) alt="" loading="lazy" referrerpolicy="no-referrer" />
             })}
             {(!playlist.author.is_empty()).then(|| {
                 let author = playlist.author.clone();
@@ -3269,7 +3372,7 @@ pub fn ExternalCategoryScreen(
             <h2>{heading.clone()}</h2>
             <p class="externalPlatform">{platform_name(&category.platform).to_owned()}</p>
             {(!https_url(&category.thumbnail).is_empty()).then(|| view! {
-                <img class="externalThumb" src=https_url(&category.thumbnail) alt="" loading="lazy" />
+                <img class="externalThumb" src=https_url(&category.thumbnail) alt="" loading="lazy" referrerpolicy="no-referrer" />
             })}
             {category.viewer_count.map(|viewers| view! {
                 <p class="externalItemMeta">
@@ -3958,6 +4061,11 @@ pub fn ExternalMediaScreen(
     item: ExternalItem,
     #[prop(default = FeedStatus::Ready)] status: FeedStatus,
     #[prop(optional)] on_retry: Option<Callback<()>>,
+    // Plain web build (no Tauri shell): Bilibili videos play
+    // natively through the stream relay there, because the
+    // external player iframe shows a warning screen instead
+    // of the video for many of them.
+    #[prop(default = false)] plain_web: bool,
     // Route timestamp the load starts at, as the shell parsed it.
     #[prop(default = 0.0)] start_seconds: f64,
     // This build's hostname, which Twitch embeds require.
@@ -4061,6 +4169,46 @@ pub fn ExternalMediaScreen(
     let embed_playable =
         external_embed_plan(&item.platform, &item.url, &parent_host, start_seconds)
             != ExternalPlayback::Unsupported;
+    // Plain-web Bilibili: resolve pagelist then playurl once,
+    // and play the MP4 natively. The state carries the part
+    // title, duration, and poster the route URL alone cannot
+    // name, so the page shows them from the first load.
+    let bilibili_web = plain_web.then(|| bilibili_bvid(&item.url)).flatten();
+    let (bilibili_state, set_bilibili_state) =
+        signal::<Option<Result<(BilibiliPart, String), String>>>(None);
+    if let Some(bvid) = bilibili_web.clone() {
+        let started = StoredValue::new(false);
+        Effect::new(move |_| {
+            if started.get_value() {
+                return;
+            }
+            started.set_value(true);
+            let bvid = bvid.clone();
+            fetch_external_shell_get(
+                bilibili_pagelist_url(&bvid),
+                Box::new(move |result| {
+                    let part = match result.and_then(|doc| bilibili_part(&doc)) {
+                        Ok(part) => part,
+                        Err(message) => {
+                            set_bilibili_state.set(Some(Err(message)));
+                            return;
+                        }
+                    };
+                    let cid = part.cid;
+                    fetch_external_shell_get(
+                        bilibili_playurl_url(&bvid, cid),
+                        Box::new(move |result| {
+                            set_bilibili_state.set(Some(
+                                result
+                                    .and_then(|doc| bilibili_stream_url(&doc))
+                                    .map(|url| (part, bilibili_stream_relay_url(&url))),
+                            ));
+                        }),
+                    );
+                }),
+            );
+        });
+    }
     let embed_item = item.clone();
     let embed_parent_host = parent_host.clone();
     let mount_video_id = video_id.clone();
@@ -4279,10 +4427,13 @@ pub fn ExternalMediaScreen(
     };
     view! {
         <section class="externalMediaPage" aria-busy=busy>
-            <h2>{heading.clone()}</h2>
+            <h2>{move || match bilibili_state.get() {
+                Some(Ok((part, _))) if !part.title.is_empty() => part.title.clone(),
+                _ => heading.clone(),
+            }}</h2>
             <p class="externalPlatform">{platform_name(&item.platform).to_owned()}</p>
             {(!embed_playable && !https_url(&item.thumbnail).is_empty()).then(|| view! {
-                <img class="externalThumb" src=https_url(&item.thumbnail) alt="" loading="lazy" />
+                <img class="externalThumb" src=https_url(&item.thumbnail) alt="" loading="lazy" referrerpolicy="no-referrer" />
             })}
             {(!item.author.is_empty()).then(|| {
                 let author = item.author.clone();
@@ -4307,7 +4458,39 @@ pub fn ExternalMediaScreen(
             {(status == FeedStatus::Ready && item.url.is_empty()).then(|| view! {
                 <p class="externalEmpty" role="status">{empty_text()}</p>
             })}
-            {(status == FeedStatus::Ready && !item.url.is_empty() && embed_playable).then(|| view! {
+            {(status == FeedStatus::Ready && bilibili_web.is_some()).then(|| view! {
+                <div class="externalEmbed">
+                    {move || match bilibili_state.get() {
+                        None => view! {
+                            <p class="externalStatus" role="status">
+                                {tr("Global.Loading", "Loading…")}
+                            </p>
+                        }
+                        .into_any(),
+                        Some(Err(message)) => view! {
+                            <p class="externalEmbedError" role="alert">{message}</p>
+                        }
+                        .into_any(),
+                        Some(Ok((part, src))) => view! {
+                            <video
+                                class="externalEmbedVideo"
+                                src=src
+                                poster=(!part.poster.is_empty()).then(|| part.poster.clone())
+                                style="aspect-ratio:16/9;width:100%;background:#000"
+                                controls=true
+                                playsinline=true
+                                preload="metadata"
+                            ></video>
+                            {part.duration_seconds.map(|duration| view! {
+                                <p class="externalItemMeta">{format_duration(duration)}</p>
+                            })}
+                        }
+                        .into_any(),
+                    }}
+                    {original_link(&item.url, &item.platform)}
+                </div>
+            })}
+            {(status == FeedStatus::Ready && !item.url.is_empty() && embed_playable && bilibili_web.is_none()).then(|| view! {
                 <ExternalEmbed
                     item=embed_item.clone()
                     parent_host=embed_parent_host.clone()
@@ -5768,7 +5951,7 @@ pub fn TwitchRewardsPanel(
                             view! {
                                 <li class="twitchReward">
                                     {reward.image.as_deref().map(https_url).filter(|src| !src.is_empty()).map(|src| view! {
-                                        <img class="twitchRewardImage" src=src alt="" loading="lazy" />
+                                        <img class="twitchRewardImage" src=src alt="" loading="lazy" referrerpolicy="no-referrer" />
                                     })}
                                     <span class="twitchRewardTitle">{title}</span>
                                     {(!reward.prompt.is_empty()).then(|| view! {
@@ -7208,6 +7391,39 @@ mod tests {
         );
         let missing = bilibili_relay_document(404, "<!DOCTYPE html>").unwrap_err();
         assert!(missing.contains("proxy is not deployed"), "{missing}");
+        // Web playback: BV id, pagelist part, playurl MP4 on a
+        // CDN host the stream relay forwards, nothing else.
+        assert_eq!(
+            bilibili_bvid("https://www.bilibili.com/video/BV1xx411c7mD").as_deref(),
+            Some("BV1xx411c7mD")
+        );
+        assert_eq!(bilibili_bvid("https://live.bilibili.com/12345"), None);
+        let part = bilibili_part(&json!({
+            "code": 0,
+            "data": [{ "cid": 42, "part": "Title", "duration": 129,
+                       "first_frame": "http://i2.hdslb.com/bfs/x.jpg" }]
+        }))
+        .unwrap();
+        assert_eq!(part.cid, 42);
+        assert_eq!(part.duration_seconds, Some(129));
+        assert!(part.poster.starts_with("https://i2.hdslb.com/"));
+        assert_eq!(
+            bilibili_stream_url(&json!({
+                "code": 0,
+                "data": { "durl": [{ "url": "https://upos-hz-mirrorakam.akamaized.net/upgcxcode/x.mp4?e=1" }] }
+            }))
+            .unwrap(),
+            "https://upos-hz-mirrorakam.akamaized.net/upgcxcode/x.mp4?e=1"
+        );
+        assert!(bilibili_stream_url(&json!({
+            "code": 0,
+            "data": { "durl": [{ "url": "https://evil.example/x.mp4" }] }
+        }))
+        .is_err());
+        assert!(
+            bilibili_stream_relay_url("https://a.bilivideo.com/x.mp4?e=1")
+                .starts_with("/bilibili-stream?url=https%3A%2F%2F")
+        );
         // Only the two anonymous Odysee methods are relayed.
         assert_eq!(
             odysee_relay_url("https://api.na-backend.odysee.com/api/v1/proxy?m=claim_search")

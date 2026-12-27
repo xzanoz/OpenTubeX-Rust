@@ -1178,6 +1178,98 @@ input[type="checkbox"], input[type="radio"] {
   .externalLoadMore { width: 100%; }
 }
 
+/* External platform home/media: the same card grid as the
+   YouTube feeds, so a platform list reads as videos with
+   thumbnails instead of bare titles. */
+.externalHomePage, .externalMediaPage {
+  max-width: 1600px;
+  margin: 0 auto;
+}
+
+.externalHomeSearch {
+  display: flex;
+  gap: 8px;
+  margin: 12px 0 20px;
+  max-width: 640px;
+}
+
+.externalHomeSearch input {
+  flex: 1;
+  min-width: 0;
+  min-height: 44px;
+  padding: 0.5em 0.9em;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-raised);
+  color: var(--text);
+  font: inherit;
+}
+
+.externalItemList, .externalEpisodeList {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 260px), 1fr));
+  gap: 20px 16px;
+}
+
+.externalItemCard {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.externalThumb {
+  width: 100%;
+  aspect-ratio: 16 / 9;
+  object-fit: cover;
+  border-radius: var(--radius);
+  background: var(--bg-hover);
+  display: block;
+}
+
+.externalAvatar {
+  width: 72px;
+  height: 72px;
+  border-radius: 50%;
+  object-fit: cover;
+  background: var(--bg-hover);
+  display: block;
+}
+
+.externalItemTitle {
+  font-size: 0.98rem;
+  font-weight: 600;
+  margin: 6px 0 2px;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+}
+
+.externalItemTitle a { color: inherit; text-decoration: none; }
+.externalItemTitle a:hover { color: var(--accent); }
+
+.externalItemAuthor, .externalItemMeta, .externalItemCategory,
+.externalPlatform, .externalHomeMode {
+  color: var(--text-muted);
+  font-size: 0.875rem;
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.externalItemAuthor a, .externalItemCategory a {
+  color: inherit;
+  text-decoration: none;
+}
+
+.externalEmbed { max-width: 960px; margin: 12px 0; }
+.externalEmbedFrame, .externalEmbedVideo { border-radius: var(--radius); display: block; }
+.externalEmbedError { color: var(--error); }
+
 /* Cast picker and remote controls: a raised panel like the
    other cards, device rows and transport buttons at phone
    touch size, rows that wrap instead of overflowing, and a

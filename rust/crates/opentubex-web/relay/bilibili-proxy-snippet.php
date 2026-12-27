@@ -27,6 +27,9 @@ function nazuaf_bilibili_proxy($request) {
             '/x/series/archives',
             '/x/polymer/web-space/seasons_series_list',
             '/x/space/fav/season/list',
+            '/x/web-interface/view',
+            '/x/player/playurl',
+            '/x/player/pagelist',
         ),
         'app.bilibili.com' => array(
             '/x/v2/search',
