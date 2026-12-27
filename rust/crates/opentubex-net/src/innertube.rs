@@ -601,6 +601,52 @@ fn clean_token(value: Option<&str>) -> Option<&str> {
         .filter(|text| !text.is_empty() && text.len() <= MAX_TOKEN_BYTES)
 }
 
+/// Whether a stream/manifest/caption URL may carry the PO token
+/// as `pot`: https on a googlevideo/youtube host, no userinfo,
+/// no non-443 port. These URLs come from the player response or
+/// the bridge decipher, so a hostile or broken one must not
+/// receive the token the way an unchecked SABR redirect would
+/// (see `sabr::validate_sabr_url`); the URL itself is returned
+/// unchanged, only the token is withheld.
+fn po_token_target(url: &str) -> bool {
+    if url
+        .bytes()
+        .any(|byte| byte <= b' ' || byte == b'\\' || byte == 0x7f)
+    {
+        return false;
+    }
+    let Some(rest) = url
+        .get(..8)
+        .filter(|scheme| scheme.eq_ignore_ascii_case("https://"))
+        .map(|_| &url[8..])
+    else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    if authority.is_empty() || authority.contains('@') || authority.contains('[') {
+        return false;
+    }
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((host, port)) => (host, Some(port)),
+        None => (authority, None),
+    };
+    if port.is_some_and(|port| port != "443") || host.len() > 253 {
+        return false;
+    }
+    let host = host.to_ascii_lowercase();
+    host.split('.').all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+    }) && ["googlevideo.com", "youtube.com", "youtube-nocookie.com"]
+        .iter()
+        .any(|domain| host == *domain || host.ends_with(&format!(".{domain}")))
+}
+
 /// Set or remove query parameters on a stream/caption/manifest URL,
 /// mirroring `URLSearchParams.set/delete` in `local.js`: existing
 /// parameters keep their order and encoding, a replaced key keeps its
@@ -890,10 +936,12 @@ impl Format {
     /// unchanged rather than claiming attestation.
     pub fn url_with_po_token(&self, po_token: Option<&str>) -> Option<String> {
         let url = self.url.as_ref()?;
-        Some(match clean_token(po_token) {
-            Some(token) => with_query_params(url, &[("pot", Some(token))]),
-            None => url.clone(),
-        })
+        Some(
+            match clean_token(po_token).filter(|_| po_token_target(url)) {
+                Some(token) => with_query_params(url, &[("pot", Some(token))]),
+                None => url.clone(),
+            },
+        )
     }
 
     pub fn is_audio_only(&self) -> bool {
@@ -944,7 +992,7 @@ impl StreamingData {
     pub fn dash_manifest_url_with_po_token(&self, po_token: Option<&str>) -> Option<String> {
         let url = self.dash_manifest_url.as_ref()?;
         let mut params = vec![("mpd_version", Some("7"))];
-        if let Some(token) = clean_token(po_token) {
+        if let Some(token) = clean_token(po_token).filter(|_| po_token_target(url)) {
             params.insert(0, ("pot", Some(token)));
         }
         Some(with_query_params(url, &params))
@@ -952,10 +1000,12 @@ impl StreamingData {
 
     pub fn hls_manifest_url_with_po_token(&self, po_token: Option<&str>) -> Option<String> {
         let url = self.hls_manifest_url.as_ref()?;
-        Some(match clean_token(po_token) {
-            Some(token) => with_query_params(url, &[("pot", Some(token))]),
-            None => url.clone(),
-        })
+        Some(
+            match clean_token(po_token).filter(|_| po_token_target(url)) {
+                Some(token) => with_query_params(url, &[("pot", Some(token))]),
+                None => url.clone(),
+            },
+        )
     }
 }
 
@@ -1019,7 +1069,7 @@ impl CaptionTrack {
     /// app does not want).
     pub fn url_with_po_token(&self, po_token: Option<&str>, client_name: &str) -> String {
         let mut params: Vec<(&str, Option<&str>)> = Vec::new();
-        if let Some(token) = clean_token(po_token) {
+        if let Some(token) = clean_token(po_token).filter(|_| po_token_target(&self.base_url)) {
             params.push(("potc", Some("1")));
             params.push(("pot", Some(token)));
         }
@@ -2771,13 +2821,13 @@ mod tests {
         let mut raw = sabr_player_fixture(0);
         raw["streamingData"]["formats"] = json!([
             { "itag": 18, "mimeType": "video/mp4",
-              "url": "https://rr.example/v18?pot=old&x=1#frag" },
-            { "itag": 140, "mimeType": "audio/mp4", "cipher": "s=abc&url=https://rr.example/a" }
+              "url": "https://rr1---sn-abc.googlevideo.com/v18?pot=old&x=1#frag" },
+            { "itag": 140, "mimeType": "audio/mp4", "cipher": "s=abc&url=https://rr1---sn-abc.googlevideo.com/a" }
         ]);
         raw["streamingData"]["dashManifestUrl"] =
-            json!("https://rr.example/api/manifest/dash/id/1");
+            json!("https://rr1---sn-abc.googlevideo.com/api/manifest/dash/id/1");
         raw["streamingData"]["hlsManifestUrl"] =
-            json!("https://rr.example/api/manifest/hls_variant/id/1/playlist/index.m3u8");
+            json!("https://rr1---sn-abc.googlevideo.com/api/manifest/hls_variant/id/1/playlist/index.m3u8");
         raw["captions"]["playerCaptionsTracklistRenderer"]["captionTracks"][0]["baseUrl"] =
             json!("https://www.youtube.com/api/timedtext?v=jNQXAC9IVRw&xosf=1&lang=en");
         let info = parse_player_response(&raw).unwrap();
@@ -2791,25 +2841,25 @@ mod tests {
         assert!(!info.retry_with_po_token(false));
         assert_eq!(
             info.formats[0].url_with_po_token(Some("tok/en")).as_deref(),
-            Some("https://rr.example/v18?pot=tok%2Fen&x=1#frag")
+            Some("https://rr1---sn-abc.googlevideo.com/v18?pot=tok%2Fen&x=1#frag")
         );
         assert_eq!(
             info.formats[0].url_with_po_token(Some(" ")).as_deref(),
-            Some("https://rr.example/v18?pot=old&x=1#frag")
+            Some("https://rr1---sn-abc.googlevideo.com/v18?pot=old&x=1#frag")
         );
         assert_eq!(info.formats[1].url_with_po_token(Some("token-1")), None);
         assert_eq!(
             info.streaming
                 .dash_manifest_url_with_po_token(Some("token-1"))
                 .as_deref(),
-            Some("https://rr.example/api/manifest/dash/id/1?pot=token-1&mpd_version=7")
+            Some("https://rr1---sn-abc.googlevideo.com/api/manifest/dash/id/1?pot=token-1&mpd_version=7")
         );
         assert_eq!(
             info.streaming
                 .hls_manifest_url_with_po_token(Some("token-1"))
                 .as_deref(),
             Some(
-                "https://rr.example/api/manifest/hls_variant/id/1/playlist/index.m3u8?pot=token-1"
+                "https://rr1---sn-abc.googlevideo.com/api/manifest/hls_variant/id/1/playlist/index.m3u8?pot=token-1"
             )
         );
         assert_eq!(
@@ -2819,6 +2869,49 @@ mod tests {
         assert_eq!(
             info.captions[0].url_with_po_token(None, "WEB"),
             "https://www.youtube.com/api/timedtext?v=jNQXAC9IVRw&lang=en&c=WEB"
+        );
+
+        // The token rides only to an https googlevideo/youtube
+        // host: a plaintext, off-allowlist, userinfo-bearing, or
+        // suffix-spoofed URL from the response (or a hand-built
+        // struct) comes back unchanged, never with `pot` attached.
+        let mut format = info.formats[0].clone();
+        for url in [
+            "http://rr1---sn-abc.googlevideo.com/v18",
+            "https://evil.example/v18",
+            "https://rr1.googlevideo.com.evil.example/v18",
+            "https://evilgooglevideo.com/v18",
+            "https://user@rr1---sn-abc.googlevideo.com/v18",
+            "https://rr1---sn-abc.googlevideo.com:8443/v18",
+            "https://rr1---sn-abc.googlevideo.com\\@evil.example/v18",
+        ] {
+            format.url = Some(url.into());
+            assert_eq!(
+                format.url_with_po_token(Some("token-1")).as_deref(),
+                Some(url),
+                "{url}"
+            );
+        }
+        let mut streaming = info.streaming.clone();
+        streaming.dash_manifest_url = Some("https://evil.example/api/manifest/dash/id/1".into());
+        streaming.hls_manifest_url = Some("https://evil.example/live.m3u8".into());
+        assert_eq!(
+            streaming
+                .dash_manifest_url_with_po_token(Some("token-1"))
+                .as_deref(),
+            Some("https://evil.example/api/manifest/dash/id/1?mpd_version=7")
+        );
+        assert_eq!(
+            streaming
+                .hls_manifest_url_with_po_token(Some("token-1"))
+                .as_deref(),
+            Some("https://evil.example/live.m3u8")
+        );
+        let mut caption = info.captions[0].clone();
+        caption.base_url = "https://evil.example/api/timedtext?v=x&xosf=1".into();
+        assert_eq!(
+            caption.url_with_po_token(Some("token-1"), "WEB"),
+            "https://evil.example/api/timedtext?v=x&c=WEB"
         );
     }
 

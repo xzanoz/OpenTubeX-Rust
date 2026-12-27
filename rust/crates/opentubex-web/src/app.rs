@@ -15871,11 +15871,19 @@ pub fn AppShell(#[prop(optional)] data: Option<AppData>) -> impl IntoView {
                 tab_limit_reached.set(true);
                 return;
             }
-            if let Some(id) = reopen_tab(&mut open, &mut closed) {
-                tab_limit_reached.set(false);
-                tabs.set(open);
-                closed_tabs.set(closed);
-                activate_tab.run(id);
+            match reopen_tab(&mut open, &mut closed) {
+                Some(id) => {
+                    tab_limit_reached.set(false);
+                    tabs.set(open);
+                    closed_tabs.set(closed);
+                    activate_tab.run(id);
+                }
+                // Nothing reopenable: reopen_tab popped the
+                // incognito/unknown-hash entries, and storing
+                // the pruned stack keeps the next click from
+                // silently repeating this one instead of
+                // falling through to the saved session below.
+                None => closed_tabs.set(closed),
             }
             return;
         }
@@ -15903,13 +15911,20 @@ pub fn AppShell(#[prop(optional)] data: Option<AppData>) -> impl IntoView {
                     // session in like RestoreSession instead of
                     // replacing the strip, which would drop
                     // every open tab (incognito included).
+                    let open = tabs.get_untracked();
+                    let total = saved.len() + open.len();
                     let (merged, merged_active) = merge_open_tabs(
                         saved,
                         &saved_closed,
-                        tabs.get_untracked(),
+                        open,
                         &active_tab.get_untracked(),
                         false,
                     );
+                    // No duplicate reuse here, so a shorter
+                    // merge only means the cap trimmed saved
+                    // tabs; the banner says so instead of the
+                    // trim passing silently.
+                    tab_limit_reached.set(merged.len() < total);
                     tabs.set(merged);
                     closed_tabs.set(saved_closed);
                     activate_tab.run(merged_active);
@@ -16274,13 +16289,20 @@ pub fn AppShell(#[prop(optional)] data: Option<AppData>) -> impl IntoView {
                         // Merge, never replace: restoring must not
                         // drop open tabs (incognito included,
                         // duplicates included).
+                        let open = tabs.get_untracked();
+                        let total = saved.len() + open.len();
                         let (merged, merged_active) = merge_open_tabs(
                             saved,
                             &saved_closed,
-                            tabs.get_untracked(),
+                            open,
                             &active_tab.get_untracked(),
                             false,
                         );
+                        // No duplicate reuse here, so a shorter
+                        // merge only means the cap trimmed saved
+                        // tabs; the banner says so instead of
+                        // the trim passing silently.
+                        tab_limit_reached.set(merged.len() < total);
                         let _ = active;
                         tabs.set(merged);
                         closed_tabs.set(saved_closed);
@@ -19211,6 +19233,31 @@ mod tests {
         let mut stack = vec![tab("gone".into(), watch.clone(), false)];
         assert_eq!(reopen_tab(&mut tabs, &mut stack), None);
         assert_eq!(stack.len(), 1);
+        // A stack of only incognito/unknown-hash entries
+        // pops to empty and reopens nothing; the caller
+        // stores that pruned stack so the next click falls
+        // through instead of repeating this one.
+        let mut strip = vec![tab("main".into(), home.clone(), false)];
+        let mut stack = vec![
+            tab("secret".into(), watch.clone(), true),
+            tab("junk".into(), Destination::Unknown("#/nope".into()), false),
+        ];
+        assert_eq!(reopen_tab(&mut strip, &mut stack), None);
+        assert!(stack.is_empty());
+        assert_eq!(strip.len(), 1);
+        // Merging a full saved strip with an open tab trims
+        // to the cap and keeps the active tab; the reopen
+        // and RestoreSession callers compare lengths to
+        // banner that trim.
+        let (merged, merged_active) = merge_open_tabs(
+            tabs.clone(),
+            &[],
+            vec![tab("open".into(), watch.clone(), false)],
+            "open",
+            false,
+        );
+        assert_eq!(merged.len(), MAX_SESSION_TABS);
+        assert_eq!(merged_active, "open");
         // Saving caps at the same bound and keeps the active
         // tab even when it sits past the tail cut.
         let last = format!("t{}", MAX_SESSION_TABS - 1);
