@@ -1657,10 +1657,13 @@ fn external_fetch_body_bytes(status: u16, body: Vec<u8>) -> Result<(u16, String)
     Ok((status, String::from_utf8_lossy(&body).into_owned()))
 }
 
-/// The two platforms whose planned GETs cannot run as a plain
+/// The platforms whose planned GETs cannot run as a plain
 /// webview fetch: SoundCloud's api-v2 needs the web app's
-/// `client_id`, which only the shell scrapes
-/// (`soundcloud_client_id` in `rust/shell/src/soundcloud.rs`), and
+/// `client_id` and sends no CORS headers at all, so the shell
+/// scrapes the ID (`soundcloud_client_id` in
+/// `rust/shell/src/soundcloud.rs`) and the plain web build goes
+/// through the same-origin relay in
+/// `rust/crates/opentubex-web/relay/soundcloud-relay.js`;
 /// Bilibili's APIs reject a foreign origin, which only the shell
 /// proxy avoids (`bilibili_fetch` in
 /// `rust/shell/src/bilibili_proxy.rs`).
@@ -1769,22 +1772,67 @@ pub fn bilibili_shell_document(answer: &Value) -> Result<Value, String> {
 /// One SoundCloud api-v2 answer as a document, mirroring `api()`
 /// in soundcloud.js: 404 is `null` (the folder names the missing
 /// channel or playlist), another failure status is the HTTP
-/// error, a success body must be JSON. On the plain web a
-/// 401/403 also says why: without the shell there is no client
-/// ID to send, so retrying in the browser cannot fix it.
+/// error, a success body must be JSON.
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
-fn soundcloud_document(status: u16, body: &str, plain_web: bool) -> Result<Value, String> {
+fn soundcloud_document(status: u16, body: &str) -> Result<Value, String> {
     match status {
         404 => Ok(Value::Null),
-        401 | 403 if plain_web => Err(format!(
-            "SoundCloud returned HTTP {status}. The plain web build \
-             cannot read SoundCloud's client ID; this page needs the \
-             Tauri shell."
-        )),
         _ if (200..300).contains(&status) => {
             serde_json::from_str(body).map_err(|_| "SoundCloud returned invalid JSON".to_owned())
         }
         _ => Err(format!("SoundCloud returned HTTP {status}")),
+    }
+}
+
+/// The same-origin relay address for one planned SoundCloud
+/// api-v2 GET, or `None` for anything else. api-v2 sends no CORS
+/// headers, so a browser fetch to it is rejected before the
+/// status is even readable; the relay
+/// (`relay/soundcloud-relay.js`, deployed on the web host)
+/// scrapes the client ID and forwards the GET server-side. Any
+/// baked-in `client_id` and the fragment stay behind: the relay
+/// supplies its own ID.
+pub fn soundcloud_relay_url(url: &str) -> Option<String> {
+    if shell_fetch_platform(url) != Some(ShellFetchPlatform::SoundCloud) {
+        return None;
+    }
+    let page = site_page(url, false, |_| true)?;
+    let pairs: Vec<&str> = page
+        .query
+        .split('&')
+        .filter(|pair| {
+            !pair.is_empty()
+                && !percent_decode_strict(pair.split('=').next().unwrap_or_default())
+                    .is_some_and(|key| key.eq_ignore_ascii_case("client_id"))
+        })
+        .collect();
+    let query = if pairs.is_empty() {
+        String::new()
+    } else {
+        format!("?{}", pairs.join("&"))
+    };
+    Some(format!("/soundcloud-api{}{query}", page.pathname))
+}
+
+/// One relay answer as a document. The relay passes api-v2's
+/// JSON through, so a non-JSON body means the relay itself is
+/// not deployed on this host (the static host answered its own
+/// 404 page) and must not read as SoundCloud's `null`. A
+/// 401/403 through the relay means its client-ID scrape failed,
+/// which a browser retry cannot fix either.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+fn soundcloud_relay_document(status: u16, body: &str) -> Result<Value, String> {
+    let trimmed = body.trim_start();
+    if !trimmed.starts_with('{') && !trimmed.starts_with('[') {
+        return Err("SoundCloud is not reachable from this web deployment: \
+             its same-origin relay is not deployed here."
+            .to_owned());
+    }
+    match status {
+        401 | 403 => Err(format!(
+            "SoundCloud returned HTTP {status} through this site's relay."
+        )),
+        _ => soundcloud_document(status, body),
     }
 }
 
@@ -1865,10 +1913,12 @@ pub fn rumble_fetch_step(answer: &Value, challenge_retried: bool) -> RumbleFetch
 /// as `rejected` and retries, like `api()` in soundcloud.js, and
 /// Rumble goes through `rumble_fetch`, opening the challenge
 /// window and retrying once when the answer is challenged. On
-/// the plain web there is no shell to ask, so the GET runs
-/// directly and its real failure is the answer, named as a
-/// plain-web limit where the shell is what is missing; nothing
-/// reports success the platform did not give.
+/// the plain web there is no shell to ask: SoundCloud goes
+/// through the same-origin relay (api-v2 sends no CORS
+/// headers), while Bilibili and Rumble run directly and their
+/// real failure is the answer, named as a plain-web limit
+/// where the shell is what is missing; nothing reports success
+/// the platform did not give.
 pub fn fetch_external_shell_get(url: String, done: ExternalFetchDone) -> bool {
     let Some(platform) = shell_fetch_platform(&url) else {
         return false;
@@ -1896,8 +1946,9 @@ mod shell_fetch {
     use super::{
         bilibili_body_document, bilibili_shell_document, external_fetch_body,
         external_fetch_body_bytes, external_fetch_chunk, external_fetch_declared_too_large,
-        rumble_fetch_step, soundcloud_document, soundcloud_url_with_client_id, ExternalFetchDone,
-        RumbleFetchStep, ShellFetchPlatform, MAX_EXTERNAL_FETCH_BYTES,
+        rumble_fetch_step, soundcloud_document, soundcloud_relay_document, soundcloud_relay_url,
+        soundcloud_url_with_client_id, ExternalFetchDone, RumbleFetchStep, ShellFetchPlatform,
+        MAX_EXTERNAL_FETCH_BYTES,
     };
     use leptos::web_sys::js_sys::{Function, Reflect, Uint8Array, JSON};
     use serde_json::{json, Value};
@@ -2208,14 +2259,21 @@ mod shell_fetch {
             }
             (ShellFetchPlatform::SoundCloud, true) => soundcloud_attempt(url, None, done),
             (ShellFetchPlatform::SoundCloud, false) => {
+                // api-v2 sends no CORS headers, so the browser
+                // cannot call it directly even with a client ID;
+                // the same-origin relay scrapes the ID and
+                // forwards the GET server-side.
+                let Some(relay) = soundcloud_relay_url(&url) else {
+                    done(Err("SoundCloud request is not relayable".to_owned()));
+                    return;
+                };
                 fetch_text(
-                    url,
+                    relay,
                     Box::new(move |result| {
                         done(match result {
-                            Ok((status, body)) => soundcloud_document(status, &body, true),
-                            Err(_) => Err("SoundCloud could not be reached from the \
-                                 plain web build; this page needs the \
-                                 Tauri shell."
+                            Ok((status, body)) => soundcloud_relay_document(status, &body),
+                            Err(_) => Err("SoundCloud could not be reached through \
+                                 this site's relay."
                                 .to_owned()),
                         })
                     }),
@@ -2284,7 +2342,7 @@ mod shell_fetch {
                         Ok((401 | 403, _)) if !retried => {
                             soundcloud_attempt(url, Some(client_id), done)
                         }
-                        Ok((status, body)) => done(soundcloud_document(status, &body, false)),
+                        Ok((status, body)) => done(soundcloud_document(status, &body)),
                         Err(_) => done(Err("SoundCloud request failed".to_owned())),
                     }),
                 );
@@ -6808,25 +6866,69 @@ mod tests {
     #[test]
     fn soundcloud_answer_mirrors_the_js_api_helper() {
         assert_eq!(
-            soundcloud_document(200, "{\"id\":1}", false),
+            soundcloud_document(200, "{\"id\":1}"),
             Ok(json!({ "id": 1 }))
         );
-        assert_eq!(soundcloud_document(404, "", false), Ok(Value::Null));
+        assert_eq!(soundcloud_document(404, ""), Ok(Value::Null));
         assert_eq!(
-            soundcloud_document(500, "", false),
+            soundcloud_document(500, ""),
             Err("SoundCloud returned HTTP 500".to_owned())
         );
-        assert!(soundcloud_document(200, "not json", false).is_err());
-        // Plain web 401 names the missing shell instead of
-        // pretending a browser retry can fix it.
-        let plain = soundcloud_document(401, "", true).unwrap_err();
-        assert!(
-            plain.contains("HTTP 401") && plain.contains("Tauri shell"),
-            "{plain}"
+        assert!(soundcloud_document(200, "not json").is_err());
+        assert_eq!(
+            soundcloud_document(403, ""),
+            Err("SoundCloud returned HTTP 403".to_owned())
+        );
+    }
+
+    #[test]
+    fn soundcloud_plain_web_goes_through_the_same_origin_relay() {
+        assert_eq!(
+            soundcloud_relay_url(
+                "https://api-v2.soundcloud.com/mixed-selections?limit=20&linked_partitioning=1"
+            )
+            .as_deref(),
+            Some("/soundcloud-api/mixed-selections?limit=20&linked_partitioning=1")
+        );
+        // A baked-in client ID and the fragment stay behind; the
+        // relay supplies its own ID.
+        assert_eq!(
+            soundcloud_relay_url(
+                "https://api-v2.soundcloud.com/search/tracks?q=lofi&client_id=old#frag"
+            )
+            .as_deref(),
+            Some("/soundcloud-api/search/tracks?q=lofi")
         );
         assert_eq!(
-            soundcloud_document(403, "", false),
-            Err("SoundCloud returned HTTP 403".to_owned())
+            soundcloud_relay_url("https://api-v2.soundcloud.com/playlists/9").as_deref(),
+            Some("/soundcloud-api/playlists/9")
+        );
+        // Anything that is not an api-v2 address is not relayed.
+        for url in [
+            "https://soundcloud.com/artist",
+            "https://api-v2.soundcloud.com.evil.example/charts",
+            "http://api-v2.soundcloud.com/charts",
+        ] {
+            assert_eq!(soundcloud_relay_url(url), None, "{url}");
+        }
+        // Relay JSON passes through, including api-v2's 404.
+        assert_eq!(
+            soundcloud_relay_document(200, "{\"collection\":[]}"),
+            Ok(json!({ "collection": [] }))
+        );
+        assert_eq!(
+            soundcloud_relay_document(404, "{\"errors\":[]}"),
+            Ok(Value::Null)
+        );
+        // A static host's HTML 404 means no relay is deployed
+        // here; it must not read as SoundCloud's null.
+        let missing = soundcloud_relay_document(404, "<!DOCTYPE html>").unwrap_err();
+        assert!(missing.contains("relay is not deployed"), "{missing}");
+        // A relayed 401 names the relay, whose scrape failed.
+        let rejected = soundcloud_relay_document(401, "{\"errors\":[]}").unwrap_err();
+        assert!(
+            rejected.contains("HTTP 401") && rejected.contains("relay"),
+            "{rejected}"
         );
     }
 
