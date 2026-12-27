@@ -4902,9 +4902,7 @@ impl PendingSyncDeletions {
         registered: impl FnOnce() -> bool,
     ) -> bool {
         let confirmed = match self.slots.get(label) {
-            Some(slot) if slot.generation == generation => {
-                slot.prompt.is_none() || registered()
-            }
+            Some(slot) if slot.generation == generation => slot.prompt.is_none() || registered(),
             _ => false,
         };
         if !confirmed {
@@ -5004,12 +5002,13 @@ fn deliver_sync_deletion(app: &tauri::AppHandle, label: &str, prompt: &Value) ->
     // generation still waits in a live window before
     // reporting the delivery, so the merge re-raises the
     // review instead of waiting on one that is gone.
-    match state.pending_sync_deletions.lock() {
+    let confirmed = match state.pending_sync_deletions.lock() {
         Ok(mut pending) => pending.confirm_delivered(label, generation, || {
             app.get_webview_window(label).is_some()
         }),
         Err(_) => false,
-    }
+    };
+    confirmed
 }
 
 /// The persisted record of one deletion-review decision, or
@@ -5115,8 +5114,7 @@ fn sync_deletion_resolve(
         &choice,
         decided_at,
         |decision| {
-            std::fs::write(&tmp, decision.to_string())
-                .and_then(|()| std::fs::rename(&tmp, &path))
+            std::fs::write(&tmp, decision.to_string()).and_then(|()| std::fs::rename(&tmp, &path))
         },
         || app.get_webview_window(window.label()).is_some(),
     )
@@ -5998,24 +5996,12 @@ mod tests {
 
         // A malformed choice does not consume the prompt, and
         // a window with nothing pending cannot resolve.
-        assert!(resolve_sync_deletion(
-            &pending,
-            "window-1",
-            "Keep",
-            42,
-            |_| Ok(()),
-            || true
-        )
-        .is_err());
-        assert!(resolve_sync_deletion(
-            &pending,
-            "window-2",
-            "keep",
-            42,
-            |_| Ok(()),
-            || true
-        )
-        .is_err());
+        assert!(
+            resolve_sync_deletion(&pending, "window-1", "Keep", 42, |_| Ok(()), || true).is_err()
+        );
+        assert!(
+            resolve_sync_deletion(&pending, "window-2", "keep", 42, |_| Ok(()), || true).is_err()
+        );
 
         // During the decision write the pending lock is held,
         // so no newer prompt can queue into the taken slot,
