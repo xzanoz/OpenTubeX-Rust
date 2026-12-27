@@ -3459,16 +3459,20 @@ fn run_part(
             return (false, vec![message]);
         }
     };
+    // Register the pid and act on a pause or cancel that
+    // landed before it was known, all under the pids lock:
+    // pause/resume signalling holds the same lock, so a
+    // resume's CONT cannot slip in before this STOP and
+    // leave the part stopped with the paused flag cleared.
     if let Ok(mut slot) = job.pids.lock() {
         slot.push(child.id());
-    }
-    // A pause or cancel that landed before the pid was known.
-    if job.paused.load(Ordering::Relaxed) {
-        signal_tree_named(child.id(), "STOP");
-    }
-    if job.cancel.load(Ordering::Relaxed) {
-        signal_tree_named(child.id(), "CONT");
-        signal_tree(child.id(), false);
+        if job.paused.load(Ordering::Relaxed) {
+            signal_tree_named(child.id(), "STOP");
+        }
+        if job.cancel.load(Ordering::Relaxed) {
+            signal_tree_named(child.id(), "CONT");
+            signal_tree(child.id(), false);
+        }
     }
     let (sender, receiver) = std::sync::mpsc::sync_channel::<Line>(MAX_BUFFERED_OUTPUT_LINES);
     if let Some(stdout) = child.stdout.take() {
@@ -4250,7 +4254,14 @@ fn resume_in(registry: &Arc<Registry>, id: u64) -> bool {
                     return false;
                 }
             }
-            "pausing" => {}
+            "pausing" => {
+                // The pause may already have stopped the parts
+                // before this resume cleared the mark; continue
+                // them, or they stay stopped under a downloading
+                // status. No pids yet is fine: the worker checks
+                // the cleared paused flag when it registers.
+                job.signal_parts("CONT");
+            }
             _ => return false,
         }
         job.paused.store(false, Ordering::Relaxed);
