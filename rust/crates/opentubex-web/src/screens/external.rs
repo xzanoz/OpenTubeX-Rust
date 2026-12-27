@@ -3851,6 +3851,57 @@ pub fn peertube_load(
     Ok((player, command))
 }
 
+/// The video id a Dailymotion page names, or `None` for
+/// anything else. The embed needs the site owner's Player ID
+/// and answers 403 without one (verified 28 Dec 2026), so the
+/// plain web plays the HLS master a small proxy on the
+/// nazuaf.com hosting fetches from the public player metadata
+/// (`relay/dailymotion-proxy-snippet.php`); the manifest
+/// director refuses this site's own egress, and dmcdn variant
+/// playlists ride the same-origin stream relay.
+pub fn dailymotion_video_id(url: &str) -> Option<String> {
+    let page = site_page(url, false, |host| {
+        matches!(host, "dailymotion.com" | "www.dailymotion.com" | "dai.ly")
+    })?;
+    let id = if page.host == "dai.ly" {
+        page.pathname.strip_prefix('/')?.trim_end_matches('/')
+    } else {
+        page.pathname
+            .strip_prefix("/video/")?
+            .trim_end_matches('/')
+            .split('_')
+            .next()?
+    };
+    opentubex_core::dailymotion::is_xid(Some(id)).then(|| id.to_ascii_lowercase())
+}
+
+/// Playback load for a Dailymotion video on the plain web: the
+/// hosting proxy's master playlist as a direct HLS source
+/// through the Rust player, like PeerTube's.
+pub fn dailymotion_load(
+    item: &ExternalItem,
+    start_seconds: f64,
+) -> Result<(Player, BridgeCommand), String> {
+    let id = dailymotion_video_id(&item.url).ok_or_else(|| external_unsupported_message(item))?;
+    let video_id = if item.id.trim().is_empty() {
+        item.url.as_str()
+    } else {
+        item.id.as_str()
+    };
+    let doc = json!({
+        "directUrl": format!("https://nazuaf.com/wp-json/yt-uji/v1/dailymotion/{id}"),
+        "mimeType": "application/x-mpegURL",
+        "isLive": item.is_live,
+    });
+    let mut player = Player::new();
+    let command = player
+        .load_from_external(video_id, &doc, start_seconds, true)?
+        .into_iter()
+        .next()
+        .ok_or_else(|| "Dailymotion stream produced no load command".to_owned())?;
+    Ok((player, command))
+}
+
 /// Where the external screen's bridge commands go. The shell's
 /// `on_play` wins when given (it may queue or route them itself);
 /// with only the mount callback the screen dispatches to the bridge
@@ -4258,6 +4309,16 @@ pub fn ExternalMediaScreen(
         set_play_state.set(ExternalPlayState::Requested);
     });
     let play = move |_| {
+        // Dailymotion on the plain web: no embed without the
+        // site owner's Player ID, so the hosting proxy's HLS
+        // master plays natively through the bridge.
+        if plain_web && dailymotion_video_id(&play_item.url).is_some() {
+            match dailymotion_load(&play_item, start_seconds) {
+                Ok(loaded) => start_playback.run(loaded),
+                Err(message) => set_play_state.set(ExternalPlayState::Error(message)),
+            }
+            return;
+        }
         // PeerTube: the instance API names an HLS stream that
         // plays even where the embed is frame-blocked; the
         // embed load below is the fallback when the API fails.
@@ -7429,6 +7490,23 @@ mod tests {
             bilibili_stream_relay_url("https://a.bilivideo.com/x.mp4?e=1")
                 .starts_with("/bilibili-stream?url=https%3A%2F%2F")
         );
+        // Dailymotion web playback: video pages and short links
+        // name the xid, channel and foreign pages do not.
+        assert_eq!(
+            dailymotion_video_id("https://www.dailymotion.com/video/x8abcde_some-title").as_deref(),
+            Some("x8abcde")
+        );
+        assert_eq!(
+            dailymotion_video_id("https://dai.ly/x8abcde").as_deref(),
+            Some("x8abcde")
+        );
+        for url in [
+            "https://www.dailymotion.com/example-user",
+            "https://www.dailymotion.com/video/not-an-xid",
+            "https://dailymotion.com.evil.example/video/x8abcde",
+        ] {
+            assert_eq!(dailymotion_video_id(url), None, "{url}");
+        }
         // Only the two anonymous Odysee methods are relayed.
         assert_eq!(
             odysee_relay_url("https://api.na-backend.odysee.com/api/v1/proxy?m=claim_search")

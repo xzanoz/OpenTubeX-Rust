@@ -9691,9 +9691,11 @@ fn embed_playback(
             // answers 403 without a Player ID from the site
             // owner's own Dailymotion Studio account
             // (geo.dailymotion.com/player/{PLAYER_ID}.html).
-            // Until Zan supplies one, playback is honestly
-            // unsupported with the original link below instead
-            // of a blank 403 iframe.
+            // No embed is derivable; the plain web plays the
+            // HLS master natively instead (`dailymotion_load`
+            // in screens::external), and elsewhere playback
+            // stays honestly unsupported with the original
+            // link below instead of a blank 403 iframe.
             ExternalPlayback::Unsupported
         }
         "bilibili.com" | "www.bilibili.com" | "player.bilibili.com" => {

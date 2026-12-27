@@ -28,14 +28,27 @@
 //
 // The other platform-menu APIs (Twitch GraphQL, Dailymotion,
 // media.ccc.de, PeerTube/SepiaSearch, Odysee lighthouse) send
-// CORS headers and are fetched directly.
+// CORS headers and are fetched directly. Dailymotion playback
+// is the exception: its embed needs the site owner's Player ID
+// (403 without one, verified 28 Dec 2026), so the app plays
+// the HLS master a small proxy on the nazuaf.com hosting
+// fetches (relay/dailymotion-proxy-snippet.php; the manifest
+// director refuses this Worker's egress), with variant
+// playlists rewritten to the /dailymotion-stream route below
+// because dmcdn sends no CORS headers.
 //
 // Deployed as Worker `yt-uji-external-relay` on the routes
 // `yt-uji.nazuaf.com/soundcloud-api/*`,
 // `yt-uji.nazuaf.com/bilibili-api/*`,
 // `yt-uji.nazuaf.com/bilibili-stream`,
-// `yt-uji.nazuaf.com/odysee-api/*`, and
-// `yt-uji.nazuaf.com/rumble-api/*` (Cloudflare free tier).
+// `yt-uji.nazuaf.com/odysee-api/*`,
+// `yt-uji.nazuaf.com/rumble-api/*`, and
+// `yt-uji.nazuaf.com/dailymotion-stream` (Cloudflare free tier).
+// Deploy with every route listed: `wrangler deploy
+// external-relay.js --name yt-uji-external-relay
+// --compatibility-date 2026-11-24` plus one `--route` per
+// pattern above, or wrangler drops the unlisted routes
+// (learned 28 Dec 2026, restored the same minute).
 // A web deployment without this relay answers the app's relay
 // paths with its own static 404, which the app names honestly
 // instead of pretending the platform answered.
@@ -301,6 +314,80 @@ async function rumble(request, url) {
   return passThrough({ status: response.status, body })
 }
 
+// --- Dailymotion stream -----------------------------------------
+
+// Variant playlists and fMP4 segments on dmcdn answer any
+// client but send no CORS headers, so the browser player
+// cannot fetch them cross-origin. This route forwards them
+// same-origin: playlists get their relative segment names
+// rewritten back through here, segments pass Range through
+// for seeking. Only dmcdn hosts and media paths are relayed.
+async function dailymotionStream(request, url) {
+  const target = url.searchParams.get('url') ?? ''
+  let parsed
+  try {
+    parsed = new URL(target)
+  } catch {
+    return jsonError(404, 'not relayed')
+  }
+  const playlist = parsed.pathname.endsWith('.m3u8')
+  if (
+    request.method !== 'GET' ||
+    url.pathname !== '/dailymotion-stream' ||
+    parsed.protocol !== 'https:' ||
+    !parsed.hostname.endsWith('.dmcdn.net') ||
+    !(playlist || /\.(?:m4s|mp4)$/.test(parsed.pathname))
+  ) {
+    return jsonError(404, 'not relayed')
+  }
+  const headers = {
+    'User-Agent': USER_AGENT,
+    Referer: 'https://www.dailymotion.com/',
+  }
+  const range = request.headers.get('Range')
+  if (range && !playlist) headers.Range = range
+  const response = await fetch(parsed, { headers, redirect: 'follow' })
+  if (!playlist) {
+    const out = new Headers()
+    for (const name of [
+      'Content-Type',
+      'Content-Length',
+      'Content-Range',
+      'Accept-Ranges',
+    ]) {
+      const value = response.headers.get(name)
+      if (value) out.set(name, value)
+    }
+    out.set('Cache-Control', 'no-store')
+    return new Response(response.body, { status: response.status, headers: out })
+  }
+  const text = await readCapped(response, MAX_API_BYTES)
+  const relay = (value) => {
+    const absolute = new URL(value, parsed)
+    return absolute.hostname.endsWith('.dmcdn.net')
+      ? `/dailymotion-stream?url=${encodeURIComponent(absolute)}`
+      : value
+  }
+  const body = text
+    .split('\n')
+    .map((line) => {
+      const trimmed = line.trim()
+      if (!trimmed) return line
+      if (trimmed.startsWith('#')) {
+        return line.replace(/URI="([^"]+)"/, (_, uri) => `URI="${relay(uri)}"`)
+      }
+      return relay(trimmed)
+    })
+    .join('\n')
+  return new Response(body, {
+    status: response.status,
+    headers: {
+      'Content-Type': 'application/vnd.apple.mpegurl',
+      'Cache-Control': 'no-store',
+    },
+  })
+}
+
 export default {
   async fetch(request) {
     const url = new URL(request.url)
@@ -319,6 +406,9 @@ export default {
       }
       if (url.pathname.startsWith('/rumble-api/')) {
         return await rumble(request, url)
+      }
+      if (url.pathname === '/dailymotion-stream') {
+        return await dailymotionStream(request, url)
       }
       return jsonError(404, 'not found')
     } catch {
