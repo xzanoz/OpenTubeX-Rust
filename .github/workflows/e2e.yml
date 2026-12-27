@@ -333,6 +333,7 @@ jobs:
     # PRs run only changed network tests. The repeat shards rerun changed
     # offline tests without retries, so a new flaky test fails its PR.
     - name: Run E2E tests
+      id: e2e_tests
       timeout-minutes: 180
       env:
         PROJECTS: ${{ matrix.projects }}
@@ -394,7 +395,7 @@ jobs:
     # (e.g. YouTube bot checks before the fixture fallback) can be inspected.
     - name: Upload Playwright report
       timeout-minutes: 10
-      if: ${{ !cancelled() }}
+      if: ${{ !cancelled() && steps.e2e_tests.outcome != 'skipped' }}
       uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
       with:
         name: playwright-report-${{ matrix.project }}-${{ matrix.shard }}
@@ -402,9 +403,10 @@ jobs:
           e2e/report/
           e2e/results/
         # error, not the warn default, like tvos.yml: a green shard
-        # must prove its report was uploaded. On an already-red
-        # shard that failed before testing this adds a second
-        # failure; it never turns a failed test green.
+        # must prove its report was uploaded. Skipped when the test
+        # step never ran (an earlier failure already turned the
+        # shard red and produced no report); a step that ran but
+        # left no report still fails here.
         if-no-files-found: error
         retention-days: 14
 

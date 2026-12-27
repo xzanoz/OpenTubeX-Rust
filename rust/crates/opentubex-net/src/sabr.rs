@@ -3443,10 +3443,21 @@ impl Default for ManifestOptions {
 
 /// A generated manifest plus the session URL its segment requests
 /// POST to, kept side by side so neither is used as the other.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct DashManifest {
     pub mpd: String,
     pub server_abr_streaming_url: String,
+}
+
+/// Redacted: the session URL carries token query parameters, so
+/// `Debug` reports only the manifest length beside it.
+impl fmt::Debug for DashManifest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DashManifest")
+            .field("mpd_bytes", &self.mpd.len())
+            .field("server_abr_streaming_url", &"<redacted>")
+            .finish()
+    }
 }
 
 /// Build a static DASH MPD from the adaptive formats of a SABR-only
@@ -6206,6 +6217,8 @@ mod tests {
             manifest.server_abr_streaming_url,
             "https://rr1---sn-abc.googlevideo.com/videoplayback?sabr=secret"
         );
+        // Nor does Debug print it.
+        assert!(!format!("{manifest:?}").contains("secret"));
 
         assert_eq!(
             dash_manifest(&formats, "  ", &ManifestOptions::default()),

@@ -105,6 +105,9 @@ struct AppState {
     /// Sanitized sync-deletion review waiting for each window's
     /// decision, keyed by window label like `pending_deep_links`.
     /// `deliver_sync_deletion` fills it and emits `sync-deletion`;
+    /// `sync_deletion_reemit` re-emits the calling window's
+    /// waiting prompt once its listener is registered, for a
+    /// delivery that emitted before that (or before a reload);
     /// `sync_deletion_resolve` takes the calling window's entry,
     /// so a choice can only bind to a prompt this shell raised
     /// for that window, never to a later merge. Each queued
@@ -4862,6 +4865,21 @@ impl PendingSyncDeletions {
         })
     }
 
+    /// A clone of `label`'s waiting prompt, for re-emitting
+    /// it to a renderer whose `sync-deletion` listener was
+    /// not registered yet when `deliver_sync_deletion`
+    /// emitted (first launch, reload): that emit reports
+    /// success and reaches nobody, and without this the
+    /// prompt would wait unseen, blocking every later
+    /// review for the window until it is destroyed. The
+    /// prompt stays queued under its generation; only
+    /// `take` (through a resolve) ends the review, so
+    /// re-emitting can never decide or supersede it.
+    /// `None` when no prompt waits, like `take`.
+    fn waiting_prompt(&self, label: &str) -> Option<Value> {
+        self.slots.get(label)?.prompt.clone()
+    }
+
     /// Drops `label`'s slot only while it still queues the
     /// prompt of `generation`: the failed-emit cleanup. A
     /// newer prompt that took the slot meanwhile, identical
@@ -5118,6 +5136,40 @@ fn sync_deletion_resolve(
         },
         || app.get_webview_window(window.label()).is_some(),
     )
+}
+
+/// Re-emits the calling window's waiting sync-deletion
+/// prompt as `sync-deletion`, in its established shape, and
+/// reports whether one was waiting. The renderer calls this
+/// once its `sync-deletion` listener is registered, like
+/// `deep_link_take` on startup: a prompt delivered before
+/// that registration (or before a reload) emitted to no
+/// listener and would otherwise wait unseen, blocking every
+/// later review for the window. The prompt stays pending
+/// under its generation; `sync_deletion_resolve` remains
+/// the only way a decision lands. A prompt already taken
+/// by a resolve re-emits nothing, so a late call cannot
+/// resurrect a decided review, and the renderer ignores a
+/// re-emit of the prompt it already shows.
+#[tauri::command]
+fn sync_deletion_reemit(
+    window: tauri::WebviewWindow,
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+) -> Result<bool, String> {
+    use tauri::Emitter as _;
+    require_renderer(&window)?;
+    let prompt = state
+        .pending_sync_deletions
+        .lock()
+        .map_err(|_| "sync deletion state unavailable".to_string())?
+        .waiting_prompt(window.label());
+    let Some(prompt) = prompt else {
+        return Ok(false);
+    };
+    app.emit_to(window.label(), "sync-deletion", prompt)
+        .map_err(|error| error.to_string())?;
+    Ok(true)
 }
 
 /// The published app handle plus handoffs queued before setup
@@ -5437,6 +5489,7 @@ pub fn run() {
             presentation_apply,
             deep_link_take,
             sync_deletion_resolve,
+            sync_deletion_reemit,
             context_menu_open,
             ytdlp::ytdlp_download_start,
             ytdlp::ytdlp_download_list,
@@ -5927,6 +5980,45 @@ mod tests {
         sync_deletions.slots.remove("window-1");
         assert!(!sync_deletions.requeue("window-1", retaken, || true));
         assert!(sync_deletions.slots.is_empty());
+    }
+
+    #[test]
+    fn pending_sync_deletion_waiting_prompt_reemits_without_taking() {
+        let mut sync_deletions = PendingSyncDeletions::default();
+        let prompt = serde_json::json!({"collection": "history", "deleted": 1});
+        // Nothing queued, and another window's prompt is not
+        // this window's to re-emit.
+        assert_eq!(sync_deletions.waiting_prompt("window-1"), None);
+        let generation = sync_deletions
+            .queue("window-1", prompt.clone(), || true)
+            .expect("queued prompt");
+        assert_eq!(sync_deletions.waiting_prompt("window-2"), None);
+        // The re-emit copy is the prompt itself, and reading
+        // it neither takes it nor spends its generation: a
+        // second re-emit (another reload) sees the same
+        // review, and the resolve still takes that
+        // generation.
+        assert_eq!(
+            sync_deletions.waiting_prompt("window-1"),
+            Some(prompt.clone())
+        );
+        assert_eq!(
+            sync_deletions.waiting_prompt("window-1"),
+            Some(prompt.clone())
+        );
+        let taken = sync_deletions.take("window-1").expect("queued prompt");
+        assert_eq!(taken.generation, generation);
+        assert_eq!(taken.prompt, prompt);
+        // Taken by a resolve: nothing left to re-emit, so a
+        // late re-emit cannot resurrect the decided review.
+        assert_eq!(sync_deletions.waiting_prompt("window-1"), None);
+        // Destroyed while waiting: the slot is gone, so a
+        // reused label inherits no prompt to re-emit.
+        sync_deletions
+            .queue("window-1", prompt, || true)
+            .expect("queued prompt");
+        sync_deletions.slots.remove("window-1");
+        assert_eq!(sync_deletions.waiting_prompt("window-1"), None);
     }
 
     #[test]

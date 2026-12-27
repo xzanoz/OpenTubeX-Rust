@@ -69,7 +69,7 @@ impl ClientKind {
 /// come from the bridge-created session (`getContext()`); Rust only
 /// serializes them. `visitor_data` links requests to that session, so it
 /// stays optional and is never invented here.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct ClientContext {
     pub client: ClientKind,
     pub client_version: String,
@@ -78,6 +78,24 @@ pub struct ClientContext {
     /// Content region (`gl`), e.g. `"US"`.
     pub gl: String,
     pub visitor_data: Option<String>,
+}
+
+/// Redacted: visitor data links requests to the session, so
+/// `Debug` reports only its presence, like the PO token on
+/// [`PlayerRequest`].
+impl fmt::Debug for ClientContext {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ClientContext")
+            .field("client", &self.client)
+            .field("client_version", &self.client_version)
+            .field("hl", &self.hl)
+            .field("gl", &self.gl)
+            .field(
+                "visitor_data",
+                &self.visitor_data.as_ref().map(|_| "<redacted>"),
+            )
+            .finish()
+    }
 }
 
 impl ClientContext {
@@ -180,11 +198,26 @@ impl PlayerRequest {
 /// youtubei.js builds from the filter set; Rust carries it, the bridge
 /// (or a future Rust encoder) produces it. A continuation request
 /// carries only the token, no query or params.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct SearchRequest {
     pub query: String,
     pub params: Option<String>,
     pub continuation: Option<String>,
+}
+
+/// Redacted: `params` and the continuation token are opaque
+/// session-shaped values, so `Debug` reports only their presence.
+impl fmt::Debug for SearchRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SearchRequest")
+            .field("query", &self.query)
+            .field("params", &self.params.as_ref().map(|_| "<redacted>"))
+            .field(
+                "continuation",
+                &self.continuation.as_ref().map(|_| "<redacted>"),
+            )
+            .finish()
+    }
 }
 
 impl SearchRequest {
@@ -477,9 +510,9 @@ impl<T: crate::http::Transport> HttpTransport<T> {
             || endpoint.contains("..")
             || endpoint.chars().any(char::is_control)
         {
-            return Err(Error::Transport(format!(
-                "bad Innertube endpoint {endpoint:?}"
-            )));
+            // Never echo the endpoint: a rejected one can carry a
+            // query string with the session key in it.
+            return Err(Error::Transport("bad Innertube endpoint".into()));
         }
         let mut url = format!("{}{endpoint}?prettyPrint=false&alt=json", self.base_url);
         if let Some(api_key) = &self.api_key {
@@ -551,7 +584,7 @@ impl<T: crate::http::Transport> Transport for HttpTransport<T> {
         let response = self
             .inner
             .send_with_headers(&request)
-            .map_err(|error| Error::Transport(error.to_string()))?;
+            .map_err(transport_error)?;
         let retry_after = response.header("Retry-After").and_then(parse_retry_after);
         match response.response.json() {
             Ok(raw) => match api_error(&raw, retry_after) {
@@ -564,11 +597,28 @@ impl<T: crate::http::Transport> Transport for HttpTransport<T> {
                 status: None,
                 retry_after,
             }),
-            Err(crate::http::Error::InvalidJson { message, .. }) => {
-                Err(Error::InvalidResponse(message))
-            }
-            Err(error) => Err(Error::Transport(error.to_string())),
+            Err(error) => Err(transport_error(error)),
         }
+    }
+}
+
+/// A transport failure, sanitized like the attestation and SABR
+/// transports: the underlying message can embed the request URL,
+/// whose query carries the session `key`, or a response body, so
+/// only a fixed label (and an HTTP status, which is safe) is
+/// carried. A non-JSON success body stays `InvalidResponse`, as
+/// before, without the parser's message.
+fn transport_error(error: crate::http::Error) -> Error {
+    match error {
+        crate::http::Error::Timeout => Error::Transport("request timed out".into()),
+        crate::http::Error::TooLarge => {
+            Error::Transport("response body exceeds the size limit".into())
+        }
+        crate::http::Error::Http { status, .. } => Error::Transport(format!("HTTP {status}")),
+        crate::http::Error::InvalidJson { .. } => {
+            Error::InvalidResponse("non-JSON response".into())
+        }
+        crate::http::Error::Network(_) => Error::Transport("network error".into()),
     }
 }
 
@@ -898,7 +948,7 @@ pub enum FormatUrl {
     Absent,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct Format {
     pub itag: u64,
     pub mime_type: String,
@@ -917,6 +967,32 @@ pub struct Format {
     pub content_length: Option<u64>,
     pub url: Option<String>,
     pub signature_cipher: Option<String>,
+}
+
+/// Redacted: the direct URL carries signed query parameters and
+/// the cipher is the material that produces one, so `Debug`
+/// reports only their presence.
+impl fmt::Debug for Format {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Format")
+            .field("itag", &self.itag)
+            .field("mime_type", &self.mime_type)
+            .field("bitrate", &self.bitrate)
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .field("fps", &self.fps)
+            .field("quality_label", &self.quality_label)
+            .field("audio_quality", &self.audio_quality)
+            .field("approx_duration_ms", &self.approx_duration_ms)
+            .field("target_duration_sec", &self.target_duration_sec)
+            .field("content_length", &self.content_length)
+            .field("url", &self.url.as_ref().map(|_| "<redacted>"))
+            .field(
+                "signature_cipher",
+                &self.signature_cipher.as_ref().map(|_| "<redacted>"),
+            )
+            .finish()
+    }
 }
 
 impl Format {
@@ -964,14 +1040,20 @@ pub struct StreamingData {
     pub server_abr_streaming_url: Option<String>,
 }
 
-// The server-ABR URL carries session/token query parameters, so
-// `Debug` reports only its presence, never the value.
+// The manifest and server-ABR URLs carry session/token query
+// parameters, so `Debug` reports only their presence, never a value.
 impl fmt::Debug for StreamingData {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("StreamingData")
             .field("expires_in_seconds", &self.expires_in_seconds)
-            .field("dash_manifest_url", &self.dash_manifest_url)
-            .field("hls_manifest_url", &self.hls_manifest_url)
+            .field(
+                "dash_manifest_url",
+                &self.dash_manifest_url.as_ref().map(|_| "<redacted>"),
+            )
+            .field(
+                "hls_manifest_url",
+                &self.hls_manifest_url.as_ref().map(|_| "<redacted>"),
+            )
             .field(
                 "server_abr_streaming_url",
                 &self.server_abr_streaming_url.as_ref().map(|_| "<redacted>"),
@@ -1052,7 +1134,7 @@ impl fmt::Debug for SabrDocument {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct CaptionTrack {
     pub base_url: String,
     pub language_code: String,
@@ -1060,6 +1142,20 @@ pub struct CaptionTrack {
     /// `asr` for auto-generated captions, absent for manual ones.
     pub kind: Option<String>,
     pub is_translatable: bool,
+}
+
+/// Redacted: the caption URL carries signed query parameters, so
+/// `Debug` never prints it.
+impl fmt::Debug for CaptionTrack {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CaptionTrack")
+            .field("base_url", &"<redacted>")
+            .field("language_code", &self.language_code)
+            .field("name", &self.name)
+            .field("kind", &self.kind)
+            .field("is_translatable", &self.is_translatable)
+            .finish()
+    }
 }
 
 impl CaptionTrack {
@@ -1118,7 +1214,7 @@ impl fmt::Debug for PlaybackRoute {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct VideoInfo {
     /// `responseContext.visitorData`: the session value YouTube
     /// answered with, for the caller to fold back into its
@@ -1133,6 +1229,26 @@ pub struct VideoInfo {
     /// response carries one; see [`SabrDocument`].
     pub sabr: Option<SabrDocument>,
     pub captions: Vec<CaptionTrack>,
+}
+
+/// Redacted: visitor data is session material; the nested format,
+/// streaming, SABR, and caption values redact themselves.
+impl fmt::Debug for VideoInfo {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("VideoInfo")
+            .field(
+                "visitor_data",
+                &self.visitor_data.as_ref().map(|_| "<redacted>"),
+            )
+            .field("playability", &self.playability)
+            .field("details", &self.details)
+            .field("formats", &self.formats)
+            .field("adaptive_formats", &self.adaptive_formats)
+            .field("streaming", &self.streaming)
+            .field("sabr", &self.sabr)
+            .field("captions", &self.captions)
+            .finish()
+    }
 }
 
 impl VideoInfo {
@@ -1396,7 +1512,7 @@ pub enum SearchItem {
     },
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct SearchPage {
     /// `responseContext.visitorData`, as on [`VideoInfo`].
     pub visitor_data: Option<String>,
@@ -1405,6 +1521,25 @@ pub struct SearchPage {
     /// [`SearchRequest::continuation`].
     pub continuation: Option<String>,
     pub estimated_results: Option<u64>,
+}
+
+/// Redacted: visitor data and the continuation token are session
+/// material, so `Debug` reports only their presence.
+impl fmt::Debug for SearchPage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SearchPage")
+            .field(
+                "visitor_data",
+                &self.visitor_data.as_ref().map(|_| "<redacted>"),
+            )
+            .field("items", &self.items)
+            .field(
+                "continuation",
+                &self.continuation.as_ref().map(|_| "<redacted>"),
+            )
+            .field("estimated_results", &self.estimated_results)
+            .finish()
+    }
 }
 
 /// Parse a raw `/search` response, first page or continuation. Item
@@ -1737,10 +1872,20 @@ fn api_error(raw: &Value, retry_after: Option<std::time::Duration>) -> Option<Er
             && error.as_f64() != Some(0.0)
     }) {
         // Usually `{ code, message, status }`; a bare string and the
-        // `errors: [{ message }]` list shape also occur.
+        // `errors: [{ message }]` list shape also occur. The bare
+        // string is capped at the same field budget `str_field`
+        // applies to the other shapes, judged on the borrowed
+        // slice so an oversized message is never copied whole
+        // into an error `Display` then prints entire.
         let message = error
             .as_str()
-            .map(str::to_owned)
+            .map(|text| {
+                let mut end = text.len().min(MAX_FIELD_BYTES);
+                while !text.is_char_boundary(end) {
+                    end -= 1;
+                }
+                text[..end].to_owned()
+            })
             .or_else(|| str_field(error, "message"))
             .or_else(|| {
                 error
@@ -3024,6 +3169,109 @@ mod tests {
         let summary = parse_harness_summary(&raw);
         assert_eq!(summary.streaming_mode, StreamingMode::DirectUrls);
         assert!(!summary.sabr_only());
+    }
+
+    #[test]
+    fn transport_errors_api_string_cap_and_debug_are_sanitized() {
+        // A transport failure whose text embeds the request URL
+        // (session `key` in its query) reaches the caller as a
+        // fixed label, whatever variant carried it.
+        let secret_url =
+            "https://www.youtube.com/youtubei/v1/player?prettyPrint=false&key=secret-key";
+        for failure in [
+            crate::http::Error::Network(format!("failed to connect to {secret_url}")),
+            crate::http::Error::InvalidJson {
+                status: 200,
+                body: "secret-body".into(),
+                message: format!("bad json from {secret_url}"),
+            },
+            crate::http::Error::Http {
+                status: 403,
+                body: "secret-body".into(),
+            },
+            crate::http::Error::Timeout,
+            crate::http::Error::TooLarge,
+        ] {
+            let transport = HttpTransport::new(FakeHttp {
+                requests: RefCell::new(Vec::new()),
+                headers: Vec::new(),
+                response: Err(failure),
+            })
+            .api_key(Some("secret-key".into()));
+            let error = transport.post_json("/player", &json!({})).unwrap_err();
+            assert!(!error.to_string().contains("secret"), "{error}");
+            assert!(!format!("{error:?}").contains("secret"), "{error:?}");
+        }
+        // A rejected endpoint is not echoed either: it can carry
+        // the key in a query string of its own.
+        let transport = HttpTransport::new(FakeHttp {
+            requests: RefCell::new(Vec::new()),
+            headers: Vec::new(),
+            response: Ok(crate::http::Response {
+                status: 200,
+                body: "{}".into(),
+            }),
+        });
+        let error = transport
+            .post_json("/player?key=secret-key", &json!({}))
+            .unwrap_err();
+        assert!(!error.to_string().contains("secret"), "{error}");
+
+        // The bare-string error shape is capped at the field
+        // budget like the object shapes, on a char boundary.
+        let raw = json!({ "error": "é".repeat(MAX_FIELD_BYTES) });
+        let Err(Error::Api { message, .. }) = parse_player_response(&raw) else {
+            panic!("bare-string error must classify as Api");
+        };
+        assert!(message.len() <= MAX_FIELD_BYTES, "{}", message.len());
+        assert!(message.len() > MAX_FIELD_BYTES - 2, "{}", message.len());
+
+        // Debug redacts visitor data, params/continuation, format
+        // URL/cipher, manifest URLs, and the caption base URL,
+        // while keeping the non-session fields readable.
+        let mut raw = sabr_player_fixture(0);
+        raw["responseContext"] = json!({ "visitorData": "secret-visitor" });
+        raw["streamingData"]["formats"] = json!([
+            { "itag": 18, "mimeType": "video/mp4",
+              "url": "https://rr.example/v18?sig=secret-url" },
+            { "itag": 140, "mimeType": "audio/mp4",
+              "signatureCipher": "s=secret-cipher&url=https://rr.example/a" }
+        ]);
+        raw["streamingData"]["dashManifestUrl"] =
+            json!("https://rr.example/api/manifest/dash/id/secret-dash");
+        raw["streamingData"]["hlsManifestUrl"] =
+            json!("https://rr.example/api/manifest/hls/id/secret-hls");
+        raw["captions"]["playerCaptionsTracklistRenderer"]["captionTracks"][0]["baseUrl"] =
+            json!("https://www.youtube.com/api/timedtext?sig=secret-caption");
+        let info = parse_player_response(&raw).unwrap();
+        let page = SearchPage {
+            visitor_data: Some("secret-visitor".into()),
+            items: Vec::new(),
+            continuation: Some("secret-continuation".into()),
+            estimated_results: Some(1),
+        };
+        let mut search = SearchRequest::new("cats");
+        search.params = Some("secret-params".into());
+        search.continuation = Some("secret-continuation".into());
+        let mut session = context();
+        session.visitor_data = Some("secret-visitor".into());
+        for printed in [
+            format!("{session:?}"),
+            format!("{search:?}"),
+            format!("{info:?}"),
+            format!("{:?}", info.formats[0]),
+            format!("{:?}", info.streaming),
+            format!("{:?}", info.captions[0]),
+            format!("{page:?}"),
+        ] {
+            assert!(!printed.contains("secret"), "{printed}");
+        }
+        // The values themselves are untouched, only unprinted.
+        assert_eq!(info.visitor_data.as_deref(), Some("secret-visitor"));
+        assert!(info.formats[0].url.is_some());
+        assert!(info.captions[0].base_url.contains("secret-caption"));
+        assert!(format!("{:?}", info.formats[0]).contains("18"));
+        assert!(format!("{:?}", info.captions[0]).contains("en"));
     }
 
     #[test]

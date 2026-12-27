@@ -40,7 +40,7 @@ pub enum Method {
     Post,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Request {
     pub method: Method,
     pub url: String,
@@ -62,6 +62,30 @@ pub struct Request {
     /// lossy UTF-8, so this is for text formats that are UTF-8
     /// by construction (HTML, JSON), not arbitrary charsets.
     pub max_body_bytes: Option<usize>,
+}
+
+/// Redacted: the URL query can carry an API key, header values
+/// credentials or visitor data, and the body a PO token, so
+/// `Debug` reports only header names and the body length.
+impl fmt::Debug for Request {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Request")
+            .field("method", &self.method)
+            .field("url", &"<redacted>")
+            .field(
+                "header_names",
+                &self
+                    .headers
+                    .iter()
+                    .map(|(name, _)| name.as_str())
+                    .collect::<Vec<_>>(),
+            )
+            .field("body_bytes", &self.body.as_ref().map(String::len))
+            .field("timeout", &self.timeout)
+            .field("follow_redirects", &self.follow_redirects)
+            .field("max_body_bytes", &self.max_body_bytes)
+            .finish()
+    }
 }
 
 impl Request {
@@ -120,10 +144,21 @@ impl Request {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Response {
     pub status: u16,
     pub body: String,
+}
+
+/// Redacted: a body can carry session material (visitor data,
+/// stream URLs), so `Debug` reports only its length.
+impl fmt::Debug for Response {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Response")
+            .field("status", &self.status)
+            .field("body_bytes", &self.body.len())
+            .finish()
+    }
 }
 
 impl Response {
@@ -158,10 +193,28 @@ impl Response {
 /// A [`Response`] plus its headers, in wire order, names as sent.
 /// Separate from `Response` so existing constructions and callers
 /// that never read headers stay untouched.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ResponseWithHeaders {
     pub response: Response,
     pub headers: Vec<(String, String)>,
+}
+
+/// Redacted like [`Response`]: header values can be cookies or
+/// other session material, so only their names are reported.
+impl fmt::Debug for ResponseWithHeaders {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ResponseWithHeaders")
+            .field("response", &self.response)
+            .field(
+                "header_names",
+                &self
+                    .headers
+                    .iter()
+                    .map(|(name, _)| name.as_str())
+                    .collect::<Vec<_>>(),
+            )
+            .finish()
+    }
 }
 
 impl ResponseWithHeaders {
@@ -175,7 +228,7 @@ impl ResponseWithHeaders {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum Error {
     /// Non-JSON body on a non-2xx status; `status` is what the
     /// renderer branches on (401, 429, 404, ...).
@@ -196,6 +249,29 @@ pub enum Error {
     /// Body over the request's [`Request::max_body_bytes`] cap,
     /// refused while reading. Carries no body bytes.
     TooLarge,
+}
+
+/// Redacted: bodies and messages can echo session material the
+/// `Display` impl deliberately leaves out, so `Debug` reports
+/// only the status and body length.
+impl fmt::Debug for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Error::Http { status, body } => f
+                .debug_struct("Http")
+                .field("status", status)
+                .field("body_bytes", &body.len())
+                .finish(),
+            Error::InvalidJson { status, body, .. } => f
+                .debug_struct("InvalidJson")
+                .field("status", status)
+                .field("body_bytes", &body.len())
+                .finish_non_exhaustive(),
+            Error::Network(_) => f.debug_tuple("Network").field(&"<redacted>").finish(),
+            Error::Timeout => f.write_str("Timeout"),
+            Error::TooLarge => f.write_str("TooLarge"),
+        }
+    }
 }
 
 impl Error {
@@ -519,12 +595,17 @@ fn map_ureq_error(error: ureq::Error) -> Error {
             status,
             body: String::new(),
         },
-        // BadUri echoes the URL, which can carry credentials; the
-        // proxy and https-only errors embed URIs the same way.
+        // BadUri echoes the URL, which can carry credentials (the
+        // Innertube `key` query parameter, a proxy userinfo); the
+        // proxy and https-only errors embed URIs the same way,
+        // and the remaining variants wrap io/protocol/TLS text
+        // that can name the host or echo request material. Like
+        // the attestation and SABR transports, no ureq text is
+        // carried at all: only fixed labels.
         ureq::Error::BadUri(_) => Error::Network("bad URI".to_owned()),
         ureq::Error::RequireHttpsOnly(_) => Error::Network("https only".to_owned()),
         ureq::Error::ConnectProxyFailed(_) => Error::Network("proxy connection failed".to_owned()),
-        other => Error::Network(other.to_string()),
+        _ => Error::Network("network error".to_owned()),
     }
 }
 
@@ -979,6 +1060,63 @@ mod tests {
         assert_eq!(error, Error::TooLarge);
         assert_eq!(error.status(), None);
         server.join().unwrap();
+    }
+
+    #[test]
+    fn ureq_error_text_and_debug_never_carry_request_material() {
+        // Every ureq variant whose text can embed the request URL
+        // (with its `key` query parameter), a proxy URI, or other
+        // request material maps to a fixed label.
+        let secret = "https://www.youtube.com/youtubei/v1/player?key=secret-key";
+        for error in [
+            ureq::Error::BadUri(secret.into()),
+            ureq::Error::RequireHttpsOnly(secret.into()),
+            ureq::Error::ConnectProxyFailed(secret.into()),
+            ureq::Error::Io(std::io::Error::other(secret)),
+            ureq::Error::Other(secret.into()),
+        ] {
+            let mapped = map_ureq_error(error);
+            assert!(matches!(mapped, Error::Network(_)), "{mapped:?}");
+            assert!(!mapped.to_string().contains("secret"), "{mapped}");
+            assert!(!format!("{mapped:?}").contains("secret"), "{mapped:?}");
+        }
+        // Request/response/error Debug is redacted the same way:
+        // URL query, credential header values, token body, and
+        // response body/headers never print.
+        let request = Request::post(
+            secret,
+            r#"{"serviceIntegrityDimensions":{"poToken":"secret-token"}}"#,
+        )
+        .header("Authorization", "Basic secret-credential")
+        .header("X-Goog-Visitor-Id", "secret-visitor");
+        let printed = format!("{request:?}");
+        assert!(!printed.contains("secret"), "{printed}");
+        assert!(printed.contains("Authorization"), "{printed}");
+        let headed = ResponseWithHeaders {
+            response: Response {
+                status: 200,
+                body: "secret-body".into(),
+            },
+            headers: vec![("Set-Cookie".into(), "secret-cookie".into())],
+        };
+        let printed = format!("{headed:?}");
+        assert!(!printed.contains("secret"), "{printed}");
+        assert!(printed.contains("200"), "{printed}");
+        for error in [
+            Error::Http {
+                status: 403,
+                body: "secret-body".into(),
+            },
+            Error::InvalidJson {
+                status: 200,
+                body: "secret-body".into(),
+                message: "secret-message".into(),
+            },
+            Error::Network("secret-cause".into()),
+        ] {
+            let printed = format!("{error:?}");
+            assert!(!printed.contains("secret"), "{printed}");
+        }
     }
 
     #[test]

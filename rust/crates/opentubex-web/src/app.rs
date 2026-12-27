@@ -6322,8 +6322,23 @@ fn in_tauri_shell() -> bool {
 /// for the app's lifetime, like the `hashchange` listener,
 /// handing the handler the event payload as JSON. No shell,
 /// no listener: the plain web build stays a no-op.
-#[cfg(target_arch = "wasm32")]
 fn listen_shell_event(name: &'static str, handler: impl Fn(Value) + 'static) {
+    listen_shell_event_then(name, handler, || {});
+}
+
+/// `listen_shell_event`, plus `on_registered` once the shell
+/// has the listener: registration is a promise, so an event
+/// emitted before it resolves reaches nobody. A caller with
+/// queued shell state behind the event (the sync-deletion
+/// prompt) asks for it only from `on_registered`, so the
+/// ask cannot race ahead of the listener it relies on. A
+/// refused registration logs and never calls it.
+#[cfg(target_arch = "wasm32")]
+fn listen_shell_event_then(
+    name: &'static str,
+    handler: impl Fn(Value) + 'static,
+    on_registered: impl FnOnce() + 'static,
+) {
     use wasm_bindgen::JsValue;
     let Some(event) = leptos::web_sys::window()
         .map(JsValue::from)
@@ -6352,7 +6367,10 @@ fn listen_shell_event(name: &'static str, handler: impl Fn(Value) + 'static) {
     ) {
         Ok(registered) => promise::then(
             &registered,
-            Box::new(|_| JsValue::UNDEFINED),
+            Box::new(move |_| {
+                on_registered();
+                JsValue::UNDEFINED
+            }),
             Box::new(move |_| {
                 log_console_warn(&format!("shell event {name} listen failed"));
             }),
@@ -6364,7 +6382,12 @@ fn listen_shell_event(name: &'static str, handler: impl Fn(Value) + 'static) {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn listen_shell_event(_name: &'static str, _handler: impl Fn(Value) + 'static) {}
+fn listen_shell_event_then(
+    _name: &'static str,
+    _handler: impl Fn(Value) + 'static,
+    _on_registered: impl FnOnce() + 'static,
+) {
+}
 
 /// The shell's `app-menu` events; the payload is the menu
 /// item id.
@@ -16260,14 +16283,43 @@ pub fn AppShell(#[prop(optional)] data: Option<AppData>) -> impl IntoView {
         // Sync deletion reviews the shell raises when a merge
         // hits the data-loss guard: parse through the same
         // capped sanitizer Settings renders, and never swap
-        // the prompt while the user is deciding.
-        listen_shell_event("sync-deletion", move |payload| {
-            if let Some(prompt) = sync_deletion_prompt_from_value(&payload) {
-                if let Some(prompt) = accept_sync_deletion(&sync_deletion.get_untracked(), prompt) {
-                    sync_deletion.set(Some(prompt));
+        // the prompt while the user is deciding. A prompt
+        // delivered before this listener registered (first
+        // launch, or a reload while one waits) emitted to
+        // nobody and stays pending in the shell, blocking
+        // later reviews for this window; once the listener
+        // is registered, ask the shell to re-emit this
+        // window's waiting prompt, like `deep_link_take`
+        // covers the queued link. The re-emit lands through
+        // this same handler, so a prompt already shown is
+        // refused by `accept_sync_deletion`, and the prompt
+        // stays pending in the shell until a resolve.
+        listen_shell_event_then(
+            "sync-deletion",
+            move |payload| {
+                if let Some(prompt) = sync_deletion_prompt_from_value(&payload) {
+                    if let Some(prompt) =
+                        accept_sync_deletion(&sync_deletion.get_untracked(), prompt)
+                    {
+                        sync_deletion.set(Some(prompt));
+                    }
                 }
-            }
-        });
+            },
+            move || {
+                invoke_shell(
+                    "sync_deletion_reemit",
+                    json!({}),
+                    Box::new(move |reply| {
+                        // A refused re-emit leaves any waiting
+                        // prompt unseen until the next reload;
+                        // log instead of dropping the failure.
+                        if reply.is_err() {
+                            log_shell_failure("sync_deletion_reemit");
+                        }
+                    }),
+                );
+            },
+        );
         listen_app_menu(move |id| match menu_action(&id) {
             Some(MenuAction::Navigate(target)) => navigate.run(target),
             Some(MenuAction::NewTab) => open_new_tab.run(Destination::Route(Route::Home)),
@@ -19703,7 +19755,19 @@ mod tests {
             accept_sync_deletion(&None, prompt.clone()),
             Some(prompt.clone())
         );
-        assert_eq!(accept_sync_deletion(&Some(prompt.clone()), prompt), None);
+        // The shell's re-emit of the prompt already shown
+        // (asked for when the listener registered) is
+        // refused, while the same prompt re-emitted into a
+        // reloaded renderer, whose signal starts empty, is
+        // the waiting review surfacing at last.
+        assert_eq!(
+            accept_sync_deletion(&Some(prompt.clone()), prompt.clone()),
+            None
+        );
+        assert_eq!(
+            accept_sync_deletion(&None, prompt.clone()),
+            Some(prompt.clone())
+        );
         assert_eq!(sync_deletion_choice_name(SyncDeletionChoice::Keep), "keep");
         assert_eq!(
             sync_deletion_choice_name(SyncDeletionChoice::Delete),
