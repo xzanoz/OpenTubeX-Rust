@@ -86,7 +86,7 @@ pub fn is_bvid(value: &str) -> bool {
             b.is_ascii_digit() && b != b'0'
                 || (b'A'..=b'H').contains(&b)
                 || (b'J'..=b'N').contains(&b)
-                || b == b'P'
+                || (b'P'..=b'Z').contains(&b)
                 || (b'a'..=b'k').contains(&b)
                 || (b'm'..=b'z').contains(&b)
         })
@@ -658,6 +658,11 @@ mod tests {
     #[test]
     fn bvid_and_page_shapes() {
         assert!(is_bvid("BV1xx411c7mD"));
+        // The whole P-Z range is in the alphabet; popular-list
+        // IDs use it, and dropping it kept only a couple of
+        // cards per page (verified 27 Dec 2026).
+        assert!(is_bvid("BV13RSjz5EmB"));
+        assert!(is_bvid("BV1ZZZZZZZZZ"));
         assert!(!is_bvid("BV10x411c7mD"));
         assert!(!is_bvid("BV1Ix411c7mD"));
         assert!(!is_bvid("BV1xx411c7m"));

@@ -1981,7 +1981,11 @@ pub fn bilibili_stream_url(doc: &Value) -> Result<String, String> {
 /// MP4. The CDN answers 403 unless the request carries a
 /// bilibili.com referer, which a browser cannot forge, so the
 /// relay forwards server-side with that referer and passes
-/// Range through for seeking.
+/// Range through for seeking. The poster's hdslb image rides
+/// the same route for the same reason: a `<video poster>`
+/// fetch carries this page's referer, which hdslb answers
+/// 403 (verified 27 Dec 2026), and the element takes no
+/// referrer policy of its own.
 pub fn bilibili_stream_relay_url(url: &str) -> String {
     format!("/bilibili-stream?url={}", encode_query(url))
 }
@@ -4475,7 +4479,8 @@ pub fn ExternalMediaScreen(
                             <video
                                 class="externalEmbedVideo"
                                 src=src
-                                poster=(!part.poster.is_empty()).then(|| part.poster.clone())
+                                poster=(!part.poster.is_empty())
+                                    .then(|| bilibili_stream_relay_url(&part.poster))
                                 style="aspect-ratio:16/9;width:100%;background:#000"
                                 controls=true
                                 playsinline=true

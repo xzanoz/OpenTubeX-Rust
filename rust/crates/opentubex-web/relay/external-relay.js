@@ -33,6 +33,7 @@
 // Deployed as Worker `yt-uji-external-relay` on the routes
 // `yt-uji.nazuaf.com/soundcloud-api/*`,
 // `yt-uji.nazuaf.com/bilibili-api/*`,
+// `yt-uji.nazuaf.com/bilibili-stream`,
 // `yt-uji.nazuaf.com/odysee-api/*`, and
 // `yt-uji.nazuaf.com/rumble-api/*` (Cloudflare free tier).
 // A web deployment without this relay answers the app's relay
@@ -190,7 +191,10 @@ async function bilibili(request, url) {
 // player iframe shows a warning screen instead of many
 // videos). This route forwards the stream server-side with
 // that referer and passes Range through for seeking. Only
-// Bilibili CDN hosts and .mp4 paths are relayed.
+// Bilibili CDN hosts and .mp4 paths are relayed, plus the
+// player's poster image on hdslb: a <video poster> fetch
+// carries the page's referer, which hdslb answers 403
+// (verified 27 Dec 2026), so the poster rides this route too.
 async function bilibiliStream(request, url) {
   const target = url.searchParams.get('url') ?? ''
   let parsed
@@ -203,12 +207,14 @@ async function bilibiliStream(request, url) {
   const cdn =
     host.endsWith('.bilivideo.com') ||
     (host.startsWith('upos-') && host.endsWith('.akamaized.net'))
+  const poster =
+    host.endsWith('.hdslb.com') &&
+    /\.(?:jpg|jpeg|png|webp)$/.test(parsed.pathname)
   if (
     request.method !== 'GET' ||
     url.pathname !== '/bilibili-stream' ||
     parsed.protocol !== 'https:' ||
-    !cdn ||
-    !parsed.pathname.endsWith('.mp4')
+    (!(cdn && parsed.pathname.endsWith('.mp4')) && !poster)
   ) {
     return jsonError(404, 'not relayed')
   }
@@ -229,7 +235,10 @@ async function bilibiliStream(request, url) {
     const value = response.headers.get(name)
     if (value) out.set(name, value)
   }
-  out.set('Cache-Control', 'no-store')
+  out.set(
+    'Cache-Control',
+    poster && response.status === 200 ? 'public, max-age=86400' : 'no-store',
+  )
   return new Response(response.body, { status: response.status, headers: out })
 }
 
