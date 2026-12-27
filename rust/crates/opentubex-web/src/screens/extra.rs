@@ -63,6 +63,51 @@ fn array<'a>(doc: &'a Value, key: &str) -> &'a [Value] {
         .map_or(&[], Vec::as_slice)
 }
 
+/// One line of untrusted display text: cleaned and capped like
+/// post text, with the line breaks `clean_post_text` keeps for
+/// bodies gone, so a synced/imported name or title cannot forge
+/// extra rows or mount a huge text node.
+fn clean_line(value: &str, max: usize) -> String {
+    clean_post_text(value.trim(), max)
+        .replace(['\n', '\t'], "")
+        .trim()
+        .to_owned()
+}
+
+/// An id from a document, cleaned like display text; over 512
+/// chars it drops whole rather than truncating into a different
+/// record's id, as `capped_id` in `external`.
+fn bounded_id(value: &str) -> String {
+    let id = clean_line(value, 513);
+    if id.chars().count() > 512 {
+        String::new()
+    } else {
+        id
+    }
+}
+
+/// A profile color for the inline `style`: only the shapes the
+/// profile editor writes (hex, `transparent`, the two theme
+/// variables) survive. Anything else from a synced/imported
+/// document could append declarations (`;background-image:
+/// url(...)`) and beacon or overlay the page.
+fn safe_color(value: &str) -> String {
+    let color = value.trim();
+    let hex = color.strip_prefix('#').is_some_and(|digits| {
+        matches!(digits.len(), 3 | 4 | 6 | 8) && digits.bytes().all(|byte| byte.is_ascii_hexdigit())
+    });
+    if hex
+        || matches!(
+            color,
+            "transparent" | "var(--primary-color)" | "var(--text-with-main-color)"
+        )
+    {
+        color.to_owned()
+    } else {
+        String::new()
+    }
+}
+
 /// Most rows one feed document may contribute, matching the
 /// search merge cap: trending/popular/hashtag and the cached
 /// home/subscription feeds all read through here, and an
@@ -514,7 +559,8 @@ impl HashtagInfo {
 
 /// Route params arrive with or without the leading `#`.
 pub fn normalize_hashtag(raw: &str) -> String {
-    let tag = raw.trim().trim_start_matches('#').trim();
+    let cleaned = clean_line(raw, 200);
+    let tag = cleaned.trim().trim_start_matches('#').trim();
     if tag.is_empty() {
         String::new()
     } else {
@@ -1302,12 +1348,30 @@ pub struct AboutInfo {
 impl AboutInfo {
     /// Reads `{version, commit, runtimes: [{name, version}]}`.
     pub fn from_value(doc: &Value) -> Self {
+        // The commit lands in a GitHub href path, so only a
+        // plain hex hash survives; anything else is no commit,
+        // never a path the document chose.
+        let commit = text(doc, "commit");
+        let commit = commit.trim();
         Self {
-            version: text(doc, "version"),
-            commit: text(doc, "commit"),
+            version: clean_line(&text(doc, "version"), 64),
+            commit: if !commit.is_empty()
+                && commit.len() <= 64
+                && commit.bytes().all(|byte| byte.is_ascii_hexdigit())
+            {
+                commit.to_owned()
+            } else {
+                String::new()
+            },
             runtimes: array(doc, "runtimes")
                 .iter()
-                .map(|item| (text(item, "name"), text(item, "version")))
+                .take(100)
+                .map(|item| {
+                    (
+                        clean_line(&text(item, "name"), 128),
+                        clean_line(&text(item, "version"), 128),
+                    )
+                })
                 .filter(|(name, _)| !name.is_empty())
                 .collect(),
         }
@@ -4860,18 +4924,32 @@ pub fn cast_discovery_options(reply: &Value) -> Vec<CastOption> {
         .map(|devices| {
             devices
                 .iter()
+                .take(1000)
                 .filter_map(|device| {
                     let id = device.get("id").and_then(Value::as_str)?;
-                    if id.is_empty() || !seen.insert(id.to_owned()) {
+                    // The id goes back to the shell as the
+                    // receiver to start, under the same bound
+                    // `cast_control_args` enforces.
+                    if id.trim().is_empty()
+                        || id.len() > 128
+                        || id.chars().any(char::is_control)
+                        || !seen.insert(id.to_owned())
+                    {
                         return None;
                     }
-                    let name = device
-                        .get("name")
-                        .and_then(Value::as_str)
-                        .filter(|name| !name.is_empty())
-                        .unwrap_or(id);
+                    let name = clean_line(
+                        device
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default(),
+                        200,
+                    );
                     Some(CastOption {
-                        label: name.to_owned(),
+                        label: if name.is_empty() {
+                            clean_line(id, 200)
+                        } else {
+                            name
+                        },
                         value: id.to_owned(),
                         disabled: false,
                         active: false,
@@ -5555,27 +5633,32 @@ pub struct RemovedVideo {
 impl RemovedVideo {
     pub fn from_value(doc: &Value) -> Self {
         Self {
-            video_id: text(doc, "videoId"),
-            title: text(doc, "title"),
-            channel_name: text(doc, "channelName"),
-            channel_id: text(doc, "channelId"),
-            status: text(doc, "status"),
-            published_ms: number(doc, "published"),
-            last_seen_ms: number(doc, "lastSeenAt"),
-            detected_ms: number(doc, "detectedAt").unwrap_or(0),
-            length_seconds: number(doc, "lengthSeconds").unwrap_or(0),
+            video_id: bounded_id(&text(doc, "videoId")),
+            title: clean_line(&text(doc, "title"), 500),
+            channel_name: clean_line(&text(doc, "channelName"), 500),
+            channel_id: bounded_id(&text(doc, "channelId")),
+            status: clean_line(&text(doc, "status"), 64),
+            published_ms: number(doc, "published").filter(|ms| *ms >= 0),
+            last_seen_ms: number(doc, "lastSeenAt").filter(|ms| *ms >= 0),
+            detected_ms: number(doc, "detectedAt").unwrap_or(0).max(0),
+            length_seconds: number(doc, "lengthSeconds").unwrap_or(0).max(0),
             kept: flag(doc, "kept"),
         }
     }
 }
 
 pub fn removed_videos_from_value(doc: &Value) -> Vec<RemovedVideo> {
+    // Scan and mount caps like the community page, and duplicate
+    // ids collapse to the first so Keep/Dismiss never acts on
+    // two rows for one video.
+    let mut seen = HashSet::new();
     doc.as_array()
         .map(|items| {
             items
                 .iter()
+                .take(10_000)
                 .map(RemovedVideo::from_value)
-                .filter(|video| !video.video_id.is_empty())
+                .filter(|video| !video.video_id.is_empty() && seen.insert(video.video_id.clone()))
                 .collect()
         })
         .unwrap_or_default()
@@ -5612,7 +5695,7 @@ pub fn filter_removed_videos(
     now_ms: i64,
 ) -> Vec<RemovedVideo> {
     let detected_after = if detected_days > 0 {
-        now_ms - detected_days * 86_400_000
+        now_ms.saturating_sub(detected_days.saturating_mul(86_400_000))
     } else {
         i64::MIN
     };
@@ -7430,8 +7513,11 @@ pub fn filter_community_posts(posts: &[PostInfo], query: &str) -> Vec<PostInfo> 
 /// error wins over loading, so a failed load-more stays visible
 /// above the entries already shown.
 pub fn panel_feed_status(loading: bool, error: Option<&str>) -> FeedStatus {
-    match error.map(str::trim).filter(|message| !message.is_empty()) {
-        Some(message) => FeedStatus::Error(message.to_owned()),
+    match error
+        .map(|message| clean_line(message, 500))
+        .filter(|message| !message.is_empty())
+    {
+        Some(message) => FeedStatus::Error(message),
         None if loading => FeedStatus::Loading,
         None => FeedStatus::Ready,
     }
@@ -7658,13 +7744,13 @@ impl ChannelSearchResult {
         };
         Self {
             kind,
-            id: if id.trim().is_empty() {
-                text(doc, "id").trim().to_owned()
+            id: bounded_id(&if id.trim().is_empty() {
+                text(doc, "id")
             } else {
-                id.trim().to_owned()
-            },
-            title: text(doc, "title").trim().to_owned(),
-            author: text(doc, "author").trim().to_owned(),
+                id
+            }),
+            title: clean_line(&text(doc, "title"), 500),
+            author: clean_line(&text(doc, "author"), 500),
             length_seconds,
             // Invidious `published` is epoch seconds, local rows
             // carry milliseconds; magnitude tells them apart
@@ -7677,7 +7763,7 @@ impl ChannelSearchResult {
                     n
                 }
             }),
-            video_count: number(doc, "videoCount").filter(|n| *n >= 0),
+            video_count: clean_count([number(doc, "videoCount")]),
         }
     }
 }
@@ -7697,6 +7783,7 @@ pub fn channel_search_results_from_value(doc: &Value) -> Vec<ChannelSearchResult
     let mut seen = HashSet::new();
     items
         .iter()
+        .take(10_000)
         .map(ChannelSearchResult::from_value)
         .filter(|row| {
             !row.id.is_empty()
@@ -8182,29 +8269,31 @@ impl Profile {
     /// separate, subscriptions: [{id, name, thumbnail}]}`.
     pub fn from_value(doc: &Value) -> Self {
         let icon = doc.get("icon").unwrap_or(&Value::Null);
+        let mut seen = HashSet::new();
         Self {
             id: {
                 let id = text(doc, "_id");
-                if id.is_empty() {
+                bounded_id(&if id.trim().is_empty() {
                     text(doc, "id")
                 } else {
                     id
-                }
+                })
             },
-            name: text(doc, "name"),
-            bg_color: text(doc, "bgColor"),
-            text_color: text(doc, "textColor"),
-            icon_kind: text(icon, "type"),
-            icon_value: text(icon, "value"),
+            name: clean_line(&text(doc, "name"), 200),
+            bg_color: safe_color(&text(doc, "bgColor")),
+            text_color: safe_color(&text(doc, "textColor")),
+            icon_kind: clean_line(&text(icon, "type"), 32),
+            icon_value: clean_line(&text(icon, "value"), 64),
             separate: flag(doc, "separate"),
             subscriptions: array(doc, "subscriptions")
                 .iter()
+                .take(10_000)
                 .map(|sub| ProfileSubscription {
-                    id: text(sub, "id"),
-                    name: text(sub, "name"),
-                    thumbnail: text(sub, "thumbnail"),
+                    id: bounded_id(&text(sub, "id")),
+                    name: clean_line(&text(sub, "name"), 500),
+                    thumbnail: safe_image_url(&text(sub, "thumbnail")).unwrap_or_default(),
                 })
-                .filter(|sub| !sub.id.is_empty())
+                .filter(|sub| !sub.id.is_empty() && seen.insert(sub.id.clone()))
                 .collect(),
         }
     }
@@ -8228,13 +8317,15 @@ impl Profile {
 }
 
 pub fn profiles_from_value(doc: &Value) -> Vec<Profile> {
+    let mut seen = HashSet::new();
     let mut profiles: Vec<Profile> = doc
         .as_array()
         .map(|items| {
             items
                 .iter()
+                .take(1000)
                 .map(Profile::from_value)
-                .filter(|profile| !profile.id.is_empty())
+                .filter(|profile| !profile.id.is_empty() && seen.insert(profile.id.clone()))
                 .collect()
         })
         .unwrap_or_default();
@@ -12170,6 +12261,64 @@ mod tests {
         assert_eq!(profiles[1].avatar_text(), "K");
         assert_eq!(filter_profile_subscriptions(&profiles[1], "alp").len(), 1);
         assert_eq!(filter_profile_subscriptions(&profiles[1], "").len(), 2);
+    }
+
+    #[test]
+    fn extra_parsers_clean_cap_and_gate_untrusted_fields() {
+        // Profile colors land in an inline style: only editor
+        // shapes survive, an appended declaration does not.
+        let profiles = profiles_from_value(&json!([
+            {"_id": "p1", "name": "A\u{202e}B", "bgColor": "red;background-image:url(https://evil.example/x)",
+             "textColor": "var(--text-with-main-color)",
+             "subscriptions": [
+                 {"id": "c1", "name": "One", "thumbnail": "https://user:pass@img.example/a.jpg"},
+                 {"id": "c1", "name": "Dupe"},
+                 {"id": "c2", "name": "Two", "thumbnail": "//img.example/b.jpg"}]},
+            {"_id": "p1", "name": "Dupe profile"}
+        ]));
+        assert_eq!(profiles.len(), 1);
+        assert_eq!(profiles[0].name, "AB");
+        assert_eq!(profiles[0].bg_color, "");
+        assert_eq!(profiles[0].text_color, "var(--text-with-main-color)");
+        assert_eq!(profiles[0].subscriptions.len(), 2);
+        assert_eq!(profiles[0].subscriptions[0].thumbnail, "");
+        assert_eq!(
+            profiles[0].subscriptions[1].thumbnail,
+            "https://img.example/b.jpg"
+        );
+        // The About commit lands in an href path: hex only.
+        let about = AboutInfo::from_value(&json!({
+            "version": "1.0.0-nightly-1", "commit": "../../issues",
+            "runtimes": [{"name": "Electron", "version": "1"}]
+        }));
+        assert_eq!(about.commit, "");
+        assert_eq!(about.runtimes.len(), 1);
+        // Removed/channel-search rows: bidi drops, duplicate and
+        // overlong ids drop whole, the day filter cannot overflow.
+        let removed = removed_videos_from_value(&json!([
+            {"videoId": "v1", "title": "T\u{202e}x", "detectedAt": 5},
+            {"videoId": "v1", "title": "Dupe"},
+            {"videoId": "x".repeat(600), "title": "Long id"}
+        ]));
+        assert_eq!(removed.len(), 1);
+        assert_eq!(removed[0].title, "Tx");
+        assert_eq!(
+            filter_removed_videos(&removed, "", "", i64::MAX, i64::MIN).len(),
+            1
+        );
+        let rows = channel_search_results_from_value(&json!([
+            {"videoId": "v1", "title": "T\u{202e}x", "author": "A".repeat(600)}
+        ]));
+        assert_eq!(rows[0].title, "Tx");
+        assert_eq!(rows[0].author.chars().count(), 500);
+        // Discovery labels clean and cap; an overlong receiver id
+        // the shell command would refuse never lists.
+        let found = cast_discovery_options(&json!([
+            {"id": "r1", "name": "Bed\u{202e}room"},
+            {"id": "x".repeat(200), "name": "Long"}
+        ]));
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].label, "Bedroom");
     }
 
     #[test]

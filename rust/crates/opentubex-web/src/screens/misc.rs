@@ -3371,6 +3371,13 @@ pub struct InvidiousInstance {
     pub url: String,
 }
 
+/// Most entries one instance list document may contribute, and
+/// most rows scanned looking for them: the public directory
+/// holds dozens, so a hostile or corrupt fetched/synced list
+/// with a million rows must not freeze the picker normalizing,
+/// deduplicating, and mounting them all.
+const MAX_INVIDIOUS_INSTANCES: usize = 1_000;
+
 /// Normalizes a typed instance address: http(s) only (any case,
 /// stored lowercase), credentials stripped, trailing slashes
 /// removed, no whitespace/query/fragment, valid host and port.
@@ -3381,7 +3388,13 @@ pub fn normalize_invidious_instance(raw: &str) -> Option<String> {
     let raw = raw.trim();
     // Query/fragment/backslash would corrupt the API paths the
     // shell appends to this address; whitespace/control too.
-    if raw.chars().any(|c| c.is_whitespace() || c.is_control()) || raw.contains(['?', '#', '\\']) {
+    // Overlong values reject whole, like `image_url_ok`: a
+    // megabyte host/path from a list document must not reach
+    // storage or the picker's option list.
+    if raw.len() > 4096
+        || raw.chars().any(|c| c.is_whitespace() || c.is_control())
+        || raw.contains(['?', '#', '\\'])
+    {
         return None;
     }
     let (scheme, rest) = raw.split_once("://")?;
@@ -3445,9 +3458,13 @@ pub fn normalize_invidious_instance(raw: &str) -> Option<String> {
 /// `invidiousInstancesList`.
 pub fn invidious_instances_from_value(doc: &Value, require_cors: bool) -> Vec<InvidiousInstance> {
     let mut instances: Vec<InvidiousInstance> = Vec::new();
+    // Membership by set, not a scan of `instances`: a list
+    // document with thousands of rows would otherwise make
+    // the dedupe quadratic in the row count.
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut push = |raw: &str| {
         if let Some(url) = normalize_invidious_instance(raw) {
-            if !instances.iter().any(|instance| instance.url == url) {
+            if seen.insert(url.clone()) {
                 instances.push(InvidiousInstance { url });
             }
         }
@@ -3455,7 +3472,7 @@ pub fn invidious_instances_from_value(doc: &Value, require_cors: bool) -> Vec<In
     let Some(items) = doc.as_array() else {
         return instances;
     };
-    for item in items {
+    for item in items.iter().take(MAX_INVIDIOUS_INSTANCES) {
         match item {
             Value::String(url) => push(url),
             Value::Object(_) => {
@@ -3497,9 +3514,16 @@ pub fn invidious_instances_from_defs(
     require_cors: bool,
 ) -> Vec<InvidiousInstance> {
     let mut instances: Vec<InvidiousInstance> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut merge = |found: Vec<InvidiousInstance>| {
         for instance in found {
-            if !instances.iter().any(|kept| kept.url == instance.url) {
+            // Each def's list is capped on its own; the merged
+            // list caps too, so many list defs cannot stack
+            // past it, and membership stays a set lookup.
+            if instances.len() >= MAX_INVIDIOUS_INSTANCES {
+                break;
+            }
+            if seen.insert(instance.url.clone()) {
                 instances.push(instance);
             }
         }
@@ -3553,7 +3577,8 @@ pub fn public_invidious_instances_from_value(
         return Err("The public Invidious instance list was not a list.".to_owned());
     };
     let mut instances: Vec<InvidiousInstance> = Vec::new();
-    for item in items {
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for item in items.iter().take(MAX_INVIDIOUS_INSTANCES) {
         let Some(info) = item
             .as_array()
             .and_then(|pair| pair.get(1))
@@ -3568,8 +3593,7 @@ pub fn public_invidious_instances_from_value(
             continue;
         }
         if let Some(url) = normalize_invidious_instance(&text(info, "uri")) {
-            if url.starts_with("https://") && !instances.iter().any(|instance| instance.url == url)
-            {
+            if url.starts_with("https://") && seen.insert(url.clone()) {
                 instances.push(InvidiousInstance { url });
             }
         }
@@ -10500,6 +10524,41 @@ mod tests {
             .map(|instance| instance.url)
             .collect();
         assert_eq!(urls, ["https://yt.zeta.example"]);
+    }
+
+    #[test]
+    fn invidious_instance_lists_are_capped() {
+        // A hostile fetched/synced list: scanning and mounting
+        // cap at MAX_INVIDIOUS_INSTANCES rows, duplicates still
+        // collapse, and an overlong address rejects whole.
+        let doc = Value::Array(
+            (0..MAX_INVIDIOUS_INSTANCES + 5)
+                .map(|n| Value::String(format!("https://inv{n}.example")))
+                .collect(),
+        );
+        assert_eq!(
+            invidious_instances_from_value(&doc, false).len(),
+            MAX_INVIDIOUS_INSTANCES
+        );
+        let doc = Value::Array(
+            (0..MAX_INVIDIOUS_INSTANCES + 5)
+                .map(|n| {
+                    json!([format!("inv{n}.example"),
+                           {"uri": format!("https://inv{n}.example"),
+                            "api": true, "cors": true, "type": "https"}])
+                })
+                .collect(),
+        );
+        assert_eq!(
+            public_invidious_instances_from_value(&doc, false)
+                .unwrap()
+                .len(),
+            MAX_INVIDIOUS_INSTANCES
+        );
+        assert_eq!(
+            normalize_invidious_instance(&format!("https://{}.example", "a".repeat(4096))),
+            None
+        );
     }
 
     #[test]
