@@ -3296,7 +3296,11 @@ fn apply_pending_watch(data: &mut AppData, pending: &PendingWatch) -> bool {
 /// Only where the save effect would run (`persist_enabled`):
 /// a shell-owned document keeps its own persistence, and the
 /// pending merge on leaving the video is its write.
-fn persist_pending_watch(data: RwSignal<AppData>, persist_enabled: bool) {
+fn persist_pending_watch(
+    data: RwSignal<AppData>,
+    persist_enabled: bool,
+    persist_status: RwSignal<Option<crate::persist::SaveOutcome>>,
+) {
     if !persist_enabled {
         return;
     }
@@ -3306,7 +3310,20 @@ fn persist_pending_watch(data: RwSignal<AppData>, persist_enabled: bool) {
     }
     let mut document = data.get_untracked();
     if apply_pending_watch(&mut document, &pending) {
-        crate::persist::queue_save(move || document, |_| {});
+        // Same banner as the save effect: a note the form just
+        // called saved, or flushed watch seconds, must not
+        // vanish on a full/blocked store without a word. The
+        // queue holds one save, so whichever of this and the
+        // effect queued last reports for both documents.
+        crate::persist::queue_save(
+            move || document,
+            move |outcome| {
+                persist_status.set(match outcome {
+                    crate::persist::SaveOutcome::Saved => None,
+                    other => Some(other),
+                });
+            },
+        );
     }
 }
 
@@ -3587,10 +3604,18 @@ fn note_tray_background_refresh(started: bool) {
     );
     if let Some(refreshing) = transition {
         if in_tauri_shell() {
+            // No surface of its own (the fetch that settled
+            // already reported itself), but a refused tray
+            // state must not vanish: the icon would stay, or
+            // vanish, for the wrong reason.
             invoke_shell(
                 "tray_set_background_refresh",
                 json!({ "refreshing": refreshing }),
-                Box::new(|_| {}),
+                Box::new(|reply| {
+                    if reply.is_err() {
+                        log_shell_failure("tray_set_background_refresh");
+                    }
+                }),
             );
         }
     }
@@ -3640,7 +3665,18 @@ fn close_prompt(
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 fn note_tray_cancel_closing() {
     if in_tauri_shell() {
-        invoke_shell("tray_cancel_closing", json!({}), Box::new(|_| {}));
+        // A refused cancel leaves the tray Close mark set, so
+        // the next close bypasses hide-to-tray; log it instead
+        // of dropping the reply.
+        invoke_shell(
+            "tray_cancel_closing",
+            json!({}),
+            Box::new(|reply| {
+                if reply.is_err() {
+                    log_shell_failure("tray_cancel_closing");
+                }
+            }),
+        );
     }
 }
 
@@ -4253,6 +4289,14 @@ fn start_download_retry(data: RwSignal<AppData>, notice: RwSignal<String>, id: i
     );
 }
 
+/// Whether a `ytdlp_download_pause`/`resume`/`cancel` reply
+/// confirms the action: the shell answers a plain bool, so
+/// only `true` confirms. Any other `Ok` shape is a shell
+/// mismatch, never a pretend success, like the move reply.
+fn download_reply_confirmed(reply: &Result<Value, String>) -> bool {
+    matches!(reply, Ok(Value::Bool(true)))
+}
+
 /// Fans one bulk pause/resume out to the per-row shell commands
 /// and reports how many rows the shell confirmed, once every
 /// reply is in.
@@ -4288,11 +4332,7 @@ fn run_download_bulk(
             command,
             args,
             Box::new(move |reply| {
-                let confirmed = match &reply {
-                    Ok(Value::Bool(confirmed)) => *confirmed,
-                    Ok(_) => true,
-                    Err(_) => false,
-                };
+                let confirmed = download_reply_confirmed(&reply);
                 // Do not write the carrier status from the bulk
                 // reply: the shell's yt-dlp-download snapshot owns
                 // it (queued/pausing/downloading as they really
@@ -4306,8 +4346,15 @@ fn run_download_bulk(
                 if confirmed {
                     progress.1 += 1;
                 }
-                if let Err(message) = reply {
-                    progress.2 = Some(message);
+                match reply {
+                    Err(message) => progress.2 = Some(message),
+                    // A non-bool reply confirmed nothing; name
+                    // it in the summary instead of counting
+                    // the row as done or silently unconfirmed.
+                    Ok(value) if !matches!(value, Value::Bool(_)) => {
+                        progress.2 = Some("The shell did not confirm the action.".to_owned());
+                    }
+                    Ok(_) => {}
                 }
                 if progress.0 == total {
                     let mut message = format!("{} of {total} downloads {verb}.", progress.1);
@@ -4930,6 +4977,11 @@ fn video_hash_prefix(video_id: String, done: Box<dyn FnOnce(String)>) {
             .ok()
         });
     let Some(digest) = digest else {
+        // No WebCrypto (or the digest call itself refused):
+        // SponsorBlock/DeArrow stay off for this video, and
+        // the console says why instead of the features just
+        // never appearing.
+        log_console_warn("SponsorBlock video hash unavailable");
         return;
     };
     let done = promise::share(done);
@@ -4940,7 +4992,7 @@ fn video_hash_prefix(video_id: String, done: Box<dyn FnOnce(String)>) {
             promise::finish(&done, prefix);
             JsValue::UNDEFINED
         }),
-        Box::new(|_| {}),
+        Box::new(|_| log_console_warn("SponsorBlock video hash failed")),
     );
 }
 
@@ -4960,16 +5012,31 @@ fn start_sponsor_fetch(cache: SponsorCache, key: String, video_id: String, snaps
                     "text",
                     None,
                     Box::new(move |result| {
-                        let Ok((status, body)) = result else { return };
-                        let Some(body) = body.as_string() else { return };
-                        if let Ok(correction) = branding_response(status as u16, &body, &video_id) {
-                            cache.update(|cached| {
+                        // The JS logs a failed DeArrow fetch and
+                        // moves on; do the same instead of
+                        // dropping it with the correction.
+                        let (status, body) = match result {
+                            Ok(answer) => answer,
+                            Err(message) => {
+                                log_console_warn(&format!("DeArrow fetch failed: {message}"));
+                                return;
+                            }
+                        };
+                        let Some(body) = body.as_string() else {
+                            log_console_warn("DeArrow fetch failed: response was not text");
+                            return;
+                        };
+                        match branding_response(status as u16, &body, &video_id) {
+                            Ok(correction) => cache.update(|cached| {
                                 if let Some((cached_key, data)) = cached {
                                     if *cached_key == key {
                                         data.correction = Some(correction);
                                     }
                                 }
-                            });
+                            }),
+                            Err(message) => {
+                                log_console_warn(&format!("DeArrow fetch failed: {message}"));
+                            }
                         }
                     }),
                 );
@@ -4981,20 +5048,37 @@ fn start_sponsor_fetch(cache: SponsorCache, key: String, video_id: String, snaps
                     "text",
                     None,
                     Box::new(move |result| {
-                        let Ok((status, body)) = result else { return };
-                        let Some(body) = body.as_string() else { return };
+                        // The JS logs a failed SponsorBlock
+                        // fetch and moves on; do the same
+                        // instead of dropping it with the
+                        // segments. A 404 is an empty list
+                        // inside `segments_response`, not an
+                        // error, so this stays quiet then.
+                        let (status, body) = match result {
+                            Ok(answer) => answer,
+                            Err(message) => {
+                                log_console_warn(&format!("SponsorBlock fetch failed: {message}"));
+                                return;
+                            }
+                        };
+                        let Some(body) = body.as_string() else {
+                            log_console_warn("SponsorBlock fetch failed: response was not text");
+                            return;
+                        };
                         // fetch_body does not carry statusText; the
                         // plain-text reason in the body is the
                         // message that matters.
-                        if let Ok(segments) = segments_response(status as u16, "", &body, &video_id)
-                        {
-                            cache.update(|cached| {
+                        match segments_response(status as u16, "", &body, &video_id) {
+                            Ok(segments) => cache.update(|cached| {
                                 if let Some((cached_key, data)) = cached {
                                     if *cached_key == key {
                                         data.segments = segments;
                                     }
                                 }
-                            });
+                            }),
+                            Err(message) => {
+                                log_console_warn(&format!("SponsorBlock fetch failed: {message}"));
+                            }
                         }
                     }),
                 );
@@ -5126,9 +5210,26 @@ fn start_sponsor_chapters_fetch(
                 "text",
                 None,
                 Box::new(move |result| {
-                    let Ok((status, body)) = result else { return };
-                    let Some(body) = body.as_string() else { return };
-                    if let Ok(chapters) = chapters_response(
+                    // Like the segments fetch: log and leave
+                    // the page chapterless, never drop the
+                    // failure with the chapters. A 404 is an
+                    // empty list inside `chapters_response`.
+                    let (status, body) = match result {
+                        Ok(answer) => answer,
+                        Err(message) => {
+                            log_console_warn(&format!(
+                                "SponsorBlock chapters fetch failed: {message}"
+                            ));
+                            return;
+                        }
+                    };
+                    let Some(body) = body.as_string() else {
+                        log_console_warn(
+                            "SponsorBlock chapters fetch failed: response was not text",
+                        );
+                        return;
+                    };
+                    match chapters_response(
                         status as u16,
                         "",
                         &body,
@@ -5136,11 +5237,16 @@ fn start_sponsor_chapters_fetch(
                         &video_id,
                         length_seconds,
                     ) {
-                        cache.update(|cached| {
+                        Ok(chapters) => cache.update(|cached| {
                             if let Some((_, data)) = cached {
                                 finish_sponsor_chapters(data, &key, chapters);
                             }
-                        });
+                        }),
+                        Err(message) => {
+                            log_console_warn(&format!(
+                                "SponsorBlock chapters fetch failed: {message}"
+                            ));
+                        }
                     }
                 }),
             );
@@ -6208,17 +6314,31 @@ fn listen_shell_event(name: &'static str, handler: impl Fn(Value) + 'static) {
         return;
     };
     let callback = wasm_bindgen::closure::Closure::wrap(Box::new(move |event: JsValue| {
-        if let Some(payload) =
-            promise::get(&event, "payload").and_then(|payload| promise::to_json(&payload).ok())
-        {
-            handler(payload);
+        match promise::get(&event, "payload").map(|payload| promise::to_json(&payload)) {
+            Some(Ok(payload)) => handler(payload),
+            // A payload that is not JSON is a shell/renderer
+            // mismatch, not an event to drop silently.
+            _ => log_console_warn(&format!("shell event {name} payload was not JSON")),
         }
     }) as Box<dyn FnMut(JsValue)>);
-    let _ = promise::call(
+    // Registration itself can refuse (synchronously or by
+    // rejection): the menu, deep link, context menu, sync
+    // deletion, or download events would then never arrive,
+    // with nothing saying why.
+    match promise::call(
         &event,
         "listen",
         &[JsValue::from_str(name), callback.as_ref().clone()],
-    );
+    ) {
+        Ok(registered) => promise::then(
+            &registered,
+            Box::new(|_| JsValue::UNDEFINED),
+            Box::new(move |_| {
+                log_console_warn(&format!("shell event {name} listen failed"));
+            }),
+        ),
+        Err(_) => log_console_warn(&format!("shell event {name} listen failed")),
+    }
     // The listener lives as long as the app.
     callback.forget();
 }
@@ -6280,17 +6400,35 @@ fn listen_close_requested(handler: impl Fn() -> bool + 'static) {
         .and_then(|window| promise::call(&window, "getCurrentWindow", &[]).ok())
         .filter(|current| promise::get(current, "onCloseRequested").is_some())
     else {
+        // Only called in the shell, so a missing window API
+        // means the confirmation prompt can never arm.
+        log_console_warn("onCloseRequested listen failed");
         return;
     };
     let callback = wasm_bindgen::closure::Closure::wrap(Box::new(move |event: JsValue| {
         if !handler() {
-            let _ = promise::call(&event, "preventDefault", &[]);
+            // A refused preventDefault closes the window
+            // despite the declined prompt; nothing else here
+            // can stop it, so at least record it.
+            if promise::call(&event, "preventDefault", &[]).is_err() {
+                log_console_warn("close preventDefault failed");
+            }
             note_tray_cancel_closing();
         }
         JsValue::UNDEFINED
     })
         as Box<dyn FnMut(JsValue) -> JsValue>);
-    let _ = promise::call(&current, "onCloseRequested", &[callback.as_ref().clone()]);
+    // A refused registration means no close is ever held for
+    // the confirmation prompt; log it instead of assuming
+    // the prompt is armed.
+    match promise::call(&current, "onCloseRequested", &[callback.as_ref().clone()]) {
+        Ok(registered) => promise::then(
+            &registered,
+            Box::new(|_| JsValue::UNDEFINED),
+            Box::new(|_| log_console_warn("onCloseRequested listen failed")),
+        ),
+        Err(_) => log_console_warn("onCloseRequested listen failed"),
+    }
     // The listener lives as long as the app.
     callback.forget();
 }
@@ -6316,13 +6454,19 @@ fn confirm_close(prompt: ClosePrompt, tab_count: usize) -> bool {
     #[cfg(target_arch = "wasm32")]
     {
         use wasm_bindgen::JsValue;
-        leptos::web_sys::window()
+        let answer = leptos::web_sys::window()
             .map(JsValue::from)
             .and_then(|window| {
                 promise::call(&window, "confirm", &[JsValue::from_str(&message)]).ok()
             })
-            .and_then(|answer| answer.as_bool())
-            .unwrap_or(true)
+            .and_then(|answer| answer.as_bool());
+        // No answer still lets the close proceed (a broken
+        // confirm must not trap the window), but not silently:
+        // the user enabled this prompt and never saw it.
+        if answer.is_none() {
+            log_console_warn("close confirmation unavailable");
+        }
+        answer.unwrap_or(true)
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
@@ -6341,7 +6485,9 @@ fn history_step(forward: bool) {
             .map(JsValue::from)
             .and_then(|window| promise::get(&window, "history"))
         {
-            let _ = promise::call(&history, if forward { "forward" } else { "back" }, &[]);
+            if promise::call(&history, if forward { "forward" } else { "back" }, &[]).is_err() {
+                log_console_warn("history step failed");
+            }
         }
     }
     #[cfg(not(target_arch = "wasm32"))]
@@ -6356,7 +6502,9 @@ fn reload_page() {
             .map(JsValue::from)
             .and_then(|window| promise::get(&window, "location"))
         {
-            let _ = promise::call(&location, "reload", &[]);
+            if promise::call(&location, "reload", &[]).is_err() {
+                log_console_warn("page reload failed");
+            }
         }
     }
 }
@@ -6644,10 +6792,13 @@ fn attestation_failure_expired(
     )
 }
 
-/// Records one attestation failure in the console a desktop
-/// session can read: the fixed code only, never the shell's
-/// error text or anything from the reply.
-fn log_attestation_failure(code: &'static str) {
+/// One console warning a desktop session can read, for a
+/// failure with no user-facing surface of its own (a
+/// fire-and-forget shell command, a listener that never
+/// registered, a background fetch the JS only logs). Callers
+/// pass fixed labels, never reply or error text that could
+/// carry paths or secrets.
+fn log_console_warn(message: &str) {
     #[cfg(target_arch = "wasm32")]
     {
         use wasm_bindgen::JsValue;
@@ -6655,12 +6806,25 @@ fn log_attestation_failure(code: &'static str) {
             .map(JsValue::from)
             .and_then(|window| promise::get(&window, "console"))
         {
-            let message = format!("attestation_produce failed: {code}");
-            let _ = promise::call(&console, "warn", &[JsValue::from_str(&message)]);
+            let _ = promise::call(&console, "warn", &[JsValue::from_str(message)]);
         }
     }
     #[cfg(not(target_arch = "wasm32"))]
-    let _ = code;
+    let _ = message;
+}
+
+/// Records one failed fire-and-forget shell command by name
+/// only, like [`log_attestation_failure`]'s fixed code: the
+/// shell's error text stays out of the console.
+fn log_shell_failure(command: &'static str) {
+    log_console_warn(&format!("{command} failed"));
+}
+
+/// Records one attestation failure in the console a desktop
+/// session can read: the fixed code only, never the shell's
+/// error text or anything from the reply.
+fn log_attestation_failure(code: &'static str) {
+    log_console_warn(&format!("attestation_produce failed: {code}"));
 }
 
 /// The watch document merged with produced attestation, asking
@@ -6977,6 +7141,7 @@ fn watch_extras_view(
     info: &WatchInfo,
     incognito: bool,
     persist_enabled: bool,
+    persist_status: RwSignal<Option<crate::persist::SaveOutcome>>,
 ) -> AnyView {
     let video_id = info.video_id.clone();
     let channel_id = info.author_id.clone();
@@ -7031,7 +7196,7 @@ fn watch_extras_view(
             PENDING_WATCH.with(|slot| {
                 slot.borrow_mut().stats.push((date, seconds, channel));
             });
-            persist_pending_watch(data, persist_enabled);
+            persist_pending_watch(data, persist_enabled, persist_status);
         }));
     });
 
@@ -7083,7 +7248,7 @@ fn watch_extras_view(
             Ok(note) => {
                 let marker = note.text.is_empty();
                 PENDING_WATCH.with(|slot| slot.borrow_mut().notes.push(note));
-                persist_pending_watch(data, persist_enabled);
+                persist_pending_watch(data, persist_enabled, persist_status);
                 text.set(String::new());
                 notice.set(if marker {
                     crate::i18n::tr("Timestamp Notes.Marker Added", "Marker added.")
@@ -7580,10 +7745,22 @@ mod bridge_mount {
                 MOUNTING.with(|mounting| mounting.set(false));
                 match real_bridge(&window_ok) {
                     Some(bridge) => {
-                        if let Some(handler) = HANDLER.with(|slot| slot.borrow_mut().take()) {
-                            let _ = promise::call(&bridge, "onEvent", &[handler]);
+                        // A refused handler registration means
+                        // no player event ever reaches the
+                        // screens; say so in the container
+                        // instead of starting a player that
+                        // spins in Loading forever.
+                        let registered = match HANDLER.with(|slot| slot.borrow_mut().take()) {
+                            Some(handler) => promise::call(&bridge, "onEvent", &[handler]).is_ok(),
+                            None => true,
+                        };
+                        if registered {
+                            ready(window_ok, bridge);
+                        } else {
+                            super::log_console_warn("player bridge onEvent failed");
+                            set_status(&window_ok, "Player bridge could not be loaded.");
+                            notify_failed(&window_ok, "Player bridge could not be loaded.");
                         }
-                        ready(window_ok, bridge);
                     }
                     None => {
                         set_status(&window_ok, "Player bridge could not be loaded.");
@@ -7708,6 +7885,7 @@ mod bridge_mount {
             Ok(created) => {
                 let restore_ok = restore.clone();
                 let bridge_ok = bridge.clone();
+                let window_ok = window.clone();
                 promise::then(
                     &created,
                     Box::new(move |player| {
@@ -7718,7 +7896,22 @@ mod bridge_mount {
                             let _ = promise::call(&player, "destroy", &[]);
                             return JsValue::UNDEFINED;
                         }
-                        let _ = promise::call(&bridge_ok, "attachPlayer", &[player.clone()]);
+                        // A refused attach leaves commands
+                        // routing nowhere; fail like a refused
+                        // create instead of flushing the queue
+                        // into an unattached bridge and spinning
+                        // in Loading.
+                        if let Err(message) =
+                            promise::call(&bridge_ok, "attachPlayer", &[player.clone()])
+                        {
+                            restore_ok();
+                            QUEUE.with(|queue| queue.borrow_mut().clear());
+                            let _ = promise::call(&player, "destroy", &[]);
+                            let message = format!("Player unavailable: {message}");
+                            set_status(&window_ok, &message);
+                            notify_failed(&window_ok, &message);
+                            return JsValue::UNDEFINED;
+                        }
                         PLAYER.with(|slot| *slot.borrow_mut() = Some(player));
                         // `restore_ok` put the bridge's own `send`
                         // back, so flushing through it keeps the
@@ -7820,14 +8013,23 @@ fn window_hostname() -> String {
 fn set_hash(hash: &str) {
     use leptos::web_sys::js_sys::Reflect;
     use wasm_bindgen::JsValue;
-    if let Some(window) = leptos::web_sys::window() {
-        if let Ok(location) = Reflect::get(&window, &JsValue::from_str("location")) {
-            let _ = Reflect::set(
-                &location,
-                &JsValue::from_str("hash"),
-                &JsValue::from_str(hash),
-            );
-        }
+    // A refused write leaves the URL naming the previous
+    // screen while the tab shows the new one; a reload then
+    // lands elsewhere. Log it (never the hash itself).
+    let written = leptos::web_sys::window().is_some_and(|window| {
+        Reflect::get(&window, &JsValue::from_str("location")).is_ok_and(|location| {
+            matches!(
+                Reflect::set(
+                    &location,
+                    &JsValue::from_str("hash"),
+                    &JsValue::from_str(hash),
+                ),
+                Ok(true)
+            )
+        })
+    });
+    if !written {
+        log_console_warn("hash write failed");
     }
 }
 
@@ -7840,24 +8042,35 @@ fn set_hash(hash: &str) {
 fn set_hash_history(hash: &str, push: bool) {
     use leptos::web_sys::js_sys::{Function, Reflect};
     use wasm_bindgen::{JsCast, JsValue};
+    // A refused write leaves the previous entry showing;
+    // for the incognito neutral hash that entry names a
+    // normal route, so log it (never the hash itself).
     let Some(window) = leptos::web_sys::window() else {
+        log_console_warn("hash history write failed");
         return;
     };
     let Ok(history) = Reflect::get(&window, &JsValue::from_str("history")) else {
+        log_console_warn("hash history write failed");
         return;
     };
     let method = if push { "pushState" } else { "replaceState" };
     let Ok(replace) = Reflect::get(&history, &JsValue::from_str(method))
         .and_then(|f| f.dyn_into::<Function>().map_err(|_| JsValue::NULL))
     else {
+        log_console_warn("hash history write failed");
         return;
     };
-    let _ = replace.call3(
-        &history,
-        &JsValue::NULL,
-        &JsValue::from_str(""),
-        &JsValue::from_str(hash),
-    );
+    if replace
+        .call3(
+            &history,
+            &JsValue::NULL,
+            &JsValue::from_str(""),
+            &JsValue::from_str(hash),
+        )
+        .is_err()
+    {
+        log_console_warn("hash history write failed");
+    }
 }
 
 /// Shows the incognito neutral hash: pushes a fresh entry
@@ -8781,6 +8994,14 @@ fn run_channel_search(
     let key = stamped_fetch_key(&channel_search_key(&instance, &channel_id, &query));
     cache.set(Some((key.clone(), query.clone(), FetchState::Loading)));
     let Some(url) = channel_search_api_url(&instance, &channel_id, &query, 1) else {
+        // Never leave the Loading above standing with no
+        // fetch behind it, like `load_more`'s no-address
+        // error.
+        cache.set(Some((
+            key,
+            query,
+            FetchState::Error("This channel search has no address.".to_owned()),
+        )));
         return;
     };
     #[cfg(target_arch = "wasm32")]
@@ -8838,10 +9059,24 @@ fn load_more_channel_search(
     let Some((key, query, next)) = request else {
         return;
     };
-    let NextPage::Page(number) = next.clone() else {
-        return;
+    // `begin_load_more` already marked the page loading, so
+    // every exit from here must settle it: a next page with
+    // no address records the error and keeps Load more as
+    // the retry, like `load_more`, instead of leaving
+    // `loading_more` standing with no fetch behind it.
+    let url = match &next {
+        NextPage::Page(number) => channel_search_api_url(&instance, &channel_id, &query, *number),
+        NextPage::Continuation(_) => None,
     };
-    let Some(url) = channel_search_api_url(&instance, &channel_id, &query, number) else {
+    let Some(url) = url else {
+        cache.update(|cached| {
+            if let Some((cached_key, _, FetchState::Ready(page))) = cached {
+                if *cached_key == key && page.loading_more && page.next.as_ref() == Some(&next) {
+                    page.loading_more = false;
+                    page.load_error = Some("This page has no next-page address.".to_owned());
+                }
+            }
+        });
         return;
     };
     let route = Route::Channel {
@@ -12115,7 +12350,11 @@ mod promise {
     }
 
     /// `promise.then(on_ok, on_err)`; `on_ok` may return another
-    /// promise, which the chain then waits on.
+    /// promise, which the chain then waits on. Attaching the
+    /// handlers can itself throw (a revoked proxy, a `then`
+    /// that is not callable as a method): that lands in
+    /// `on_err` too, so no caller waits forever on a callback
+    /// that was never registered.
     pub fn then(
         promise: &JsValue,
         on_ok: Box<dyn FnOnce(JsValue) -> JsValue>,
@@ -12125,12 +12364,16 @@ mod promise {
             on_err(JsValue::from_str("request did not return a promise"));
             return;
         };
+        let on_err = share(on_err);
+        let err_slot = on_err.clone();
         let ok = wasm_bindgen::closure::Closure::once_into_js(move |value: JsValue| on_ok(value));
         let err = wasm_bindgen::closure::Closure::once_into_js(move |value: JsValue| {
-            on_err(value);
+            finish(&err_slot, value);
             JsValue::UNDEFINED
         });
-        let _ = then.call2(promise, &ok, &err);
+        if let Err(error) = then.call2(promise, &ok, &err) {
+            finish(&on_err, error);
+        }
     }
 
     /// Calls `object[name](args...)`, returning its result.
@@ -13109,6 +13352,22 @@ fn record_watch_history(data: &mut AppData, info: &WatchInfo, now_ms: i64) -> bo
     true
 }
 
+/// The shell-action banner kind after one reply: a failure
+/// raises its own kind, a success clears only its own, so a
+/// tray setting landing never hides a lost sync deletion
+/// choice (or the reverse).
+fn shell_action_failed_after(
+    current: Option<&'static str>,
+    kind: &'static str,
+    success: bool,
+) -> Option<&'static str> {
+    match (success, current) {
+        (true, Some(current)) if current == kind => None,
+        (true, current) => current,
+        (false, _) => Some(kind),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_destination(
     destination: Destination,
@@ -13129,6 +13388,8 @@ fn render_destination(
     trending_tab: RwSignal<String>,
     incognito: bool,
     persist_enabled: bool,
+    persist_status: RwSignal<Option<crate::persist::SaveOutcome>>,
+    shell_action_failed: RwSignal<Option<&'static str>>,
 ) -> AnyView {
     // Notes and played seconds from the video just left merge
     // before the snapshot, so this screen already sees them.
@@ -13255,7 +13516,7 @@ fn render_destination(
                                          that id."
                                             .to_owned(),
                                     ),
-                                    Ok(_) => {
+                                    Ok(Value::Bool(true)) => {
                                         let status = match action.as_str() {
                                             "pause" => "paused",
                                             "resume" => "downloading",
@@ -13266,6 +13527,12 @@ fn render_destination(
                                         });
                                         notice.set("Done.".to_owned());
                                     }
+                                    // A non-bool reply confirmed
+                                    // nothing; do not write the
+                                    // carrier status or claim
+                                    // Done, like the move reply.
+                                    Ok(_) => notice
+                                        .set("The shell did not confirm the action.".to_owned()),
                                     Err(message) => notice.set(message),
                                 }),
                             );
@@ -13520,7 +13787,29 @@ fn render_destination(
                         // forward is skipped, not faked.
                         if in_tauri_shell() {
                             if let Some((command, args)) = tray_shell_command(&key, &value) {
-                                invoke_shell(command, args, Box::new(|_| {}));
+                                // The setting still saves locally
+                                // below, so a refused shell write
+                                // would leave the toggle showing a
+                                // tray state the shell never took;
+                                // banner it instead of dropping
+                                // the reply.
+                                let shell_action_failed = shell_action_failed;
+                                invoke_shell(
+                                    command,
+                                    args,
+                                    Box::new(move |reply| {
+                                        if reply.is_err() {
+                                            log_shell_failure(command);
+                                        }
+                                        shell_action_failed.update(|current| {
+                                            *current = shell_action_failed_after(
+                                                *current,
+                                                "tray-setting",
+                                                reply.is_ok(),
+                                            );
+                                        });
+                                    }),
+                                );
                             }
                         }
                         data.update(|data| {
@@ -13545,11 +13834,27 @@ fn render_destination(
                         // records the decision; on the plain web
                         // no prompt is ever raised, so this only
                         // fires in the shell that raised it.
+                        // Settings already cleared the prompt
+                        // before this callback, so a refused
+                        // resolve would lose the choice with no
+                        // trace; banner it instead.
                         if in_tauri_shell() {
+                            let shell_action_failed = shell_action_failed;
                             invoke_shell(
                                 "sync_deletion_resolve",
                                 json!({ "choice": sync_deletion_choice_name(choice) }),
-                                Box::new(|_| {}),
+                                Box::new(move |reply| {
+                                    if reply.is_err() {
+                                        log_shell_failure("sync_deletion_resolve");
+                                    }
+                                    shell_action_failed.update(|current| {
+                                        *current = shell_action_failed_after(
+                                            *current,
+                                            "sync-deletion",
+                                            reply.is_ok(),
+                                        );
+                                    });
+                                }),
                             );
                         }
                     })
@@ -14533,8 +14838,13 @@ fn render_destination(
                         // records watch statistics; both gather
                         // into pending state instead of the data
                         // signal, so neither remounts the player.
-                        let watch_extras =
-                            watch_extras_view(data, &info, incognito, persist_enabled);
+                        let watch_extras = watch_extras_view(
+                            data,
+                            &info,
+                            incognito,
+                            persist_enabled,
+                            persist_status,
+                        );
                         // A failed attestation produce says so too,
                         // with its fixed code and bounded retry,
                         // instead of failing silently per video.
@@ -15190,7 +15500,7 @@ pub fn AppShell(#[prop(optional)] data: Option<AppData>) -> impl IntoView {
                 wasm_bindgen::closure::Closure::<dyn FnMut()>::new(move || {
                     language_epoch.update(|epoch| *epoch = epoch.wrapping_add(1));
                 });
-            let _ = promise::call(
+            if promise::call(
                 &window,
                 "addEventListener",
                 &[
@@ -15200,7 +15510,11 @@ pub fn AppShell(#[prop(optional)] data: Option<AppData>) -> impl IntoView {
                         .unchecked_ref::<JsValue>()
                         .clone(),
                 ],
-            );
+            )
+            .is_err()
+            {
+                log_console_warn("languagechange listen failed");
+            }
             on_language_change.forget();
         }
     }
@@ -15283,6 +15597,14 @@ pub fn AppShell(#[prop(optional)] data: Option<AppData>) -> impl IntoView {
     // here so it survives the Settings screen remounting;
     // Settings renders it and reports the choice back.
     let sync_deletion = RwSignal::new(None::<SyncDeletionPrompt>);
+    // Which shell action the user asked for last failed, by
+    // fixed kind, shown as a banner in `main` like the
+    // session banners below: a tray setting the shell refused
+    // to apply, a sync deletion choice it never recorded, or
+    // the startup download list it could not hand over must
+    // not read as done. A later success of the same kind
+    // clears it; another kind's success does not.
+    let shell_action_failed = RwSignal::new(None::<&'static str>);
     // The selected Trending category, shell-owned so it survives
     // the screen remounting on navigation and tab switches.
     let trending_tab = RwSignal::new("gaming".to_owned());
@@ -15307,14 +15629,18 @@ pub fn AppShell(#[prop(optional)] data: Option<AppData>) -> impl IntoView {
                 let on_change = wasm_bindgen::closure::Closure::<dyn FnMut()>::new(move || {
                     data.with_untracked(apply_theme);
                 });
-                let _ = promise::call(
+                if promise::call(
                     &query,
                     "addEventListener",
                     &[
                         JsValue::from_str("change"),
                         on_change.as_ref().unchecked_ref::<JsValue>().clone(),
                     ],
-                );
+                )
+                .is_err()
+                {
+                    log_console_warn("color scheme listen failed");
+                }
                 on_change.forget();
             }
         }
@@ -15647,10 +15973,17 @@ pub fn AppShell(#[prop(optional)] data: Option<AppData>) -> impl IntoView {
             destination.set(target);
         });
         if let Some(window) = leptos::web_sys::window() {
-            let _ = window.add_event_listener_with_callback(
-                "hashchange",
-                on_hash_change.as_ref().unchecked_ref(),
-            );
+            // Without this listener Back/forward and
+            // hand-edited hashes never reach the tabs.
+            if window
+                .add_event_listener_with_callback(
+                    "hashchange",
+                    on_hash_change.as_ref().unchecked_ref(),
+                )
+                .is_err()
+            {
+                log_console_warn("hashchange listen failed");
+            }
         }
         // The listener lives as long as the app.
         on_hash_change.forget();
@@ -15866,6 +16199,12 @@ pub fn AppShell(#[prop(optional)] data: Option<AppData>) -> impl IntoView {
                 "deep_link_take",
                 json!({}),
                 Box::new(move |reply| {
+                    // A refused ack leaves the link queued, so
+                    // the next reload replays it; log instead
+                    // of dropping the failure with the reply.
+                    if reply.is_err() {
+                        log_shell_failure("deep_link_take");
+                    }
                     let taken = reply
                         .ok()
                         .and_then(|value| value.as_str().map(str::to_owned));
@@ -15879,6 +16218,12 @@ pub fn AppShell(#[prop(optional)] data: Option<AppData>) -> impl IntoView {
             "deep_link_take",
             json!({}),
             Box::new(move |reply| {
+                // A refused take leaves the queued link for
+                // the next reload instead of opening it now;
+                // log instead of dropping the failure.
+                if reply.is_err() {
+                    log_shell_failure("deep_link_take");
+                }
                 if let Some(target) = reply
                     .ok()
                     .and_then(|value| value.as_str().map(str::to_owned))
@@ -15915,7 +16260,22 @@ pub fn AppShell(#[prop(optional)] data: Option<AppData>) -> impl IntoView {
             "ytdlp_download_list",
             json!({}),
             Box::new(move |reply| {
-                if let Ok(Value::Array(snapshots)) = reply {
+                // A refused or malformed list would leave the
+                // downloads screen showing only the carrier
+                // as if the shell queue were empty; banner it
+                // like the other shell actions.
+                let snapshots = match reply {
+                    Ok(Value::Array(snapshots)) => Some(snapshots),
+                    _ => None,
+                };
+                if snapshots.is_none() {
+                    log_shell_failure("ytdlp_download_list");
+                }
+                shell_action_failed.update(|current| {
+                    *current =
+                        shell_action_failed_after(*current, "download-list", snapshots.is_some());
+                });
+                if let Some(snapshots) = snapshots {
                     data.update(|data| {
                         for snapshot in &snapshots {
                             apply_download_snapshot(data, snapshot);
@@ -16156,6 +16516,35 @@ pub fn AppShell(#[prop(optional)] data: Option<AppData>) -> impl IntoView {
                         }
                     })
                 }}
+                {move || {
+                    // Same key pattern as the banners above:
+                    // the kind (not a message) is stored, so
+                    // the text re-renders through `tr` when
+                    // the locale changes.
+                    shell_action_failed.get().map(|kind| {
+                        let message = match kind {
+                            "tray-setting" => crate::i18n::tr(
+                                "Global.Tray Setting Failed",
+                                "That tray setting could not be applied by the shell, so the tray may not follow it yet.",
+                            ),
+                            "sync-deletion" => crate::i18n::tr(
+                                "Global.Sync Deletion Choice Failed",
+                                "Your sync deletion choice could not be sent to the shell, so it was not applied and may be asked again.",
+                            ),
+                            "download-list" => crate::i18n::tr(
+                                "Global.Download List Failed",
+                                "Your downloads could not be loaded from the shell, so the downloads list may be incomplete.",
+                            ),
+                            _ => crate::i18n::tr(
+                                "Global.Shell Action Failed",
+                                "That action could not be completed by the shell.",
+                            ),
+                        };
+                        view! {
+                            <p class="persist-banner" role="alert">{message}</p>
+                        }
+                    })
+                }}
                 <div
                     class="tab-bar"
                     class:single-tab=move || tabs.get().len() <= 1
@@ -16305,6 +16694,8 @@ pub fn AppShell(#[prop(optional)] data: Option<AppData>) -> impl IntoView {
                             .find(|tab| tab.id == active_tab.get())
                             .is_some_and(|tab| tab.incognito),
                         persist_enabled,
+                        persist_status,
+                        shell_action_failed,
                     )
                 }}
             </main>
@@ -20344,6 +20735,38 @@ mod tests {
         assert_eq!(download_bulk_targets(&downloads, "resume-all"), [4]);
         assert_eq!(download_bulk_targets(&downloads, "retry-all"), [5]);
         assert!(download_bulk_targets(&downloads, "clear-failed").is_empty());
+    }
+
+    #[test]
+    fn download_reply_only_bool_true_confirms() {
+        assert!(download_reply_confirmed(&Ok(json!(true))));
+        assert!(!download_reply_confirmed(&Ok(json!(false))));
+        // A non-bool Ok is a shell mismatch, never Done.
+        assert!(!download_reply_confirmed(&Ok(Value::Null)));
+        assert!(!download_reply_confirmed(&Ok(json!({ "paused": true }))));
+        assert!(!download_reply_confirmed(&Err("refused".to_owned())));
+    }
+
+    #[test]
+    fn shell_action_banner_clears_only_its_own_kind() {
+        assert_eq!(
+            shell_action_failed_after(None, "tray-setting", false),
+            Some("tray-setting")
+        );
+        assert_eq!(
+            shell_action_failed_after(Some("tray-setting"), "tray-setting", true),
+            None
+        );
+        // Another kind landing must not hide a lost choice.
+        assert_eq!(
+            shell_action_failed_after(Some("sync-deletion"), "tray-setting", true),
+            Some("sync-deletion")
+        );
+        assert_eq!(
+            shell_action_failed_after(Some("tray-setting"), "sync-deletion", false),
+            Some("sync-deletion")
+        );
+        assert_eq!(shell_action_failed_after(None, "download-list", true), None);
     }
 
     #[test]
