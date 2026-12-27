@@ -958,7 +958,7 @@ impl PairingSessionRecord {
 /// What `consume` returns: who approved, and the sealed
 /// transfer [`decrypt_pairing_key`] opens. The payload is
 /// validated as framed wire bytes here; authentication is
-/// HPKE's, in core.
+/// HPKE's, in core. Dropping it wipes the payload.
 ///
 /// [`decrypt_pairing_key`]: opentubex_core::sync_pairing_transfer::decrypt_pairing_key
 #[derive(Clone, PartialEq, Eq)]
@@ -974,6 +974,12 @@ impl std::fmt::Debug for PairingConsume {
             .field("approving_device_id", &self.approving_device_id)
             .field("encrypted_payload", &"[redacted]")
             .finish()
+    }
+}
+
+impl Drop for PairingConsume {
+    fn drop(&mut self) {
+        wipe_string(&mut self.encrypted_payload);
     }
 }
 
@@ -1916,6 +1922,9 @@ impl Drop for ApproverFlow {
         wipe_string(&mut self.username);
         wipe_string(&mut self.privacy_key);
         wipe_string(&mut self.privacy_salt);
+        if let Some(encrypted_payload) = &mut self.encrypted_payload {
+            wipe_string(encrypted_payload);
+        }
     }
 }
 
@@ -2336,32 +2345,57 @@ fn encrypt_device_info(
     if !is_valid_device_name(recipient_name) {
         return None;
     }
-    let key_url = standard_base64_to_base64_url(privacy_key, Some(AES_256_KEY_BYTES)).ok()?;
-    let mut key_bytes = base64_url_to_bytes(&key_url, Some(AES_256_KEY_BYTES))?;
-    let mut key: [u8; AES_256_KEY_BYTES] = key_bytes.as_slice().try_into().ok()?;
+    // Each copy here (the re-encoded key, the encoded
+    // device info, the ciphertext beside its base64 in
+    // the envelope) is wiped as soon as its last use is
+    // done, on the refusal paths too: compute the next
+    // step, wipe, then propagate the refusal.
+    let mut key_url = standard_base64_to_base64_url(privacy_key, Some(AES_256_KEY_BYTES)).ok()?;
+    let key_bytes = base64_url_to_bytes(&key_url, Some(AES_256_KEY_BYTES));
+    wipe_string(&mut key_url);
+    let mut key_bytes = key_bytes?;
+    let key: Option<[u8; AES_256_KEY_BYTES]> = key_bytes.as_slice().try_into().ok();
     wipe(&mut key_bytes);
-    let encoded = serde_json::json!({
+    let mut key = key?;
+    let mut encoded_value = serde_json::json!({
         "version": SESSION_INFO_VERSION,
         "name": recipient_name,
         "platform": "",
         "architecture": "",
         "release": "",
-    })
-    .to_string();
-    let mut plaintext = padded_plaintext(encoded.as_bytes())?;
-    let aad = additional_data(recipient_device_id)?;
+    });
+    let mut encoded = encoded_value.to_string();
+    wipe_json_value(&mut encoded_value);
+    let plaintext = padded_plaintext(encoded.as_bytes());
+    wipe_string(&mut encoded);
+    let mut plaintext = match plaintext {
+        Some(plaintext) => plaintext,
+        None => {
+            wipe(&mut key);
+            return None;
+        }
+    };
+    let aad = match additional_data(recipient_device_id) {
+        Some(aad) => aad,
+        None => {
+            wipe(&mut key);
+            wipe(&mut plaintext);
+            return None;
+        }
+    };
     let ciphertext = aes256_gcm_seal(&key, iv, &aad, &plaintext);
     wipe(&mut key);
     wipe(&mut plaintext);
-    let ciphertext = ciphertext?;
-    Some(
-        serde_json::json!({
-            "version": SESSION_INFO_VERSION,
-            "iv": bytes_to_base64(iv),
-            "ciphertext": bytes_to_base64(&ciphertext),
-        })
-        .to_string(),
-    )
+    let mut ciphertext = ciphertext?;
+    let mut envelope = serde_json::json!({
+        "version": SESSION_INFO_VERSION,
+        "iv": bytes_to_base64(iv),
+        "ciphertext": bytes_to_base64(&ciphertext),
+    });
+    wipe(&mut ciphertext);
+    let envelope_text = envelope.to_string();
+    wipe_json_value(&mut envelope);
+    Some(envelope_text)
 }
 
 /// [`encrypt_device_info`] with the IV drawn from the OS
@@ -2768,11 +2802,16 @@ fn pairing_action_with<T: PairingTransport>(
                 invite,
                 expires_at_ms: now_ms() + INVITE_TTL_MS as i64,
             }));
-            Ok(serde_json::json!({
+            // The reply carries its own copy of the code
+            // for the renderer to show; wipe the original
+            // instead of dropping it.
+            let reply = serde_json::json!({
                 "state": "created",
                 "code": code,
                 "comparisonCode": null,
-            }))
+            });
+            wipe_string(&mut code);
+            Ok(reply)
         }
         "createReceiverPairingCode" => {
             // This device is being added: it registers its
@@ -3126,6 +3165,7 @@ fn pairing_action_with<T: PairingTransport>(
                     wipe_request(&mut request);
                     wipe_string(&mut comparison_code);
                     wipe_string(&mut random_code);
+                    wipe_string(&mut encrypted_device_info);
                     return Err(error);
                 }
             };
@@ -3442,9 +3482,7 @@ fn pairing_action_with<T: PairingTransport>(
                         approving_device_id,
                         &transfer,
                     );
-                    wipe_string(&mut transfer.token);
-                    wipe_string(&mut transfer.key);
-                    wipe_string(&mut transfer.salt);
+                    wipe_transfer(&mut transfer);
                     flow.encrypted_payload = Some(sealed.map_err(|error| {
                         error.message().map(str::to_owned).unwrap_or_else(|| {
                             "The pairing approval could not be sealed.".to_owned()

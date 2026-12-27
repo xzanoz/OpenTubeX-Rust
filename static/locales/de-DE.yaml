@@ -67,6 +67,9 @@ Global:
     Watching Count: 1 Zuschauer | {count} Zuschauende
     Comment Count: 1 Kommentar | {count} Kommentare
     Like Count: 1 Gefällt mir | {count} Gefällt mir
+  Tab Session Clear Failed: "Deine gespeicherten Tabs konnten nicht gelöscht werden, sodass sie beim nächsten Mal wieder erscheinen können."
+  Tab Session Load Failed: "Deine gespeicherten Tabs konnten nicht geladen werden, sodass sie nicht wiederhergestellt wurden."
+  Tab Session Save Failed: "Deine offenen Tabs konnten nicht gespeichert werden, sodass sie beim nächsten Mal möglicherweise nicht wiederhergestellt werden."
 Search / Go to URL: Suchen / URL öffnen
   # In Filter Button
 Search Filters:

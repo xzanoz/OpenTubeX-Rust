@@ -115,7 +115,13 @@ struct AppState {
     /// cleared, or already loaded once). A non-`main` label's
     /// first load in a process discards the previous process's
     /// file: labels restart at `window-1` every launch, so a new
-    /// window must not resurrect a closed window's tabs.
+    /// window must not resurrect a closed window's tabs. The
+    /// window-event handler drops the claim when its window is
+    /// destroyed, so the set stays bounded by live windows and
+    /// a label ever reused in this process likewise discards the
+    /// destroyed window's file on first load instead of
+    /// resurrecting it; `main` is exempt from discarding either
+    /// way, so its restore survives.
     claimed_tab_sessions: Mutex<HashSet<String>>,
     /// The one open native context menu's parameters and window,
     /// replaced on every right-click like Electron's per-webContents
@@ -127,6 +133,11 @@ struct AppState {
     /// label, with the geometry to restore when a shrunk or
     /// maximized presentation leaves. Desktop only; mobile has
     /// the one window and no always-on-top or resize to apply.
+    /// The window-event handler drops the entry when its window
+    /// is destroyed: only that window's own `presentation_apply`
+    /// reads it, so a stale entry would only accumulate, and a
+    /// label ever reused would inherit the dead window's mode
+    /// and saved geometry instead of capturing its own.
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     presentation: Mutex<HashMap<String, PresentationWindowState>>,
     /// The one SABR UMP session (`sabr_ump_request`): host state
@@ -4365,12 +4376,16 @@ fn deliver_deep_link(app: &tauri::AppHandle, label: &str, url: String) {
     let _ = app.emit_to(label, "deep-link", url);
 }
 
-/// Drops one destroyed window's queued deep link and
-/// sync-deletion prompt, so neither outlives the window it was
-/// queued for. The other windows' entries stay.
+/// Drops one destroyed window's queued deep link, sync-deletion
+/// prompt, and tab-session claim, so none outlives the window
+/// it belongs to. The other windows' entries stay. The claim
+/// lock recovers from poison like `claimed_sessions`: honoring
+/// the poison would keep a dead window's claim and let a reused
+/// label resurrect its session file.
 fn drop_destroyed_window_pending(
     pending_deep_links: &Mutex<HashMap<String, String>>,
     pending_sync_deletions: &Mutex<HashMap<String, Value>>,
+    claimed_tab_sessions: &Mutex<HashSet<String>>,
     label: &str,
 ) {
     if let Ok(mut pending) = pending_deep_links.lock() {
@@ -4378,6 +4393,25 @@ fn drop_destroyed_window_pending(
     }
     if let Ok(mut pending) = pending_sync_deletions.lock() {
         pending.remove(label);
+    }
+    claimed_tab_sessions
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .remove(label);
+}
+
+/// Drops one destroyed window's presentation state, so its mode
+/// and saved geometry neither accumulate nor pass to a later
+/// window reusing the label. A poisoned lock is skipped like
+/// the pending maps above: `presentation_apply` already errors
+/// on it, so the entry is unreachable either way.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn drop_destroyed_window_presentation(
+    presentation: &Mutex<HashMap<String, PresentationWindowState>>,
+    label: &str,
+) {
+    if let Ok(mut presentations) = presentation.lock() {
+        presentations.remove(label);
     }
 }
 
@@ -4804,8 +4838,13 @@ pub fn run() {
             // A destroyed window's label can be reused by a
             // later window, which must not inherit (or be
             // able to resolve) the sync-deletion prompt the
-            // closed window was deciding, nor take a deep link
-            // queued for the closed window. `Destroyed`, not
+            // closed window was deciding, take a deep link
+            // queued for the closed window, resurrect its tab
+            // session through a kept claim, or inherit its
+            // presentation mode and saved geometry. Labels in
+            // fact only grow in a process (`next_window_id`),
+            // so the entries would otherwise just accumulate
+            // one per window ever opened. `Destroyed`, not
             // `CloseRequested`: a close request can still be
             // prevented, and clearing then would strand the
             // prompt the user is still looking at.
@@ -4815,8 +4854,11 @@ pub fn run() {
                     drop_destroyed_window_pending(
                         &state.pending_deep_links,
                         &state.pending_sync_deletions,
+                        &state.claimed_tab_sessions,
                         _window.label(),
                     );
+                    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                    drop_destroyed_window_presentation(&state.presentation, _window.label());
                 }
             }
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -5295,9 +5337,11 @@ mod tests {
             ("main".to_string(), serde_json::json!({"deleted": 1})),
             ("window-1".to_string(), serde_json::json!({"deleted": 2})),
         ]));
+        let claimed = Mutex::new(HashSet::from(["main".to_string(), "window-1".to_string()]));
         // Only the destroyed label's entries go; the surviving
-        // window keeps its queued link and prompt.
-        drop_destroyed_window_pending(&deep_links, &sync_deletions, "main");
+        // window keeps its queued link, prompt, and claim, so
+        // its reload still restores what it saved.
+        drop_destroyed_window_pending(&deep_links, &sync_deletions, &claimed, "main");
         assert_eq!(
             deep_links
                 .lock()
@@ -5309,10 +5353,43 @@ mod tests {
         assert!(!deep_links.lock().unwrap().contains_key("main"));
         assert!(sync_deletions.lock().unwrap().contains_key("window-1"));
         assert!(!sync_deletions.lock().unwrap().contains_key("main"));
+        assert!(claimed.lock().unwrap().contains("window-1"));
+        assert!(!claimed.lock().unwrap().contains("main"));
         // A label with nothing queued is a no-op.
-        drop_destroyed_window_pending(&deep_links, &sync_deletions, "window-9");
+        drop_destroyed_window_pending(&deep_links, &sync_deletions, &claimed, "window-9");
         assert_eq!(deep_links.lock().unwrap().len(), 1);
         assert_eq!(sync_deletions.lock().unwrap().len(), 1);
+        assert_eq!(claimed.lock().unwrap().len(), 1);
+        // The destroyed window's claim is gone, so a reused
+        // non-`main` label's first load discards the dead
+        // window's session file instead of resurrecting it,
+        // while `main` never discards.
+        drop_destroyed_window_pending(&deep_links, &sync_deletions, &claimed, "window-1");
+        assert!(stale_window_session(&claimed.lock().unwrap(), "window-1"));
+        assert!(!stale_window_session(&claimed.lock().unwrap(), "main"));
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    #[test]
+    fn destroyed_window_presentation_entry_is_dropped() {
+        let presentation = Mutex::new(HashMap::from([
+            (
+                "main".to_string(),
+                PresentationWindowState {
+                    mode: PresentationMode::PictureInPicture,
+                    saved: None,
+                },
+            ),
+            ("window-1".to_string(), PresentationWindowState::default()),
+        ]));
+        // Only the destroyed label's entry goes; the surviving
+        // window keeps its applied presentation.
+        drop_destroyed_window_presentation(&presentation, "main");
+        assert!(!presentation.lock().unwrap().contains_key("main"));
+        assert!(presentation.lock().unwrap().contains_key("window-1"));
+        // A label with no entry is a no-op.
+        drop_destroyed_window_presentation(&presentation, "window-9");
+        assert_eq!(presentation.lock().unwrap().len(), 1);
     }
 
     #[test]
