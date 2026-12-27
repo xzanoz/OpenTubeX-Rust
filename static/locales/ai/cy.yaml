@@ -3844,6 +3844,21 @@ Platforms:
   Category Name Unavailable: Nid yw enw'r categori ar gael
   Load Error Generic: "Doedd dim modd llwytho'r dudalen hon."
   Episode Number: "Pennod {number}"
+  Episodes: "Penodau"
+  Episodes Shown: "Yn dangos {shown} o {total} pennod."
+  Home Empty: "Ni ddaeth unrhyw eitemau {platform} yn ôl."
+  Other Platforms: "Llwyfannau eraill"
+  Resolved Permalink: "Dolen barhaol wedi'i datrys: {page} (ID {id})"
+  Rumble Front Page Empty: "Ni ddaeth unrhyw fideos o dudalen flaen Rumble yn ôl."
+  Rumble Front Page No Account: "Tudalen flaen Rumble. Nid oes angen cyfrif."
+  Rumble Session Error: "Methodd cais sesiwn Rumble."
+  Rumble Session Loading: "Yn llwytho Rumble drwy ei sesiwn…"
+  Rumble Session Ready: "Tudalen Rumble wedi'i llwytho."
+  Search Empty: "Dim canlyniadau {platform} ar gyfer \"{query}\"."
+  Search Placeholder: "Chwilio {platform}"
+  Short: "Llwyfannau"
+  Trending Empty: "Ni ddaeth unrhyw eitemau tueddol {platform} yn ôl."
+  Trending No Account: "Yn dueddol ar {platform}. Nid oes angen cyfrif."
 YouTube Account:
   "{author} replied to {commentAuthor}": "Atebodd {author} {commentAuthor}"
   Like: "Hoffi"
@@ -4014,6 +4029,16 @@ Twitch Account:
   Redeem Failed: "Methu cyfnewid y wobr: {error}"
   Reward Redeemed: "Wedi cyfnewid {reward}"
   Emote Unlocked: "Wedi datgloi’r emote {emote}"
+  Action Failed: "Methodd {action}. Rhowch gynnig arall arni."
+  Follow Local Note: "Wedi allgofnodi, cedwir dilyn yn rhestr yr ap hwn yn unig."
+  Follow Not Wired: "Nid yw dilyn sianeli wedi'i gysylltu yn y fersiwn hon eto."
+  Follow State Unknown: "Nid yw'n hysbys eto a ydych yn dilyn y sianel hon."
+  Follow Working: "Yn diweddaru dilyn…"
+  Loading Rewards: "Yn llwytho pwyntiau sianel…"
+  Redeeming: "Yn adbrynu…"
+  Rewards Not Wired: "Nid yw pwyntiau sianel wedi'u cysylltu yn y fersiwn hon eto."
+  Saved Not Verified: "Cyfrif Twitch wedi'i gadw yn y fersiwn hon: {name}. Nid yw wedi'i ddilysu'n fyw eto."
+  Send Not Wired: "Nid yw anfon negeseuon sgwrsio wedi'i gysylltu yn y fersiwn hon eto."
 Twitch Chat:
   Reply To: 'Ateb {name}'
   Replying To: 'Yn ateb {name}'

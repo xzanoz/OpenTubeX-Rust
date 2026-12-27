@@ -3876,6 +3876,21 @@ Platforms:
   Category Name Unavailable: زمرے کا نام دستیاب نہیں
   Load Error Generic: "یہ صفحہ لوڈ نہیں ہو سکا۔"
   Episode Number: "قسط {number}"
+  Episodes: "اقساط"
+  Episodes Shown: "{total} اقساط میں سے {shown} دکھائی جا رہی ہیں۔"
+  Home Empty: "{platform} کی کوئی آئٹم واپس نہیں آئی۔"
+  Other Platforms: "دیگر پلیٹ فارمز"
+  Resolved Permalink: "حل شدہ مستقل لنک: {page} (ID {id})"
+  Rumble Front Page Empty: "Rumble کے مرکزی صفحے کی کوئی ویڈیو واپس نہیں آئی۔"
+  Rumble Front Page No Account: "Rumble کا مرکزی صفحہ۔ اکاؤنٹ کی ضرورت نہیں۔"
+  Rumble Session Error: "Rumble سیشن کی درخواست ناکام ہو گئی۔"
+  Rumble Session Loading: "اس کے سیشن کے ذریعے Rumble لوڈ ہو رہا ہے…"
+  Rumble Session Ready: "Rumble صفحہ لوڈ ہو گیا۔"
+  Search Empty: "\"‏{query}\" کے لیے {platform} کے نتائج نہیں۔"
+  Search Placeholder: "{platform} پر تلاش کریں"
+  Short: "پلیٹ فارمز"
+  Trending Empty: "مقبول {platform} آئٹم واپس نہیں آئی۔"
+  Trending No Account: "{platform} پر مقبول۔ اکاؤنٹ کی ضرورت نہیں۔"
 YouTube Account:
   "{author} replied to {commentAuthor}": "{author} نے {commentAuthor} کو جواب دیا"
   Like: "پسند کریں"
@@ -4046,6 +4061,16 @@ Twitch Account:
   Redeem Failed: "انعام حاصل نہیں ہو سکا: {error}"
   Reward Redeemed: "{reward} حاصل کیا"
   Emote Unlocked: "ایموٹ {emote} کھل گیا"
+  Action Failed: "{action} ناکام ہو گیا۔ دوبارہ کوشش کریں۔"
+  Follow Local Note: "سائن آؤٹ ہونے پر فالو صرف اس ایپ کی فہرست میں محفوظ ہوتا ہے۔"
+  Follow Not Wired: "چینلز کو فالو کرنا اس بلڈ میں ابھی منسلک نہیں ہے۔"
+  Follow State Unknown: "ابھی معلوم نہیں کہ آپ اس چینل کو فالو کرتے ہیں یا نہیں۔"
+  Follow Working: "فالو اپ ڈیٹ ہو رہا ہے…"
+  Loading Rewards: "چینل پوائنٹس لوڈ ہو رہے ہیں…"
+  Redeeming: "استعمال ہو رہا ہے…"
+  Rewards Not Wired: "چینل پوائنٹس اس بلڈ میں ابھی منسلک نہیں ہیں۔"
+  Saved Not Verified: "اس بلڈ میں محفوظ Twitch اکاؤنٹ: {name}۔ اس کی ابھی لائیو تصدیق نہیں ہوئی۔"
+  Send Not Wired: "چیٹ پیغامات بھیجنا اس بلڈ میں ابھی منسلک نہیں ہے۔"
 Twitch Chat:
   Reply To: '{name} کو جواب دیں'
   Replying To: '{name} کو جواب'

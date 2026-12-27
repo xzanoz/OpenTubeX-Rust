@@ -3820,6 +3820,21 @@ Platforms:
   Category Name Unavailable: Το όνομα της κατηγορίας δεν είναι διαθέσιμο
   Load Error Generic: "Δεν ήταν δυνατή η φόρτωση αυτής της σελίδας."
   Episode Number: "Επεισόδιο {number}"
+  Episodes: "Επεισόδια"
+  Episodes Shown: "Εμφάνιση {shown} από {total} επεισόδια."
+  Home Empty: "Δεν επέστρεψαν στοιχεία από το {platform}."
+  Other Platforms: "Άλλες πλατφόρμες"
+  Resolved Permalink: "Επιλυμένος μόνιμος σύνδεσμος: {page} (ID {id})"
+  Rumble Front Page Empty: "Δεν επέστρεψαν βίντεο από την αρχική σελίδα του Rumble."
+  Rumble Front Page No Account: "Αρχική σελίδα Rumble. Δεν χρειάζεται λογαριασμός."
+  Rumble Session Error: "Το αίτημα συνεδρίας Rumble απέτυχε."
+  Rumble Session Loading: "Φόρτωση Rumble μέσω της συνεδρίας του…"
+  Rumble Session Ready: "Η σελίδα Rumble φορτώθηκε."
+  Search Empty: "Κανένα αποτέλεσμα {platform} για «{query}»."
+  Search Placeholder: "Αναζήτηση στο {platform}"
+  Short: "Πλατφόρμες"
+  Trending Empty: "Δεν επέστρεψαν δημοφιλή στοιχεία από το {platform}."
+  Trending No Account: "Δημοφιλή στο {platform}. Δεν χρειάζεται λογαριασμός."
 YouTube Account:
   "{author} replied to {commentAuthor}": "Ο χρήστης {author} απάντησε στον χρήστη {commentAuthor}"
   Like: "Μου αρέσει"
@@ -3990,6 +4005,16 @@ Twitch Account:
   Redeem Failed: "Δεν ήταν δυνατή η εξαργύρωση της ανταμοιβής: {error}"
   Reward Redeemed: "Εξαργυρώθηκε: {reward}"
   Emote Unlocked: "Ξεκλειδώθηκε το emote {emote}"
+  Action Failed: "Το {action} απέτυχε. Δοκιμάστε ξανά."
+  Follow Local Note: "Όταν είστε αποσυνδεδεμένοι, η ακολούθηση αποθηκεύεται μόνο στη λίστα αυτής της εφαρμογής."
+  Follow Not Wired: "Η ακολούθηση καναλιών δεν είναι ακόμη συνδεδεμένη σε αυτήν την έκδοση."
+  Follow State Unknown: "Δεν είναι ακόμη γνωστό αν ακολουθείτε αυτό το κανάλι."
+  Follow Working: "Ενημέρωση ακολούθησης…"
+  Loading Rewards: "Φόρτωση πόντων καναλιού…"
+  Redeeming: "Εξαργύρωση…"
+  Rewards Not Wired: "Οι πόντοι καναλιού δεν είναι ακόμη συνδεδεμένοι σε αυτήν την έκδοση."
+  Saved Not Verified: "Λογαριασμός Twitch αποθηκευμένος σε αυτήν την έκδοση: {name}. Δεν έχει επαληθευτεί ακόμη ζωντανά."
+  Send Not Wired: "Η αποστολή μηνυμάτων συνομιλίας δεν είναι ακόμη συνδεδεμένη σε αυτήν την έκδοση."
 Twitch Chat:
   Reply To: 'Απάντηση στον/στην {name}'
   Replying To: 'Απάντηση στον/στην {name}'

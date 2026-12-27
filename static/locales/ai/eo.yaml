@@ -3804,6 +3804,21 @@ Platforms:
   Category Name Unavailable: Kategoria nomo ne disponeblas
   Load Error Generic: "Ne eblis ŝargi ĉi tiun paĝon."
   Episode Number: "Epizodo {number}"
+  Episodes: "Epizodoj"
+  Episodes Shown: "Montras {shown} el {total} epizodoj."
+  Home Empty: "Neniuj {platform}-eroj revenis."
+  Other Platforms: "Aliaj platformoj"
+  Resolved Permalink: "Solvita permanenta ligilo: {page} (ID {id})"
+  Rumble Front Page Empty: "Neniuj filmetoj de la ĉefpaĝo de Rumble revenis."
+  Rumble Front Page No Account: "Ĉefpaĝo de Rumble. Neniu konto necesas."
+  Rumble Session Error: "La sesia peto de Rumble malsukcesis."
+  Rumble Session Loading: "Ŝargas Rumble tra ĝia sesio…"
+  Rumble Session Ready: "Paĝo de Rumble ŝargita."
+  Search Empty: "Neniuj {platform}-rezultoj por \"{query}\"."
+  Search Placeholder: "Serĉi en {platform}"
+  Short: "Platformoj"
+  Trending Empty: "Neniuj popularaj {platform}-eroj revenis."
+  Trending No Account: "Populara en {platform}. Neniu konto necesas."
 YouTube Account:
   "{author} replied to {commentAuthor}": "{author} respondis al {commentAuthor}"
   Like: "Ŝati"
@@ -3974,6 +3989,16 @@ Twitch Account:
   Redeem Failed: "Ne eblis elaĉeti la premion: {error}"
   Reward Redeemed: "Elaĉetis {reward}"
   Emote Unlocked: "Malŝlosis la emoĝion {emote}"
+  Action Failed: "{action} malsukcesis. Provu denove."
+  Follow Local Note: "Elsalutinte, sekvado konserviĝas nur en la listo de ĉi tiu aplikaĵo."
+  Follow Not Wired: "Sekvi kanalojn ankoraŭ ne estas konektita en ĉi tiu versio."
+  Follow State Unknown: "Ankoraŭ ne sciatas, ĉu vi sekvas ĉi tiun kanalon."
+  Follow Working: "Ĝisdatigas sekvadon…"
+  Loading Rewards: "Ŝargas kanalpoentojn…"
+  Redeeming: "Reaĉetas…"
+  Rewards Not Wired: "Kanalpoentoj ankoraŭ ne estas konektitaj en ĉi tiu versio."
+  Saved Not Verified: "Konto de Twitch konservita en ĉi tiu versio: {name}. Ĝi ankoraŭ ne estas vive kontrolita."
+  Send Not Wired: "Sendi babilmesaĝojn ankoraŭ ne estas konektita en ĉi tiu versio."
 Twitch Chat:
   Reply To: 'Respondi al {name}'
   Replying To: 'Respondo al {name}'

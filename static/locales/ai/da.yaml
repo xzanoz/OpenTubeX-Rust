@@ -3902,6 +3902,21 @@ Platforms:
   Category Name Unavailable: Kategorinavnet er ikke tilgængeligt
   Load Error Generic: "Denne side kunne ikke indlæses."
   Episode Number: "Episode {number}"
+  Episodes: "Episoder"
+  Episodes Shown: "Viser {shown} af {total} episoder."
+  Home Empty: "Der kom ingen {platform}-elementer tilbage."
+  Other Platforms: "Andre platforme"
+  Resolved Permalink: "Løst permanent link: {page} (ID {id})"
+  Rumble Front Page Empty: "Der kom ingen videoer fra Rumbles forside tilbage."
+  Rumble Front Page No Account: "Rumbles forside. Ingen konto nødvendig."
+  Rumble Session Error: "Anmodningen om Rumble-session mislykkedes."
+  Rumble Session Loading: "Indlæser Rumble gennem dets session…"
+  Rumble Session Ready: "Rumble-siden er indlæst."
+  Search Empty: "Ingen {platform}-resultater for \"{query}\"."
+  Search Placeholder: "Søg på {platform}"
+  Short: "Platforme"
+  Trending Empty: "Der kom ingen populære {platform}-elementer tilbage."
+  Trending No Account: "Populært på {platform}. Ingen konto nødvendig."
 YouTube Account:
   "{author} replied to {commentAuthor}": "{author} svarede {commentAuthor}"
   Like: "Synes godt om"
@@ -4072,6 +4087,16 @@ Twitch Account:
   Redeem Failed: "Kunne ikke indløse belønningen: {error}"
   Reward Redeemed: "Indløste {reward}"
   Emote Unlocked: "Låste emoten {emote} op"
+  Action Failed: "{action} mislykkedes. Prøv igen."
+  Follow Local Note: "Når du er logget ud, gemmes følgning kun i denne apps liste."
+  Follow Not Wired: "At følge kanaler er endnu ikke tilsluttet i denne version."
+  Follow State Unknown: "Det vides endnu ikke, om du følger denne kanal."
+  Follow Working: "Opdaterer følgning…"
+  Loading Rewards: "Indlæser kanalpoint…"
+  Redeeming: "Indløser…"
+  Rewards Not Wired: "Kanalpoint er endnu ikke tilsluttet i denne version."
+  Saved Not Verified: "Twitch-konto gemt i denne version: {name}. Den er endnu ikke verificeret live."
+  Send Not Wired: "At sende chatbeskeder er endnu ikke tilsluttet i denne version."
 Twitch Chat:
   Reply To: 'Svar {name}'
   Replying To: 'Svarer {name}'

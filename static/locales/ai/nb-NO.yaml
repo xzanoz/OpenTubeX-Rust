@@ -3809,6 +3809,21 @@ Platforms:
   Category Name Unavailable: Kategorinavnet er ikke tilgjengelig
   Load Error Generic: "Kunne ikke laste inn denne siden."
   Episode Number: "Episode {number}"
+  Episodes: "Episoder"
+  Episodes Shown: "Viser {shown} av {total} episoder."
+  Home Empty: "Ingen {platform}-elementer kom tilbake."
+  Other Platforms: "Andre plattformer"
+  Resolved Permalink: "Løst permanent lenke: {page} (ID {id})"
+  Rumble Front Page Empty: "Ingen videoer fra Rumbles forside kom tilbake."
+  Rumble Front Page No Account: "Rumbles forside. Ingen konto nødvendig."
+  Rumble Session Error: "Forespørselen om Rumble-økt mislyktes."
+  Rumble Session Loading: "Laster Rumble gjennom økten…"
+  Rumble Session Ready: "Rumble-siden er lastet."
+  Search Empty: "Ingen {platform}-resultater for «{query}»."
+  Search Placeholder: "Søk på {platform}"
+  Short: "Plattformer"
+  Trending Empty: "Ingen populære {platform}-elementer kom tilbake."
+  Trending No Account: "Populært på {platform}. Ingen konto nødvendig."
 YouTube Account:
   "{author} replied to {commentAuthor}": "{author} svarte {commentAuthor}"
   Like: "Lik"
@@ -3979,6 +3994,16 @@ Twitch Account:
   Redeem Failed: "Kunne ikke løse inn belønningen: {error}"
   Reward Redeemed: "Løste inn {reward}"
   Emote Unlocked: "Låste opp emoten {emote}"
+  Action Failed: "{action} mislyktes. Prøv igjen."
+  Follow Local Note: "Når du er logget ut, lagres følging bare i denne appens liste."
+  Follow Not Wired: "Å følge kanaler er ikke koblet til i denne versjonen ennå."
+  Follow State Unknown: "Det er ennå ikke kjent om du følger denne kanalen."
+  Follow Working: "Oppdaterer følging…"
+  Loading Rewards: "Laster kanalpoeng…"
+  Redeeming: "Løser inn…"
+  Rewards Not Wired: "Kanalpoeng er ikke koblet til i denne versjonen ennå."
+  Saved Not Verified: "Twitch-konto lagret i denne versjonen: {name}. Den er ennå ikke bekreftet direkte."
+  Send Not Wired: "Å sende chatmeldinger er ikke koblet til i denne versjonen ennå."
 Twitch Chat:
   Reply To: 'Svar {name}'
   Replying To: 'Svarer {name}'

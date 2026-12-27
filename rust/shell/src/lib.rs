@@ -4473,15 +4473,51 @@ fn apply_tray_preferences(app: &tauri::AppHandle, update: tray::TrayPreferences)
     let _ = (app, update);
 }
 
+/// Queues one pending entry for `label`, refusing a label no
+/// longer in Tauri's window registry. `registered` is only
+/// called under the pending lock, like the `tab_session_save`
+/// guard: the destroy cleanup takes the same lock before
+/// dropping the entry, and the label leaves the registry
+/// before the `Destroyed` handlers run, so either this queue
+/// finishes first and the cleanup removes what it queued, or
+/// the cleanup already ran and the registry check refuses
+/// queueing for the dead label. Checking without the lock
+/// would let the cleanup slip between check and insert and
+/// strand the entry where no renderer can take it. With
+/// `overwrite` false an entry already queued wins, so a
+/// review under decision cannot swap mid-choice; with it
+/// true the new entry replaces the queued one, like a later
+/// deep link. Returns whether the entry was queued; a
+/// poisoned lock queues nothing.
+fn queue_pending<T>(
+    pending: &Mutex<HashMap<String, T>>,
+    label: &str,
+    value: T,
+    overwrite: bool,
+    registered: impl FnOnce() -> bool,
+) -> bool {
+    let Ok(mut pending) = pending.lock() else {
+        return false;
+    };
+    if !registered() || (!overwrite && pending.contains_key(label)) {
+        return false;
+    }
+    pending.insert(label.to_string(), value);
+    true
+}
+
 /// Queues a normalized deep link for one window and emits it as
 /// `deep-link` for a renderer that is already listening. Raw
-/// launch arguments never reach the renderer.
+/// launch arguments never reach the renderer. A window
+/// destroyed after the caller picked its label queues
+/// nothing (see `queue_pending`); the emit to its dead label
+/// reaches no renderer either way.
 fn deliver_deep_link(app: &tauri::AppHandle, label: &str, url: String) {
     use tauri::{Emitter, Manager};
     if let Some(state) = app.try_state::<AppState>() {
-        if let Ok(mut pending) = state.pending_deep_links.lock() {
-            pending.insert(label.to_string(), url.clone());
-        }
+        queue_pending(&state.pending_deep_links, label, url.clone(), true, || {
+            app.get_webview_window(label).is_some()
+        });
     }
     let _ = app.emit_to(label, "deep-link", url);
 }
@@ -4744,18 +4780,20 @@ fn sanitize_sync_deletion_prompt(value: &Value) -> Option<Value> {
 /// sanitized prompt as that window's pending review and emits
 /// it as `sync-deletion`, the `app-menu`/`deep-link` convention
 /// of `emit_to` the owning label. Refuses (and emits nothing)
-/// for a non-renderer label, an invalid prompt, or a window
-/// already deciding one, so the items under review cannot swap
-/// mid-choice; the renderer applies the same rule. There is no
-/// sync merge in the shell yet, so nothing calls this: it is
-/// the seam that merge raises reviews through, and until then
-/// no prompt is ever shown and no decision can be recorded.
+/// for a non-renderer label, a label no longer in the window
+/// registry, an invalid prompt, or a window already deciding
+/// one, so the items under review cannot swap mid-choice; the
+/// renderer applies the same rule. The registry check runs
+/// under the pending lock (see `queue_pending`), so a destroy
+/// interleaving with the queue cannot strand the review where
+/// no decision can ever reach it. There is no sync merge in
+/// the shell yet, so nothing calls this: it is the seam that
+/// merge raises reviews through, and until then no prompt is
+/// ever shown and no decision can be recorded.
 #[allow(dead_code)] // no sync engine yet; the merge raises reviews through this
 fn deliver_sync_deletion(app: &tauri::AppHandle, label: &str, prompt: &Value) -> bool {
     use tauri::{Emitter, Manager};
-    if !valid_window_label(label) || app.get_webview_window(label).is_none() {
-        // No such window: queueing would strand the pending
-        // review where no decision can ever reach it.
+    if !valid_window_label(label) {
         return false;
     }
     let Some(prompt) = sanitize_sync_deletion_prompt(prompt) else {
@@ -4764,14 +4802,14 @@ fn deliver_sync_deletion(app: &tauri::AppHandle, label: &str, prompt: &Value) ->
     let Some(state) = app.try_state::<AppState>() else {
         return false;
     };
-    {
-        let Ok(mut pending) = state.pending_sync_deletions.lock() else {
-            return false;
-        };
-        if pending.contains_key(label) {
-            return false;
-        }
-        pending.insert(label.to_string(), prompt.clone());
+    if !queue_pending(
+        &state.pending_sync_deletions,
+        label,
+        prompt.clone(),
+        false,
+        || app.get_webview_window(label).is_some(),
+    ) {
+        return false;
     }
     if app.emit_to(label, "sync-deletion", prompt).is_err() {
         // The window went away between the check above and
@@ -4816,9 +4854,11 @@ fn sync_deletion_decision(choice: &str, prompt: Value, decided_at: u64) -> Optio
 #[tauri::command]
 fn sync_deletion_resolve(
     window: tauri::WebviewWindow,
+    app: tauri::AppHandle,
     state: tauri::State<'_, AppState>,
     choice: String,
 ) -> Result<bool, String> {
+    use tauri::Manager as _;
     require_renderer(&window)?;
     // Validate before taking the pending review, so a malformed
     // choice cannot consume the prompt the user is deciding.
@@ -4848,10 +4888,20 @@ fn sync_deletion_resolve(
         std::fs::write(&tmp, decision.to_string()).and_then(|()| std::fs::rename(&tmp, &path));
     if let Err(error) = written {
         // The decision did not land, so the review stays
-        // pending instead of being silently dropped.
-        if let Ok(mut pending) = state.pending_sync_deletions.lock() {
-            pending.insert(window.label().to_string(), prompt);
-        }
+        // pending instead of being silently dropped, unless
+        // its window was destroyed while the write ran: the
+        // destroy cleanup already passed (the entry was taken
+        // above, so it removed nothing), and requeueing would
+        // strand the prompt under the dead label. The
+        // registry check runs under the pending lock, like
+        // `queue_pending`'s other callers.
+        queue_pending(
+            &state.pending_sync_deletions,
+            window.label(),
+            prompt,
+            true,
+            || app.get_webview_window(window.label()).is_some(),
+        );
         return Err(error.to_string());
     }
     Ok(true)
@@ -5480,6 +5530,105 @@ mod tests {
         drop_destroyed_window_pending(&deep_links, &sync_deletions, &claimed, "window-1");
         assert!(stale_window_session(&claimed.lock().unwrap(), "window-1"));
         assert!(!stale_window_session(&claimed.lock().unwrap(), "main"));
+    }
+
+    #[test]
+    fn pending_queue_after_destroy_is_refused() {
+        // A label already out of the registry queues nothing,
+        // whichever pending map and overwrite mode the caller
+        // uses, so a destroy that interleaved before the queue
+        // leaves no dead-label entry behind.
+        let deep_links: Mutex<HashMap<String, String>> = Mutex::new(HashMap::new());
+        assert!(!queue_pending(
+            &deep_links,
+            "window-1",
+            "https://example.com/a".to_string(),
+            true,
+            || false
+        ));
+        assert!(deep_links.lock().unwrap().is_empty());
+        let sync_deletions: Mutex<HashMap<String, Value>> = Mutex::new(HashMap::new());
+        assert!(!queue_pending(
+            &sync_deletions,
+            "window-1",
+            serde_json::json!({"deleted": 1}),
+            false,
+            || false
+        ));
+        assert!(sync_deletions.lock().unwrap().is_empty());
+
+        // A live window queues as before: a later deep link
+        // replaces the queued one, while a second sync review
+        // is refused and the one under decision stays.
+        assert!(queue_pending(
+            &deep_links,
+            "window-1",
+            "https://example.com/a".to_string(),
+            true,
+            || true
+        ));
+        assert!(queue_pending(
+            &deep_links,
+            "window-1",
+            "https://example.com/b".to_string(),
+            true,
+            || true
+        ));
+        assert_eq!(
+            deep_links
+                .lock()
+                .unwrap()
+                .get("window-1")
+                .map(String::as_str),
+            Some("https://example.com/b")
+        );
+        assert!(queue_pending(
+            &sync_deletions,
+            "window-1",
+            serde_json::json!({"deleted": 1}),
+            false,
+            || true
+        ));
+        assert!(!queue_pending(
+            &sync_deletions,
+            "window-1",
+            serde_json::json!({"deleted": 2}),
+            false,
+            || true
+        ));
+        assert_eq!(
+            sync_deletions.lock().unwrap().get("window-1"),
+            Some(&serde_json::json!({"deleted": 1}))
+        );
+
+        // The resolve requeue after a failed write is the
+        // overwrite mode: refused for the destroyed window,
+        // so the taken prompt is not stranded, and queued
+        // again for the live one.
+        let taken = sync_deletions
+            .lock()
+            .unwrap()
+            .remove("window-1")
+            .expect("queued prompt");
+        assert!(!queue_pending(
+            &sync_deletions,
+            "window-1",
+            taken.clone(),
+            true,
+            || false
+        ));
+        assert!(sync_deletions.lock().unwrap().is_empty());
+        assert!(queue_pending(
+            &sync_deletions,
+            "window-1",
+            taken,
+            true,
+            || true
+        ));
+        assert_eq!(
+            sync_deletions.lock().unwrap().get("window-1"),
+            Some(&serde_json::json!({"deleted": 1}))
+        );
     }
 
     #[cfg(not(any(target_os = "android", target_os = "ios")))]

@@ -3655,6 +3655,21 @@ Platforms:
   Category Name Unavailable: Category name unavailable
   Load Error Generic: "This page could not be loaded."
   Episode Number: "Episode {number}"
+  Episodes: "Episodes"
+  Episodes Shown: "Showing {shown} of {total} episodes."
+  Home Empty: "No {platform} items came back."
+  Other Platforms: "Other platforms"
+  Resolved Permalink: "Resolved permalink: {page} (ID {id})"
+  Rumble Front Page Empty: "No Rumble front-page videos came back."
+  Rumble Front Page No Account: "Rumble front page. No account needed."
+  Rumble Session Error: "The Rumble session request failed."
+  Rumble Session Loading: "Loading Rumble through its session…"
+  Rumble Session Ready: "Rumble page loaded."
+  Search Empty: "No {platform} results for \"{query}\"."
+  Search Placeholder: "Search {platform}"
+  Short: "Platforms"
+  Trending Empty: "No trending {platform} items came back."
+  Trending No Account: "Trending on {platform}. No account needed."
 YouTube Account:
   "{author} replied to {commentAuthor}": "{author} replied to {commentAuthor}"
   Like: "Like"
@@ -3825,6 +3840,16 @@ Twitch Account:
   Redeem Failed: "Could not redeem the reward: {error}"
   Reward Redeemed: "Redeemed {reward}"
   Emote Unlocked: "Unlocked the emote {emote}"
+  Action Failed: "{action} failed. Try again."
+  Follow Local Note: "Signed out, following is saved in this app's list only."
+  Follow Not Wired: "Following channels is not wired up in this build yet."
+  Follow State Unknown: "Whether you follow this channel is not known yet."
+  Follow Working: "Updating follow…"
+  Loading Rewards: "Loading channel points…"
+  Redeeming: "Redeeming…"
+  Rewards Not Wired: "Channel points are not wired up in this build yet."
+  Saved Not Verified: "Twitch account saved in this build: {name}. It has not been verified live yet."
+  Send Not Wired: "Sending chat messages is not wired up in this build yet."
 Twitch Chat:
   Reply To: 'Reply to {name}'
   Replying To: 'Replying to {name}'

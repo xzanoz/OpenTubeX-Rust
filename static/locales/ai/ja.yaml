@@ -3805,6 +3805,21 @@ Platforms:
   Category Name Unavailable: カテゴリー名を取得できません
   Load Error Generic: "このページを読み込めませんでした。"
   Episode Number: "エピソード {number}"
+  Episodes: "エピソード"
+  Episodes Shown: "{total} 件中 {shown} 件のエピソードを表示しています。"
+  Home Empty: "{platform} のアイテムは返ってきませんでした。"
+  Other Platforms: "その他のプラットフォーム"
+  Resolved Permalink: "解決されたパーマリンク: {page} (ID {id})"
+  Rumble Front Page Empty: "Rumble のフロントページの動画は返ってきませんでした。"
+  Rumble Front Page No Account: "Rumble のフロントページ。アカウントは不要です。"
+  Rumble Session Error: "Rumble セッションのリクエストに失敗しました。"
+  Rumble Session Loading: "セッション経由で Rumble を読み込んでいます…"
+  Rumble Session Ready: "Rumble ページを読み込みました。"
+  Search Empty: "「{query}」に対する {platform} の結果はありません。"
+  Search Placeholder: "{platform} を検索"
+  Short: "プラットフォーム"
+  Trending Empty: "{platform} のトレンドアイテムは返ってきませんでした。"
+  Trending No Account: "{platform} のトレンド。アカウントは不要です。"
 YouTube Account:
   "{author} replied to {commentAuthor}": "{author} さんが {commentAuthor} さんに返信しました"
   Like: "高く評価"
@@ -3975,6 +3990,16 @@ Twitch Account:
   Redeem Failed: "特典を引き換えられませんでした: {error}"
   Reward Redeemed: "{reward} を引き換えました"
   Emote Unlocked: "エモート {emote} をアンロックしました"
+  Action Failed: "{action} に失敗しました。もう一度お試しください。"
+  Follow Local Note: "サインアウト中、フォローはこのアプリのリストにのみ保存されます。"
+  Follow Not Wired: "チャンネルのフォローはこのビルドではまだ接続されていません。"
+  Follow State Unknown: "このチャンネルをフォローしているかどうかはまだ不明です。"
+  Follow Working: "フォローを更新しています…"
+  Loading Rewards: "チャンネルポイントを読み込んでいます…"
+  Redeeming: "交換しています…"
+  Rewards Not Wired: "チャンネルポイントはこのビルドではまだ接続されていません。"
+  Saved Not Verified: "このビルドに保存された Twitch アカウント: {name}。まだライブで確認されていません。"
+  Send Not Wired: "チャットメッセージの送信はこのビルドではまだ接続されていません。"
 Twitch Chat:
   Reply To: '{name} に返信'
   Replying To: '{name} への返信'

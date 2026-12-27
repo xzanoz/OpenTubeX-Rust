@@ -3807,6 +3807,21 @@ Platforms:
   Category Name Unavailable: Назва категорії недоступна
   Load Error Generic: "Не вдалося завантажити цю сторінку."
   Episode Number: "Серія {number}"
+  Episodes: "Серії"
+  Episodes Shown: "Показано {shown} з {total} серій."
+  Home Empty: "Елементи {platform} не повернулися."
+  Other Platforms: "Інші платформи"
+  Resolved Permalink: "Розкрите постійне посилання: {page} (ID {id})"
+  Rumble Front Page Empty: "Відео з головної сторінки Rumble не повернулися."
+  Rumble Front Page No Account: "Головна сторінка Rumble. Обліковий запис не потрібен."
+  Rumble Session Error: "Запит сеансу Rumble не вдався."
+  Rumble Session Loading: "Завантаження Rumble через його сеанс…"
+  Rumble Session Ready: "Сторінку Rumble завантажено."
+  Search Empty: "Немає результатів {platform} за запитом «{query}»."
+  Search Placeholder: "Шукати в {platform}"
+  Short: "Платформи"
+  Trending Empty: "Популярні елементи {platform} не повернулися."
+  Trending No Account: "Популярне в {platform}. Обліковий запис не потрібен."
 YouTube Account:
   "{author} replied to {commentAuthor}": "{author} відповідає користувачу {commentAuthor}"
   Like: "Подобається"
@@ -3977,6 +3992,16 @@ Twitch Account:
   Redeem Failed: "Не вдалося отримати нагороду: {error}"
   Reward Redeemed: "Отримано: {reward}"
   Emote Unlocked: "Смайлик {emote} відкрито"
+  Action Failed: "{action} не вдалося. Спробуйте ще раз."
+  Follow Local Note: "Після виходу відстеження зберігається лише у списку цієї програми."
+  Follow Not Wired: "Відстеження каналів ще не підключено в цій збірці."
+  Follow State Unknown: "Поки невідомо, чи відстежуєте ви цей канал."
+  Follow Working: "Оновлення відстеження…"
+  Loading Rewards: "Завантаження балів каналу…"
+  Redeeming: "Обмін…"
+  Rewards Not Wired: "Бали каналу ще не підключено в цій збірці."
+  Saved Not Verified: "Обліковий запис Twitch збережено в цій збірці: {name}. Його ще не перевірено наживо."
+  Send Not Wired: "Надсилання повідомлень чату ще не підключено в цій збірці."
 Twitch Chat:
   Reply To: 'Відповісти {name}'
   Replying To: 'Відповідь {name}'

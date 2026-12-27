@@ -3878,6 +3878,21 @@ Platforms:
   Category Name Unavailable: Categorienaam niet beschikbaar
   Load Error Generic: "Deze pagina kon niet worden geladen."
   Episode Number: "Aflevering {number}"
+  Episodes: "Afleveringen"
+  Episodes Shown: "{shown} van {total} afleveringen weergegeven."
+  Home Empty: "Er kwamen geen {platform}-items terug."
+  Other Platforms: "Andere platforms"
+  Resolved Permalink: "Opgeloste permanente link: {page} (ID {id})"
+  Rumble Front Page Empty: "Er kwamen geen video's van de voorpagina van Rumble terug."
+  Rumble Front Page No Account: "Voorpagina van Rumble. Geen account nodig."
+  Rumble Session Error: "Het verzoek voor de Rumble-sessie is mislukt."
+  Rumble Session Loading: "Rumble laden via de sessie…"
+  Rumble Session Ready: "Rumble-pagina geladen."
+  Search Empty: "Geen {platform}-resultaten voor \"{query}\"."
+  Search Placeholder: "Zoeken op {platform}"
+  Short: "Platforms"
+  Trending Empty: "Er kwamen geen trending {platform}-items terug."
+  Trending No Account: "Trending op {platform}. Geen account nodig."
 YouTube Account:
   "{author} replied to {commentAuthor}": "{author} heeft {commentAuthor} geantwoord"
   Like: "Vind ik leuk"
@@ -4048,6 +4063,16 @@ Twitch Account:
   Redeem Failed: "Kan de beloning niet inwisselen: {error}"
   Reward Redeemed: "{reward} ingewisseld"
   Emote Unlocked: "Emote {emote} vrijgespeeld"
+  Action Failed: "{action} is mislukt. Probeer het opnieuw."
+  Follow Local Note: "Afgesloten wordt volgen alleen in de lijst van deze app opgeslagen."
+  Follow Not Wired: "Kanalen volgen is in deze build nog niet aangesloten."
+  Follow State Unknown: "Het is nog niet bekend of je dit kanaal volgt."
+  Follow Working: "Volgen bijwerken…"
+  Loading Rewards: "Kanaalpunten laden…"
+  Redeeming: "Inwisselen…"
+  Rewards Not Wired: "Kanaalpunten zijn in deze build nog niet aangesloten."
+  Saved Not Verified: "Twitch-account opgeslagen in deze build: {name}. Het is nog niet live geverifieerd."
+  Send Not Wired: "Chatberichten verzenden is in deze build nog niet aangesloten."
 Twitch Chat:
   Reply To: 'Beantwoorden: {name}'
   Replying To: 'Antwoord aan {name}'

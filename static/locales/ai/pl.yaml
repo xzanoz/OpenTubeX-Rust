@@ -3056,6 +3056,21 @@ Platforms:
   Category Name Unavailable: Nazwa kategorii jest niedostępna
   Load Error Generic: "Nie udało się wczytać tej strony."
   Episode Number: "Odcinek {number}"
+  Episodes: "Odcinki"
+  Episodes Shown: "Wyświetlanie {shown} z {total} odcinków."
+  Home Empty: "Nie zwrócono żadnych elementów z {platform}."
+  Other Platforms: "Inne platformy"
+  Resolved Permalink: "Rozwiązany link bezpośredni: {page} (ID {id})"
+  Rumble Front Page Empty: "Nie zwrócono żadnych filmów ze strony głównej Rumble."
+  Rumble Front Page No Account: "Strona główna Rumble. Konto nie jest potrzebne."
+  Rumble Session Error: "Żądanie sesji Rumble nie powiodło się."
+  Rumble Session Loading: "Ładowanie Rumble przez jego sesję…"
+  Rumble Session Ready: "Strona Rumble załadowana."
+  Search Empty: "Brak wyników z {platform} dla „{query}”."
+  Search Placeholder: "Szukaj w {platform}"
+  Short: "Platformy"
+  Trending Empty: "Nie zwrócono żadnych popularnych elementów z {platform}."
+  Trending No Account: "Popularne w {platform}. Konto nie jest potrzebne."
 YouTube Account:
   "{author} replied to {commentAuthor}": "{author} odpowiada użytkownikowi {commentAuthor}"
   Like: "Podoba mi się"
@@ -3236,6 +3251,16 @@ Twitch Account:
   Redeem Failed: "Nie udało się odebrać nagrody: {error}"
   Reward Redeemed: "Odebrano: {reward}"
   Emote Unlocked: "Odblokowano emotkę {emote}"
+  Action Failed: "{action} nie powiodło się. Spróbuj ponownie."
+  Follow Local Note: "Po wylogowaniu obserwowanie zapisuje się tylko na liście tej aplikacji."
+  Follow Not Wired: "Obserwowanie kanałów nie jest jeszcze podłączone w tej wersji."
+  Follow State Unknown: "Nie wiadomo jeszcze, czy obserwujesz ten kanał."
+  Follow Working: "Aktualizowanie obserwowania…"
+  Loading Rewards: "Ładowanie punktów kanału…"
+  Redeeming: "Wymienianie…"
+  Rewards Not Wired: "Punkty kanału nie są jeszcze podłączone w tej wersji."
+  Saved Not Verified: "Konto Twitch zapisane w tej wersji: {name}. Nie zostało jeszcze zweryfikowane na żywo."
+  Send Not Wired: "Wysyłanie wiadomości czatu nie jest jeszcze podłączone w tej wersji."
 Twitch Chat:
   Reply To: 'Odpowiedz użytkownikowi {name}'
   Replying To: 'Odpowiedź do {name}'

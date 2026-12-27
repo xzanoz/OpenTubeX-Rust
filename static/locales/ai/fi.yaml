@@ -3814,6 +3814,21 @@ Platforms:
   Category Name Unavailable: Kategorian nimeä ei ole saatavilla
   Load Error Generic: "Tätä sivua ei voitu ladata."
   Episode Number: "Jakso {number}"
+  Episodes: "Jaksot"
+  Episodes Shown: "Näytetään {shown}/{total} jaksoa."
+  Home Empty: "Yhtään {platform}-kohdetta ei palautunut."
+  Other Platforms: "Muut alustat"
+  Resolved Permalink: "Ratkaistu pysyvä linkki: {page} (ID {id})"
+  Rumble Front Page Empty: "Yhtään videota Rumble-etusivulta ei palautunut."
+  Rumble Front Page No Account: "Rumble-etusivu. Tiliä ei tarvita."
+  Rumble Session Error: "Rumble-istuntopyyntö epäonnistui."
+  Rumble Session Loading: "Ladataan Rumblea sen istunnon kautta…"
+  Rumble Session Ready: "Rumble-sivu ladattu."
+  Search Empty: "Ei {platform}-tuloksia haulle \"{query}\"."
+  Search Placeholder: "Hae palvelusta {platform}"
+  Short: "Alustat"
+  Trending Empty: "Yhtään suosittua {platform}-kohdetta ei palautunut."
+  Trending No Account: "Suosittua palvelussa {platform}. Tiliä ei tarvita."
 YouTube Account:
   "{author} replied to {commentAuthor}": "{author} vastasi käyttäjälle {commentAuthor}"
   Like: "Tykkää"
@@ -3984,6 +3999,16 @@ Twitch Account:
   Redeem Failed: "Palkintoa ei voitu lunastaa: {error}"
   Reward Redeemed: "Lunastettu: {reward}"
   Emote Unlocked: "Hymiö {emote} avattu"
+  Action Failed: "{action} epäonnistui. Yritä uudelleen."
+  Follow Local Note: "Uloskirjautuneena seuraaminen tallennetaan vain tämän sovelluksen luetteloon."
+  Follow Not Wired: "Kanavien seuraamista ei ole vielä kytketty tässä versiossa."
+  Follow State Unknown: "Ei ole vielä tiedossa, seuraatko tätä kanavaa."
+  Follow Working: "Päivitetään seuraamista…"
+  Loading Rewards: "Ladataan kanavapisteitä…"
+  Redeeming: "Lunastetaan…"
+  Rewards Not Wired: "Kanavapisteitä ei ole vielä kytketty tässä versiossa."
+  Saved Not Verified: "Twitch-tili tallennettu tässä versiossa: {name}. Sitä ei ole vielä vahvistettu livenä."
+  Send Not Wired: "Chat-viestien lähettämistä ei ole vielä kytketty tässä versiossa."
 Twitch Chat:
   Reply To: 'Vastaa käyttäjälle {name}'
   Replying To: 'Vastaus käyttäjälle {name}'

@@ -3870,6 +3870,21 @@ Platforms:
   Category Name Unavailable: வகைப் பெயர் கிடைக்கவில்லை
   Load Error Generic: "இந்தப் பக்கத்தை ஏற்ற முடியவில்லை."
   Episode Number: "பகுதி {number}"
+  Episodes: "பகுதிகள்"
+  Episodes Shown: "{total} பகுதிகளில் {shown} காட்டப்படுகிறது."
+  Home Empty: "{platform} உருப்படிகள் எதுவும் திரும்பவில்லை."
+  Other Platforms: "பிற தளங்கள்"
+  Resolved Permalink: "தீர்க்கப்பட்ட நிரந்தர இணைப்பு: {page} (ID {id})"
+  Rumble Front Page Empty: "Rumble முகப்புப் பக்க வீடியோக்கள் எதுவும் திரும்பவில்லை."
+  Rumble Front Page No Account: "Rumble முகப்புப் பக்கம். கணக்கு தேவையில்லை."
+  Rumble Session Error: "Rumble அமர்வு கோரிக்கை தோல்வியடைந்தது."
+  Rumble Session Loading: "அதன் அமர்வு வழியாக Rumble ஐ ஏற்றுகிறது…"
+  Rumble Session Ready: "Rumble பக்கம் ஏற்றப்பட்டது."
+  Search Empty: "\"{query}\" க்கான {platform} முடிவுகள் இல்லை."
+  Search Placeholder: "{platform} இல் தேடு"
+  Short: "தளங்கள்"
+  Trending Empty: "பிரபலமான {platform} உருப்படிகள் எதுவும் திரும்பவில்லை."
+  Trending No Account: "{platform} இல் பிரபலம். கணக்கு தேவையில்லை."
 YouTube Account:
   "{author} replied to {commentAuthor}": "{author} {commentAuthor}-க்குப் பதிலளித்தார்"
   Like: "பிடித்துள்ளது"
@@ -4040,6 +4055,16 @@ Twitch Account:
   Redeem Failed: "வெகுமதியைப் பெற முடியவில்லை: {error}"
   Reward Redeemed: "{reward} பெறப்பட்டது"
   Emote Unlocked: "{emote} எமோட் திறக்கப்பட்டது"
+  Action Failed: "{action} தோல்வியடைந்தது. மீண்டும் முயற்சிக்கவும்."
+  Follow Local Note: "வெளியேறிய நிலையில், பின்தொடர்வது இந்தப் பயன்பாட்டின் பட்டியலில் மட்டுமே சேமிக்கப்படும்."
+  Follow Not Wired: "சேனல்களைப் பின்தொடர்வது இந்தப் பதிப்பில் இன்னும் இணைக்கப்படவில்லை."
+  Follow State Unknown: "இந்தச் சேனலை நீங்கள் பின்தொடர்கிறீர்களா என்பது இன்னும் தெரியவில்லை."
+  Follow Working: "பின்தொடர்வதைப் புதுப்பிக்கிறது…"
+  Loading Rewards: "சேனல் புள்ளிகளை ஏற்றுகிறது…"
+  Redeeming: "மீட்டுக்கொள்கிறது…"
+  Rewards Not Wired: "சேனல் புள்ளிகள் இந்தப் பதிப்பில் இன்னும் இணைக்கப்படவில்லை."
+  Saved Not Verified: "இந்தப் பதிப்பில் சேமிக்கப்பட்ட Twitch கணக்கு: {name}. இது இன்னும் நேரலையில் சரிபார்க்கப்படவில்லை."
+  Send Not Wired: "அரட்டைச் செய்திகளை அனுப்புவது இந்தப் பதிப்பில் இன்னும் இணைக்கப்படவில்லை."
 Twitch Chat:
   Reply To: '{name}-க்குப் பதிலளி'
   Replying To: '{name}-க்குப் பதில்'

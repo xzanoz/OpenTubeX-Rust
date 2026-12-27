@@ -3774,6 +3774,21 @@ Platforms:
   Category Name Unavailable: Название категории недоступно
   Load Error Generic: "Не удалось загрузить эту страницу."
   Episode Number: "Эпизод {number}"
+  Episodes: "Эпизоды"
+  Episodes Shown: "Показано {shown} из {total} эпизодов."
+  Home Empty: "Элементы {platform} не вернулись."
+  Other Platforms: "Другие платформы"
+  Resolved Permalink: "Раскрытая постоянная ссылка: {page} (ID {id})"
+  Rumble Front Page Empty: "Видео с главной страницы Rumble не вернулись."
+  Rumble Front Page No Account: "Главная страница Rumble. Учётная запись не нужна."
+  Rumble Session Error: "Запрос сеанса Rumble не удался."
+  Rumble Session Loading: "Загрузка Rumble через его сеанс…"
+  Rumble Session Ready: "Страница Rumble загружена."
+  Search Empty: "Нет результатов {platform} по запросу «{query}»."
+  Search Placeholder: "Поиск в {platform}"
+  Short: "Платформы"
+  Trending Empty: "Популярные элементы {platform} не вернулись."
+  Trending No Account: "Популярное в {platform}. Учётная запись не нужна."
 YouTube Account:
   "{author} replied to {commentAuthor}": "{author} ответил(а) пользователю {commentAuthor}"
   Like: "Нравится"
@@ -3960,6 +3975,16 @@ Twitch Account:
   Redeem Failed: "Не удалось получить награду: {error}"
   Reward Redeemed: "Получено: {reward}"
   Emote Unlocked: "Смайлик {emote} открыт"
+  Action Failed: "{action} не удалось. Попробуйте ещё раз."
+  Follow Local Note: "После выхода отслеживание сохраняется только в списке этого приложения."
+  Follow Not Wired: "Отслеживание каналов ещё не подключено в этой сборке."
+  Follow State Unknown: "Пока неизвестно, отслеживаете ли вы этот канал."
+  Follow Working: "Обновление отслеживания…"
+  Loading Rewards: "Загрузка баллов канала…"
+  Redeeming: "Обмен…"
+  Rewards Not Wired: "Баллы канала ещё не подключены в этой сборке."
+  Saved Not Verified: "Учётная запись Twitch сохранена в этой сборке: {name}. Она ещё не проверена вживую."
+  Send Not Wired: "Отправка сообщений чата ещё не подключена в этой сборке."
 Twitch Chat:
   Reply To: 'Ответить {name}'
   Replying To: 'Ответ {name}'

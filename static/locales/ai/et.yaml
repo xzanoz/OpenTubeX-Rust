@@ -3711,6 +3711,21 @@ Platforms:
   Category Name Unavailable: Kategooria nimi pole saadaval
   Load Error Generic: "Seda lehte ei õnnestunud laadida."
   Episode Number: "Episood {number}"
+  Episodes: "Episoodid"
+  Episodes Shown: "Kuvatakse {shown} episoodi {total}-st."
+  Home Empty: "Ühtegi {platform} üksust ei tulnud tagasi."
+  Other Platforms: "Teised platvormid"
+  Resolved Permalink: "Lahendatud püsilink: {page} (ID {id})"
+  Rumble Front Page Empty: "Ühtegi videot Rumble'i esilehelt ei tulnud tagasi."
+  Rumble Front Page No Account: "Rumble'i esileht. Kontot pole vaja."
+  Rumble Session Error: "Rumble'i seansi päring ebaõnnestus."
+  Rumble Session Loading: "Rumble'i laadimine selle seansi kaudu…"
+  Rumble Session Ready: "Rumble'i leht laaditud."
+  Search Empty: "Päringule \"{query}\" pole {platform} tulemusi."
+  Search Placeholder: "Otsi platvormilt {platform}"
+  Short: "Platvormid"
+  Trending Empty: "Ühtegi populaarset {platform} üksust ei tulnud tagasi."
+  Trending No Account: "Populaarne platvormil {platform}. Kontot pole vaja."
 YouTube Account:
   "{author} replied to {commentAuthor}": "{author} vastas kasutajale {commentAuthor}"
   Like: "Meeldib"
@@ -3879,6 +3894,16 @@ Twitch Account:
   Redeem Failed: "Preemiat ei õnnestunud lunastada: {error}"
   Reward Redeemed: "Lunastatud: {reward}"
   Emote Unlocked: "Emote {emote} avatud"
+  Action Failed: "{action} ebaõnnestus. Proovi uuesti."
+  Follow Local Note: "Väljalogituna salvestatakse jälgimine ainult selle rakenduse loendisse."
+  Follow Not Wired: "Kanalite jälgimine pole selles versioonis veel ühendatud."
+  Follow State Unknown: "Pole veel teada, kas jälgid seda kanalit."
+  Follow Working: "Jälgimise värskendamine…"
+  Loading Rewards: "Kanalipunktide laadimine…"
+  Redeeming: "Lunastamine…"
+  Rewards Not Wired: "Kanalipunktid pole selles versioonis veel ühendatud."
+  Saved Not Verified: "Twitchi konto selles versioonis salvestatud: {name}. Seda pole veel otse kinnitatud."
+  Send Not Wired: "Vestlussõnumite saatmine pole selles versioonis veel ühendatud."
 Twitch Chat:
   Reply To: 'Vasta kasutajale {name}'
   Replying To: 'Vastus kasutajale {name}'

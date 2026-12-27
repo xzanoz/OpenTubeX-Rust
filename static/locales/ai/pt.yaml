@@ -3805,6 +3805,21 @@ Platforms:
   Category Name Unavailable: Nome da categoria indisponível
   Load Error Generic: "Não foi possível carregar esta página."
   Episode Number: "Episódio {number}"
+  Episodes: "Episódios"
+  Episodes Shown: "A mostrar {shown} de {total} episódios."
+  Home Empty: "Não voltou nenhum item de {platform}."
+  Other Platforms: "Outras plataformas"
+  Resolved Permalink: "Ligação permanente resolvida: {page} (ID {id})"
+  Rumble Front Page Empty: "Não voltou nenhum vídeo da página principal do Rumble."
+  Rumble Front Page No Account: "Página principal do Rumble. Não é necessária conta."
+  Rumble Session Error: "O pedido de sessão do Rumble falhou."
+  Rumble Session Loading: "A carregar o Rumble através da sua sessão…"
+  Rumble Session Ready: "Página do Rumble carregada."
+  Search Empty: "Sem resultados de {platform} para \"{query}\"."
+  Search Placeholder: "Pesquisar em {platform}"
+  Short: "Plataformas"
+  Trending Empty: "Não voltou nenhum item em tendência de {platform}."
+  Trending No Account: "Em tendência em {platform}. Não é necessária conta."
 YouTube Account:
   "{author} replied to {commentAuthor}": "{author} respondeu a {commentAuthor}"
   Like: "Gosto"
@@ -3975,6 +3990,16 @@ Twitch Account:
   Redeem Failed: "Não foi possível resgatar a recompensa: {error}"
   Reward Redeemed: "{reward} resgatada"
   Emote Unlocked: "Emote {emote} desbloqueado"
+  Action Failed: "{action} falhou. Tente novamente."
+  Follow Local Note: "Com a sessão terminada, seguir é guardado apenas na lista desta aplicação."
+  Follow Not Wired: "Seguir canais ainda não está ligado nesta versão."
+  Follow State Unknown: "Ainda não se sabe se segue este canal."
+  Follow Working: "A atualizar o seguir…"
+  Loading Rewards: "A carregar pontos do canal…"
+  Redeeming: "A resgatar…"
+  Rewards Not Wired: "Os pontos do canal ainda não estão ligados nesta versão."
+  Saved Not Verified: "Conta Twitch guardada nesta versão: {name}. Ainda não foi verificada em direto."
+  Send Not Wired: "Enviar mensagens de chat ainda não está ligado nesta versão."
 Twitch Chat:
   Reply To: 'Responder a {name}'
   Replying To: 'Em resposta a {name}'

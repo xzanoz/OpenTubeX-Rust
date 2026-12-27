@@ -3815,6 +3815,21 @@ Platforms:
   Category Name Unavailable: Kategoriaren izena ez dago erabilgarri
   Load Error Generic: "Ezin izan da orri hau kargatu."
   Episode Number: "Atala {number}"
+  Episodes: "Atalak"
+  Episodes Shown: "{total} ataletatik {shown} erakusten."
+  Home Empty: "Ez da {platform} elementurik itzuli."
+  Other Platforms: "Beste plataforma batzuk"
+  Resolved Permalink: "Ebatzi den esteka iraunkorra: {page} (ID {id})"
+  Rumble Front Page Empty: "Ez da Rumble-ren hasierako orriko bideorik itzuli."
+  Rumble Front Page No Account: "Rumble-ren hasierako orria. Ez da konturik behar."
+  Rumble Session Error: "Rumble saio-eskaerak huts egin du."
+  Rumble Session Loading: "Rumble bere saioaren bidez kargatzen…"
+  Rumble Session Ready: "Rumble orria kargatuta."
+  Search Empty: "Ez dago {platform} emaitzarik \"{query}\" bilaketarako."
+  Search Placeholder: "Bilatu {platform} plataforman"
+  Short: "Plataformak"
+  Trending Empty: "Ez da {platform} elementu joerakorik itzuli."
+  Trending No Account: "Joerak {platform} plataforman. Ez da konturik behar."
 YouTube Account:
   "{author} replied to {commentAuthor}": "{author}(e)k {commentAuthor}(r)i erantzun dio"
   Like: "Atsegin dut"
@@ -3985,6 +4000,16 @@ Twitch Account:
   Redeem Failed: "Ezin izan da saria trukatu: {error}"
   Reward Redeemed: "Trukatuta: {reward}"
   Emote Unlocked: "{emote} emotea desblokeatuta"
+  Action Failed: "{action} ekintzak huts egin du. Saiatu berriro."
+  Follow Local Note: "Saioa itxita, jarraipena aplikazio honen zerrendan bakarrik gordetzen da."
+  Follow Not Wired: "Kanalak jarraitzea oraindik ez dago konektatuta bertsio honetan."
+  Follow State Unknown: "Oraindik ez dakigu kanal hau jarraitzen duzun."
+  Follow Working: "Jarraipena eguneratzen…"
+  Loading Rewards: "Kanaleko puntuak kargatzen…"
+  Redeeming: "Trukatzen…"
+  Rewards Not Wired: "Kanaleko puntuak oraindik ez daude konektatuta bertsio honetan."
+  Saved Not Verified: "Twitch kontua bertsio honetan gordeta: {name}. Oraindik ez da zuzenean egiaztatu."
+  Send Not Wired: "Txat-mezuak bidaltzea oraindik ez dago konektatuta bertsio honetan."
 Twitch Chat:
   Reply To: 'Erantzun {name}(r)i'
   Replying To: '{name}(r)i erantzuten'

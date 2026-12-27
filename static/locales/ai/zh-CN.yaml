@@ -3805,6 +3805,21 @@ Platforms:
   Category Name Unavailable: 分类名称不可用
   Load Error Generic: "无法加载此页面。"
   Episode Number: "第 {number} 集"
+  Episodes: "剧集"
+  Episodes Shown: "正在显示 {total} 集中的 {shown} 集。"
+  Home Empty: "没有返回 {platform} 项目。"
+  Other Platforms: "其他平台"
+  Resolved Permalink: "已解析的永久链接：{page}（ID {id}）"
+  Rumble Front Page Empty: "没有返回 Rumble 首页视频。"
+  Rumble Front Page No Account: "Rumble 首页。无需账户。"
+  Rumble Session Error: "Rumble 会话请求失败。"
+  Rumble Session Loading: "正在通过其会话加载 Rumble…"
+  Rumble Session Ready: "Rumble 页面已加载。"
+  Search Empty: "没有 {platform} 关于“{query}”的结果。"
+  Search Placeholder: "搜索 {platform}"
+  Short: "平台"
+  Trending Empty: "没有返回热门 {platform} 项目。"
+  Trending No Account: "{platform} 热门。无需账户。"
 YouTube Account:
   "{author} replied to {commentAuthor}": "{author} 回复了 {commentAuthor}"
   Like: "喜欢"
@@ -3975,6 +3990,16 @@ Twitch Account:
   Redeem Failed: "无法兑换奖励：{error}"
   Reward Redeemed: "已兑换 {reward}"
   Emote Unlocked: "已解锁表情 {emote}"
+  Action Failed: "{action} 失败。请重试。"
+  Follow Local Note: "退出登录后，关注仅保存在此应用的列表中。"
+  Follow Not Wired: "关注频道在此版本中尚未接通。"
+  Follow State Unknown: "尚不清楚您是否关注此频道。"
+  Follow Working: "正在更新关注…"
+  Loading Rewards: "正在加载频道积分…"
+  Redeeming: "正在兑换…"
+  Rewards Not Wired: "频道积分在此版本中尚未接通。"
+  Saved Not Verified: "此版本中保存的 Twitch 账户：{name}。尚未实时验证。"
+  Send Not Wired: "发送聊天消息在此版本中尚未接通。"
 Twitch Chat:
   Reply To: '回复 {name}'
   Replying To: '回复 {name}'

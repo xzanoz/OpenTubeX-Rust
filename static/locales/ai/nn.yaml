@@ -4201,6 +4201,21 @@ Platforms:
   Category Name Unavailable: Kategorinamnet er ikkje tilgjengeleg
   Load Error Generic: "Kunne ikkje lasta inn denne sida."
   Episode Number: "Episode {number}"
+  Episodes: "Episodar"
+  Episodes Shown: "Viser {shown} av {total} episodar."
+  Home Empty: "Ingen {platform}-element kom tilbake."
+  Other Platforms: "Andre plattformer"
+  Resolved Permalink: "Løyst permanent lenkje: {page} (ID {id})"
+  Rumble Front Page Empty: "Ingen videoar frå framsida til Rumble kom tilbake."
+  Rumble Front Page No Account: "Framsida til Rumble. Ingen konto naudsynt."
+  Rumble Session Error: "Førespurnaden om Rumble-økt mislukkast."
+  Rumble Session Loading: "Lastar Rumble gjennom økta…"
+  Rumble Session Ready: "Rumble-sida er lasta."
+  Search Empty: "Ingen {platform}-resultat for «{query}»."
+  Search Placeholder: "Søk på {platform}"
+  Short: "Plattformer"
+  Trending Empty: "Ingen populære {platform}-element kom tilbake."
+  Trending No Account: "Populært på {platform}. Ingen konto naudsynt."
 YouTube Account:
   "{author} replied to {commentAuthor}": "{author} svarte {commentAuthor}"
   Like: "Lik"
@@ -4371,6 +4386,16 @@ Twitch Account:
   Redeem Failed: "Klarte ikkje å løysa inn påskjøninga: {error}"
   Reward Redeemed: "Løyste inn {reward}"
   Emote Unlocked: "Låste opp emoten {emote}"
+  Action Failed: "{action} mislukkast. Prøv igjen."
+  Follow Local Note: "Når du er logga ut, blir følging berre lagra i lista til denne appen."
+  Follow Not Wired: "Å følgje kanalar er ikkje kopla til i denne versjonen enno."
+  Follow State Unknown: "Det er enno ikkje kjent om du følgjer denne kanalen."
+  Follow Working: "Oppdaterer følging…"
+  Loading Rewards: "Lastar kanalpoeng…"
+  Redeeming: "Løyser inn…"
+  Rewards Not Wired: "Kanalpoeng er ikkje kopla til i denne versjonen enno."
+  Saved Not Verified: "Twitch-konto lagra i denne versjonen: {name}. Han er enno ikkje stadfesta direkte."
+  Send Not Wired: "Å sende chatmeldingar er ikkje kopla til i denne versjonen enno."
 Twitch Chat:
   Reply To: 'Svar {name}'
   Replying To: 'Svarar {name}'

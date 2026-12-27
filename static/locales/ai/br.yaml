@@ -3816,6 +3816,21 @@ Platforms:
   Category Name Unavailable: N'eo ket hegerz anv ar rummad
   Load Error Generic: "N'eus ket bet gallet kargañ ar bajenn-mañ."
   Episode Number: "Abadenn {number}"
+  Episodes: "Abadennoù"
+  Episodes Shown: "Diskwelet {shown} war {total} abadenn."
+  Home Empty: "N'eus deuet elfenn ebet eus {platform} en-dro."
+  Other Platforms: "Savennadoù all"
+  Resolved Permalink: "Liamm padus diskoulmet: {page} (ID {id})"
+  Rumble Front Page Empty: "N'eus deuet video ebet eus pajenn degemer Rumble en-dro."
+  Rumble Front Page No Account: "Pajenn degemer Rumble. N'eus ket ezhomm eus ur gont."
+  Rumble Session Error: "C'hwitet eo goulenn estez Rumble."
+  Rumble Session Loading: "O kargañ Rumble dre e estez…"
+  Rumble Session Ready: "Karget eo pajenn Rumble."
+  Search Empty: "Disoc'h ebet eus {platform} evit \"{query}\"."
+  Search Placeholder: "Klask war {platform}"
+  Short: "Savennadoù"
+  Trending Empty: "N'eus deuet elfenn vrudet ebet eus {platform} en-dro."
+  Trending No Account: "Brudet war {platform}. N'eus ket ezhomm eus ur gont."
 YouTube Account:
   "{author} replied to {commentAuthor}": "{author} en deus respontet da {commentAuthor}"
   Like: "Plijout a ra din"
@@ -3986,6 +4001,16 @@ Twitch Account:
   Redeem Failed: "N’haller ket eskemm ar gopr : {error}"
   Reward Redeemed: "Eskemmet : {reward}"
   Emote Unlocked: "Dibrennet eo ar fromlun {emote}"
+  Action Failed: "C'hwitet eo {action}. Klaskit en-dro."
+  Follow Local Note: "Pa vezit digevreet e vez enrollet an heuliañ e roll an arload-mañ hepken."
+  Follow Not Wired: "N'eo ket kevreet heuliañ ar chadennoù er stumm-mañ c'hoazh."
+  Follow State Unknown: "N'ouzer ket c'hoazh hag-eñ e heuliit ar chadenn-mañ."
+  Follow Working: "O hizivaat an heuliañ…"
+  Loading Rewards: "O kargañ poentoù ar chadenn…"
+  Redeeming: "O tiskargañ…"
+  Rewards Not Wired: "N'int ket kevreet poentoù ar chadenn er stumm-mañ c'hoazh."
+  Saved Not Verified: "Enrollet eo kont Twitch er stumm-mañ: {name}. N'eo ket bet gwiriet war-eeun c'hoazh."
+  Send Not Wired: "N'eo ket kevreet kas kemennadennoù kaozeal er stumm-mañ c'hoazh."
 Twitch Chat:
   Reply To: 'Respont da {name}'
   Replying To: 'O respont da {name}'

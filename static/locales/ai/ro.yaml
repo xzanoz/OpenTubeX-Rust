@@ -3810,6 +3810,21 @@ Platforms:
   Category Name Unavailable: Numele categoriei nu este disponibil
   Load Error Generic: "Această pagină nu a putut fi încărcată."
   Episode Number: "Episodul {number}"
+  Episodes: "Episoade"
+  Episodes Shown: "Se afișează {shown} din {total} episoade."
+  Home Empty: "Nu a revenit niciun element de pe {platform}."
+  Other Platforms: "Alte platforme"
+  Resolved Permalink: "Link permanent rezolvat: {page} (ID {id})"
+  Rumble Front Page Empty: "Nu a revenit niciun videoclip de pe pagina principală Rumble."
+  Rumble Front Page No Account: "Pagina principală Rumble. Nu este nevoie de cont."
+  Rumble Session Error: "Cererea de sesiune Rumble a eșuat."
+  Rumble Session Loading: "Se încarcă Rumble prin sesiunea sa…"
+  Rumble Session Ready: "Pagina Rumble încărcată."
+  Search Empty: "Niciun rezultat de pe {platform} pentru „{query}”."
+  Search Placeholder: "Caută pe {platform}"
+  Short: "Platforme"
+  Trending Empty: "Nu a revenit niciun element în tendințe de pe {platform}."
+  Trending No Account: "În tendințe pe {platform}. Nu este nevoie de cont."
 YouTube Account:
   "{author} replied to {commentAuthor}": "{author} i-a răspuns lui {commentAuthor}"
   Like: "Îmi place"
@@ -3980,6 +3995,16 @@ Twitch Account:
   Redeem Failed: "Recompensa nu a putut fi revendicată: {error}"
   Reward Redeemed: "Ai revendicat {reward}"
   Emote Unlocked: "Ai deblocat emote-ul {emote}"
+  Action Failed: "{action} a eșuat. Încearcă din nou."
+  Follow Local Note: "Deconectat, urmărirea se salvează doar în lista acestei aplicații."
+  Follow Not Wired: "Urmărirea canalelor nu este încă conectată în această versiune."
+  Follow State Unknown: "Nu se știe încă dacă urmărești acest canal."
+  Follow Working: "Se actualizează urmărirea…"
+  Loading Rewards: "Se încarcă punctele de canal…"
+  Redeeming: "Se răscumpără…"
+  Rewards Not Wired: "Punctele de canal nu sunt încă conectate în această versiune."
+  Saved Not Verified: "Cont Twitch salvat în această versiune: {name}. Nu a fost încă verificat live."
+  Send Not Wired: "Trimiterea mesajelor de chat nu este încă conectată în această versiune."
 Twitch Chat:
   Reply To: 'Răspunde lui {name}'
   Replying To: 'Răspuns pentru {name}'

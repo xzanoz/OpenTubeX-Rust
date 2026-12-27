@@ -4456,6 +4456,21 @@ Platforms:
   Category Name Unavailable: El nom de la categoria no està disponible
   Load Error Generic: "No s'ha pogut carregar aquesta pàgina."
   Episode Number: "Episodi {number}"
+  Episodes: "Episodis"
+  Episodes Shown: "Es mostren {shown} de {total} episodis."
+  Home Empty: "No ha tornat cap element de {platform}."
+  Other Platforms: "Altres plataformes"
+  Resolved Permalink: "Enllaç permanent resolt: {page} (ID {id})"
+  Rumble Front Page Empty: "No ha tornat cap vídeo de la pàgina principal de Rumble."
+  Rumble Front Page No Account: "Pàgina principal de Rumble. No cal cap compte."
+  Rumble Session Error: "La sol·licitud de sessió de Rumble ha fallat."
+  Rumble Session Loading: "S'està carregant Rumble mitjançant la seva sessió…"
+  Rumble Session Ready: "Pàgina de Rumble carregada."
+  Search Empty: "No hi ha resultats de {platform} per a «{query}»."
+  Search Placeholder: "Cerca a {platform}"
+  Short: "Plataformes"
+  Trending Empty: "No ha tornat cap element de tendència de {platform}."
+  Trending No Account: "Tendències a {platform}. No cal cap compte."
 YouTube Account:
   "{author} replied to {commentAuthor}": "{author} ha respost a {commentAuthor}"
   Like: "M'agrada"
@@ -4622,6 +4637,16 @@ Twitch Account:
   Redeem Failed: "No s’ha pogut bescanviar la recompensa: {error}"
   Reward Redeemed: "Has bescanviat {reward}"
   Emote Unlocked: "S’ha desbloquejat l’emoticona {emote}"
+  Action Failed: "{action} ha fallat. Torna-ho a provar."
+  Follow Local Note: "Amb la sessió tancada, el seguiment es desa només a la llista d'aquesta aplicació."
+  Follow Not Wired: "Seguir canals encara no està connectat en aquesta versió."
+  Follow State Unknown: "Encara no se sap si segueixes aquest canal."
+  Follow Working: "S'està actualitzant el seguiment…"
+  Loading Rewards: "S'estan carregant els punts del canal…"
+  Redeeming: "S'està bescanviant…"
+  Rewards Not Wired: "Els punts del canal encara no estan connectats en aquesta versió."
+  Saved Not Verified: "Compte de Twitch desat en aquesta versió: {name}. Encara no s'ha verificat en directe."
+  Send Not Wired: "Enviar missatges de xat encara no està connectat en aquesta versió."
 Twitch Chat:
   Reply To: 'Respon a {name}'
   Replying To: 'En resposta a {name}'

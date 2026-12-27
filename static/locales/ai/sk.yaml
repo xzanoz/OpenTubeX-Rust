@@ -3805,6 +3805,21 @@ Platforms:
   Category Name Unavailable: Názov kategórie nie je dostupný
   Load Error Generic: "Túto stránku sa nepodarilo načítať."
   Episode Number: "Epizóda {number}"
+  Episodes: "Epizódy"
+  Episodes Shown: "Zobrazuje sa {shown} z {total} epizód."
+  Home Empty: "Z {platform} sa nevrátili žiadne položky."
+  Other Platforms: "Ďalšie platformy"
+  Resolved Permalink: "Vyriešený trvalý odkaz: {page} (ID {id})"
+  Rumble Front Page Empty: "Z hlavnej stránky Rumble sa nevrátili žiadne videá."
+  Rumble Front Page No Account: "Hlavná stránka Rumble. Účet nie je potrebný."
+  Rumble Session Error: "Požiadavka na reláciu Rumble zlyhala."
+  Rumble Session Loading: "Načítavanie Rumble prostredníctvom jeho relácie…"
+  Rumble Session Ready: "Stránka Rumble načítaná."
+  Search Empty: "Žiadne výsledky z {platform} pre „{query}“."
+  Search Placeholder: "Hľadať na {platform}"
+  Short: "Platformy"
+  Trending Empty: "Z {platform} sa nevrátili žiadne trendujúce položky."
+  Trending No Account: "Trendy na {platform}. Účet nie je potrebný."
 YouTube Account:
   "{author} replied to {commentAuthor}": "{author} odpovedal(a) používateľovi {commentAuthor}"
   Like: "Páči sa mi to"
@@ -3975,6 +3990,16 @@ Twitch Account:
   Redeem Failed: "Odmenu sa nepodarilo uplatniť: {error}"
   Reward Redeemed: "Uplatnené: {reward}"
   Emote Unlocked: "Emote {emote} odomknutý"
+  Action Failed: "{action} zlyhalo. Skúste to znova."
+  Follow Local Note: "Po odhlásení sa sledovanie ukladá iba do zoznamu tejto aplikácie."
+  Follow Not Wired: "Sledovanie kanálov v tomto zostavení ešte nie je zapojené."
+  Follow State Unknown: "Zatiaľ nie je známe, či tento kanál sledujete."
+  Follow Working: "Aktualizácia sledovania…"
+  Loading Rewards: "Načítavanie bodov kanála…"
+  Redeeming: "Uplatňovanie…"
+  Rewards Not Wired: "Body kanála v tomto zostavení ešte nie sú zapojené."
+  Saved Not Verified: "Účet Twitch uložený v tomto zostavení: {name}. Zatiaľ nebol overený naživo."
+  Send Not Wired: "Odosielanie správ v chate v tomto zostavení ešte nie je zapojené."
 Twitch Chat:
   Reply To: 'Odpovedať používateľovi {name}'
   Replying To: 'Odpoveď pre {name}'

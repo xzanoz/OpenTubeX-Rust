@@ -3805,6 +3805,21 @@ Platforms:
   Category Name Unavailable: Název kategorie není dostupný
   Load Error Generic: "Tuto stránku se nepodařilo načíst."
   Episode Number: "Epizoda {number}"
+  Episodes: "Epizody"
+  Episodes Shown: "Zobrazuje se {shown} z {total} epizod."
+  Home Empty: "Z {platform} se nevrátily žádné položky."
+  Other Platforms: "Další platformy"
+  Resolved Permalink: "Vyřešený trvalý odkaz: {page} (ID {id})"
+  Rumble Front Page Empty: "Z hlavní stránky Rumble se nevrátila žádná videa."
+  Rumble Front Page No Account: "Hlavní stránka Rumble. Účet není potřeba."
+  Rumble Session Error: "Požadavek na relaci Rumble selhal."
+  Rumble Session Loading: "Načítání Rumble prostřednictvím jeho relace…"
+  Rumble Session Ready: "Stránka Rumble načtena."
+  Search Empty: "Žádné výsledky z {platform} pro „{query}“."
+  Search Placeholder: "Hledat na {platform}"
+  Short: "Platformy"
+  Trending Empty: "Z {platform} se nevrátily žádné trendující položky."
+  Trending No Account: "Trendy na {platform}. Účet není potřeba."
 YouTube Account:
   "{author} replied to {commentAuthor}": "{author} odpověděl(a) uživateli {commentAuthor}"
   Like: "Líbí se mi"
@@ -3975,6 +3990,16 @@ Twitch Account:
   Redeem Failed: "Odměnu se nepodařilo uplatnit: {error}"
   Reward Redeemed: "Uplatněno: {reward}"
   Emote Unlocked: "Emote {emote} odemčen"
+  Action Failed: "{action} selhalo. Zkuste to znovu."
+  Follow Local Note: "Po odhlášení se sledování ukládá pouze do seznamu této aplikace."
+  Follow Not Wired: "Sledování kanálů v tomto sestavení ještě není zapojeno."
+  Follow State Unknown: "Zatím není známo, zda tento kanál sledujete."
+  Follow Working: "Aktualizace sledování…"
+  Loading Rewards: "Načítání bodů kanálu…"
+  Redeeming: "Uplatňování…"
+  Rewards Not Wired: "Body kanálu v tomto sestavení ještě nejsou zapojeny."
+  Saved Not Verified: "Účet Twitch uložený v tomto sestavení: {name}. Zatím nebyl ověřen naživo."
+  Send Not Wired: "Odesílání zpráv v chatu v tomto sestavení ještě není zapojeno."
 Twitch Chat:
   Reply To: 'Odpovědět uživateli {name}'
   Replying To: 'Odpověď pro {name}'

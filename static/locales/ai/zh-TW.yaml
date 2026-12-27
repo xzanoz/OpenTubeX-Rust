@@ -3808,6 +3808,21 @@ Platforms:
   Category Name Unavailable: 無法取得分類名稱
   Load Error Generic: "無法載入這個頁面。"
   Episode Number: "第 {number} 集"
+  Episodes: "集數"
+  Episodes Shown: "正在顯示 {total} 集中的 {shown} 集。"
+  Home Empty: "沒有傳回 {platform} 項目。"
+  Other Platforms: "其他平台"
+  Resolved Permalink: "已解析的永久連結：{page}（ID {id}）"
+  Rumble Front Page Empty: "沒有傳回 Rumble 首頁影片。"
+  Rumble Front Page No Account: "Rumble 首頁。無需帳戶。"
+  Rumble Session Error: "Rumble 工作階段要求失敗。"
+  Rumble Session Loading: "正在透過其工作階段載入 Rumble…"
+  Rumble Session Ready: "Rumble 頁面已載入。"
+  Search Empty: "沒有 {platform} 關於「{query}」的結果。"
+  Search Placeholder: "搜尋 {platform}"
+  Short: "平台"
+  Trending Empty: "沒有傳回熱門 {platform} 項目。"
+  Trending No Account: "{platform} 熱門。無需帳戶。"
 YouTube Account:
   "{author} replied to {commentAuthor}": "{author} 回覆了 {commentAuthor}"
   Like: "喜歡"
@@ -3978,6 +3993,16 @@ Twitch Account:
   Redeem Failed: "無法兌換獎勵：{error}"
   Reward Redeemed: "已兌換 {reward}"
   Emote Unlocked: "已解鎖表情符號 {emote}"
+  Action Failed: "{action} 失敗。請重試。"
+  Follow Local Note: "登出後，追隨僅儲存在此應用程式的清單中。"
+  Follow Not Wired: "追隨頻道在此版本中尚未接通。"
+  Follow State Unknown: "尚不清楚您是否追隨此頻道。"
+  Follow Working: "正在更新追隨…"
+  Loading Rewards: "正在載入頻道點數…"
+  Redeeming: "正在兌換…"
+  Rewards Not Wired: "頻道點數在此版本中尚未接通。"
+  Saved Not Verified: "此版本中儲存的 Twitch 帳戶：{name}。尚未即時驗證。"
+  Send Not Wired: "傳送聊天訊息在此版本中尚未接通。"
 Twitch Chat:
   Reply To: '回覆 {name}'
   Replying To: '回覆 {name}'

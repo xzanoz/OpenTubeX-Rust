@@ -4308,6 +4308,21 @@ Platforms:
   Category Name Unavailable: Kategorijos pavadinimas nepasiekiamas
   Load Error Generic: "Nepavyko įkelti šio puslapio."
   Episode Number: "Serija {number}"
+  Episodes: "Serijos"
+  Episodes Shown: "Rodoma {shown} iš {total} serijų."
+  Home Empty: "Negrįžo jokių {platform} elementų."
+  Other Platforms: "Kitos platformos"
+  Resolved Permalink: "Išspręsta nuolatinė nuoroda: {page} (ID {id})"
+  Rumble Front Page Empty: "Negrįžo jokių „Rumble“ pagrindinio puslapio vaizdo įrašų."
+  Rumble Front Page No Account: "„Rumble“ pagrindinis puslapis. Paskyros nereikia."
+  Rumble Session Error: "„Rumble“ seanso užklausa nepavyko."
+  Rumble Session Loading: "Įkeliamas „Rumble“ per jo seansą…"
+  Rumble Session Ready: "„Rumble“ puslapis įkeltas."
+  Search Empty: "Nėra {platform} rezultatų užklausai „{query}“."
+  Search Placeholder: "Ieškoti {platform}"
+  Short: "Platformos"
+  Trending Empty: "Negrįžo jokių populiarių {platform} elementų."
+  Trending No Account: "Populiaru {platform}. Paskyros nereikia."
 YouTube Account:
   "{author} replied to {commentAuthor}": "{author} atsakė naudotojui {commentAuthor}"
   Like: "Patinka"
@@ -4478,6 +4493,16 @@ Twitch Account:
   Redeem Failed: "Nepavyko iškeisti apdovanojimo: {error}"
   Reward Redeemed: "Iškeista: {reward}"
   Emote Unlocked: "Atrakintas jaustukas {emote}"
+  Action Failed: "{action} nepavyko. Bandykite dar kartą."
+  Follow Local Note: "Atsijungus sekimas išsaugomas tik šios programos sąraše."
+  Follow Not Wired: "Kanalų sekimas šiame leidime dar neprijungtas."
+  Follow State Unknown: "Dar nežinoma, ar sekate šį kanalą."
+  Follow Working: "Atnaujinamas sekimas…"
+  Loading Rewards: "Įkeliami kanalo taškai…"
+  Redeeming: "Išperkami…"
+  Rewards Not Wired: "Kanalo taškai šiame leidime dar neprijungti."
+  Saved Not Verified: "„Twitch“ paskyra išsaugota šiame leidime: {name}. Ji dar nepatikrinta tiesiogiai."
+  Send Not Wired: "Pokalbių žinučių siuntimas šiame leidime dar neprijungtas."
 Twitch Chat:
   Reply To: 'Atsakyti {name}'
   Replying To: 'Atsakymas {name}'

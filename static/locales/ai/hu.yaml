@@ -3806,6 +3806,21 @@ Platforms:
   Category Name Unavailable: A kategória neve nem érhető el
   Load Error Generic: "Ezt az oldalt nem sikerült betölteni."
   Episode Number: "Epizód {number}"
+  Episodes: "Epizódok"
+  Episodes Shown: "{shown} epizód megjelenítése a(z) {total} közül."
+  Home Empty: "Nem érkezett vissza {platform}-elem."
+  Other Platforms: "Egyéb platformok"
+  Resolved Permalink: "Feloldott állandó hivatkozás: {page} (ID: {id})"
+  Rumble Front Page Empty: "Nem érkezett vissza videó a Rumble főoldaláról."
+  Rumble Front Page No Account: "Rumble főoldal. Nincs szükség fiókra."
+  Rumble Session Error: "A Rumble-munkamenet kérése sikertelen volt."
+  Rumble Session Loading: "Rumble betöltése a munkamenetén keresztül…"
+  Rumble Session Ready: "A Rumble-oldal betöltődött."
+  Search Empty: "Nincs {platform}-találat erre: „{query}”."
+  Search Placeholder: "Keresés itt: {platform}"
+  Short: "Platformok"
+  Trending Empty: "Nem érkezett vissza felkapott {platform}-elem."
+  Trending No Account: "Felkapott itt: {platform}. Nincs szükség fiókra."
 YouTube Account:
   "{author} replied to {commentAuthor}": "{author} válaszolt {commentAuthor} hozzászólására"
   Like: "Tetszik"
@@ -3976,6 +3991,16 @@ Twitch Account:
   Redeem Failed: "Nem sikerült beváltani a jutalmat: {error}"
   Reward Redeemed: "Beváltva: {reward}"
   Emote Unlocked: "A(z) {emote} emote feloldva"
+  Action Failed: "A(z) {action} sikertelen volt. Próbáld újra."
+  Follow Local Note: "Kijelentkezve a követés csak ennek az alkalmazásnak a listájába mentődik."
+  Follow Not Wired: "A csatornák követése még nincs bekötve ebben a verzióban."
+  Follow State Unknown: "Még nem tudni, követed-e ezt a csatornát."
+  Follow Working: "Követés frissítése…"
+  Loading Rewards: "Csatornapontok betöltése…"
+  Redeeming: "Beváltás…"
+  Rewards Not Wired: "A csatornapontok még nincsenek bekötve ebben a verzióban."
+  Saved Not Verified: "Ebben a verzióban mentett Twitch-fiók: {name}. Még nem lett élőben ellenőrizve."
+  Send Not Wired: "A chatüzenetek küldése még nincs bekötve ebben a verzióban."
 Twitch Chat:
   Reply To: 'Válasz neki: {name}'
   Replying To: 'Válasz neki: {name}'

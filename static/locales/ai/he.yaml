@@ -3869,6 +3869,21 @@ Platforms:
   Category Name Unavailable: שם הקטגוריה אינו זמין
   Load Error Generic: "לא ניתן היה לטעון את הדף הזה."
   Episode Number: "פרק {number}"
+  Episodes: "פרקים"
+  Episodes Shown: "מציג {shown} מתוך {total} פרקים."
+  Home Empty: "לא חזרו פריטים מ־{platform}."
+  Other Platforms: "פלטפורמות אחרות"
+  Resolved Permalink: "קישור קבוע שנפתר: {page} (מזהה {id})"
+  Rumble Front Page Empty: "לא חזרו סרטונים מדף הבית של Rumble."
+  Rumble Front Page No Account: "דף הבית של Rumble. אין צורך בחשבון."
+  Rumble Session Error: "בקשת ההפעלה של Rumble נכשלה."
+  Rumble Session Loading: "טוען את Rumble דרך ההפעלה שלו…"
+  Rumble Session Ready: "דף Rumble נטען."
+  Search Empty: "אין תוצאות {platform} עבור \"{query}\"."
+  Search Placeholder: "חיפוש ב־{platform}"
+  Short: "פלטפורמות"
+  Trending Empty: "לא חזרו פריטים פופולריים מ־{platform}."
+  Trending No Account: "פופולרי ב־{platform}. אין צורך בחשבון."
 YouTube Account:
   "{author} replied to {commentAuthor}": "{author} השיב/ה ל-{commentAuthor}"
   Like: "לייק"
@@ -4039,6 +4054,16 @@ Twitch Account:
   Redeem Failed: "לא ניתן לממש את הפרס: {error}"
   Reward Redeemed: "מומש: {reward}"
   Emote Unlocked: "האימוג׳י {emote} נפתח"
+  Action Failed: "{action} נכשל. נסה שוב."
+  Follow Local Note: "במצב מנותק, המעקב נשמר רק ברשימת היישום הזה."
+  Follow Not Wired: "מעקב אחר ערוצים עדיין לא מחובר בגרסה זו."
+  Follow State Unknown: "עדיין לא ידוע אם אתה עוקב אחר הערוץ הזה."
+  Follow Working: "מעדכן מעקב…"
+  Loading Rewards: "טוען נקודות ערוץ…"
+  Redeeming: "מממש…"
+  Rewards Not Wired: "נקודות הערוץ עדיין לא מחוברות בגרסה זו."
+  Saved Not Verified: "חשבון Twitch נשמר בגרסה זו: {name}. הוא עדיין לא אומת בשידור חי."
+  Send Not Wired: "שליחת הודעות צ׳אט עדיין לא מחוברת בגרסה זו."
 Twitch Chat:
   Reply To: 'להשיב ל־{name}'
   Replying To: 'בתגובה ל־{name}'

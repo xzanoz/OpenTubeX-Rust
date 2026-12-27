@@ -3823,6 +3823,21 @@ Platforms:
   Category Name Unavailable: Không có tên danh mục
   Load Error Generic: "Không thể tải trang này."
   Episode Number: "Tập {number}"
+  Episodes: "Tập"
+  Episodes Shown: "Đang hiển thị {shown} trong {total} tập."
+  Home Empty: "Không có mục {platform} nào trả về."
+  Other Platforms: "Nền tảng khác"
+  Resolved Permalink: "Liên kết cố định đã giải quyết: {page} (ID {id})"
+  Rumble Front Page Empty: "Không có video trang chủ Rumble nào trả về."
+  Rumble Front Page No Account: "Trang chủ Rumble. Không cần tài khoản."
+  Rumble Session Error: "Yêu cầu phiên Rumble không thành công."
+  Rumble Session Loading: "Đang tải Rumble qua phiên của nó…"
+  Rumble Session Ready: "Đã tải trang Rumble."
+  Search Empty: "Không có kết quả {platform} cho \"{query}\"."
+  Search Placeholder: "Tìm kiếm trên {platform}"
+  Short: "Nền tảng"
+  Trending Empty: "Không có mục thịnh hành {platform} nào trả về."
+  Trending No Account: "Thịnh hành trên {platform}. Không cần tài khoản."
 YouTube Account:
   "{author} replied to {commentAuthor}": "{author} đã trả lời {commentAuthor}"
   Like: "Thích"
@@ -3993,6 +4008,16 @@ Twitch Account:
   Redeem Failed: "Không thể đổi phần thưởng: {error}"
   Reward Redeemed: "Đã đổi {reward}"
   Emote Unlocked: "Đã mở khóa biểu tượng cảm xúc {emote}"
+  Action Failed: "{action} không thành công. Hãy thử lại."
+  Follow Local Note: "Khi đã đăng xuất, việc theo dõi chỉ được lưu trong danh sách của ứng dụng này."
+  Follow Not Wired: "Theo dõi kênh chưa được kết nối trong bản dựng này."
+  Follow State Unknown: "Chưa biết bạn có theo dõi kênh này hay không."
+  Follow Working: "Đang cập nhật theo dõi…"
+  Loading Rewards: "Đang tải điểm kênh…"
+  Redeeming: "Đang đổi…"
+  Rewards Not Wired: "Điểm kênh chưa được kết nối trong bản dựng này."
+  Saved Not Verified: "Tài khoản Twitch đã lưu trong bản dựng này: {name}. Tài khoản chưa được xác minh trực tiếp."
+  Send Not Wired: "Gửi tin nhắn trò chuyện chưa được kết nối trong bản dựng này."
 Twitch Chat:
   Reply To: 'Trả lời {name}'
   Replying To: 'Đang trả lời {name}'

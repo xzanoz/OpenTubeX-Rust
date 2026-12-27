@@ -3354,6 +3354,19 @@ Video:
       Cast: "Auf einen FCast-Empfänger übertragen"
       No Devices: "Keine FCast-Empfänger gefunden"
       No Source: "Kein kompatibler Stream für FCast"
+    Cast Empty: "Noch keine Geräte aufgeführt. Aktualisiere, um dein Netzwerk zu durchsuchen."
+    Cast No Devices Found: "Keine Geräte gefunden. Aktualisiere, um erneut zu suchen."
+    Cast Refresh Status: "Übertragungsstatus aktualisieren"
+    Cast Searching: "Geräte werden gesucht…"
+    Cast Starting: "Übertragung wird gestartet…"
+    Cast Unavailable: "Übertragen ist in der Web-Version nicht verfügbar. Verwende die Desktop-App, um auf ein Gerät in deinem Netzwerk zu übertragen."
+    Mute: "Stummschalten"
+    Pause: "Pausieren"
+    Play: "Abspielen"
+    Seek Back: "10 Sekunden zurückspulen"
+    Seek Forward: "10 Sekunden vorspulen"
+    Unmute: "Stummschaltung aufheben"
+    Volume: "Lautstärke"
   IP block: YouTube hat deine IP-Adresse für das Ansehen von Videos gesperrt, oder dieses Video enthält möglicherweise Inhalte mit Minderjährigen, auf die YouTube für nicht angemeldete Nutzer den Zugriff einschränkt. Sollte es sich um eine IP-Sperre handeln, versuche es mit einem anderen VPN oder Proxy.
   IP block account hint: OpenTubeX kann diese Videos auch mit deinem YouTube-Konto abspielen. Melde dich dazu unter Einstellungen > Konten & Synchronisierung an.
   Retry With Built-in Extraction: Erneut mit der integrierten Extraktion versuchen
@@ -3475,6 +3488,9 @@ Video:
   Info panel source: 'Quelle: {source}'
   Expires: Läuft {time} ab
   Muted Duration: '{duration} stummgeschaltet'
+  Live Badge: "LIVE"
+  Short Badge: "SHORT"
+  Upcoming Badge: "DEMNÄCHST"
   Translate Chat Automatically: "Nachrichten automatisch übersetzen"
   Translate Chat Message: "Nachricht übersetzen"
   Show Original Chat Message: "Originalnachricht anzeigen"
@@ -5013,6 +5029,7 @@ Platforms:
   Channel Not Found: Dieser Kanal wurde nicht gefunden.
   Playlist Not Found: Diese Playlist wurde nicht gefunden.
   Load Error: Diese Seite konnte nicht von {platform} geladen werden.
+  Load Error Generic: Diese Seite konnte nicht geladen werden.
   Empty Tab: Hier gibt es noch nichts.
   Browser Check: "{platform} zeigt diese Seite erst, wenn du bestätigt hast, dass du ein Mensch bist."
   Verify: "Bestätigen"
@@ -5046,6 +5063,22 @@ Platforms:
     Highlight: "Highlights"
     Upload: "Uploads"
   Anonymous: "Anonym"
+  Episode Number: "Folge {number}"
+  Episodes: "Folgen"
+  Episodes Shown: "Es werden {shown} von {total} Folgen angezeigt."
+  Home Empty: "Es kamen keine {platform}-Inhalte zurück."
+  Other Platforms: "Andere Plattformen"
+  Resolved Permalink: "Aufgelöster Permalink: {page} (ID {id})"
+  Rumble Front Page Empty: "Es kamen keine Videos von der Rumble-Startseite zurück."
+  Rumble Front Page No Account: "Rumble-Startseite. Kein Konto nötig."
+  Rumble Session Error: "Die Anfrage zur Rumble-Sitzung ist fehlgeschlagen."
+  Rumble Session Loading: "Rumble wird über seine Sitzung geladen…"
+  Rumble Session Ready: "Rumble-Seite geladen."
+  Search Empty: "Keine {platform}-Ergebnisse für „{query}“."
+  Search Placeholder: "{platform} suchen"
+  Short: "Plattformen"
+  Trending Empty: "Es kamen keine Trend-Inhalte von {platform} zurück."
+  Trending No Account: "Trends auf {platform}. Kein Konto nötig."
 YouTube Account:
   "{author} replied to {commentAuthor}": "{author} hat {commentAuthor} geantwortet"
   Like: "Mag ich"

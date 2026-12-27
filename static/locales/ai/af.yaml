@@ -4015,6 +4015,21 @@ Platforms:
   Category Name Unavailable: Kategorienaam nie beskikbaar nie
   Load Error Generic: "Hierdie bladsy kon nie gelaai word nie."
   Episode Number: "Episode {number}"
+  Episodes: "Episodes"
+  Episodes Shown: "Wys {shown} van {total} episodes."
+  Home Empty: "Geen {platform}-items het teruggekom nie."
+  Other Platforms: "Ander platforms"
+  Resolved Permalink: "Opgeloste permanente skakel: {page} (ID {id})"
+  Rumble Front Page Empty: "Geen video's van Rumble se voorblad het teruggekom nie."
+  Rumble Front Page No Account: "Rumble se voorblad. Geen rekening nodig nie."
+  Rumble Session Error: "Die Rumble-sessieversoek het misluk."
+  Rumble Session Loading: "Laai Rumble deur sy sessie…"
+  Rumble Session Ready: "Rumble-bladsy gelaai."
+  Search Empty: "Geen {platform}-resultate vir \"{query}\" nie."
+  Search Placeholder: "Soek op {platform}"
+  Short: "Platforms"
+  Trending Empty: "Geen gewilde {platform}-items het teruggekom nie."
+  Trending No Account: "Gewild op {platform}. Geen rekening nodig nie."
 YouTube Account:
   "{author} replied to {commentAuthor}": "{author} het op {commentAuthor} geantwoord"
   Like: "Hou van"
@@ -4185,6 +4200,16 @@ Twitch Account:
   Redeem Failed: "Kon nie die beloning inwissel nie: {error}"
   Reward Redeemed: "{reward} ingewissel"
   Emote Unlocked: "Emote {emote} ontsluit"
+  Action Failed: "{action} het misluk. Probeer weer."
+  Follow Local Note: "Afgemeld word volg slegs in hierdie toepassing se lys gestoor."
+  Follow Not Wired: "Om kanale te volg is nog nie in hierdie bou gekoppel nie."
+  Follow State Unknown: "Dit is nog nie bekend of jy hierdie kanaal volg nie."
+  Follow Working: "Werk volg by…"
+  Loading Rewards: "Laai kanaalpunte…"
+  Redeeming: "Los in…"
+  Rewards Not Wired: "Kanaalpunte is nog nie in hierdie bou gekoppel nie."
+  Saved Not Verified: "Twitch-rekening in hierdie bou gestoor: {name}. Dit is nog nie regstreeks geverifieer nie."
+  Send Not Wired: "Om kletsboodskappe te stuur is nog nie in hierdie bou gekoppel nie."
 Twitch Chat:
   Reply To: 'Antwoord {name}'
   Replying To: 'Antwoord aan {name}'

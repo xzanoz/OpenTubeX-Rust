@@ -1338,7 +1338,7 @@ Wrapped: 'first part
         assert_eq!(id.t("History.History"), "Riwayat");
         assert_eq!(id.t("Locale Name"), "Bahasa Indonesia");
         let de = Locale::from_yaml("de-DE", &read("de-DE"));
-        assert_eq!(de.messages.len(), 4768);
+        assert_eq!(de.messages.len(), 4801);
         let pl = Locale::from_yaml("pl", &read("pl"));
         assert_eq!(pl.messages.len(), 1824);
         assert_eq!(

@@ -3805,6 +3805,21 @@ Platforms:
   Category Name Unavailable: Kategori adı kullanılamıyor
   Load Error Generic: "Bu sayfa yüklenemedi."
   Episode Number: "Bölüm {number}"
+  Episodes: "Bölümler"
+  Episodes Shown: "{total} bölümden {shown} tanesi gösteriliyor."
+  Home Empty: "{platform} öğesi geri dönmedi."
+  Other Platforms: "Diğer platformlar"
+  Resolved Permalink: "Çözülen kalıcı bağlantı: {page} (ID {id})"
+  Rumble Front Page Empty: "Rumble ana sayfa videosu geri dönmedi."
+  Rumble Front Page No Account: "Rumble ana sayfası. Hesap gerekmez."
+  Rumble Session Error: "Rumble oturum isteği başarısız oldu."
+  Rumble Session Loading: "Rumble oturumu üzerinden yükleniyor…"
+  Rumble Session Ready: "Rumble sayfası yüklendi."
+  Search Empty: "\"{query}\" için {platform} sonucu yok."
+  Search Placeholder: "{platform} içinde ara"
+  Short: "Platformlar"
+  Trending Empty: "Trend olan {platform} öğesi geri dönmedi."
+  Trending No Account: "{platform} üzerinde trend. Hesap gerekmez."
 YouTube Account:
   "{author} replied to {commentAuthor}": "{author}, {commentAuthor} adlı kullanıcıyı yanıtladı"
   Like: "Beğen"
@@ -3975,6 +3990,16 @@ Twitch Account:
   Redeem Failed: "Ödül kullanılamadı: {error}"
   Reward Redeemed: "{reward} kullanıldı"
   Emote Unlocked: "{emote} ifadesinin kilidi açıldı"
+  Action Failed: "{action} başarısız oldu. Tekrar deneyin."
+  Follow Local Note: "Çıkış yapıldığında takip yalnızca bu uygulamanın listesine kaydedilir."
+  Follow Not Wired: "Kanalları takip etmek bu sürümde henüz bağlı değil."
+  Follow State Unknown: "Bu kanalı takip edip etmediğiniz henüz bilinmiyor."
+  Follow Working: "Takip güncelleniyor…"
+  Loading Rewards: "Kanal puanları yükleniyor…"
+  Redeeming: "Kullanılıyor…"
+  Rewards Not Wired: "Kanal puanları bu sürümde henüz bağlı değil."
+  Saved Not Verified: "Bu sürümde kaydedilen Twitch hesabı: {name}. Henüz canlı olarak doğrulanmadı."
+  Send Not Wired: "Sohbet mesajı göndermek bu sürümde henüz bağlı değil."
 Twitch Chat:
   Reply To: '{name} kullanıcısını yanıtla'
   Replying To: '{name} kullanıcısına yanıt'

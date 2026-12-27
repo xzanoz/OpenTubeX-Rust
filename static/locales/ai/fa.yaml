@@ -3903,6 +3903,21 @@ Platforms:
   Category Name Unavailable: نام دسته در دسترس نیست
   Load Error Generic: "بارگیری این صفحه ممکن نشد."
   Episode Number: "قسمت {number}"
+  Episodes: "قسمت‌ها"
+  Episodes Shown: "نمایش {shown} از {total} قسمت."
+  Home Empty: "هیچ موردی از {platform} برنگشت."
+  Other Platforms: "پلتفرم‌های دیگر"
+  Resolved Permalink: "پیوند دائمی حل‌شده: {page} (شناسه {id})"
+  Rumble Front Page Empty: "هیچ ویدیویی از صفحه اصلی Rumble برنگشت."
+  Rumble Front Page No Account: "صفحه اصلی Rumble. نیازی به حساب نیست."
+  Rumble Session Error: "درخواست نشست Rumble ناموفق بود."
+  Rumble Session Loading: "در حال بارگذاری Rumble از طریق نشست آن…"
+  Rumble Session Ready: "صفحه Rumble بارگذاری شد."
+  Search Empty: "نتیجه‌ای از {platform} برای «{query}» نیست."
+  Search Placeholder: "جستجو در {platform}"
+  Short: "پلتفرم‌ها"
+  Trending Empty: "هیچ مورد پرطرفداری از {platform} برنگشت."
+  Trending No Account: "پرطرفدار در {platform}. نیازی به حساب نیست."
 YouTube Account:
   "{author} replied to {commentAuthor}": "{author} به {commentAuthor} پاسخ داد"
   Like: "پسندیدن"
@@ -4073,6 +4088,16 @@ Twitch Account:
   Redeem Failed: "دریافت جایزه ممکن نبود: {error}"
   Reward Redeemed: "{reward} دریافت شد"
   Emote Unlocked: "شکلک {emote} باز شد"
+  Action Failed: "{action} ناموفق بود. دوباره تلاش کنید."
+  Follow Local Note: "در حالت خروج از حساب، دنبال کردن فقط در فهرست این برنامه ذخیره می‌شود."
+  Follow Not Wired: "دنبال کردن کانال‌ها هنوز در این نسخه متصل نیست."
+  Follow State Unknown: "هنوز مشخص نیست که این کانال را دنبال می‌کنید یا نه."
+  Follow Working: "در حال به‌روزرسانی دنبال کردن…"
+  Loading Rewards: "در حال بارگذاری امتیاز کانال…"
+  Redeeming: "در حال بازخرید…"
+  Rewards Not Wired: "امتیاز کانال هنوز در این نسخه متصل نیست."
+  Saved Not Verified: "حساب Twitch در این نسخه ذخیره شد: {name}. هنوز به‌صورت زنده تأیید نشده است."
+  Send Not Wired: "ارسال پیام‌های گفتگو هنوز در این نسخه متصل نیست."
 Twitch Chat:
   Reply To: 'پاسخ به {name}'
   Replying To: 'در پاسخ به {name}'

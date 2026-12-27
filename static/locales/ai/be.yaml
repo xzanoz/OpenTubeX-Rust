@@ -3907,6 +3907,21 @@ Platforms:
   Category Name Unavailable: Назва катэгорыі недаступная
   Load Error Generic: "Не ўдалося загрузіць гэтую старонку."
   Episode Number: "Эпізод {number}"
+  Episodes: "Эпізоды"
+  Episodes Shown: "Паказана {shown} з {total} эпізодаў."
+  Home Empty: "Элементы {platform} не вярнуліся."
+  Other Platforms: "Іншыя платформы"
+  Resolved Permalink: "Раскрытая пастаянная спасылка: {page} (ID {id})"
+  Rumble Front Page Empty: "Відэа з галоўнай старонкі Rumble не вярнуліся."
+  Rumble Front Page No Account: "Галоўная старонка Rumble. Уліковы запіс не патрэбны."
+  Rumble Session Error: "Запыт сеансу Rumble не ўдаўся."
+  Rumble Session Loading: "Загрузка Rumble праз яго сеанс…"
+  Rumble Session Ready: "Старонка Rumble загружана."
+  Search Empty: "Няма вынікаў {platform} для «{query}»."
+  Search Placeholder: "Шукаць у {platform}"
+  Short: "Платформы"
+  Trending Empty: "Папулярныя элементы {platform} не вярнуліся."
+  Trending No Account: "Папулярнае ў {platform}. Уліковы запіс не патрэбны."
 YouTube Account:
   "{author} replied to {commentAuthor}": "{author} адказаў карыстальніку {commentAuthor}"
   Like: "Падабаецца"
@@ -4077,6 +4092,16 @@ Twitch Account:
   Redeem Failed: "Не ўдалося атрымаць узнагароду: {error}"
   Reward Redeemed: "Атрымана: {reward}"
   Emote Unlocked: "Смайлік {emote} адкрыты"
+  Action Failed: "{action} не ўдалося. Паспрабуйце яшчэ раз."
+  Follow Local Note: "Пасля выхаду адсочванне захоўваецца толькі ў спісе гэтага дадатку."
+  Follow Not Wired: "Адсочванне каналаў яшчэ не падключана ў гэтай зборцы."
+  Follow State Unknown: "Яшчэ невядома, ці адсочваеце вы гэты канал."
+  Follow Working: "Абнаўленне адсочвання…"
+  Loading Rewards: "Загрузка балаў канала…"
+  Redeeming: "Абмен…"
+  Rewards Not Wired: "Балы канала яшчэ не падключаны ў гэтай зборцы."
+  Saved Not Verified: "Уліковы запіс Twitch захаваны ў гэтай зборцы: {name}. Ён яшчэ не правераны ўжывую."
+  Send Not Wired: "Адпраўка паведамленняў у чат яшчэ не падключана ў гэтай зборцы."
 Twitch Chat:
   Reply To: 'Адказаць {name}'
   Replying To: 'Адказ {name}'

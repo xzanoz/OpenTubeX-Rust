@@ -3805,6 +3805,21 @@ Platforms:
   Category Name Unavailable: Kategorinamnet är inte tillgängligt
   Load Error Generic: "Den här sidan kunde inte läsas in."
   Episode Number: "Avsnitt {number}"
+  Episodes: "Avsnitt"
+  Episodes Shown: "Visar {shown} av {total} avsnitt."
+  Home Empty: "Inga {platform}-objekt kom tillbaka."
+  Other Platforms: "Andra plattformar"
+  Resolved Permalink: "Löst permanent länk: {page} (ID {id})"
+  Rumble Front Page Empty: "Inga videor från Rumbles startsida kom tillbaka."
+  Rumble Front Page No Account: "Rumbles startsida. Inget konto behövs."
+  Rumble Session Error: "Begäran om Rumble-session misslyckades."
+  Rumble Session Loading: "Laddar Rumble via dess session…"
+  Rumble Session Ready: "Rumble-sidan laddad."
+  Search Empty: "Inga {platform}-resultat för \"{query}\"."
+  Search Placeholder: "Sök på {platform}"
+  Short: "Plattformar"
+  Trending Empty: "Inga trendande {platform}-objekt kom tillbaka."
+  Trending No Account: "Trendande på {platform}. Inget konto behövs."
 YouTube Account:
   "{author} replied to {commentAuthor}": "{author} svarade {commentAuthor}"
   Like: "Gilla"
@@ -3975,6 +3990,16 @@ Twitch Account:
   Redeem Failed: "Det gick inte att lösa in belöningen: {error}"
   Reward Redeemed: "Löste in {reward}"
   Emote Unlocked: "Låste upp emoten {emote}"
+  Action Failed: "{action} misslyckades. Försök igen."
+  Follow Local Note: "Utloggad sparas följning bara i den här appens lista."
+  Follow Not Wired: "Att följa kanaler är inte anslutet i den här versionen än."
+  Follow State Unknown: "Det är ännu inte känt om du följer den här kanalen."
+  Follow Working: "Uppdaterar följning…"
+  Loading Rewards: "Laddar kanalpoäng…"
+  Redeeming: "Löser in…"
+  Rewards Not Wired: "Kanalpoäng är inte anslutna i den här versionen än."
+  Saved Not Verified: "Twitch-konto sparat i den här versionen: {name}. Det har ännu inte verifierats live."
+  Send Not Wired: "Att skicka chattmeddelanden är inte anslutet i den här versionen än."
 Twitch Chat:
   Reply To: 'Svara {name}'
   Replying To: 'Svarar {name}'

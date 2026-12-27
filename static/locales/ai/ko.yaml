@@ -4262,6 +4262,21 @@ Platforms:
   Category Name Unavailable: 카테고리 이름을 확인할 수 없습니다
   Load Error Generic: "이 페이지를 불러올 수 없습니다."
   Episode Number: "에피소드 {number}"
+  Episodes: "에피소드"
+  Episodes Shown: "에피소드 {total}개 중 {shown}개를 표시 중입니다."
+  Home Empty: "{platform} 항목이 돌아오지 않았습니다."
+  Other Platforms: "다른 플랫폼"
+  Resolved Permalink: "해결된 고유 링크: {page} (ID {id})"
+  Rumble Front Page Empty: "Rumble 첫 페이지 동영상이 돌아오지 않았습니다."
+  Rumble Front Page No Account: "Rumble 첫 페이지. 계정이 필요 없습니다."
+  Rumble Session Error: "Rumble 세션 요청에 실패했습니다."
+  Rumble Session Loading: "세션을 통해 Rumble을 불러오는 중…"
+  Rumble Session Ready: "Rumble 페이지를 불러왔습니다."
+  Search Empty: "\"{query}\"에 대한 {platform} 결과가 없습니다."
+  Search Placeholder: "{platform} 검색"
+  Short: "플랫폼"
+  Trending Empty: "인기 {platform} 항목이 돌아오지 않았습니다."
+  Trending No Account: "{platform} 인기. 계정이 필요 없습니다."
 YouTube Account:
   "{author} replied to {commentAuthor}": "{author}님이 {commentAuthor}님에게 답글을 남겼습니다"
   Like: "좋아요"
@@ -4432,6 +4447,16 @@ Twitch Account:
   Redeem Failed: "보상을 교환하지 못했습니다: {error}"
   Reward Redeemed: "{reward} 교환함"
   Emote Unlocked: "{emote} 이모티콘 잠금 해제됨"
+  Action Failed: "{action}에 실패했습니다. 다시 시도하세요."
+  Follow Local Note: "로그아웃 상태에서는 팔로우가 이 앱의 목록에만 저장됩니다."
+  Follow Not Wired: "채널 팔로우는 이 빌드에서 아직 연결되지 않았습니다."
+  Follow State Unknown: "이 채널을 팔로우하는지 아직 알 수 없습니다."
+  Follow Working: "팔로우 업데이트 중…"
+  Loading Rewards: "채널 포인트 불러오는 중…"
+  Redeeming: "사용 중…"
+  Rewards Not Wired: "채널 포인트는 이 빌드에서 아직 연결되지 않았습니다."
+  Saved Not Verified: "이 빌드에 저장된 Twitch 계정: {name}. 아직 실시간으로 확인되지 않았습니다."
+  Send Not Wired: "채팅 메시지 보내기는 이 빌드에서 아직 연결되지 않았습니다."
 Twitch Chat:
   Reply To: '{name}님에게 답장'
   Replying To: '{name}님에게 답장 중'

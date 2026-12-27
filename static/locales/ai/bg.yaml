@@ -3830,6 +3830,21 @@ Platforms:
   Category Name Unavailable: Името на категорията не е налично
   Load Error Generic: "Тази страница не можа да бъде заредена."
   Episode Number: "Епизод {number}"
+  Episodes: "Епизоди"
+  Episodes Shown: "Показват се {shown} от {total} епизода."
+  Home Empty: "Не се върнаха елементи от {platform}."
+  Other Platforms: "Други платформи"
+  Resolved Permalink: "Разрешена постоянна връзка: {page} (ID {id})"
+  Rumble Front Page Empty: "Не се върнаха видеа от началната страница на Rumble."
+  Rumble Front Page No Account: "Начална страница на Rumble. Не е необходим акаунт."
+  Rumble Session Error: "Заявката за сесия на Rumble се провали."
+  Rumble Session Loading: "Зареждане на Rumble през сесията му…"
+  Rumble Session Ready: "Страницата на Rumble е заредена."
+  Search Empty: "Няма резултати от {platform} за „{query}“."
+  Search Placeholder: "Търсене в {platform}"
+  Short: "Платформи"
+  Trending Empty: "Не се върнаха популярни елементи от {platform}."
+  Trending No Account: "Популярно в {platform}. Не е необходим акаунт."
 YouTube Account:
   "{author} replied to {commentAuthor}": "{author} отговори на {commentAuthor}"
   Like: "Харесване"
@@ -3998,6 +4013,16 @@ Twitch Account:
   Redeem Failed: "Наградата не можа да се вземе: {error}"
   Reward Redeemed: "Взехте {reward}"
   Emote Unlocked: "Отключен емоут {emote}"
+  Action Failed: "{action} се провали. Опитайте отново."
+  Follow Local Note: "При излизане следването се запазва само в списъка на това приложение."
+  Follow Not Wired: "Следването на канали все още не е свързано в тази версия."
+  Follow State Unknown: "Все още не е известно дали следвате този канал."
+  Follow Working: "Актуализиране на следването…"
+  Loading Rewards: "Зареждане на точките за канала…"
+  Redeeming: "Осребряване…"
+  Rewards Not Wired: "Точките за канала все още не са свързани в тази версия."
+  Saved Not Verified: "Акаунтът в Twitch е запазен в тази версия: {name}. Все още не е проверен на живо."
+  Send Not Wired: "Изпращането на съобщения в чата все още не е свързано в тази версия."
 Twitch Chat:
   Reply To: 'Отговор на {name}'
   Replying To: 'Отговор до {name}'

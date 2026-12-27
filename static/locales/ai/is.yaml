@@ -3821,6 +3821,21 @@ Platforms:
   Category Name Unavailable: Heiti flokks er ekki tiltækt
   Load Error Generic: "Ekki tókst að hlaða þessari síðu."
   Episode Number: "Þáttur {number}"
+  Episodes: "Þættir"
+  Episodes Shown: "Sýni {shown} af {total} þáttum."
+  Home Empty: "Engir {platform}-liðir skiluðu sér."
+  Other Platforms: "Aðrir vettvangar"
+  Resolved Permalink: "Leystur varanlegur hlekkur: {page} (ID {id})"
+  Rumble Front Page Empty: "Engin myndbönd af forsíðu Rumble skiluðu sér."
+  Rumble Front Page No Account: "Forsíða Rumble. Engan reikning þarf."
+  Rumble Session Error: "Beiðni um Rumble-setu mistókst."
+  Rumble Session Loading: "Hleð Rumble í gegnum setuna…"
+  Rumble Session Ready: "Rumble-síðan hlaðin."
+  Search Empty: "Engar {platform}-niðurstöður fyrir „{query}“."
+  Search Placeholder: "Leita á {platform}"
+  Short: "Vettvangar"
+  Trending Empty: "Engir vinsælir {platform}-liðir skiluðu sér."
+  Trending No Account: "Vinsælt á {platform}. Engan reikning þarf."
 YouTube Account:
   "{author} replied to {commentAuthor}": "{author} svaraði {commentAuthor}"
   Like: "Líkar við"
@@ -3991,6 +4006,16 @@ Twitch Account:
   Redeem Failed: "Ekki tókst að innleysa verðlaunin: {error}"
   Reward Redeemed: "Innleyst: {reward}"
   Emote Unlocked: "Tjáknið {emote} opnað"
+  Action Failed: "{action} mistókst. Reyndu aftur."
+  Follow Local Note: "Útskráð(ur) vistast fylgni aðeins á lista þessa forrits."
+  Follow Not Wired: "Að fylgja rásum er ekki enn tengt í þessari útgáfu."
+  Follow State Unknown: "Enn er óvíst hvort þú fylgir þessari rás."
+  Follow Working: "Uppfæri fylgni…"
+  Loading Rewards: "Hleð rásarstigum…"
+  Redeeming: "Innleysa…"
+  Rewards Not Wired: "Rásarstig eru ekki enn tengd í þessari útgáfu."
+  Saved Not Verified: "Twitch-reikningur vistaður í þessari útgáfu: {name}. Hann hefur ekki enn verið staðfestur í beinni útsendingu."
+  Send Not Wired: "Að senda spjallskilaboð er ekki enn tengt í þessari útgáfu."
 Twitch Chat:
   Reply To: 'Svara {name}'
   Replying To: 'Svar til {name}'

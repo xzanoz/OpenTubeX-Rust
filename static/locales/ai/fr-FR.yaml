@@ -3776,6 +3776,21 @@ Platforms:
   Category Name Unavailable: Nom de la catégorie indisponible
   Load Error Generic: "Impossible de charger cette page."
   Episode Number: "Épisode {number}"
+  Episodes: "Épisodes"
+  Episodes Shown: "Affichage de {shown} épisodes sur {total}."
+  Home Empty: "Aucun élément {platform} n'est revenu."
+  Other Platforms: "Autres plateformes"
+  Resolved Permalink: "Lien permanent résolu : {page} (ID {id})"
+  Rumble Front Page Empty: "Aucune vidéo de la page d'accueil de Rumble n'est revenue."
+  Rumble Front Page No Account: "Page d'accueil de Rumble. Aucun compte requis."
+  Rumble Session Error: "La demande de session Rumble a échoué."
+  Rumble Session Loading: "Chargement de Rumble via sa session…"
+  Rumble Session Ready: "Page Rumble chargée."
+  Search Empty: "Aucun résultat {platform} pour « {query} »."
+  Search Placeholder: "Rechercher sur {platform}"
+  Short: "Plateformes"
+  Trending Empty: "Aucun élément tendance {platform} n'est revenu."
+  Trending No Account: "Tendances sur {platform}. Aucun compte requis."
 YouTube Account:
   "{author} replied to {commentAuthor}": "{author} a répondu à {commentAuthor}"
   Like: "J’aime"
@@ -3944,6 +3959,16 @@ Twitch Account:
   Redeem Failed: "Impossible d’échanger la récompense : {error}"
   Reward Redeemed: "{reward} échangée"
   Emote Unlocked: "Emote {emote} débloquée"
+  Action Failed: "{action} a échoué. Réessayez."
+  Follow Local Note: "Déconnecté, le suivi n'est enregistré que dans la liste de cette application."
+  Follow Not Wired: "Suivre des chaînes n'est pas encore branché dans cette version."
+  Follow State Unknown: "On ne sait pas encore si vous suivez cette chaîne."
+  Follow Working: "Mise à jour du suivi…"
+  Loading Rewards: "Chargement des points de chaîne…"
+  Redeeming: "Échange en cours…"
+  Rewards Not Wired: "Les points de chaîne ne sont pas encore branchés dans cette version."
+  Saved Not Verified: "Compte Twitch enregistré dans cette version : {name}. Il n'a pas encore été vérifié en direct."
+  Send Not Wired: "L'envoi de messages de chat n'est pas encore branché dans cette version."
 Twitch Chat:
   Reply To: 'Répondre à {name}'
   Replying To: 'En réponse à {name}'

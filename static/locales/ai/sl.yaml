@@ -4391,6 +4391,21 @@ Platforms:
   Category Name Unavailable: Ime kategorije ni na voljo
   Load Error Generic: "Te strani ni bilo mogoče naložiti."
   Episode Number: "Epizoda {number}"
+  Episodes: "Epizode"
+  Episodes Shown: "Prikazano {shown} od {total} epizod."
+  Home Empty: "Nobena postavka s platforme {platform} se ni vrnila."
+  Other Platforms: "Druge platforme"
+  Resolved Permalink: "Razrešena trajna povezava: {page} (ID {id})"
+  Rumble Front Page Empty: "Noben videoposnetek z začetne strani Rumble se ni vrnil."
+  Rumble Front Page No Account: "Začetna stran Rumble. Račun ni potreben."
+  Rumble Session Error: "Zahteva za sejo Rumble ni uspela."
+  Rumble Session Loading: "Nalaganje Rumble prek njegove seje…"
+  Rumble Session Ready: "Stran Rumble naložena."
+  Search Empty: "Ni rezultatov s platforme {platform} za »{query}«."
+  Search Placeholder: "Išči na {platform}"
+  Short: "Platforme"
+  Trending Empty: "Nobena priljubljena postavka s platforme {platform} se ni vrnila."
+  Trending No Account: "Priljubljeno na {platform}. Račun ni potreben."
 YouTube Account:
   "{author} replied to {commentAuthor}": "{author} je odgovoril(-a) uporabniku {commentAuthor}"
   Like: "Všeč mi je"
@@ -4555,6 +4570,16 @@ Twitch Account:
   Redeem Failed: "Nagrade ni bilo mogoče unovčiti: {error}"
   Reward Redeemed: "Unovčeno: {reward}"
   Emote Unlocked: "Emote {emote} je odklenjen"
+  Action Failed: "{action} ni uspelo. Poskusite znova."
+  Follow Local Note: "Ko ste odjavljeni, se spremljanje shrani samo na seznam te aplikacije."
+  Follow Not Wired: "Spremljanje kanalov v tej različici še ni povezano."
+  Follow State Unknown: "Še ni znano, ali spremljate ta kanal."
+  Follow Working: "Posodabljanje spremljanja…"
+  Loading Rewards: "Nalaganje točk kanala…"
+  Redeeming: "Unovčevanje…"
+  Rewards Not Wired: "Točke kanala v tej različici še niso povezane."
+  Saved Not Verified: "Račun Twitch shranjen v tej različici: {name}. Še ni bil preverjen v živo."
+  Send Not Wired: "Pošiljanje sporočil v klepetu v tej različici še ni povezano."
 Twitch Chat:
   Reply To: 'Odgovori uporabniku {name}'
   Replying To: 'Odgovor uporabniku {name}'
