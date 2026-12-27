@@ -7339,7 +7339,7 @@ mod command_gate_inventory {
         }
         assert_eq!(
             commands.len(),
-            80,
+            81,
             "command count changed; gate the new command on its window, then update this inventory"
         );
         for (name, body) in &commands {
