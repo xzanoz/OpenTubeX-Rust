@@ -104,6 +104,10 @@ Global:
   Tab Session Clear Failed: "Tallennettuja välilehtiäsi ei voitu tyhjentää, joten ne saattavat palata ensi kerralla."
   Tab Session Load Failed: "Tallennettuja välilehtiäsi ei voitu ladata, joten niitä ei palautettu."
   Tab Session Save Failed: "Avoimia välilehtiäsi ei voitu tallentaa, joten niitä ei ehkä palauteta ensi kerralla."
+  Download List Failed: "Latauksiasi ei voitu ladata shellistä, joten latausluettelo voi olla puutteellinen."
+  Shell Action Failed: "Shell ei voinut suorittaa tuota toimintoa loppuun."
+  Sync Deletion Choice Failed: "Synkronoinnin poistovalintaasi ei voitu lähettää shellille, joten sitä ei otettu käyttöön ja sitä voidaan kysyä uudelleen."
+  Tray Setting Failed: "Shell ei voinut ottaa käyttöön tuota ilmoitusalueen asetusta, joten ilmoitusalue ei ehkä vielä noudata sitä."
 Search Listing:
   Label:
     Members Only: Vain jäsenille

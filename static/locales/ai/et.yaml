@@ -39,6 +39,10 @@ Global:
   Tab Session Clear Failed: "Sinu salvestatud vahekaarte ei õnnestunud tühjendada, nii et need võivad järgmisel korral tagasi tulla."
   Tab Session Load Failed: "Sinu salvestatud vahekaarte ei õnnestunud laadida, nii et neid ei taastatud."
   Tab Session Save Failed: "Sinu avatud vahekaarte ei õnnestunud salvestada, nii et neid ei pruugita järgmisel korral taastada."
+  Download List Failed: "Teie allalaadimisi ei saanud shellist laadida, seega võib allalaadimiste loend olla puudulik."
+  Shell Action Failed: "Shell ei saanud seda toimingut lõpule viia."
+  Sync Deletion Choice Failed: "Teie sünkroonimiskustutuse valikut ei saanud shelli saata, seega seda ei rakendatud ja seda võidakse uuesti küsida."
+  Tray Setting Failed: "Seda süsteemisalve sätet ei saanud shell rakendada, seega ei pruugi süsteemisalv seda veel järgida."
 Stats:
   Left of daily limit: "Sinu päevalimiidist ({limit}) on jäänud {duration}"
   Daily limit reached: "Päevalimiit ({limit}) on täis"

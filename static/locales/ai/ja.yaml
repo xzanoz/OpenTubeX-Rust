@@ -104,6 +104,10 @@ Global:
   Tab Session Clear Failed: "保存されたタブを消去できなかったため、次回また表示される可能性があります。"
   Tab Session Load Failed: "保存されたタブを読み込めなかったため、復元されませんでした。"
   Tab Session Save Failed: "開いているタブを保存できなかったため、次回復元されない可能性があります。"
+  Download List Failed: "shell からダウンロードを読み込めなかったため、ダウンロード一覧が不完全な場合があります。"
+  Shell Action Failed: "その操作を shell で完了できませんでした。"
+  Sync Deletion Choice Failed: "同期削除に関する選択を shell に送信できなかったため、適用されておらず、再度確認される場合があります。"
+  Tray Setting Failed: "そのシステムトレイ設定を shell で適用できなかったため、トレイにまだ反映されていない場合があります。"
 Search Listing:
   Label:
     Members Only: メンバー限定

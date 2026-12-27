@@ -104,6 +104,10 @@ Global:
   Tab Session Clear Failed: "Ezin izan dira zure gordetako fitxak garbitu, beraz hurrengoan berriro ager daitezke."
   Tab Session Load Failed: "Ezin izan dira zure gordetako fitxak kargatu, beraz ez dira leheneratu."
   Tab Session Save Failed: "Ezin izan dira zure irekitako fitxak gorde, beraz baliteke hurrengoan ez leheneratzea."
+  Download List Failed: "Ezin izan dira zure deskargak shell-etik kargatu, beraz deskargen zerrenda osatugabea izan daiteke."
+  Shell Action Failed: "Shellak ezin izan du ekintza hori burutu."
+  Sync Deletion Choice Failed: "Ezin izan da sinkronizazioa ezabatzeari buruzko zure aukera shell-era bidali, beraz ez da aplikatu eta berriro galde daiteke."
+  Tray Setting Failed: "Shellak ezin izan du sistemaren erretiluaren ezarpen hori aplikatu, beraz erretiluak agian oraindik ez du jarraitzen."
 Search Listing:
   Label:
     Members Only: Kideentzat soilik

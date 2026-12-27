@@ -104,6 +104,10 @@ Global:
   Tab Session Clear Failed: "Nepavyko išvalyti išsaugotų kortelių, todėl kitą kartą jos gali vėl atsirasti."
   Tab Session Load Failed: "Nepavyko įkelti išsaugotų kortelių, todėl jos nebuvo atkurtos."
   Tab Session Save Failed: "Nepavyko išsaugoti atidarytų kortelių, todėl kitą kartą jos gali būti neatkurtos."
+  Download List Failed: "Jūsų atsisiuntimų nepavyko įkelti iš shell, todėl atsisiuntimų sąrašas gali būti neišsamus."
+  Shell Action Failed: "To veiksmo shell negalėjo užbaigti."
+  Sync Deletion Choice Failed: "Jūsų pasirinkimo dėl sinchronizavimo trynimo nepavyko išsiųsti į shell, todėl jis nebuvo pritaikytas ir gali būti paklaustas dar kartą."
+  Tray Setting Failed: "To sistemos dėklo nustatymo shell negalėjo pritaikyti, todėl dėklas gali jo dar nesilaikyti."
 Search Listing:
   Label:
     VR180: VR180

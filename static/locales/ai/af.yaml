@@ -133,6 +133,10 @@ Global:
   Tab Session Clear Failed: "Jou gestoorde oortjies kon nie skoongemaak word nie, sodat hulle volgende keer dalk terugkom."
   Tab Session Load Failed: "Jou gestoorde oortjies kon nie gelaai word nie, sodat hulle nie herstel is nie."
   Tab Session Save Failed: "Jou oop oortjies kon nie gestoor word nie, sodat hulle volgende keer dalk nie herstel word nie."
+  Download List Failed: "Jou aflaai kon nie uit die shell gelaai word nie, sodat die aflaaielys dalk onvolledig is."
+  Shell Action Failed: "Daardie handeling kon nie deur die shell voltooi word nie."
+  Sync Deletion Choice Failed: "Jou keuse oor sinkronisasieverwydering kon nie na die shell gestuur word nie, sodat dit nie toegepas is nie en dalk weer gevra kan word."
+  Tray Setting Failed: "Daardie stelselbakinstelling kon nie deur die shell toegepas word nie, sodat die stelselbak dit dalk nog nie volg nie."
 Search Bar:
   Use Suggestion: Gebruik voorstel
   Open Search Container: Maak soekhouer oop

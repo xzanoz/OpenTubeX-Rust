@@ -104,6 +104,10 @@ Global:
   Tab Session Clear Failed: "Uložené karty sa nepodarilo vymazať, takže sa nabudúce môžu vrátiť."
   Tab Session Load Failed: "Uložené karty sa nepodarilo načítať, takže neboli obnovené."
   Tab Session Save Failed: "Otvorené karty sa nepodarilo uložiť, takže nabudúce nemusia byť obnovené."
+  Download List Failed: "Vaše sťahovanie sa nepodarilo načítať zo shellu, takže zoznam sťahovania môže byť neúplný."
+  Shell Action Failed: "Túto akciu sa shellu nepodarilo dokončiť."
+  Sync Deletion Choice Failed: "Vašu voľbu týkajúcu sa mazania pri synchronizácii sa nepodarilo odoslať do shellu, takže nebola použitá a môže byť vyžiadaná znova."
+  Tray Setting Failed: "Toto nastavenie systémovej lišty sa shellu nepodarilo použiť, takže systémová lišta sa ním zatiaľ nemusí riadiť."
 Search Listing:
   Label:
     Members Only: Len pre členov

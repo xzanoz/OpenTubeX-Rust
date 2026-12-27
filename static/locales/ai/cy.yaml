@@ -104,6 +104,10 @@ Global:
   Tab Session Clear Failed: "Ni ellid clirio'ch tabiau a gadwyd, felly gallant ddod yn ôl y tro nesaf."
   Tab Session Load Failed: "Ni ellid llwytho'ch tabiau a gadwyd, felly ni chawsant eu hadfer."
   Tab Session Save Failed: "Ni ellid cadw'ch tabiau agored, felly efallai na chânt eu hadfer y tro nesaf."
+  Download List Failed: "Ni ellid llwytho'ch lawrlwythiadau o'r shell, felly efallai fod y rhestr lawrlwythiadau yn anghyflawn."
+  Shell Action Failed: "Ni allai'r shell gwblhau'r weithred honno."
+  Sync Deletion Choice Failed: "Ni ellid anfon eich dewis ynghylch dileu wrth gysoni at y shell, felly ni chafodd ei gymhwyso ac efallai y gofynnir eto."
+  Tray Setting Failed: "Ni allai'r shell gymhwyso'r gosodiad hambwrdd system hwnnw, felly efallai nad yw'r hambwrdd yn ei ddilyn eto."
 Search Listing:
   Label:
     Members Only: Aelodau yn unig

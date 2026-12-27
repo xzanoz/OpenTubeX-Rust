@@ -13352,15 +13352,53 @@ fn record_watch_history(data: &mut AppData, info: &WatchInfo, now_ms: i64) -> bo
     true
 }
 
+/// The newest issued sequence per shell-action kind. Replies
+/// can land out of order (a tray toggle flipped twice fast),
+/// so only the newest issued action of a kind may move the
+/// banner; per kind, so a tray reply still cannot hide or
+/// clear a sync deletion outcome (or the reverse).
+type ShellActionSeqs = Vec<(&'static str, u64)>;
+
+/// Issues the next sequence for `kind` and returns it for the
+/// reply to carry back.
+fn shell_action_next_seq(seqs: &mut ShellActionSeqs, kind: &'static str) -> u64 {
+    match seqs.iter_mut().find(|(held, _)| *held == kind) {
+        Some((_, seq)) => {
+            *seq += 1;
+            *seq
+        }
+        None => {
+            seqs.push((kind, 1));
+            1
+        }
+    }
+}
+
+/// The newest sequence issued for `kind`, 0 when none was.
+fn shell_action_latest_seq(seqs: &ShellActionSeqs, kind: &'static str) -> u64 {
+    seqs.iter()
+        .find(|(held, _)| *held == kind)
+        .map_or(0, |(_, seq)| *seq)
+}
+
 /// The shell-action banner kind after one reply: a failure
 /// raises its own kind, a success clears only its own, so a
 /// tray setting landing never hides a lost sync deletion
-/// choice (or the reverse).
+/// choice (or the reverse). A reply older than the newest
+/// issued action of its kind (`seq` below `latest_seq`)
+/// changes nothing: its outcome was already superseded, so
+/// a slow failure must not banner over a later success, nor
+/// a slow success clear a later failure's banner.
 fn shell_action_failed_after(
     current: Option<&'static str>,
     kind: &'static str,
     success: bool,
+    seq: u64,
+    latest_seq: u64,
 ) -> Option<&'static str> {
+    if seq < latest_seq {
+        return current;
+    }
     match (success, current) {
         (true, Some(current)) if current == kind => None,
         (true, current) => current,
@@ -13390,6 +13428,7 @@ fn render_destination(
     persist_enabled: bool,
     persist_status: RwSignal<Option<crate::persist::SaveOutcome>>,
     shell_action_failed: RwSignal<Option<&'static str>>,
+    shell_action_seqs: RwSignal<ShellActionSeqs>,
 ) -> AnyView {
     // Notes and played seconds from the video just left merge
     // before the snapshot, so this screen already sees them.
@@ -13794,6 +13833,10 @@ fn render_destination(
                                 // banner it instead of dropping
                                 // the reply.
                                 let shell_action_failed = shell_action_failed;
+                                let mut seq = 0;
+                                shell_action_seqs.update(|seqs| {
+                                    seq = shell_action_next_seq(seqs, "tray-setting");
+                                });
                                 invoke_shell(
                                     command,
                                     args,
@@ -13801,11 +13844,17 @@ fn render_destination(
                                         if reply.is_err() {
                                             log_shell_failure(command);
                                         }
+                                        let latest_seq = shell_action_latest_seq(
+                                            &shell_action_seqs.get_untracked(),
+                                            "tray-setting",
+                                        );
                                         shell_action_failed.update(|current| {
                                             *current = shell_action_failed_after(
                                                 *current,
                                                 "tray-setting",
                                                 reply.is_ok(),
+                                                seq,
+                                                latest_seq,
                                             );
                                         });
                                     }),
@@ -13840,6 +13889,10 @@ fn render_destination(
                         // trace; banner it instead.
                         if in_tauri_shell() {
                             let shell_action_failed = shell_action_failed;
+                            let mut seq = 0;
+                            shell_action_seqs.update(|seqs| {
+                                seq = shell_action_next_seq(seqs, "sync-deletion");
+                            });
                             invoke_shell(
                                 "sync_deletion_resolve",
                                 json!({ "choice": sync_deletion_choice_name(choice) }),
@@ -13847,11 +13900,17 @@ fn render_destination(
                                     if reply.is_err() {
                                         log_shell_failure("sync_deletion_resolve");
                                     }
+                                    let latest_seq = shell_action_latest_seq(
+                                        &shell_action_seqs.get_untracked(),
+                                        "sync-deletion",
+                                    );
                                     shell_action_failed.update(|current| {
                                         *current = shell_action_failed_after(
                                             *current,
                                             "sync-deletion",
                                             reply.is_ok(),
+                                            seq,
+                                            latest_seq,
                                         );
                                     });
                                 }),
@@ -15603,8 +15662,12 @@ pub fn AppShell(#[prop(optional)] data: Option<AppData>) -> impl IntoView {
     // to apply, a sync deletion choice it never recorded, or
     // the startup download list it could not hand over must
     // not read as done. A later success of the same kind
-    // clears it; another kind's success does not.
+    // clears it; another kind's success does not. Replies
+    // carry the per-kind sequence issued with the action
+    // (`shell_action_seqs`), so an out-of-order reply from a
+    // superseded toggle cannot raise or clear the banner.
     let shell_action_failed = RwSignal::new(None::<&'static str>);
+    let shell_action_seqs = RwSignal::new(ShellActionSeqs::new());
     // The selected Trending category, shell-owned so it survives
     // the screen remounting on navigation and tab switches.
     let trending_tab = RwSignal::new("gaming".to_owned());
@@ -15708,13 +15771,27 @@ pub fn AppShell(#[prop(optional)] data: Option<AppData>) -> impl IntoView {
     });
     let activate_tab = Callback::new(move |id: String| show_tab.run((id, true)));
 
+    // Whether the last new-tab or reopen click hit
+    // `MAX_SESSION_TABS`, shown as a banner in `main` like
+    // the session banners below: at the cap nothing opens,
+    // and without the banner the click reads as broken. A
+    // flag, not a message, so the banner re-renders through
+    // `tr` when the locale changes. Closing a tab (room
+    // again) or a tab actually opening clears it.
+    let tab_limit_reached = RwSignal::new(false);
+
     let open_tab_at = Callback::new(move |(target, incognito): (Destination, bool)| {
         let mut open = tabs.get_untracked();
         // At the cap nothing opens and the current tab stays
-        // shown, instead of a tab the session cannot save.
-        if let Some(id) = open_tab(&mut open, &closed_tabs.get_untracked(), target, incognito) {
-            tabs.set(open);
-            activate_tab.run(id);
+        // shown, instead of a tab the session cannot save;
+        // the banner says why.
+        match open_tab(&mut open, &closed_tabs.get_untracked(), target, incognito) {
+            Some(id) => {
+                tab_limit_reached.set(false);
+                tabs.set(open);
+                activate_tab.run(id);
+            }
+            None => tab_limit_reached.set(true),
         }
     });
 
@@ -15730,6 +15807,9 @@ pub fn AppShell(#[prop(optional)] data: Option<AppData>) -> impl IntoView {
         let mut open = tabs.get_untracked();
         let mut closed = closed_tabs.get_untracked();
         let show = close_tab(&mut open, &mut closed, &active_tab.get_untracked(), &id);
+        if open.len() < MAX_SESSION_TABS {
+            tab_limit_reached.set(false);
+        }
         tabs.set(open);
         closed_tabs.set(closed);
         if let Some((next_id, _)) = show {
@@ -15765,8 +15845,14 @@ pub fn AppShell(#[prop(optional)] data: Option<AppData>) -> impl IntoView {
         let mut closed = closed_tabs.get_untracked();
         if !closed.is_empty() {
             // At the cap reopen_tab leaves the stack alone,
-            // so nothing is popped and lost.
+            // so nothing is popped and lost; the banner says
+            // why nothing reopened.
+            if open.len() >= MAX_SESSION_TABS {
+                tab_limit_reached.set(true);
+                return;
+            }
             if let Some(id) = reopen_tab(&mut open, &mut closed) {
+                tab_limit_reached.set(false);
                 tabs.set(open);
                 closed_tabs.set(closed);
                 activate_tab.run(id);
@@ -15810,14 +15896,21 @@ pub fn AppShell(#[prop(optional)] data: Option<AppData>) -> impl IntoView {
                     return;
                 }
                 let mut open = tabs.get_untracked();
+                let at_cap = open.len() >= MAX_SESSION_TABS;
                 let reopened = reopen_tab(&mut open, &mut saved_closed);
                 // Adopt the saved stack either way (the local
                 // one was empty): at the cap the entry stays
-                // on it for a later reopen.
+                // on it for a later reopen, and the banner
+                // says why nothing reopened.
                 closed_tabs.set(saved_closed);
-                if let Some(id) = reopened {
-                    tabs.set(open);
-                    activate_tab.run(id);
+                match reopened {
+                    Some(id) => {
+                        tab_limit_reached.set(false);
+                        tabs.set(open);
+                        activate_tab.run(id);
+                    }
+                    None if at_cap => tab_limit_reached.set(true),
+                    None => {}
                 }
             }),
         );
@@ -16256,6 +16349,10 @@ pub fn AppShell(#[prop(optional)] data: Option<AppData>) -> impl IntoView {
                 apply_download_snapshot(data, &snapshot);
             });
         });
+        let mut download_list_seq = 0;
+        shell_action_seqs.update(|seqs| {
+            download_list_seq = shell_action_next_seq(seqs, "download-list");
+        });
         invoke_shell(
             "ytdlp_download_list",
             json!({}),
@@ -16271,9 +16368,16 @@ pub fn AppShell(#[prop(optional)] data: Option<AppData>) -> impl IntoView {
                 if snapshots.is_none() {
                     log_shell_failure("ytdlp_download_list");
                 }
+                let latest_seq =
+                    shell_action_latest_seq(&shell_action_seqs.get_untracked(), "download-list");
                 shell_action_failed.update(|current| {
-                    *current =
-                        shell_action_failed_after(*current, "download-list", snapshots.is_some());
+                    *current = shell_action_failed_after(
+                        *current,
+                        "download-list",
+                        snapshots.is_some(),
+                        download_list_seq,
+                        latest_seq,
+                    );
                 });
                 if let Some(snapshots) = snapshots {
                     data.update(|data| {
@@ -16545,6 +16649,23 @@ pub fn AppShell(#[prop(optional)] data: Option<AppData>) -> impl IntoView {
                         }
                     })
                 }}
+                {move || {
+                    // Same key pattern as the banners above:
+                    // the English fallback renders until the
+                    // locale files carry this string. Hidden
+                    // again as soon as a tab closes, even if
+                    // the flag was never cleared.
+                    (tab_limit_reached.get() && tabs.get().len() >= MAX_SESSION_TABS).then(|| {
+                        let message = crate::i18n::tr_format(
+                            "Global.Tab Limit Reached",
+                            "Tab limit reached ({count} tabs). Close a tab to open another.",
+                            &[("count", &MAX_SESSION_TABS.to_string())],
+                        );
+                        view! {
+                            <p class="persist-banner" role="alert">{message}</p>
+                        }
+                    })
+                }}
                 <div
                     class="tab-bar"
                     class:single-tab=move || tabs.get().len() <= 1
@@ -16696,6 +16817,7 @@ pub fn AppShell(#[prop(optional)] data: Option<AppData>) -> impl IntoView {
                         persist_enabled,
                         persist_status,
                         shell_action_failed,
+                        shell_action_seqs,
                     )
                 }}
             </main>
@@ -20750,23 +20872,76 @@ mod tests {
     #[test]
     fn shell_action_banner_clears_only_its_own_kind() {
         assert_eq!(
-            shell_action_failed_after(None, "tray-setting", false),
+            shell_action_failed_after(None, "tray-setting", false, 1, 1),
             Some("tray-setting")
         );
         assert_eq!(
-            shell_action_failed_after(Some("tray-setting"), "tray-setting", true),
+            shell_action_failed_after(Some("tray-setting"), "tray-setting", true, 1, 1),
             None
         );
         // Another kind landing must not hide a lost choice.
         assert_eq!(
-            shell_action_failed_after(Some("sync-deletion"), "tray-setting", true),
+            shell_action_failed_after(Some("sync-deletion"), "tray-setting", true, 1, 1),
             Some("sync-deletion")
         );
         assert_eq!(
-            shell_action_failed_after(Some("tray-setting"), "sync-deletion", false),
+            shell_action_failed_after(Some("tray-setting"), "sync-deletion", false, 1, 1),
             Some("sync-deletion")
         );
-        assert_eq!(shell_action_failed_after(None, "download-list", true), None);
+        assert_eq!(
+            shell_action_failed_after(None, "download-list", true, 1, 1),
+            None
+        );
+    }
+
+    #[test]
+    fn shell_action_banner_ignores_superseded_replies() {
+        // Sequences count per kind, independently.
+        let mut seqs = ShellActionSeqs::new();
+        assert_eq!(shell_action_latest_seq(&seqs, "tray-setting"), 0);
+        assert_eq!(shell_action_next_seq(&mut seqs, "tray-setting"), 1);
+        assert_eq!(shell_action_next_seq(&mut seqs, "tray-setting"), 2);
+        assert_eq!(shell_action_next_seq(&mut seqs, "sync-deletion"), 1);
+        assert_eq!(shell_action_latest_seq(&seqs, "tray-setting"), 2);
+        assert_eq!(shell_action_latest_seq(&seqs, "sync-deletion"), 1);
+        assert_eq!(shell_action_latest_seq(&seqs, "download-list"), 0);
+
+        // Toggle flipped twice fast: the newest reply lands
+        // first and clears, the slow failure of the superseded
+        // toggle must not banner over it.
+        let latest = shell_action_latest_seq(&seqs, "tray-setting");
+        let banner =
+            shell_action_failed_after(Some("tray-setting"), "tray-setting", true, 2, latest);
+        assert_eq!(banner, None);
+        assert_eq!(
+            shell_action_failed_after(banner, "tray-setting", false, 1, latest),
+            None
+        );
+        // The reverse: the newest toggle failed, a slow
+        // success of the superseded one must not clear it.
+        let banner = shell_action_failed_after(None, "tray-setting", false, 2, latest);
+        assert_eq!(banner, Some("tray-setting"));
+        assert_eq!(
+            shell_action_failed_after(banner, "tray-setting", true, 1, latest),
+            Some("tray-setting")
+        );
+        // A stale reply of one kind still cannot touch
+        // another kind's banner, and the other kind's newest
+        // reply moves it as before.
+        assert_eq!(
+            shell_action_failed_after(Some("sync-deletion"), "tray-setting", false, 1, latest),
+            Some("sync-deletion")
+        );
+        assert_eq!(
+            shell_action_failed_after(
+                Some("sync-deletion"),
+                "sync-deletion",
+                true,
+                1,
+                shell_action_latest_seq(&seqs, "sync-deletion"),
+            ),
+            None
+        );
     }
 
     #[test]

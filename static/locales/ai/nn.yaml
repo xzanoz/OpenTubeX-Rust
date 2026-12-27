@@ -104,6 +104,10 @@ Global:
   Tab Session Clear Failed: "Dei lagra fanene dine kunne ikkje ryddast, så dei kan kome tilbake neste gong."
   Tab Session Load Failed: "Dei lagra fanene dine kunne ikkje lastast inn, så dei vart ikkje gjenoppretta."
   Tab Session Save Failed: "Dei opne fanene dine kunne ikkje lagrast, så dei vert kanskje ikkje gjenoppretta neste gong."
+  Download List Failed: "Nedlastingane dine kunne ikkje lastast frå shellen, så nedlastingslista kan vere ufullstendig."
+  Shell Action Failed: "Den handlinga kunne ikkje fullførast av shellen."
+  Sync Deletion Choice Failed: "Valet ditt om sletting ved synkronisering kunne ikkje sendast til shellen, så det vart ikkje brukt og kan bli spurt om igjen."
+  Tray Setting Failed: "Den innstillinga for systemtrauet kunne ikkje brukast av shellen, så systemtrauet følgjer henne kanskje ikkje enno."
 Search Listing:
   Label:
     Members Only: Berre for medlemmer

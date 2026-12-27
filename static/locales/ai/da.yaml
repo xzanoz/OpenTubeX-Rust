@@ -106,6 +106,10 @@ Global:
   Tab Session Clear Failed: "Dine gemte faner kunne ikke ryddes, så de kan komme tilbage næste gang."
   Tab Session Load Failed: "Dine gemte faner kunne ikke indlæses, så de blev ikke gendannet."
   Tab Session Save Failed: "Dine åbne faner kunne ikke gemmes, så de bliver måske ikke gendannet næste gang."
+  Download List Failed: "Dine downloads kunne ikke indlæses fra shellen, så downloadlisten er måske ufuldstændig."
+  Shell Action Failed: "Den handling kunne ikke gennemføres af shellen."
+  Sync Deletion Choice Failed: "Dit valg om sletning ved synkronisering kunne ikke sendes til shellen, så det blev ikke anvendt og kan blive spurgt igen."
+  Tray Setting Failed: "Den indstilling for systembakken kunne ikke anvendes af shellen, så systembakken følger den måske ikke endnu."
 Search Listing:
   Label:
     Members Only: Kun for medlemmer

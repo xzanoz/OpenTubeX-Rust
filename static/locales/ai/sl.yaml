@@ -103,6 +103,10 @@ Global:
   Tab Session Clear Failed: "Shranjene zavihke ni bilo mogoče počistiti, zato se lahko naslednjič znova pojavijo."
   Tab Session Load Failed: "Shranjene zavihke ni bilo mogoče naložiti, zato niso bili obnovljeni."
   Tab Session Save Failed: "Odprte zavihke ni bilo mogoče shraniti, zato naslednjič morda ne bodo obnovljeni."
+  Download List Failed: "Vaših prenosov ni bilo mogoče naložiti iz shella, zato je seznam prenosov morda nepopoln."
+  Shell Action Failed: "Tega dejanja shell ni mogel dokončati."
+  Sync Deletion Choice Failed: "Vaše izbire glede brisanja sinhronizacije ni bilo mogoče poslati shellu, zato ni bila uporabljena in se lahko znova vpraša."
+  Tray Setting Failed: "Te nastavitve sistemske vrstice shell ni mogel uporabiti, zato ji sistemska vrstica morda še ne sledi."
 Search Bar:
   Use Suggestion: Uporabi predlog
   Remove: Odstrani

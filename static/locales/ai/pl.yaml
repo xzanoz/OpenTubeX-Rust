@@ -34,6 +34,10 @@ Global:
   Tab Session Clear Failed: "Nie udało się wyczyścić zapisanych kart, więc mogą wrócić następnym razem."
   Tab Session Load Failed: "Nie udało się wczytać zapisanych kart, więc nie zostały przywrócone."
   Tab Session Save Failed: "Nie udało się zapisać otwartych kart, więc następnym razem mogą nie zostać przywrócone."
+  Download List Failed: "Nie udało się wczytać pobierania z shella, więc lista pobierania może być niekompletna."
+  Shell Action Failed: "Shell nie mógł ukończyć tej czynności."
+  Sync Deletion Choice Failed: "Nie udało się wysłać do shella Twojego wyboru dotyczącego usuwania synchronizacji, więc nie został zastosowany i pytanie może zostać zadane ponownie."
+  Tray Setting Failed: "Shell nie mógł zastosować tego ustawienia zasobnika systemowego, więc zasobnik może go jeszcze nie uwzględniać."
 Search Listing:
   Label:
     Members Only: Tylko dla wspierających

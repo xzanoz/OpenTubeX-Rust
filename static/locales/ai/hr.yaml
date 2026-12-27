@@ -104,6 +104,10 @@ Global:
   Tab Session Clear Failed: "Tvoje spremljene kartice nije bilo moguće izbrisati, pa se mogu vratiti sljedeći put."
   Tab Session Load Failed: "Tvoje spremljene kartice nije bilo moguće učitati, pa nisu vraćene."
   Tab Session Save Failed: "Tvoje otvorene kartice nije bilo moguće spremiti, pa se sljedeći put možda neće vratiti."
+  Download List Failed: "Vaša preuzimanja nisu se mogla učitati iz shella, pa popis preuzimanja možda nije potpun."
+  Shell Action Failed: "Tu radnju shell nije mogao dovršiti."
+  Sync Deletion Choice Failed: "Vaš izbor o brisanju sinkronizacije nije se mogao poslati shellu, pa nije primijenjen i može se ponovno zatražiti."
+  Tray Setting Failed: "Tu postavku sistemske trake shell nije mogao primijeniti, pa je sistemska traka možda još ne prati."
 Search Listing:
   Label:
     Members Only: Samo za članove

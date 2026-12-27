@@ -104,6 +104,10 @@ Global:
   Tab Session Clear Failed: "無法清除你儲存的分頁，因此它們下次可能會再次出現。"
   Tab Session Load Failed: "無法載入你儲存的分頁，因此它們未被還原。"
   Tab Session Save Failed: "無法儲存你開啟的分頁，因此它們下次可能不會被還原。"
+  Download List Failed: "無法從 Shell 載入你的下載，因此下載清單可能不完整。"
+  Shell Action Failed: "Shell 無法完成該操作。"
+  Sync Deletion Choice Failed: "無法將你的同步刪除選擇傳送到 Shell，因此該選擇未被套用，可能會再次詢問。"
+  Tray Setting Failed: "Shell 無法套用該系統匣設定，因此系統匣可能尚未遵循該設定。"
 Search Listing:
   Label:
     Members Only: 會員專屬

@@ -104,6 +104,10 @@ Global:
   Tab Session Clear Failed: "A mentett lapjaidat nem sikerült törölni, így legközelebb visszatérhetnek."
   Tab Session Load Failed: "A mentett lapjaidat nem sikerült betölteni, így nem lettek visszaállítva."
   Tab Session Save Failed: "A megnyitott lapjaidat nem sikerült menteni, így legközelebb előfordulhat, hogy nem állnak vissza."
+  Download List Failed: "A letöltéseidet nem lehetett betölteni a shellből, így a letöltések listája hiányos lehet."
+  Shell Action Failed: "Azt a műveletet a shell nem tudta befejezni."
+  Sync Deletion Choice Failed: "A szinkronizálási törlésre vonatkozó választásodat nem lehetett elküldeni a shellnek, így nem lett alkalmazva, és újra megkérdezhetjük."
+  Tray Setting Failed: "Azt a rendszertálca-beállítást a shell nem tudta alkalmazni, így a rendszertálca talán még nem követi azt."
 Search Listing:
   Label:
     Members Only: Csak tagoknak

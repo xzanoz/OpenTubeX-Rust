@@ -104,6 +104,10 @@ Global:
   Tab Session Clear Failed: "Saxlanmış vərəqlərinizi təmizləmək mümkün olmadı, ona görə də onlar növbəti dəfə geri qayıda bilər."
   Tab Session Load Failed: "Saxlanmış vərəqlərinizi yükləmək mümkün olmadı, ona görə də onlar bərpa olunmadı."
   Tab Session Save Failed: "Açıq vərəqlərinizi saxlamaq mümkün olmadı, ona görə də onlar növbəti dəfə bərpa olunmaya bilər."
+  Download List Failed: "Endirmələrinizi shell-dən yükləmək mümkün olmadı, ona görə endirmələr siyahısı natamam ola bilər."
+  Shell Action Failed: "Həmin əməliyyatı shell tamamlaya bilmədi."
+  Sync Deletion Choice Failed: "Sinxronizasiya silmə seçiminizi shell-ə göndərmək mümkün olmadı, ona görə tətbiq edilmədi və yenidən soruşula bilər."
+  Tray Setting Failed: "Sistem sahəsi parametrini shell tətbiq edə bilmədi, ona görə sistem sahəsi hələ ona əməl etməyə bilər."
 Search Listing:
   Label:
     Members Only: Yalnız üzvlər üçün

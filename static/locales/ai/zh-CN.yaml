@@ -104,6 +104,10 @@ Global:
   Tab Session Clear Failed: "无法清除你保存的标签页，因此它们下次可能会再次出现。"
   Tab Session Load Failed: "无法加载你保存的标签页，因此它们未被恢复。"
   Tab Session Save Failed: "无法保存你打开的标签页，因此它们下次可能不会被恢复。"
+  Download List Failed: "无法从 Shell 加载你的下载，因此下载列表可能不完整。"
+  Shell Action Failed: "Shell 无法完成该操作。"
+  Sync Deletion Choice Failed: "无法将你的同步删除选择发送到 Shell，因此该选择未被应用，可能会再次询问。"
+  Tray Setting Failed: "Shell 无法应用该系统托盘设置，因此托盘可能尚未遵循该设置。"
 Search Listing:
   Label:
     Members Only: 仅限会员

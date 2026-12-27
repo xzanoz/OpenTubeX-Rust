@@ -104,6 +104,10 @@ Global:
   Tab Session Clear Failed: "تعذّر مسح علامات التبويب المحفوظة لديك، لذا قد تعود في المرة المقبلة."
   Tab Session Load Failed: "تعذّر تحميل علامات التبويب المحفوظة لديك، لذا لم تتم استعادتها."
   Tab Session Save Failed: "تعذّر حفظ علامات التبويب المفتوحة لديك، لذا قد لا تتم استعادتها في المرة المقبلة."
+  Download List Failed: "تعذّر تحميل تنزيلاتك من shell، لذا قد تكون قائمة التنزيلات غير مكتملة."
+  Shell Action Failed: "تعذّر على shell إكمال ذلك الإجراء."
+  Sync Deletion Choice Failed: "تعذّر إرسال اختيارك بشأن حذف المزامنة إلى shell، لذا لم يُطبَّق وقد يُطلب منك مرة أخرى."
+  Tray Setting Failed: "تعذّر على shell تطبيق إعداد علبة النظام ذلك، لذا قد لا تتبعه علبة النظام بعد."
 Search Listing:
   Label:
     Members Only: الأعضاء فقط

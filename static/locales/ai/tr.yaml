@@ -104,6 +104,10 @@ Global:
   Tab Session Clear Failed: "Kaydedilen sekmeleriniz temizlenemedi, bu nedenle bir dahaki sefere geri gelebilirler."
   Tab Session Load Failed: "Kaydedilen sekmeleriniz yüklenemedi, bu nedenle geri yüklenmediler."
   Tab Session Save Failed: "Açık sekmeleriniz kaydedilemedi, bu nedenle bir dahaki sefere geri yüklenmeyebilirler."
+  Download List Failed: "İndirmeleriniz shell'den yüklenemedi, bu nedenle indirme listesi eksik olabilir."
+  Shell Action Failed: "Bu eylem shell tarafından tamamlanamadı."
+  Sync Deletion Choice Failed: "Senkronizasyon silme seçiminiz shell'e gönderilemedi, bu nedenle uygulanmadı ve yeniden sorulabilir."
+  Tray Setting Failed: "Bu sistem tepsisi ayarı shell tarafından uygulanamadı, bu nedenle sistem tepsisi henüz buna uymayabilir."
 Search Listing:
   Label:
     Members Only: Yalnızca üyelere özel

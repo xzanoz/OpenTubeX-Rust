@@ -131,6 +131,10 @@ Global:
   Tab Session Clear Failed: "Viaj konservitaj langetoj ne povis esti forigitaj, do ili povas reveni venontfoje."
   Tab Session Load Failed: "Viaj konservitaj langetoj ne povis esti ŝargitaj, do ili ne estis restarigitaj."
   Tab Session Save Failed: "Viaj malfermitaj langetoj ne povis esti konservitaj, do ili eble ne estos restarigitaj venontfoje."
+  Download List Failed: "Viaj elŝutoj ne povis esti ŝargitaj el la shell, do la listo de elŝutoj povas esti nekompleta."
+  Shell Action Failed: "Tiu ago ne povis esti kompletigita de la shell."
+  Sync Deletion Choice Failed: "Via elekto pri sinkroniga forigo ne povis esti sendita al la shell, do ĝi ne estis aplikita kaj povas esti petita denove."
+  Tray Setting Failed: "Tiu agordo de la taskopleto ne povis esti aplikita de la shell, do la taskopleto eble ankoraŭ ne sekvas ĝin."
 Search Bar:
   Use Suggestion: Uzi proponon
   Video Link: "Video: {title}"

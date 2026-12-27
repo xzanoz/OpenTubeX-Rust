@@ -106,6 +106,10 @@ Global:
   Tab Session Clear Failed: "No se pudieron borrar tus pestañas guardadas, así que pueden volver la próxima vez."
   Tab Session Load Failed: "No se pudieron cargar tus pestañas guardadas, así que no se restauraron."
   Tab Session Save Failed: "No se pudieron guardar tus pestañas abiertas, así que es posible que no se restauren la próxima vez."
+  Download List Failed: "No se pudieron cargar tus descargas desde el shell, así que la lista de descargas puede estar incompleta."
+  Shell Action Failed: "El shell no pudo completar esa acción."
+  Sync Deletion Choice Failed: "No se pudo enviar al shell tu elección sobre la eliminación de la sincronización, así que no se aplicó y puede que se te vuelva a preguntar."
+  Tray Setting Failed: "El shell no pudo aplicar ese ajuste de la bandeja del sistema, así que la bandeja puede que todavía no lo siga."
 Search character limit: La consulta de búsqueda supera el límite de {searchCharacterLimit} caracteres
 Search Listing:
   Label:

@@ -77,6 +77,10 @@ Global:
   Tab Session Clear Failed: "Vos onglets enregistrés n’ont pas pu être effacés, ils risquent donc de réapparaître la prochaine fois."
   Tab Session Load Failed: "Vos onglets enregistrés n’ont pas pu être chargés, ils n’ont donc pas été restaurés."
   Tab Session Save Failed: "Vos onglets ouverts n’ont pas pu être enregistrés, ils risquent donc de ne pas être restaurés la prochaine fois."
+  Download List Failed: "Vos téléchargements n'ont pas pu être chargés depuis le shell, la liste des téléchargements est donc peut-être incomplète."
+  Shell Action Failed: "Cette action n'a pas pu être terminée par le shell."
+  Sync Deletion Choice Failed: "Votre choix concernant la suppression de synchronisation n'a pas pu être envoyé au shell, il n'a donc pas été appliqué et pourra vous être redemandé."
+  Tray Setting Failed: "Ce réglage de la zone de notification n'a pas pu être appliqué par le shell, la zone de notification ne le suit donc peut-être pas encore."
 Search Listing:
   Label:
     Members Only: Réservé aux membres

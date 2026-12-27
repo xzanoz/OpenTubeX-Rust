@@ -104,6 +104,10 @@ Global:
   Tab Session Clear Failed: "Dina sparade flikar kunde inte rensas, så de kan komma tillbaka nästa gång."
   Tab Session Load Failed: "Dina sparade flikar kunde inte läsas in, så de återställdes inte."
   Tab Session Save Failed: "Dina öppna flikar kunde inte sparas, så de kanske inte återställs nästa gång."
+  Download List Failed: "Dina nedladdningar kunde inte laddas från shellen, så nedladdningslistan kan vara ofullständig."
+  Shell Action Failed: "Den åtgärden kunde inte slutföras av shellen."
+  Sync Deletion Choice Failed: "Ditt val om radering vid synkronisering kunde inte skickas till shellen, så det tillämpades inte och kan frågas igen."
+  Tray Setting Failed: "Den inställningen för systemfältet kunde inte tillämpas av shellen, så systemfältet följer den kanske inte ännu."
 Search Listing:
   Label:
     Members Only: Endast medlemmar
