@@ -84,6 +84,23 @@ Global:
   Retry: "Thử lại"
   Unknown date: "Ngày không xác định"
   Yesterday: "Hôm qua"
+  Cancel: "Hủy bỏ"
+  Close Tab: "Đóng thẻ {title}"
+  Main navigation: "Chính"
+  More: "Thêm"
+  Removed videos: "Video đã bị gỡ"
+  Skip to main content: "Chuyển tới nội dung chính"
+  Storage Changed In Another Tab: "Ứng dụng này đã thay đổi trong một thẻ khác. Tải lại để giữ trạng thái đó; các thay đổi ở đây không được lưu."
+  Storage Full Minimal: "Bộ nhớ đã đầy: lịch sử và bộ nhớ đệm nguồn cấp đã bị xóa để lưu cài đặt của bạn."
+  Storage Full Trimmed: "Bộ nhớ đã đầy: lịch sử cũ hơn đã bị cắt ngắn để lưu cài đặt của bạn."
+  Storage Save Failed: "Không thể lưu các thay đổi của bạn (bộ nhớ đầy hoặc bị chặn)."
+  Tab Channel: "Kênh {id}"
+  Tab Playlist: "Danh sách phát {id}"
+  Tab Post: "Bài đăng {id}"
+  Tab Search: "Tìm kiếm: {query}"
+  Tab Watch: "Xem {id}"
+  Untitled: "Không có tiêu đề"
+  Views: "lượt xem"
   Tab Session Clear Failed: "Không thể xóa các thẻ đã lưu của bạn, vì vậy chúng có thể xuất hiện lại vào lần tới."
   Tab Session Load Failed: "Không thể tải các thẻ đã lưu của bạn, vì vậy chúng chưa được khôi phục."
   Tab Session Save Failed: "Không thể lưu các thẻ đang mở của bạn, vì vậy chúng có thể không được khôi phục vào lần tới."
@@ -361,6 +378,7 @@ Subscriptions:
     Follow Settings: "Cài đặt theo dõi"
     Play Live Streams Automatically: Tự động phát luồng trực tiếp
     Play Live Streams Automatically Description: "Phát chúng không tiếng trong một thẻ nền khi OpenTubeX đang chạy, kể cả từ khay hệ thống, để tài khoản Twitch của bạn giữ được chuỗi xem."
+  Short: "Đăng ký"
 Trending:
   Music: Âm nhạc
   Load Error: Không thể tải nội dung thịnh hành.
@@ -1829,6 +1847,7 @@ Settings:
     Export: "Xuất"
     Import backup formats: "Định dạng được hỗ trợ: OpenTubeX (.zip), bản sao lưu NewPipe (.zip)"
     Feeds Skipped: Đã bỏ qua podcast và các nguồn cấp khác. Để theo dõi chúng, hãy bật nguồn cấp RSS trong Đăng ký › Nguồn cấp RSS, rồi nhập tệp tại đó.
+    No Matching Channels: "Không có kênh nào khớp với tìm kiếm của bạn"
   Sync Settings:
     Unsupported Sync Data: 'Dữ liệu đồng bộ được mã hóa không được hỗ trợ hoặc không hợp lệ'
     Incorrect Privacy Passphrase: 'Cụm mật khẩu riêng tư không đúng hoặc dữ liệu đồng bộ bị hỏng'
@@ -2031,6 +2050,7 @@ Settings:
     Delete Single Sign-On Account Hint: 'Trình duyệt sẽ mở để bạn xác nhận việc xóa với nhà cung cấp đăng nhập.'
     Syncing search history: Đang đồng bộ lịch sử tìm kiếm…
     Syncing pinned comments: Đang đồng bộ bình luận đã ghim…
+    Comparison Code Check: "Kiểm tra thiết bị kia hiển thị cùng mã so sánh. Chỉ phê duyệt nếu khớp."
   Proxy Settings:
     IP Block Recovery Script Path: Tập lệnh khôi phục chặn IP
     Running IP block recovery script: Đang chạy tập lệnh khôi phục khi bị chặn IP
@@ -2323,6 +2343,8 @@ Channel:
     Incorrect: "Sai"
     Post Load Error: Không thể tải bài đăng.
     Search Posts: Tìm bài đăng
+    Poll: "Bình chọn"
+    Quiz: "Câu đố"
   Shows:
     Shows: Chương trình
     This channel does not currently have any shows: Kênh này hiện không có chương trình nào
@@ -2335,6 +2357,7 @@ Channel:
       Most Videos: Nhiều video nhất
       Fewest Videos: Ít video nhất
   Channel tabs: "Tab kênh"
+  Followers: "người theo dõi"
 Video:
   History could not be updated: "Không thể cập nhật lịch sử của bạn."
   Stream Uptime: Thời gian phát trực tiếp
@@ -2688,6 +2711,8 @@ Video:
       Note at {time}: Ghi chú tại {time}
       Note: Ghi chú
     Hide Video: Ẩn video
+    Cast Empty: "Chưa có thiết bị nào được liệt kê. Làm mới để tìm kiếm mạng của bạn."
+    Cast No Devices Found: "Không tìm thấy thiết bị nào. Làm mới để tìm kiếm lại."
   Playlist:
     Unavailable videos are hidden: '{count} video không có sẵn đã bị ẩn'
   External Media:

@@ -117,8 +117,10 @@ struct AppState {
     /// file: labels restart at `window-1` every launch, so a new
     /// window must not resurrect a closed window's tabs. The
     /// window-event handler drops the claim when its window is
-    /// destroyed, so the set stays bounded by live windows and
-    /// a label ever reused in this process likewise discards the
+    /// destroyed and removes a destroyed `window-<n>`'s session
+    /// file with it, so neither the set nor the data directory
+    /// accumulates one entry per window ever opened, and a
+    /// label ever reused in this process likewise discards the
     /// destroyed window's file on first load instead of
     /// resurrecting it; `main` is exempt from discarding either
     /// way, so its restore survives.
@@ -2790,21 +2792,67 @@ fn claim_tab_session(state: &AppState, label: &str) {
     claimed_sessions(state).insert(label.to_owned());
 }
 
+/// Removes a destroyed `window-<n>`'s session file, so a large
+/// label from an earlier run of windows does not leave its file
+/// behind for good: labels only grow in a process, so nothing
+/// would ever load (and stale-discard) that file again. Only
+/// that label's own file goes; `main` keeps its file for
+/// restore, and a non-renderer label has no session file to
+/// remove. A missing file is already the wanted state; any
+/// other failure is logged, never a panic in the window-event
+/// handler, and the stale-discard on a later load of the label
+/// remains the backstop.
+fn remove_destroyed_window_tab_session(data_dir: &Path, label: &str) {
+    if label == "main" {
+        return;
+    }
+    let Some(path) = tab_session_path(data_dir, label) else {
+        return;
+    };
+    match std::fs::remove_file(&path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            eprintln!("OpenTubeX: destroyed window tab session not removed: {error}");
+        }
+    }
+}
+
 /// Saves the calling window's tab session for restore on relaunch.
 /// Returns whether a session was stored; a session with no
 /// restorable tab clears the saved one instead of keeping a
-/// stale list. The renderer calls this as tabs change.
+/// stale list. The renderer calls this as tabs change. A save
+/// queued before its `window-<n>` was destroyed and running
+/// after is refused instead of recreating the session file and
+/// claim the destroy cleanup just removed; `main` still saves,
+/// so its restore survives its own destruction.
 #[tauri::command]
 fn tab_session_save(
     window: tauri::WebviewWindow,
+    app: tauri::AppHandle,
     state: tauri::State<'_, AppState>,
     session: Value,
 ) -> Result<bool, String> {
+    use tauri::Manager as _;
     require_renderer(&window)?;
-    claim_tab_session(&state, window.label());
-    let path = tab_session_path(&state.data_dir, window.label())
-        .ok_or_else(|| format!("unknown window label {:?}", window.label()))?;
-    match sanitize_tab_session(&session) {
+    let label = window.label();
+    let path = tab_session_path(&state.data_dir, label)
+        .ok_or_else(|| format!("unknown window label {label:?}"))?;
+    let session = sanitize_tab_session(&session);
+    // Hold the claim lock across the live check and the write:
+    // the destroy cleanup takes the same lock before removing
+    // the file, so either this save finishes first and the
+    // cleanup removes what it wrote, or the cleanup already
+    // ran and the label is gone from Tauri's window registry
+    // (removed before the `Destroyed` handlers run), which is
+    // what refuses the queued save. Checking without the lock
+    // would let the cleanup slip between check and write.
+    let mut claimed = claimed_sessions(&state);
+    if label != "main" && app.get_webview_window(label).is_none() {
+        return Err("unknown window".to_string());
+    }
+    claimed.insert(label.to_owned());
+    match session {
         Some(session) => {
             // Write-then-rename, like window state: a crash
             // mid-write keeps the previous session. The tmp name
@@ -3155,8 +3203,9 @@ fn window_focus(
     }
 }
 
-/// Closes one open window; its saved tab session stays for
-/// restore. Unknown labels are an error.
+/// Closes one open window. A destroyed `window-<n>`'s saved
+/// tab session is removed with it; `main`'s stays for restore.
+/// Unknown labels are an error.
 #[tauri::command]
 fn window_close(
     window: tauri::WebviewWindow,
@@ -3365,13 +3414,17 @@ fn set_presentation_min_size(window: &tauri::WebviewWindow, shrunk: bool) -> Res
 /// surface to offer instead). Every window call's error is
 /// returned with the step that failed; a mode is only recorded
 /// once all its steps succeeded, and geometry captured before a
-/// failed shrink stays saved for the next leave. Mobile applies
+/// failed shrink stays saved for the next leave. An apply
+/// queued before its window was destroyed and running after is
+/// refused instead of recreating the presentation entry the
+/// destroy cleanup just dropped. Mobile applies
 /// fullscreen and its exit only; the other modes are an error
 /// there rather than a pretend success, and their readback
 /// fields are `null`.
 #[tauri::command]
 fn presentation_apply(
     window: tauri::WebviewWindow,
+    app: tauri::AppHandle,
     state: tauri::State<'_, AppState>,
     mode: String,
 ) -> Result<Value, String> {
@@ -3379,11 +3432,21 @@ fn presentation_apply(
     let mode = PresentationMode::parse(&mode)?;
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {
+        use tauri::Manager as _;
         let label = window.label().to_string();
         let mut presentations = state
             .presentation
             .lock()
             .map_err(|e| format!("presentation state lock failed: {e}"))?;
+        // The live check runs under the presentation lock the
+        // destroy cleanup also takes, like `tab_session_save`:
+        // either this apply finishes first and the cleanup drops
+        // its entry, or the cleanup already ran and the label is
+        // gone from Tauri's window registry, which refuses the
+        // queued apply instead of reinserting a dead label.
+        if app.get_webview_window(&label).is_none() {
+            return Err("unknown window".to_string());
+        }
         let entry = presentations.entry(label.clone()).or_default();
         // Capture before the first shrink/maximize this
         // presentation run applies; switching between PiP,
@@ -3508,7 +3571,7 @@ fn presentation_apply(
     {
         // Tauri mobile webview windows have no fullscreen API;
         // report that honestly instead of pretending.
-        let _ = (&state, &window);
+        let _ = (&app, &state, &window);
         Err(format!(
             "presentation mode {} needs desktop window state; \
              mobile has no Tauri fullscreen API",
@@ -4844,10 +4907,12 @@ pub fn run() {
             // presentation mode and saved geometry. Labels in
             // fact only grow in a process (`next_window_id`),
             // so the entries would otherwise just accumulate
-            // one per window ever opened. `Destroyed`, not
-            // `CloseRequested`: a close request can still be
-            // prevented, and clearing then would strand the
-            // prompt the user is still looking at.
+            // one per window ever opened, as would a destroyed
+            // `window-<n>`'s tab-session file, which is removed
+            // here too (`main`'s file stays for restore).
+            // `Destroyed`, not `CloseRequested`: a close request
+            // can still be prevented, and clearing then would
+            // strand the prompt the user is still looking at.
             if matches!(_event, tauri::WindowEvent::Destroyed) {
                 use tauri::Manager as _;
                 if let Some(state) = _window.app_handle().try_state::<AppState>() {
@@ -4859,6 +4924,7 @@ pub fn run() {
                     );
                     #[cfg(not(any(target_os = "android", target_os = "ios")))]
                     drop_destroyed_window_presentation(&state.presentation, _window.label());
+                    remove_destroyed_window_tab_session(&state.data_dir, _window.label());
                 }
             }
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -5843,6 +5909,50 @@ mod tests {
         std::fs::remove_dir(&blocked_path).expect("remove stale dir");
         assert_eq!(load_tab_session(&dir, &claimed, "window-2"), Ok(None));
         assert!(claimed.lock().expect("claimed").contains("window-2"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn destroyed_window_tab_session_file_is_removed() {
+        let dir = std::env::temp_dir().join(format!(
+            "opentubex-tab-session-destroyed-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|elapsed| elapsed.as_nanos())
+                .unwrap_or_default()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let main_path = dir.join("tab-session.json");
+        let window_path = dir.join("tab-session-window-7.json");
+        let other_path = dir.join("tab-session-window-8.json");
+        let mint_path = dir.join("tab-session-po-token.json");
+        for path in [&main_path, &window_path, &other_path, &mint_path] {
+            std::fs::write(path, "{}").expect("write session");
+        }
+
+        // Only the destroyed label's own file goes; the other
+        // window's session stays.
+        remove_destroyed_window_tab_session(&dir, "window-7");
+        assert!(!window_path.exists());
+        assert!(other_path.exists());
+
+        // `main` keeps its file for restore, a non-renderer
+        // label removes nothing, and a missing file is fine.
+        remove_destroyed_window_tab_session(&dir, "main");
+        assert!(main_path.exists());
+        remove_destroyed_window_tab_session(&dir, "po-token");
+        assert!(mint_path.exists());
+        remove_destroyed_window_tab_session(&dir, "window-9");
+
+        // A removal failure (a directory where the file should
+        // be) is logged, not a panic, and removes nothing else.
+        let blocked_path = dir.join("tab-session-window-10.json");
+        std::fs::create_dir(&blocked_path).expect("session as dir");
+        remove_destroyed_window_tab_session(&dir, "window-10");
+        assert!(blocked_path.is_dir());
+        assert!(other_path.exists());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

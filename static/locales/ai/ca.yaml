@@ -88,6 +88,23 @@ Global:
   Retry: "Torna-ho a provar"
   Unknown date: "Data desconeguda"
   Yesterday: "Ahir"
+  Cancel: "Cancel·la"
+  Close Tab: "Tanca la pestanya {title}"
+  Main navigation: "Principal"
+  More: "Més"
+  Removed videos: "Vídeos retirats"
+  Skip to main content: "Salta al contingut principal"
+  Storage Changed In Another Tab: "Aquesta aplicació ha canviat en una altra pestanya. Torna a carregar-la per mantenir aquell estat; els canvis d'aquí no s'estan desant."
+  Storage Full Minimal: "L'emmagatzematge és ple: s'han descartat l'historial i la memòria cau del canal per desar la configuració."
+  Storage Full Trimmed: "L'emmagatzematge és ple: s'ha retallat l'historial més antic per desar la configuració."
+  Storage Save Failed: "No s'han pogut desar els canvis (emmagatzematge ple o bloquejat)."
+  Tab Channel: "Canal {id}"
+  Tab Playlist: "Llista de reproducció {id}"
+  Tab Post: "Publicació {id}"
+  Tab Search: "Cerca: {query}"
+  Tab Watch: "Mira {id}"
+  Untitled: "Sense títol"
+  Views: "visualitzacions"
   Tab Session Clear Failed: "Les vostres pestanyes desades no s'han pogut esborrar, de manera que poden tornar a aparèixer la propera vegada."
   Tab Session Load Failed: "Les vostres pestanyes desades no s'han pogut carregar, de manera que no s'han restaurat."
   Tab Session Save Failed: "Les vostres pestanyes obertes no s'han pogut desar, de manera que pot ser que no es restaurin la propera vegada."
@@ -414,6 +431,7 @@ Subscriptions:
     Follow Settings: "Configuració del seguiment"
     Play Live Streams Automatically: Reprodueix automàticament les emissions en directe
     Play Live Streams Automatically Description: "Les reprodueix en silenci en una pestanya en segon pla mentre OpenTubeX s'executa, també des de la safata, perquè el vostre compte de Twitch mantingui les ratxes de visualització."
+  Short: "Subs."
 Channels:
   Load More Channels: "Carrega més canals"
   Count: S'ha trobat 1 canal. | S'han trobat {number} canals. | S'han trobat {number} canals.
@@ -2175,6 +2193,7 @@ Settings:
     Export: "Exporta"
     Import backup formats: "Formats admesos: OpenTubeX (.zip), còpia de seguretat de NewPipe (.zip)"
     Feeds Skipped: "S'han omès els pòdcasts i altres canals. Per seguir-los, activa els canals RSS a Subscripcions › Canals RSS i importa-hi el fitxer."
+    No Matching Channels: "Cap canal no coincideix amb la cerca"
   Sync Settings:
     Unsupported Sync Data: 'Dades de sincronització xifrades no compatibles o no vàlides'
     Incorrect Privacy Passphrase: 'Frase de contrasenya de privadesa incorrecta o dades de sincronització malmeses'
@@ -2377,6 +2396,7 @@ Settings:
     Delete Single Sign-On Account Hint: 'S''obrirà el navegador perquè pugueu confirmar la supressió amb el vostre proveïdor d''inici de sessió.'
     Syncing search history: S'està sincronitzant l'historial de cerca…
     Syncing pinned comments: S'estan sincronitzant els comentaris fixats…
+    Comparison Code Check: "Comprova que l'altre dispositiu mostri el mateix codi de comparació. Aprova-ho només si coincideix."
   Proxy Settings:
     Proxy Warning: L'OpenTubeX no té cap servidor intermediari integrat, però es pot connectar a un d'extern, com ara Tor executant-se al vostre ordinador o un servidor intermediari SOCKS5 proporcionat per algunes VPN. Si l'activeu, assegureu-vos que el servidor intermediari o Tor estigui ben configurat; altrament, l'OpenTubeX no podrà obtenir dades.
     Proxy Username: Nom d'usuari del servidor intermediari
@@ -2754,6 +2774,8 @@ Channel:
     Incorrect: "Incorrecte"
     Post Load Error: No s’ha pogut carregar la publicació.
     Search Posts: Cerca publicacions
+    Poll: "Enquesta"
+    Quiz: "Qüestionari"
   Videos:
     This channel has videos but none could be displayed, try fetching more: "Aquest canal té vídeos, però no se n'ha pogut mostrar cap. Prova de carregar-ne més"
   Shows:
@@ -2768,6 +2790,7 @@ Channel:
       Most Videos: Més vídeos
       Fewest Videos: Menys vídeos
   Channel tabs: "Pestanyes del canal"
+  Followers: "seguidors"
 Video:
   History could not be updated: "No s'ha pogut actualitzar l'historial."
   Stream Uptime: Temps en directe
@@ -3197,6 +3220,8 @@ Video:
       Note at {time}: Nota a {time}
       Note: Nota
     Hide Video: Amaga el vídeo
+    Cast Empty: "Encara no hi ha cap dispositiu a la llista. Actualitza per cercar a la xarxa."
+    Cast No Devices Found: "No s'ha trobat cap dispositiu. Actualitza per tornar a cercar."
   Watch:
     'Remaining preroll-ad time: {remindingTimeSeconds}s': 'Temps restant de l''anunci previ: {remindingTimeSeconds}s'
     'Remaining SABR backoff time: {remindingTimeSeconds}s': 'Temps d''espera de SABR restant: {remindingTimeSeconds}s'

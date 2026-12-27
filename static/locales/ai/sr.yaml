@@ -86,6 +86,23 @@ Global:
   Retry: "Покушај поново"
   Unknown date: "Непознат датум"
   Yesterday: "Јуче"
+  Cancel: "Откажи"
+  Close Tab: "Затвори картицу {title}"
+  Main navigation: "Главно"
+  More: "Више"
+  Removed videos: "Уклоњени видео-снимци"
+  Skip to main content: "Прескочи на главни садржај"
+  Storage Changed In Another Tab: "Ова апликација се променила у другој картици. Поново учитајте да бисте задржали то стање; промене овде се не чувају."
+  Storage Full Minimal: "Складиште је пуно: историја и кеш фида уклоњени су да би се сачувала ваша подешавања."
+  Storage Full Trimmed: "Складиште је пуно: старија историја је скраћена да би се сачувала ваша подешавања."
+  Storage Save Failed: "Ваше промене није било могуће сачувати (складиште је пуно или блокирано)."
+  Tab Channel: "Канал {id}"
+  Tab Playlist: "Плејлиста {id}"
+  Tab Post: "Пост {id}"
+  Tab Search: "Претрага: {query}"
+  Tab Watch: "Гледај {id}"
+  Untitled: "Без наслова"
+  Views: "прегледа"
   Tab Session Clear Failed: "Сачуване картице није било могуће обрисати, па се могу вратити следећи пут."
   Tab Session Load Failed: "Сачуване картице није било могуће учитати, па нису враћене."
   Tab Session Save Failed: "Отворене картице није било могуће сачувати, па се следећи пут можда неће вратити."
@@ -365,6 +382,7 @@ Subscriptions:
     Follow Settings: "Подешавања праћења"
     Play Live Streams Automatically: Аутоматски репродукуј преносе уживо
     Play Live Streams Automatically Description: "Репродукује их без звука у картици у позадини док је OpenTubeX покренут, и из системске траке, како би ваш Twitch налог задржао низове гледања."
+  Short: "Праћења"
 Trending:
   Music: Музика
   Load Error: Садржај у тренду није могао да се учита.
@@ -1866,6 +1884,7 @@ Settings:
     Export: "Извези"
     Import backup formats: "Подржани формати: OpenTubeX (.zip), NewPipe резервна копија (.zip)"
     Feeds Skipped: Подкасти и други фидови су прескочени. Да бисте их пратили, укључите RSS фидове у одељку Праћења › RSS фидови, а затим тамо увезите датотеку.
+    No Matching Channels: "Ниједан канал не одговара вашој претрази"
   Sync Settings:
     Unsupported Sync Data: 'Неподржани или неважећи шифровани подаци синхронизације'
     Incorrect Privacy Passphrase: 'Нетачна тајна фраза за приватност или оштећени подаци синхронизације'
@@ -2068,6 +2087,7 @@ Settings:
     Delete Single Sign-On Account Hint: 'Отвориће се прегледач да бисте брисање потврдили код свог добављача пријаве.'
     Syncing search history: Синхронизовање историје претраге…
     Syncing pinned comments: Синхронизовање закачених коментара…
+    Comparison Code Check: "Проверите да ли други уређај приказује исти код за поређење. Одобрите само ако се подудара."
   Proxy Settings:
     Proxy Username: Корисничко име за прокси
     Proxy Password: Лозинка за прокси
@@ -2378,6 +2398,8 @@ Channel:
     Incorrect: "Нетачно"
     Post Load Error: Објава није могла да се учита.
     Search Posts: Претражи објаве
+    Poll: "Анкета"
+    Quiz: "Квиз"
   Shows:
     Shows: Емисије
     This channel does not currently have any shows: Овај канал тренутно нема ниједну емисију
@@ -2390,6 +2412,7 @@ Channel:
       Most Videos: Највише видео-снимака
       Fewest Videos: Најмање видео-снимака
   Channel tabs: "Картице канала"
+  Followers: "пратилаца"
 Video:
   History could not be updated: "Историја није могла да се ажурира."
   Stream Uptime: Време преноса
@@ -2747,6 +2770,8 @@ Video:
       Note at {time}: Белешка у {time}
       Note: Белешка
     Hide Video: Сакриј видео
+    Cast Empty: "Још нема наведених уређаја. Освежите да бисте претражили мрежу."
+    Cast No Devices Found: "Нису пронађени уређаји. Освежите да бисте поново претражили."
   Watch:
     'Remaining preroll-ad time: {remindingTimeSeconds}s': 'Преостало време уводног огласа: {remindingTimeSeconds}s'
     'Remaining SABR backoff time: {remindingTimeSeconds}s': 'Преостало време до поновног покушаја SABR-а: {remindingTimeSeconds}s'

@@ -84,6 +84,23 @@ Global:
   Retry: "Reyna aftur"
   Unknown date: "Óþekkt dagsetning"
   Yesterday: "Í gær"
+  Cancel: "Hætta við"
+  Close Tab: "Loka flipanum {title}"
+  Main navigation: "Aðal"
+  More: "Meira"
+  Removed videos: "Fjarlægð myndskeið"
+  Skip to main content: "Fara í aðalefni"
+  Storage Changed In Another Tab: "Þetta forrit breyttist í öðrum flipa. Endurhladdu til að halda því ástandi; breytingar hér eru ekki vistaðar."
+  Storage Full Minimal: "Geymslan er full: ferill og straumskyndiminni voru fjarlægð til að vista stillingarnar þínar."
+  Storage Full Trimmed: "Geymslan er full: eldri ferill var styttur til að vista stillingarnar þínar."
+  Storage Save Failed: "Ekki var hægt að vista breytingarnar þínar (geymsla full eða lokuð)."
+  Tab Channel: "Rás {id}"
+  Tab Playlist: "Spilunarlisti {id}"
+  Tab Post: "Færsla {id}"
+  Tab Search: "Leita: {query}"
+  Tab Watch: "Horfa {id}"
+  Untitled: "Án titils"
+  Views: "áhorf"
   Tab Session Clear Failed: "Ekki var hægt að hreinsa vistaða flipana þína, svo þeir gætu komið aftur næst."
   Tab Session Load Failed: "Ekki var hægt að hlaða vistuðu flipunum þínum, svo þeir voru ekki endurheimtir."
   Tab Session Save Failed: "Ekki var hægt að vista opnu flipana þína, svo þeir verða ef til vill ekki endurheimtir næst."
@@ -361,6 +378,7 @@ Subscriptions:
     Follow Settings: "Stillingar fyrir fylgni"
     Play Live Streams Automatically: Spila beinar útsendingar sjálfkrafa
     Play Live Streams Automatically Description: "Spilar þær hljóðlaust í bakgrunnsflipa á meðan OpenTubeX er í gangi, líka úr kerfisbakkanum, svo Twitch-aðgangurinn þinn haldi áhorfsröðum sínum."
+  Short: "Áskriftir"
 Trending:
   Music: Tónlist
   Load Error: Ekki tókst að hlaða vinsælu efni.
@@ -1828,6 +1846,7 @@ Settings:
     Export: "Flytja út"
     Import backup formats: "Studd snið: OpenTubeX (.zip), öryggisafrit NewPipe (.zip)"
     Feeds Skipped: Hlaðvörpum og öðrum straumum var sleppt. Til að fylgjast með þeim skaltu kveikja á RSS-straumum undir Áskriftir › RSS-straumar og flytja skrána inn þar.
+    No Matching Channels: "Engar rásir passa við leitina þína"
   Sync Settings:
     Unsupported Sync Data: 'Óstudd eða ógild dulkóðuð samstillingargögn'
     Incorrect Privacy Passphrase: 'Röng persónuverndarleyndasetning eða skemmd samstillingargögn'
@@ -2030,6 +2049,7 @@ Settings:
     Delete Single Sign-On Account Hint: 'Vafrinn opnast svo þú getir staðfest eyðinguna hjá innskráningarveitunni þinni.'
     Syncing search history: Samstillir leitarferil…
     Syncing pinned comments: Samstillir festar athugasemdir…
+    Comparison Code Check: "Athugaðu að hitt tækið sýni sama samanburðarkóða. Samþykktu aðeins ef hann passar."
   Proxy Settings:
     IP Block Recovery Script Path: Skrifta fyrir endurheimt eftir IP-lokun
     Running IP block recovery script: Keyri endurheimtarskriftu fyrir IP-lokun
@@ -2323,6 +2343,8 @@ Channel:
     Incorrect: "Rangt"
     Post Load Error: Ekki tókst að hlaða inn færslunni.
     Search Posts: Leita í færslum
+    Poll: "Könnun"
+    Quiz: "Spurningakeppni"
   Show refresh errors: "Sýna villur við uppfærslu"
   Track removed videos: Vakta fjarlægð myndskeið
   Tab Load Error: Ekki tókst að hlaða inn þessum flipa.
@@ -2332,6 +2354,7 @@ Channel:
       Most Videos: Flest myndskeið
       Fewest Videos: Fæst myndskeið
   Channel tabs: "Rásarflipar"
+  Followers: "fylgjendur"
 Video:
   History could not be updated: "Ekki tókst að uppfæra ferilinn þinn."
   Stream Uptime: Útsendingartími
@@ -2692,6 +2715,8 @@ Video:
       Note at {time}: Glósa við {time}
       Note: Glósa
     Hide Video: Fela myndskeið
+    Cast Empty: "Engin tæki eru enn á listanum. Endurhladdu til að leita á netinu þínu."
+    Cast No Devices Found: "Engin tæki fundust. Endurhladdu til að leita aftur."
   External Media:
     Open Local Network Link: "Opna {url}? Þessi tengill vísar á þessa tölvu eða staðarnetið þitt."
     Dislikes: "Neikvætt atkvæði | Neikvæð atkvæði"

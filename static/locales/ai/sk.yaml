@@ -84,6 +84,23 @@ Global:
   Retry: "Skúsiť znova"
   Unknown date: "Neznámy dátum"
   Yesterday: "Včera"
+  Cancel: "Zrušiť"
+  Close Tab: "Zavrieť kartu {title}"
+  Main navigation: "Hlavná"
+  More: "Viac"
+  Removed videos: "Odstránené videá"
+  Skip to main content: "Preskočiť na hlavný obsah"
+  Storage Changed In Another Tab: "Táto aplikácia sa zmenila v inej karte. Znovu ju načítajte, aby ste zachovali tento stav; zmeny tu sa neukladajú."
+  Storage Full Minimal: "Úložisko je plné: história a vyrovnávacia pamäť kanála boli odstránené, aby sa uložili vaše nastavenia."
+  Storage Full Trimmed: "Úložisko je plné: staršia história bola skrátená, aby sa uložili vaše nastavenia."
+  Storage Save Failed: "Vaše zmeny sa nepodarilo uložiť (úložisko je plné alebo blokované)."
+  Tab Channel: "Kanál {id}"
+  Tab Playlist: "Playlist {id}"
+  Tab Post: "Príspevok {id}"
+  Tab Search: "Hľadať: {query}"
+  Tab Watch: "Sledovať {id}"
+  Untitled: "Bez názvu"
+  Views: "zobrazení"
   Tab Session Clear Failed: "Uložené karty sa nepodarilo vymazať, takže sa nabudúce môžu vrátiť."
   Tab Session Load Failed: "Uložené karty sa nepodarilo načítať, takže neboli obnovené."
   Tab Session Save Failed: "Otvorené karty sa nepodarilo uložiť, takže nabudúce nemusia byť obnovené."
@@ -361,6 +378,7 @@ Subscriptions:
     Follow Settings: "Nastavenia sledovania"
     Play Live Streams Automatically: Automaticky prehrávať živé vysielania
     Play Live Streams Automatically Description: "Prehráva ich bez zvuku na karte na pozadí, kým beží OpenTubeX, aj zo systémovej lišty, aby si váš účet Twitch udržal série sledovania."
+  Short: "Odbery"
 Trending:
   Music: Hudba
   Load Error: Trendy sa nepodarilo načítať.
@@ -1824,6 +1842,7 @@ Settings:
     Export: "Exportovať"
     Import backup formats: "Podporované formáty: OpenTubeX (.zip), záloha NewPipe (.zip)"
     Feeds Skipped: Podcasty a ďalšie kanály sa preskočili. Ak ich chcete sledovať, zapnite RSS kanály v sekcii Odbery › RSS kanály a potom tam importujte súbor.
+    No Matching Channels: "Žiadne kanály nezodpovedajú vášmu hľadaniu"
   Sync Settings:
     Unsupported Sync Data: 'Nepodporované alebo neplatné šifrované synchronizačné údaje'
     Incorrect Privacy Passphrase: 'Nesprávna prístupová fráza na ochranu súkromia alebo poškodené synchronizačné údaje'
@@ -2026,6 +2045,7 @@ Settings:
     Delete Single Sign-On Account Hint: 'Otvorí sa prehliadač, aby ste mohli odstránenie potvrdiť u svojho poskytovateľa prihlásenia.'
     Syncing search history: Synchronizuje sa história vyhľadávania…
     Syncing pinned comments: Synchronizujú sa pripnuté komentáre…
+    Comparison Code Check: "Skontrolujte, či druhé zariadenie zobrazuje rovnaký porovnávací kód. Schváľte len vtedy, ak sa zhoduje."
   Proxy Settings:
     IP Block Recovery Script Path: Skript na obnovu po blokovaní IP
     Running IP block recovery script: Spúšťa sa skript na obnovenie po zablokovaní IP adresy
@@ -2317,6 +2337,8 @@ Channel:
     Incorrect: "Nesprávne"
     Post Load Error: Príspevok sa nepodarilo načítať.
     Search Posts: Hľadať v príspevkoch
+    Poll: "Anketa"
+    Quiz: "Kvíz"
   Show refresh errors: "Zobrazovať chyby obnovenia"
   Track removed videos: Sledovať odstránené videá
   Tab Load Error: Túto kartu sa nepodarilo načítať.
@@ -2326,6 +2348,7 @@ Channel:
       Most Videos: Najviac videí
       Fewest Videos: Najmenej videí
   Channel tabs: "Karty kanála"
+  Followers: "sledovateľov"
 Video:
   History could not be updated: "Históriu sa nepodarilo aktualizovať."
   Stream Uptime: Čas vysielania
@@ -2676,6 +2699,8 @@ Video:
       Note at {time}: Poznámka v čase {time}
       Note: Poznámka
     Hide Video: Skryť video
+    Cast Empty: "Zatiaľ nie sú uvedené žiadne zariadenia. Obnovte pre vyhľadanie vo vašej sieti."
+    Cast No Devices Found: "Nenašli sa žiadne zariadenia. Obnovte pre opätovné vyhľadanie."
   External Media:
     Open Local Network Link: "Otvoriť {url}? Tento odkaz smeruje na tento počítač alebo do vašej miestnej siete."
     Dislikes: "Negatívne hodnotenie | Negatívne hodnotenia | Negatívnych hodnotení"

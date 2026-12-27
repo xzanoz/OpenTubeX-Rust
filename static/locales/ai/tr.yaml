@@ -84,6 +84,23 @@ Global:
   Retry: "Tekrar dene"
   Unknown date: "Bilinmeyen tarih"
   Yesterday: "Dün"
+  Cancel: "İptal"
+  Close Tab: "{title} sekmesini kapat"
+  Main navigation: "Ana"
+  More: "Daha Fazla"
+  Removed videos: "Kaldırılan Videolar"
+  Skip to main content: "Ana içeriğe atla"
+  Storage Changed In Another Tab: "Bu uygulama başka bir sekmede değişti. O durumu korumak için yeniden yükleyin; buradaki değişiklikler kaydedilmiyor."
+  Storage Full Minimal: "Depolama dolu: ayarlarınızı kaydetmek için geçmiş ve akış önbelleği kaldırıldı."
+  Storage Full Trimmed: "Depolama dolu: ayarlarınızı kaydetmek için eski geçmiş kısaltıldı."
+  Storage Save Failed: "Değişiklikleriniz kaydedilemedi (depolama dolu veya engellendi)."
+  Tab Channel: "Kanal {id}"
+  Tab Playlist: "Oynatma Listesi {id}"
+  Tab Post: "Gönderi {id}"
+  Tab Search: "Ara: {query}"
+  Tab Watch: "İzle {id}"
+  Untitled: "Başlıksız"
+  Views: "izlenme"
   Tab Session Clear Failed: "Kaydedilen sekmeleriniz temizlenemedi, bu nedenle bir dahaki sefere geri gelebilirler."
   Tab Session Load Failed: "Kaydedilen sekmeleriniz yüklenemedi, bu nedenle geri yüklenmediler."
   Tab Session Save Failed: "Açık sekmeleriniz kaydedilemedi, bu nedenle bir dahaki sefere geri yüklenmeyebilirler."
@@ -361,6 +378,7 @@ Subscriptions:
     Follow Settings: "Takip ayarları"
     Play Live Streams Automatically: Canlı yayınları otomatik oynat
     Play Live Streams Automatically Description: "OpenTubeX çalışırken, sistem tepsisindeyken bile, onları arka plandaki bir sekmede sessizce oynatır; böylece Twitch hesabınız izleme serilerini korur."
+  Short: "Abonelikler"
 Trending:
   Music: Müzik
   Load Error: Öne çıkanlar yüklenemedi.
@@ -1824,6 +1842,7 @@ Settings:
     Export: "Dışa aktar"
     Import backup formats: "Desteklenen biçimler: OpenTubeX (.zip), NewPipe yedeği (.zip)"
     Feeds Skipped: "Podcast'ler ve diğer akışlar atlandı. Onları takip etmek için Abonelikler › RSS Akışları bölümünde RSS akışlarını açın, ardından dosyayı orada içe aktarın."
+    No Matching Channels: "Aramanızla eşleşen kanal yok"
   Sync Settings:
     Unsupported Sync Data: 'Desteklenmeyen veya geçersiz şifreli eşitleme verileri'
     Incorrect Privacy Passphrase: 'Yanlış gizlilik parolası veya bozuk eşitleme verileri'
@@ -2026,6 +2045,7 @@ Settings:
     Delete Single Sign-On Account Hint: 'Silme işlemini giriş sağlayıcınızda onaylayabilmeniz için tarayıcınız açılır.'
     Syncing search history: Arama geçmişi eşitleniyor…
     Syncing pinned comments: Sabitlenen yorumlar eşitleniyor…
+    Comparison Code Check: "Diğer cihazın aynı karşılaştırma kodunu gösterdiğini kontrol edin. Yalnızca eşleşirse onaylayın."
   Proxy Settings:
     IP Block Recovery Script Path: IP engeli kurtarma betiği
     Running IP block recovery script: IP engeli kurtarma betiği çalıştırılıyor
@@ -2317,6 +2337,8 @@ Channel:
     Incorrect: "Yanlış"
     Post Load Error: Gönderi yüklenemedi.
     Search Posts: Gönderilerde Ara
+    Poll: "Anket"
+    Quiz: "Bilgi Yarışması"
   Show refresh errors: "Yenileme hatalarını göster"
   Track removed videos: Kaldırılan videoları izle
   Tab Load Error: Bu sekme yüklenemedi.
@@ -2326,6 +2348,7 @@ Channel:
       Most Videos: En Çok Video
       Fewest Videos: En Az Video
   Channel tabs: "Kanal sekmeleri"
+  Followers: "takipçi"
 Video:
   History could not be updated: "Geçmişiniz güncellenemedi."
   Stream Uptime: Yayın süresi
@@ -2676,6 +2699,8 @@ Video:
       Note at {time}: '{time} anındaki not'
       Note: Not
     Hide Video: Videoyu gizle
+    Cast Empty: "Henüz listelenen cihaz yok. Ağınızı aramak için yenileyin."
+    Cast No Devices Found: "Cihaz bulunamadı. Yeniden aramak için yenileyin."
   External Media:
     Open Local Network Link: "{url} açılsın mı? Bu bağlantı bu bilgisayarı veya yerel ağınızı gösteriyor."
     Dislikes: "Beğenmeme | Beğenmeme"

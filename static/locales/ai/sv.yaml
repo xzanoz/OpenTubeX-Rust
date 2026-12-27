@@ -84,6 +84,23 @@ Global:
   Retry: "Försök igen"
   Unknown date: "Okänt datum"
   Yesterday: "Igår"
+  Cancel: "Avbryt"
+  Close Tab: "Stäng fliken {title}"
+  Main navigation: "Huvud"
+  More: "Mer"
+  Removed videos: "Borttagna videor"
+  Skip to main content: "Hoppa till huvudinnehållet"
+  Storage Changed In Another Tab: "Den här appen ändrades i en annan flik. Läs in igen för att behålla det tillståndet; ändringar här sparas inte."
+  Storage Full Minimal: "Lagringen är full: historik och flödescache togs bort för att spara dina inställningar."
+  Storage Full Trimmed: "Lagringen är full: äldre historik kortades för att spara dina inställningar."
+  Storage Save Failed: "Dina ändringar kunde inte sparas (lagring full eller blockerad)."
+  Tab Channel: "Kanal {id}"
+  Tab Playlist: "Spellista {id}"
+  Tab Post: "Inlägg {id}"
+  Tab Search: "Sök: {query}"
+  Tab Watch: "Titta {id}"
+  Untitled: "Utan titel"
+  Views: "visningar"
   Tab Session Clear Failed: "Dina sparade flikar kunde inte rensas, så de kan komma tillbaka nästa gång."
   Tab Session Load Failed: "Dina sparade flikar kunde inte läsas in, så de återställdes inte."
   Tab Session Save Failed: "Dina öppna flikar kunde inte sparas, så de kanske inte återställs nästa gång."
@@ -361,6 +378,7 @@ Subscriptions:
     Follow Settings: "Inställningar för följning"
     Play Live Streams Automatically: Spela upp livesändningar automatiskt
     Play Live Streams Automatically Description: "Spelar upp dem ljudlöst i en bakgrundsflik medan OpenTubeX körs, även från systemfältet, så att ditt Twitch-konto behåller sina tittarsviter."
+  Short: "Prenum."
 Trending:
   Music: Musik
   Load Error: Trendande innehåll kunde inte läsas in.
@@ -1824,6 +1842,7 @@ Settings:
     Export: "Exportera"
     Import backup formats: "Format som stöds: OpenTubeX (.zip), NewPipe-säkerhetskopia (.zip)"
     Feeds Skipped: Poddar och andra flöden hoppades över. Aktivera RSS-flöden under Prenumerationer › RSS-flöden och importera sedan filen där för att följa dem.
+    No Matching Channels: "Inga kanaler matchar din sökning"
   Sync Settings:
     Unsupported Sync Data: 'Krypterade synkroniseringsdata som inte stöds eller är ogiltiga'
     Incorrect Privacy Passphrase: 'Fel integritetslösenfras eller skadade synkroniseringsdata'
@@ -2026,6 +2045,7 @@ Settings:
     Delete Single Sign-On Account Hint: 'Webbläsaren öppnas så att du kan bekräfta borttagningen hos din inloggningsleverantör.'
     Syncing search history: Synkroniserar sökhistorik…
     Syncing pinned comments: Synkroniserar fästa kommentarer…
+    Comparison Code Check: "Kontrollera att den andra enheten visar samma jämförelsekod. Godkänn endast om den matchar."
   Proxy Settings:
     IP Block Recovery Script Path: Skript för återställning efter IP-blockering
     Running IP block recovery script: Kör skript för återställning efter IP-blockering
@@ -2317,6 +2337,8 @@ Channel:
     Incorrect: "Fel"
     Post Load Error: Inlägget kunde inte läsas in.
     Search Posts: Sök i inlägg
+    Poll: "Omröstning"
+    Quiz: "Quiz"
   Show refresh errors: "Visa uppdateringsfel"
   Track removed videos: Spåra borttagna videor
   Tab Load Error: Den här fliken kunde inte läsas in.
@@ -2326,6 +2348,7 @@ Channel:
       Most Videos: Flest videor
       Fewest Videos: Minst videor
   Channel tabs: "Kanalflikar"
+  Followers: "följare"
 Video:
   History could not be updated: "Din historik kunde inte uppdateras."
   Stream Uptime: Sändningstid
@@ -2677,6 +2700,8 @@ Video:
       Note at {time}: Anteckning vid {time}
       Note: Anteckning
     Hide Video: Dölj video
+    Cast Empty: "Inga enheter listade ännu. Läs in igen för att söka på ditt nätverk."
+    Cast No Devices Found: "Inga enheter hittades. Läs in igen för att söka på nytt."
   External Media:
     Open Local Network Link: "Öppna {url}? Länken pekar på den här datorn eller ditt lokala nätverk."
     Dislikes: "Ogillamarkering | Ogillamarkeringar"

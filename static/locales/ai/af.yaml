@@ -113,6 +113,23 @@ Global:
   Retry: "Probeer weer"
   Unknown date: "Onbekende datum"
   Yesterday: "Gister"
+  Cancel: "Kanselleer"
+  Close Tab: "Maak oortjie {title} toe"
+  Main navigation: "Hoof"
+  More: "Meer"
+  Removed videos: "Verwyderde video's"
+  Skip to main content: "Slaan oor na hoofinhoud"
+  Storage Changed In Another Tab: "Hierdie toepassing het in 'n ander oortjie verander. Laai weer om daardie toestand te behou; veranderinge hier word nie gestoor nie."
+  Storage Full Minimal: "Berging is vol: geskiedenis en voerkas is weggegooi om jou instellings te stoor."
+  Storage Full Trimmed: "Berging is vol: ouer geskiedenis is afgesny om jou instellings te stoor."
+  Storage Save Failed: "Jou veranderinge kon nie gestoor word nie (berging vol of geblokkeer)."
+  Tab Channel: "Kanaal {id}"
+  Tab Playlist: "Afspeellys {id}"
+  Tab Post: "Plasing {id}"
+  Tab Search: "Soek: {query}"
+  Tab Watch: "Kyk {id}"
+  Untitled: "Naamloos"
+  Views: "kyke"
   Tab Session Clear Failed: "Jou gestoorde oortjies kon nie skoongemaak word nie, sodat hulle volgende keer dalk terugkom."
   Tab Session Load Failed: "Jou gestoorde oortjies kon nie gelaai word nie, sodat hulle nie herstel is nie."
   Tab Session Save Failed: "Jou oop oortjies kon nie gestoor word nie, sodat hulle volgende keer dalk nie herstel word nie."
@@ -426,6 +443,7 @@ Subscriptions:
     Follow Settings: "Volginstellings"
     Play Live Streams Automatically: Speel regstrome outomaties
     Play Live Streams Automatically Description: "Speel hulle stil in 'n agtergrondoortjie terwyl OpenTubeX loop, ook vanuit die stelselbalk, sodat jou Twitch-rekening sy kykreekse behou."
+  Short: "Intekeninge"
 Channels:
   Load More Channels: Laai meer kanale
   Channels: Kanale
@@ -2075,6 +2093,7 @@ Settings:
     Export: "Voer uit"
     Import backup formats: "Ondersteunde formate: OpenTubeX (.zip), NewPipe-rugsteun (.zip)"
     Feeds Skipped: Podsendings en ander voere is oorgeslaan. Om hulle te volg, skakel RSS-voere aan onder Intekeninge › RSS-voere en voer dan die lêer daar in.
+    No Matching Channels: "Geen kanale stem ooreen met jou soektog nie"
   Sync Settings:
     Unsupported Sync Data: 'Nie-ondersteunde of ongeldige geënkripteerde sinkroniseringsdata'
     Incorrect Privacy Passphrase: 'Verkeerde privaatheidswagfrase of beskadigde sinkroniseringsdata'
@@ -2277,6 +2296,7 @@ Settings:
     Delete Single Sign-On Account Hint: 'Jou blaaier maak oop sodat jy die skrapping by jou aanmeldverskaffer kan bevestig.'
     Syncing search history: Soekgeskiedenis word gesinchroniseer…
     Syncing pinned comments: Vasgespelde kommentaar word gesinchroniseer…
+    Comparison Code Check: "Maak seker die ander toestel wys dieselfde vergelykingskode. Keur dit slegs goed as dit ooreenstem."
   Proxy Settings:
     Proxy Username: Gebruikersnaam vir instaanbediener
     Proxy Password: Wagwoord vir instaanbediener
@@ -2594,6 +2614,8 @@ Channel:
     Incorrect: "Verkeerd"
     Post Load Error: Die plasing kon nie gelaai word nie.
     Search Posts: Soek plasings
+    Poll: "Meningspeiling"
+    Quiz: "Vasvra"
   Shows:
     Shows: Programme
     This channel does not currently have any shows: Hierdie kanaal het tans geen programme nie
@@ -2606,6 +2628,7 @@ Channel:
       Most Videos: Meeste video’s
       Fewest Videos: Minste video’s
   Channel tabs: "Kanaaloortjies"
+  Followers: "intekenaars"
 Video:
   History could not be updated: "Jou geskiedenis kon nie bygewerk word nie."
   Stream Uptime: Looptyd
@@ -3001,6 +3024,8 @@ Video:
       Note at {time}: Nota by {time}
       Note: Nota
     Hide Video: Versteek video
+    Cast Empty: "Nog geen toestelle gelys nie. Verfris om jou netwerk te deursoek."
+    Cast No Devices Found: "Geen toestelle gevind nie. Verfris om weer te soek."
   Watch:
     'Remaining preroll-ad time: {remindingTimeSeconds}s': 'Oorblywende tyd van voorafadvertensie: {remindingTimeSeconds}s'
     'Remaining SABR backoff time: {remindingTimeSeconds}s': 'Oorblywende SABR-wagtyd: {remindingTimeSeconds}s'

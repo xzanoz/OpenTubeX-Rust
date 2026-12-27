@@ -19,6 +19,23 @@ Global:
   Retry: "Proovi uuesti"
   Unknown date: "Tundmatu kuupäev"
   Yesterday: "Eile"
+  Cancel: "Katkesta"
+  Close Tab: "Sulge vahekaart {title}"
+  Main navigation: "Peamine"
+  More: "Veel"
+  Removed videos: "Eemaldatud videod"
+  Skip to main content: "Liigu põhisisu juurde"
+  Storage Changed In Another Tab: "See rakendus muutus teisel vahekaardil. Laadige uuesti, et seda olekut säilitada; siinseid muudatusi ei salvestata."
+  Storage Full Minimal: "Salvestusruum on täis: ajalugu ja voo vahemälu eemaldati teie seadistuste salvestamiseks."
+  Storage Full Trimmed: "Salvestusruum on täis: vanem ajalugu kärbiti teie seadistuste salvestamiseks."
+  Storage Save Failed: "Teie muudatusi ei saanud salvestada (salvestusruum täis või blokeeritud)."
+  Tab Channel: "Kanal {id}"
+  Tab Playlist: "Esitusloend {id}"
+  Tab Post: "Postitus {id}"
+  Tab Search: "Otsi: {query}"
+  Tab Watch: "Vaata {id}"
+  Untitled: "Pealkirjata"
+  Views: "vaatamist"
   Tab Session Clear Failed: "Sinu salvestatud vahekaarte ei õnnestunud tühjendada, nii et need võivad järgmisel korral tagasi tulla."
   Tab Session Load Failed: "Sinu salvestatud vahekaarte ei õnnestunud laadida, nii et neid ei taastatud."
   Tab Session Save Failed: "Sinu avatud vahekaarte ei õnnestunud salvestada, nii et neid ei pruugita järgmisel korral taastada."
@@ -277,6 +294,7 @@ Subscriptions:
     Follow Settings: "Jälgimise seaded"
     Play Live Streams Automatically: Esita otseülekandeid automaatselt
     Play Live Streams Automatically Description: "Esitab neid hääletult taustakaardil, kui OpenTubeX töötab, ka süsteemisalvest, et sinu Twitchi konto säilitaks oma vaatamisseeriad."
+  Short: "Tellimused"
 Trending:
   Music: Muusika
   Load Error: Trende ei saanud laadida.
@@ -1739,6 +1757,7 @@ Settings:
     Export: "Ekspordi"
     Import backup formats: "Toetatud vormingud: OpenTubeX (.zip), NewPipe’i varukoopia (.zip)"
     Feeds Skipped: Taskuhäälingud ja muud vood jäeti vahele. Nende jälgimiseks lülita RSS-vood sisse jaotises Tellimused › RSS-vood ja impordi fail seal.
+    No Matching Channels: "Ükski kanal ei vasta teie otsingule"
   Sync Settings:
     Unsupported Sync Data: 'Toetamata või kehtetud krüpteeritud sünkroonimisandmed'
     Incorrect Privacy Passphrase: 'Vale privaatsuse salafraas või rikutud sünkroonimisandmed'
@@ -1941,6 +1960,7 @@ Settings:
     Delete Single Sign-On Account Hint: 'Brauser avaneb, et saaksid kustutamise oma sisselogimisteenuse pakkuja juures kinnitada.'
     Syncing search history: Otsinguajaloo sünkroonimine…
     Syncing pinned comments: Kinnitatud kommentaaride sünkroonimine…
+    Comparison Code Check: "Kontrollige, et teine seade näitab sama võrdluskoodi. Kinnitage ainult siis, kui see ühtib."
   Proxy Settings:
     IP Block Recovery Script Path: IP-blokeeringust taastamise skript
     Running IP block recovery script: IP-blokeeringust taastamise skripti käivitamine
@@ -2232,6 +2252,8 @@ Channel:
     Incorrect: "Vale"
     Post Load Error: Postitust ei õnnestunud laadida.
     Search Posts: Otsi postitusi
+    Poll: "Küsitlus"
+    Quiz: "Viktoriin"
   Show refresh errors: "Kuva värskendamise vead"
   Track removed videos: Jälgi eemaldatud videoid
   Tab Load Error: Seda vahekaarti ei õnnestunud laadida.
@@ -2241,6 +2263,7 @@ Channel:
       Most Videos: Kõige rohkem videoid
       Fewest Videos: Kõige vähem videoid
   Channel tabs: "Kanali vahekaardid"
+  Followers: "jälgijat"
 Video:
   History could not be updated: "Teie ajalugu ei õnnestunud uuendada."
   Stream Uptime: Ülekande kestus
@@ -2593,6 +2616,8 @@ Video:
       Note at {time}: Märge ajal {time}
       Note: Märge
     Hide Video: Peida video
+    Cast Empty: "Seadmeid pole veel loendis. Värskendage oma võrgu otsimiseks."
+    Cast No Devices Found: "Seadmeid ei leitud. Värskendage uuesti otsimiseks."
   External Media:
     Open Local Network Link: "Kas avada {url}? See link viitab sellele arvutile või sinu kohtvõrku."
     Dislikes: "Ei meeldi | Ei meeldi"

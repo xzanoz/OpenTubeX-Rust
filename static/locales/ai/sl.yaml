@@ -83,6 +83,23 @@ Global:
   Retry: "Poskusi znova"
   Unknown date: "Neznan datum"
   Yesterday: "Včeraj"
+  Cancel: "Prekliči"
+  Close Tab: "Zapri zavihek {title}"
+  Main navigation: "Glavno"
+  More: "Več"
+  Removed videos: "Odstranjeni videoposnetki"
+  Skip to main content: "Preskoči na glavno vsebino"
+  Storage Changed In Another Tab: "Ta aplikacija se je spremenila v drugem zavihku. Znova naložite, da ohranite to stanje; spremembe tukaj se ne shranjujejo."
+  Storage Full Minimal: "Shramba je polna: zgodovina in predpomnilnik vira sta bila odstranjena za shranjevanje nastavitev."
+  Storage Full Trimmed: "Shramba je polna: starejša zgodovina je bila skrajšana za shranjevanje nastavitev."
+  Storage Save Failed: "Sprememb ni bilo mogoče shraniti (shramba polna ali blokirana)."
+  Tab Channel: "Kanal {id}"
+  Tab Playlist: "Seznam predvajanja {id}"
+  Tab Post: "Objava {id}"
+  Tab Search: "Išči: {query}"
+  Tab Watch: "Oglej si {id}"
+  Untitled: "Brez naslova"
+  Views: "ogledov"
   Tab Session Clear Failed: "Shranjene zavihke ni bilo mogoče počistiti, zato se lahko naslednjič znova pojavijo."
   Tab Session Load Failed: "Shranjene zavihke ni bilo mogoče naložiti, zato niso bili obnovljeni."
   Tab Session Save Failed: "Odprte zavihke ni bilo mogoče shraniti, zato naslednjič morda ne bodo obnovljeni."
@@ -396,6 +413,7 @@ Subscriptions:
     Follow Settings: "Nastavitve sledenja"
     Play Live Streams Automatically: Samodejno predvajaj prenose v živo
     Play Live Streams Automatically Description: "Predvaja jih brez zvoka v zavihku v ozadju, dokler OpenTubeX deluje, tudi iz sistemske vrstice, da vaš račun Twitch ohrani niz ogledov."
+  Short: "Naročnine"
 Trending:
   Music: Glasba
   Trending Tabs: Zavihki priljubljene vsebine
@@ -2103,6 +2121,7 @@ Settings:
     Export: "Izvozi"
     Import backup formats: "Podprte oblike: OpenTubeX (.zip), varnostna kopija NewPipe (.zip)"
     Feeds Skipped: Podcasti in drugi viri so bili preskočeni. Če jih želite spremljati, vklopite vire RSS v razdelku Naročnine › Viri RSS in tam uvozite datoteko.
+    No Matching Channels: "Noben kanal ne ustreza iskanju"
   Sync Settings:
     Unsupported Sync Data: 'Nepodprti ali neveljavni šifrirani podatki za sinhronizacijo'
     Incorrect Privacy Passphrase: 'Napačno šifrirno geslo za zasebnost ali poškodovani podatki za sinhronizacijo'
@@ -2305,6 +2324,7 @@ Settings:
     Delete Single Sign-On Account Hint: 'Odprl se bo brskalnik, da izbris potrdite pri svojem ponudniku prijave.'
     Syncing search history: Sinhroniziranje zgodovine iskanja…
     Syncing pinned comments: Sinhroniziranje pripetih komentarjev…
+    Comparison Code Check: "Preverite, ali druga naprava prikazuje isto primerjalno kodo. Odobrite le, če se ujema."
   Proxy Settings:
     Proxy Warning: OpenTubeX nima vgrajenega posredniškega strežnika, vendar se lahko poveže z zunanjim posredniškim strežnikom, na primer s storitvijo Tor v vašem računalniku ali strežnikom SOCKS5, ki ga ponujajo nekatera navidezna zasebna omrežja. Če ga omogočite, preverite, ali je posredniški strežnik oziroma Tor pravilno nastavljen, sicer OpenTubeX ne bo mogel pridobiti podatkov.
     Proxy Username: Uporabniško ime posredniškega strežnika
@@ -2685,6 +2705,8 @@ Channel:
     Incorrect: "Napačno"
     Post Load Error: Objave ni bilo mogoče naložiti.
     Search Posts: Išči po objavah
+    Poll: "Anketa"
+    Quiz: "Kviz"
   Videos:
     This channel has videos but none could be displayed, try fetching more: "Ta kanal ima videoposnetke, vendar nobenega ni bilo mogoče prikazati. Poskusite naložiti več"
   Shows:
@@ -2699,6 +2721,7 @@ Channel:
       Most Videos: Največ videoposnetkov
       Fewest Videos: Najmanj videoposnetkov
   Channel tabs: "Zavihki kanala"
+  Followers: "sledilcev"
 Video:
   History could not be updated: "Zgodovine ni bilo mogoče posodobiti."
   Stream Uptime: Čas prenosa
@@ -3139,6 +3162,8 @@ Video:
       Note at {time}: Opomba ob {time}
       Note: Opomba
     Hide Video: Skrij videoposnetek
+    Cast Empty: "Na seznamu še ni naprav. Osvežite za iskanje po omrežju."
+    Cast No Devices Found: "Ni najdenih naprav. Osvežite za ponovno iskanje."
   Watch:
     'Remaining preroll-ad time: {remindingTimeSeconds}s': 'Preostali čas oglasa pred videoposnetkom: {remindingTimeSeconds}s'
     'Remaining SABR backoff time: {remindingTimeSeconds}s': 'Preostali čas zakasnitve SABR: {remindingTimeSeconds}s'

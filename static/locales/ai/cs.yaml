@@ -84,6 +84,23 @@ Global:
   Retry: "Zkusit znovu"
   Unknown date: "Neznámé datum"
   Yesterday: "Včera"
+  Cancel: "Zrušit"
+  Close Tab: "Zavřít kartu {title}"
+  Main navigation: "Hlavní"
+  More: "Více"
+  Removed videos: "Odstraněná videa"
+  Skip to main content: "Přeskočit na hlavní obsah"
+  Storage Changed In Another Tab: "Tato aplikace se změnila v jiné kartě. Znovu ji načtěte, abyste tento stav zachovali; změny zde se neukládají."
+  Storage Full Minimal: "Úložiště je plné: historie a mezipaměť kanálu byly odstraněny, aby se uložilo vaše nastavení."
+  Storage Full Trimmed: "Úložiště je plné: starší historie byla zkrácena, aby se uložilo vaše nastavení."
+  Storage Save Failed: "Vaše změny se nepodařilo uložit (úložiště je plné nebo blokované)."
+  Tab Channel: "Kanál {id}"
+  Tab Playlist: "Playlist {id}"
+  Tab Post: "Příspěvek {id}"
+  Tab Search: "Hledat: {query}"
+  Tab Watch: "Sledovat {id}"
+  Untitled: "Bez názvu"
+  Views: "zhlédnutí"
   Tab Session Clear Failed: "Vaše uložené karty se nepodařilo vymazat, takže se příště mohou znovu objevit."
   Tab Session Load Failed: "Vaše uložené karty se nepodařilo načíst, takže nebyly obnoveny."
   Tab Session Save Failed: "Vaše otevřené karty se nepodařilo uložit, takže příště nemusí být obnoveny."
@@ -361,6 +378,7 @@ Subscriptions:
     Follow Settings: "Nastavení sledování"
     Play Live Streams Automatically: Automaticky přehrávat živá vysílání
     Play Live Streams Automatically Description: "Přehrává je bez zvuku na kartě na pozadí, dokud běží OpenTubeX, i ze systémové lišty, aby si váš účet Twitch udržel série sledování."
+  Short: "Odběry"
 Trending:
   Music: Hudba
   Load Error: Trendy se nepodařilo načíst.
@@ -1824,6 +1842,7 @@ Settings:
     Export: "Exportovat"
     Import backup formats: "Podporované formáty: OpenTubeX (.zip), záloha NewPipe (.zip)"
     Feeds Skipped: Podcasty a další kanály byly přeskočeny. Chcete-li je sledovat, zapněte RSS kanály v sekci Odběry › RSS kanály a poté tam soubor importujte.
+    No Matching Channels: "Žádné kanály neodpovídají vašemu hledání"
   Sync Settings:
     Unsupported Sync Data: 'Nepodporovaná nebo neplatná šifrovaná synchronizační data'
     Incorrect Privacy Passphrase: 'Nesprávná přístupová fráze pro ochranu soukromí nebo poškozená synchronizační data'
@@ -2026,6 +2045,7 @@ Settings:
     Delete Single Sign-On Account Hint: 'Otevře se prohlížeč, abyste mohli smazání potvrdit u svého poskytovatele přihlášení.'
     Syncing search history: Synchronizace historie vyhledávání…
     Syncing pinned comments: Synchronizace připnutých komentářů…
+    Comparison Code Check: "Zkontrolujte, že druhé zařízení zobrazuje stejný srovnávací kód. Schvalte pouze tehdy, pokud se shoduje."
   Proxy Settings:
     IP Block Recovery Script Path: Skript pro obnovení po zablokování IP
     Running IP block recovery script: Spouštění skriptu pro obnovení po blokování IP adresy
@@ -2317,6 +2337,8 @@ Channel:
     Incorrect: "Špatně"
     Post Load Error: Příspěvek se nepodařilo načíst.
     Search Posts: Hledat v příspěvcích
+    Poll: "Anketa"
+    Quiz: "Kvíz"
   Show refresh errors: "Zobrazovat chyby obnovení"
   Track removed videos: Sledovat odstraněná videa
   Tab Load Error: Tuto kartu se nepodařilo načíst.
@@ -2326,6 +2348,7 @@ Channel:
       Most Videos: Nejvíce videí
       Fewest Videos: Nejméně videí
   Channel tabs: "Karty kanálu"
+  Followers: "sledující"
 Video:
   History could not be updated: "Historii se nepodařilo aktualizovat."
   Stream Uptime: Doba vysílání
@@ -2676,6 +2699,8 @@ Video:
       Note at {time}: Poznámka v čase {time}
       Note: Poznámka
     Hide Video: Skrýt video
+    Cast Empty: "Zatím nejsou uvedena žádná zařízení. Obnovte pro vyhledání ve vaší síti."
+    Cast No Devices Found: "Nebyla nalezena žádná zařízení. Obnovte pro opětovné vyhledání."
   External Media:
     Open Local Network Link: "Otevřít {url}? Tento odkaz vede na tento počítač nebo do vaší místní sítě."
     Dislikes: "Dislajk | Dislajky | Dislajků"

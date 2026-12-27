@@ -84,6 +84,23 @@ Global:
   Retry: "Saiatu berriro"
   Unknown date: "Data ezezaguna"
   Yesterday: "Atzo"
+  Cancel: "Utzi"
+  Close Tab: "Itxi {title} fitxa"
+  Main navigation: "Nagusia"
+  More: "Gehiago"
+  Removed videos: "Kendutako bideoak"
+  Skip to main content: "Joan eduki nagusira"
+  Storage Changed In Another Tab: "Aplikazio hau beste fitxa batean aldatu da. Kargatu berriro egoera hori mantentzeko; hemen egindako aldaketak ez dira gordetzen."
+  Storage Full Minimal: "Biltegiratzea beteta dago: historia eta jarioaren cachea kendu dira ezarpenak gordetzeko."
+  Storage Full Trimmed: "Biltegiratzea beteta dago: historia zaharragoa moztu da ezarpenak gordetzeko."
+  Storage Save Failed: "Ezin izan dira aldaketak gorde (biltegiratzea beteta edo blokeatuta)."
+  Tab Channel: "Kanala {id}"
+  Tab Playlist: "Erreprodukzio-zerrenda {id}"
+  Tab Post: "Argitalpena {id}"
+  Tab Search: "Bilatu: {query}"
+  Tab Watch: "Ikusi {id}"
+  Untitled: "Izenbururik gabe"
+  Views: "ikustaldi"
   Tab Session Clear Failed: "Ezin izan dira zure gordetako fitxak garbitu, beraz hurrengoan berriro ager daitezke."
   Tab Session Load Failed: "Ezin izan dira zure gordetako fitxak kargatu, beraz ez dira leheneratu."
   Tab Session Save Failed: "Ezin izan dira zure irekitako fitxak gorde, beraz baliteke hurrengoan ez leheneratzea."
@@ -361,6 +378,7 @@ Subscriptions:
     Follow Settings: "Jarraipenaren ezarpenak"
     Play Live Streams Automatically: Erreproduzitu zuzeneko emanaldiak automatikoki
     Play Live Streams Automatically Description: "Soinurik gabe erreproduzitzen ditu atzeko planoko fitxa batean OpenTubeX martxan dagoen bitartean, erretilutik ere bai, zure Twitch kontuak ikustaldi-segidak gorde ditzan."
+  Short: "Harpid."
 Trending:
   Music: Musika
   Load Error: Ezin izan dira joerak kargatu.
@@ -1824,6 +1842,7 @@ Settings:
     Export: "Esportatu"
     Import backup formats: "Onartutako formatuak: OpenTubeX (.zip), NewPipe babeskopia (.zip)"
     Feeds Skipped: Podcastak eta beste jario batzuk saltatu egin dira. Haiei jarraitzeko, aktibatu RSS jarioak Harpidetzak › RSS jarioak atalean, eta inportatu fitxategia bertan.
+    No Matching Channels: "Ez dago zure bilaketarekin bat datorren kanalik"
   Sync Settings:
     Unsupported Sync Data: 'Onartzen ez diren edo baliogabeak diren sinkronizazio-datu enkriptatuak'
     Incorrect Privacy Passphrase: 'Pribatutasun-pasaesaldi okerra edo sinkronizazio-datu hondatuak'
@@ -2026,6 +2045,7 @@ Settings:
     Delete Single Sign-On Account Hint: 'Nabigatzailea irekiko da, ezabatzea zure saio-hornitzailearekin berresteko.'
     Syncing search history: Bilaketa-historia sinkronizatzen…
     Syncing pinned comments: Finkatutako iruzkinak sinkronizatzen…
+    Comparison Code Check: "Egiaztatu beste gailuak konparazio-kode bera erakusten duela. Onartu bat badator soilik."
   Proxy Settings:
     IP Block Recovery Script Path: IP blokeoaren berreskuratze-scripta
     Running IP block recovery script: IP blokeoa berreskuratzeko scripta exekutatzen
@@ -2317,6 +2337,8 @@ Channel:
     Incorrect: "Okerra"
     Post Load Error: Ezin izan da argitalpena kargatu.
     Search Posts: Bilatu argitalpenak
+    Poll: "Inkesta"
+    Quiz: "Galdetegia"
   Show refresh errors: "Erakutsi freskatze-erroreak"
   Track removed videos: Kendutako bideoen jarraipena
   Tab Load Error: Ezin izan da fitxa hau kargatu.
@@ -2326,6 +2348,7 @@ Channel:
       Most Videos: Bideo gehien
       Fewest Videos: Bideo gutxien
   Channel tabs: "Kanal fitxak"
+  Followers: "jarraitzaile"
 Video:
   History could not be updated: "Ezin izan da zure historia eguneratu."
   Stream Uptime: Zuzeneko denbora
@@ -2686,6 +2709,8 @@ Video:
       Note at {time}: Oharra {time} unean
       Note: Oharra
     Hide Video: Ezkutatu bideoa
+    Cast Empty: "Oraindik ez dago gailurik zerrendan. Freskatu sarea bilatzeko."
+    Cast No Devices Found: "Ez da gailurik aurkitu. Freskatu berriro bilatzeko."
   External Media:
     Open Local Network Link: "{url} ireki? Esteka honek ordenagailu honetara edo zure sare lokalera darama."
     Dislikes: "Desatsegitea | Desatsegiteak"

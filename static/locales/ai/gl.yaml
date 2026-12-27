@@ -84,6 +84,23 @@ Global:
   Retry: "Tentar de novo"
   Unknown date: "Data descoñecida"
   Yesterday: "Onte"
+  Cancel: "Cancelar"
+  Close Tab: "Pechar a pestana {title}"
+  Main navigation: "Principal"
+  More: "Máis"
+  Removed videos: "Vídeos retirados"
+  Skip to main content: "Saltar ao contido principal"
+  Storage Changed In Another Tab: "Esta aplicación cambiou noutra pestana. Volve cargala para manter ese estado; os cambios aquí non se están gardando."
+  Storage Full Minimal: "O almacenamento está cheo: descartáronse o histórico e a caché do canal para gardar a túa configuración."
+  Storage Full Trimmed: "O almacenamento está cheo: recortouse o histórico máis antigo para gardar a túa configuración."
+  Storage Save Failed: "Non se puideron gardar os teus cambios (almacenamento cheo ou bloqueado)."
+  Tab Channel: "Canle {id}"
+  Tab Playlist: "Lista de reprodución {id}"
+  Tab Post: "Publicación {id}"
+  Tab Search: "Buscar: {query}"
+  Tab Watch: "Ver {id}"
+  Untitled: "Sen título"
+  Views: "visualizacións"
   Tab Session Clear Failed: "Non se puideron borrar as túas lapelas gardadas, así que poden volver a próxima vez."
   Tab Session Load Failed: "Non se puideron cargar as túas lapelas gardadas, así que non se restauraron."
   Tab Session Save Failed: "Non se puideron gardar as túas lapelas abertas, así que é posible que non se restauren a próxima vez."
@@ -363,6 +380,7 @@ Subscriptions:
     Follow Settings: "Configuración do seguimento"
     Play Live Streams Automatically: Reproducir automaticamente as emisións en directo
     Play Live Streams Automatically Description: "Reprodúceas sen son nunha lapela en segundo plano mentres OpenTubeX está en execución, mesmo desde a bandexa, para que a túa conta de Twitch conserve as súas series de visualización."
+  Short: "Subscr."
 Trending:
   Music: Música
   Load Error: Non se puideron cargar as tendencias.
@@ -1848,6 +1866,7 @@ Settings:
     Export: "Exportar"
     Import backup formats: "Formatos compatibles: OpenTubeX (.zip), copia de seguranza de NewPipe (.zip)"
     Feeds Skipped: Omitíronse os podcasts e outras fontes. Para seguilos, activa as fontes RSS en Subscricións › Fontes RSS e despois importa alí o ficheiro.
+    No Matching Channels: "Ningunha canle coincide coa túa busca"
   Sync Settings:
     Unsupported Sync Data: 'Datos de sincronización cifrados non compatibles ou non válidos'
     Incorrect Privacy Passphrase: 'Frase secreta de privacidade incorrecta ou datos de sincronización danados'
@@ -2050,6 +2069,7 @@ Settings:
     Delete Single Sign-On Account Hint: 'Abrirase o navegador para que confirmes a eliminación co teu provedor de inicio de sesión.'
     Syncing search history: Sincronizando o historial de busca…
     Syncing pinned comments: Sincronizando os comentarios fixados…
+    Comparison Code Check: "Comproba que o outro dispositivo mostre o mesmo código de comparación. Aproba só se coincide."
   Proxy Settings:
     IP Block Recovery Script Path: Script de recuperación do bloqueo de IP
     Running IP block recovery script: Executando o script de recuperación dun bloqueo de IP
@@ -2355,6 +2375,8 @@ Channel:
     Incorrect: "Incorrecto"
     Post Load Error: Non se puido cargar a publicación.
     Search Posts: Buscar publicacións
+    Poll: "Enquisa"
+    Quiz: "Cuestionario"
   Shows:
     Shows: Programas
     This channel does not currently have any shows: Esta canle non ten programas actualmente
@@ -2367,6 +2389,7 @@ Channel:
       Most Videos: Máis vídeos
       Fewest Videos: Menos vídeos
   Channel tabs: "Pestanas da canle"
+  Followers: "seguidores"
 Video:
   History could not be updated: "Non se puido actualizar o teu historial."
   Stream Uptime: Tempo en directo
@@ -2732,6 +2755,8 @@ Video:
       Note at {time}: Nota en {time}
       Note: Nota
     Hide Video: Ocultar o vídeo
+    Cast Empty: "Aínda non hai dispositivos na lista. Actualiza para buscar na túa rede."
+    Cast No Devices Found: "Non se atoparon dispositivos. Actualiza para buscar de novo."
   Station: Estación
   Playlist:
     Unavailable videos are hidden: 1 vídeo non dispoñible está oculto | {count} vídeos non dispoñibles están ocultos

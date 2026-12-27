@@ -80,6 +80,23 @@ Global:
   Retry: "Опитай отново"
   Unknown date: "Неизвестна дата"
   Yesterday: "Вчера"
+  Cancel: "Отказ"
+  Close Tab: "Затваряне на раздел {title}"
+  Main navigation: "Главна"
+  More: "Още"
+  Removed videos: "Премахнати видеоклипове"
+  Skip to main content: "Към основното съдържание"
+  Storage Changed In Another Tab: "Това приложение се промени в друг раздел. Презаредете, за да запазите това състояние; промените тук не се запазват."
+  Storage Full Minimal: "Съхранението е пълно: историята и кешът на емисията бяха премахнати, за да се запазят настройките ви."
+  Storage Full Trimmed: "Съхранението е пълно: по-старата история беше съкратена, за да се запазят настройките ви."
+  Storage Save Failed: "Промените ви не можаха да бъдат запазени (съхранението е пълно или блокирано)."
+  Tab Channel: "Канал {id}"
+  Tab Playlist: "Плейлист {id}"
+  Tab Post: "Публикация {id}"
+  Tab Search: "Търсене: {query}"
+  Tab Watch: "Гледане {id}"
+  Untitled: "Без заглавие"
+  Views: "прегледа"
   Tab Session Clear Failed: "Запазените ви раздели не можаха да бъдат изчистени, така че може да се появят отново следващия път."
   Tab Session Load Failed: "Запазените ви раздели не можаха да бъдат заредени, така че не бяха възстановени."
   Tab Session Save Failed: "Отворените ви раздели не можаха да бъдат запазени, така че може да не бъдат възстановени следващия път."
@@ -351,6 +368,7 @@ Subscriptions:
     Follow Settings: "Настройки за следване"
     Play Live Streams Automatically: Автоматично пускане на излъчвания на живо
     Play Live Streams Automatically Description: "Пуска ги без звук в раздел във фонов режим, докато OpenTubeX работи, дори от системната област, за да запази профилът ви в Twitch сериите си на гледане."
+  Short: "Абонам."
 Trending:
   Music: Музика
   Load Error: Съдържанието „Набиращи популярност“ не можа да бъде заредено.
@@ -1821,6 +1839,7 @@ Settings:
     Export: "Експортиране"
     Import backup formats: "Поддържани формати: OpenTubeX (.zip), резервно копие на NewPipe (.zip)"
     Feeds Skipped: Подкастите и другите емисии бяха пропуснати. За да ги следвате, включете RSS емисиите в „Абонаменти › RSS емисии“ и импортирайте файла там.
+    No Matching Channels: "Няма канали, съответстващи на търсенето ви"
   Sync Settings:
     Unsupported Sync Data: 'Неподдържани или невалидни шифровани данни за синхронизиране'
     Incorrect Privacy Passphrase: 'Грешна паролна фраза за поверителност или повредени данни за синхронизиране'
@@ -2023,6 +2042,7 @@ Settings:
     Delete Single Sign-On Account Hint: 'Браузърът ви ще се отвори, за да потвърдите изтриването при доставчика си за вход.'
     Syncing search history: Синхронизиране на историята на търсенето…
     Syncing pinned comments: Синхронизиране на закачените коментари…
+    Comparison Code Check: "Проверете дали другото устройство показва същия код за сравнение. Одобрете само ако съвпада."
   Proxy Settings:
     IP Block Recovery Script Path: Скрипт за възстановяване при блокиран IP
     Running IP block recovery script: Изпълнение на скрипта за възстановяване след блокиране на IP адреса
@@ -2325,6 +2345,8 @@ Channel:
     Incorrect: "Грешно"
     Post Load Error: Публикацията не можа да бъде заредена.
     Search Posts: Търсене в публикациите
+    Poll: "Анкета"
+    Quiz: "Викторина"
   Shows:
     Shows: Предавания
     This channel does not currently have any shows: В момента този канал няма никакви предавания
@@ -2337,6 +2359,7 @@ Channel:
       Most Videos: Най-много видеоклипове
       Fewest Videos: Най-малко видеоклипове
   Channel tabs: "Раздели на канала"
+  Followers: "последователи"
 Video:
   History could not be updated: "Историята ви не можа да бъде обновена."
   Stream Uptime: Продължителност на излъчването
@@ -2692,6 +2715,8 @@ Video:
       Note at {time}: Бележка при {time}
       Note: Бележка
     Hide Video: Скриване на видеото
+    Cast Empty: "Все още няма изброени устройства. Опреснете, за да потърсите в мрежата си."
+    Cast No Devices Found: "Не са намерени устройства. Опреснете, за да потърсите отново."
   Station: Станция
   Playlist:
     Unavailable videos are hidden: 1 недостъпен видеоклип е скрит | {count} недостъпни видеоклипа са скрити

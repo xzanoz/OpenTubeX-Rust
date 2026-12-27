@@ -84,6 +84,23 @@ Global:
   Retry: "Prøv igjen"
   Unknown date: "Ukjent dato"
   Yesterday: "I går"
+  Cancel: "Avbryt"
+  Close Tab: "Lukk fanen {title}"
+  Main navigation: "Hoved"
+  More: "Mer"
+  Removed videos: "Fjernede videoer"
+  Skip to main content: "Hopp til hovedinnhold"
+  Storage Changed In Another Tab: "Denne appen endret seg i en annen fane. Last inn på nytt for å beholde den tilstanden; endringer her lagres ikke."
+  Storage Full Minimal: "Lagringen er full: historikk og feedbuffer ble fjernet for å lagre innstillingene dine."
+  Storage Full Trimmed: "Lagringen er full: eldre historikk ble forkortet for å lagre innstillingene dine."
+  Storage Save Failed: "Endringene dine kunne ikke lagres (lagring full eller blokkert)."
+  Tab Channel: "Kanal {id}"
+  Tab Playlist: "Spilleliste {id}"
+  Tab Post: "Innlegg {id}"
+  Tab Search: "Søk: {query}"
+  Tab Watch: "Se {id}"
+  Untitled: "Uten tittel"
+  Views: "visninger"
   Tab Session Clear Failed: "De lagrede fanene dine kunne ikke ryddes, så de kan komme tilbake neste gang."
   Tab Session Load Failed: "De lagrede fanene dine kunne ikke lastes inn, så de ble ikke gjenopprettet."
   Tab Session Save Failed: "De åpne fanene dine kunne ikke lagres, så de blir kanskje ikke gjenopprettet neste gang."
@@ -361,6 +378,7 @@ Subscriptions:
     Follow Settings: "Innstillinger for følging"
     Play Live Streams Automatically: Spill av direktesendinger automatisk
     Play Live Streams Automatically Description: "Spiller dem av lydløst i en bakgrunnsfane mens OpenTubeX kjører, også fra systemstatusfeltet, så Twitch-kontoen din beholder seerrekkene sine."
+  Short: "Abonn."
 Trending:
   Music: Musikk
   Load Error: Populært innhold kunne ikke lastes inn.
@@ -1824,6 +1842,7 @@ Settings:
     Export: "Eksporter"
     Import backup formats: "Støttede formater: OpenTubeX (.zip), NewPipe-sikkerhetskopi (.zip)"
     Feeds Skipped: Podkaster og andre strømmer ble hoppet over. Slå på RSS-strømmer under Abonnementer › RSS-strømmer, og importer deretter filen der for å følge dem.
+    No Matching Channels: "Ingen kanaler samsvarer med søket ditt"
   Sync Settings:
     Unsupported Sync Data: 'Ikke-støttede eller ugyldige krypterte synkroniseringsdata'
     Incorrect Privacy Passphrase: 'Feil passordfrase for personvern eller skadde synkroniseringsdata'
@@ -2026,6 +2045,7 @@ Settings:
     Delete Single Sign-On Account Hint: 'Nettleseren åpnes slik at du kan bekrefte slettingen hos påloggingstjenesten din.'
     Syncing search history: Synkroniserer søkehistorikk…
     Syncing pinned comments: Synkroniserer festede kommentarer…
+    Comparison Code Check: "Kontroller at den andre enheten viser den samme sammenligningskoden. Godkjenn bare hvis den samsvarer."
   Proxy Settings:
     IP Block Recovery Script Path: Skript for gjenoppretting etter IP-blokkering
     Running IP block recovery script: Kjører skriptet for gjenoppretting etter IP-blokkering
@@ -2317,6 +2337,8 @@ Channel:
     Incorrect: "Feil"
     Post Load Error: Innlegget kunne ikke lastes inn.
     Search Posts: Søk i oppføringer
+    Poll: "Avstemning"
+    Quiz: "Quiz"
   Show refresh errors: "Vis oppdateringsfeil"
   Track removed videos: Spor fjernede videoer
   Tab Load Error: Denne fanen kunne ikke lastes inn.
@@ -2326,6 +2348,7 @@ Channel:
       Most Videos: Flest videoer
       Fewest Videos: Færrest videoer
   Channel tabs: "Kanalfaner"
+  Followers: "følgere"
 Video:
   History could not be updated: "Historikken din kunne ikke oppdateres."
   Stream Uptime: Sendetid
@@ -2681,6 +2704,8 @@ Video:
       Note at {time}: Notat ved {time}
       Note: Notat
     Hide Video: Skjul video
+    Cast Empty: "Ingen enheter er oppført ennå. Last inn på nytt for å søke på nettverket ditt."
+    Cast No Devices Found: "Ingen enheter funnet. Last inn på nytt for å søke igjen."
   External Media:
     Open Local Network Link: "Åpne {url}? Denne lenken peker til denne datamaskinen eller ditt lokale nettverk."
     Dislikes: "Misliking | Mislikinger"

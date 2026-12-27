@@ -84,6 +84,23 @@ Global:
   Retry: "Újra"
   Unknown date: "Ismeretlen dátum"
   Yesterday: "Tegnap"
+  Cancel: "Mégse"
+  Close Tab: "{title} lap bezárása"
+  Main navigation: "Fő"
+  More: "Több"
+  Removed videos: "Eltávolított videók"
+  Skip to main content: "Ugrás a fő tartalomra"
+  Storage Changed In Another Tab: "Ez az alkalmazás egy másik lapon megváltozott. Töltse újra az állapot megőrzéséhez; az itteni módosítások nem kerülnek mentésre."
+  Storage Full Minimal: "A tárhely megtelt: az előzmények és a hírfolyam-gyorsítótár törlésre került a beállítások mentéséhez."
+  Storage Full Trimmed: "A tárhely megtelt: a régebbi előzmények lerövidültek a beállítások mentéséhez."
+  Storage Save Failed: "A módosításokat nem sikerült menteni (a tárhely megtelt vagy blokkolva van)."
+  Tab Channel: "Csatorna {id}"
+  Tab Playlist: "Lejátszási lista {id}"
+  Tab Post: "Bejegyzés {id}"
+  Tab Search: "Keresés: {query}"
+  Tab Watch: "Megtekintés {id}"
+  Untitled: "Névtelen"
+  Views: "megtekintés"
   Tab Session Clear Failed: "A mentett lapjaidat nem sikerült törölni, így legközelebb visszatérhetnek."
   Tab Session Load Failed: "A mentett lapjaidat nem sikerült betölteni, így nem lettek visszaállítva."
   Tab Session Save Failed: "A megnyitott lapjaidat nem sikerült menteni, így legközelebb előfordulhat, hogy nem állnak vissza."
@@ -361,6 +378,7 @@ Subscriptions:
     Follow Settings: "Követési beállítások"
     Play Live Streams Automatically: Élő közvetítések automatikus lejátszása
     Play Live Streams Automatically Description: "Hang nélkül lejátssza őket egy háttérlapon, amíg az OpenTubeX fut, a tálcáról is, hogy a Twitch-fiókod megtartsa a nézési sorozatait."
+  Short: "Feliratk."
 Trending:
   Music: Zene
   Load Error: A felkapott tartalmak nem tölthetők be.
@@ -1824,6 +1842,7 @@ Settings:
     Export: "Exportálás"
     Import backup formats: "Támogatott formátumok: OpenTubeX (.zip), NewPipe biztonsági másolat (.zip)"
     Feeds Skipped: A podcastok és más hírcsatornák kimaradtak. Ha követni szeretné őket, kapcsolja be az RSS-hírcsatornákat a Feliratkozások › RSS-hírcsatornák részben, majd ott importálja a fájlt.
+    No Matching Channels: "Egyetlen csatorna sem felel meg a keresésnek"
   Sync Settings:
     Unsupported Sync Data: 'Nem támogatott vagy érvénytelen titkosított szinkronizálási adatok'
     Incorrect Privacy Passphrase: 'Hibás adatvédelmi jelmondat vagy sérült szinkronizálási adatok'
@@ -2026,6 +2045,7 @@ Settings:
     Delete Single Sign-On Account Hint: 'Megnyílik a böngésző, hogy a bejelentkezési szolgáltatódnál megerősíthesd a törlést.'
     Syncing search history: Keresési előzmények szinkronizálása…
     Syncing pinned comments: Kitűzött hozzászólások szinkronizálása…
+    Comparison Code Check: "Ellenőrizze, hogy a másik eszköz ugyanazt az összehasonlító kódot mutatja-e. Csak akkor hagyja jóvá, ha egyezik."
   Proxy Settings:
     IP Block Recovery Script Path: IP-blokkolás helyreállítási szkriptje
     Running IP block recovery script: IP-tiltás helyreállító parancsfájljának futtatása
@@ -2317,6 +2337,8 @@ Channel:
     Incorrect: "Helytelen"
     Post Load Error: A bejegyzést nem sikerült betölteni.
     Search Posts: Keresés a bejegyzésekben
+    Poll: "Szavazás"
+    Quiz: "Kvíz"
   Show refresh errors: "Frissítési hibák megjelenítése"
   Track removed videos: Eltávolított videók követése
   Tab Load Error: Ezt a lapot nem sikerült betölteni.
@@ -2326,6 +2348,7 @@ Channel:
       Most Videos: Legtöbb videó
       Fewest Videos: Legkevesebb videó
   Channel tabs: "Csatorna lapok"
+  Followers: "követő"
 Video:
   History could not be updated: "Az előzményeidet nem sikerült frissíteni."
   Stream Uptime: Adásidő
@@ -2676,6 +2699,8 @@ Video:
       Note at {time}: 'Jegyzet itt: {time}'
       Note: Jegyzet
     Hide Video: Videó elrejtése
+    Cast Empty: "Még nincsenek eszközök a listában. Frissítsen a hálózat kereséséhez."
+    Cast No Devices Found: "Nem találhatók eszközök. Frissítsen az újbóli kereséshez."
   External Media:
     Open Local Network Link: "Megnyitod a(z) {url} címet? Ez a hivatkozás erre a számítógépre vagy a helyi hálózatodra mutat."
     Dislikes: "Nemtetszés | Nemtetszés"

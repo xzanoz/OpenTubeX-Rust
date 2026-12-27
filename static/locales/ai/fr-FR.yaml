@@ -57,6 +57,23 @@ Global:
   Retry: "Réessayer"
   Unknown date: "Date inconnue"
   Yesterday: "Hier"
+  Cancel: "Annuler"
+  Close Tab: "Fermer l'onglet {title}"
+  Main navigation: "Principal"
+  More: "Plus"
+  Removed videos: "Vidéos retirées"
+  Skip to main content: "Aller au contenu principal"
+  Storage Changed In Another Tab: "Cette application a changé dans un autre onglet. Rechargez-la pour conserver cet état ; les modifications ici ne sont pas enregistrées."
+  Storage Full Minimal: "Le stockage est plein : l'historique et le cache du flux ont été supprimés pour enregistrer vos paramètres."
+  Storage Full Trimmed: "Le stockage est plein : l'historique plus ancien a été réduit pour enregistrer vos paramètres."
+  Storage Save Failed: "Vos modifications n'ont pas pu être enregistrées (stockage plein ou bloqué)."
+  Tab Channel: "Chaîne {id}"
+  Tab Playlist: "Playlist {id}"
+  Tab Post: "Post {id}"
+  Tab Search: "Rechercher : {query}"
+  Tab Watch: "Regarder {id}"
+  Untitled: "Sans titre"
+  Views: "vues"
   Tab Session Clear Failed: "Vos onglets enregistrés n’ont pas pu être effacés, ils risquent donc de réapparaître la prochaine fois."
   Tab Session Load Failed: "Vos onglets enregistrés n’ont pas pu être chargés, ils n’ont donc pas été restaurés."
   Tab Session Save Failed: "Vos onglets ouverts n’ont pas pu être enregistrés, ils risquent donc de ne pas être restaurés la prochaine fois."
@@ -334,6 +351,7 @@ Subscriptions:
     Follow Settings: "Paramètres de suivi"
     Play Live Streams Automatically: Lire automatiquement les diffusions en direct
     Play Live Streams Automatically Description: "Les lit sans le son dans un onglet en arrière-plan tant qu’OpenTubeX est ouvert, même depuis la zone de notification, pour que votre compte Twitch conserve ses séries de visionnage."
+  Short: "Abonn."
 Trending:
   Music: Musique
   Load Error: Les tendances n’ont pas pu être chargées.
@@ -1797,6 +1815,7 @@ Settings:
     Export: "Exporter"
     Import backup formats: "Formats pris en charge : OpenTubeX (.zip), sauvegarde NewPipe (.zip)"
     Feeds Skipped: Les podcasts et autres flux ont été ignorés. Pour les suivre, activez les flux RSS dans Abonnements › Flux RSS, puis importez-y le fichier.
+    No Matching Channels: "Aucune chaîne ne correspond à votre recherche"
   Sync Settings:
     Unsupported Sync Data: 'Données de synchronisation chiffrées non prises en charge ou non valides'
     Incorrect Privacy Passphrase: 'Phrase secrète de confidentialité incorrecte ou données de synchronisation corrompues'
@@ -1999,6 +2018,7 @@ Settings:
     Delete Single Sign-On Account Hint: 'Votre navigateur s’ouvre pour que vous confirmiez la suppression auprès de votre fournisseur d’identité.'
     Syncing search history: Synchronisation de l’historique de recherche…
     Syncing pinned comments: Synchronisation des commentaires épinglés…
+    Comparison Code Check: "Vérifiez que l'autre appareil affiche le même code de comparaison. Approuvez uniquement s'il correspond."
   Proxy Settings:
     IP Block Recovery Script Path: Script de récupération après blocage IP
     Running IP block recovery script: Exécution du script de récupération après blocage d’IP
@@ -2289,6 +2309,8 @@ Channel:
     Incorrect: Incorrect
     Post Load Error: La publication n’a pas pu être chargée.
     Search Posts: Rechercher dans les posts
+    Poll: "Sondage"
+    Quiz: "Quiz"
   Show refresh errors: "Afficher les erreurs d’actualisation"
   Track removed videos: Suivre les vidéos retirées
   Tab Load Error: Cet onglet n’a pas pu être chargé.
@@ -2298,6 +2320,7 @@ Channel:
       Most Videos: Le plus de vidéos
       Fewest Videos: Le moins de vidéos
   Channel tabs: "Onglets de la chaîne"
+  Followers: "abonnés"
 Video:
   History could not be updated: "Votre historique n’a pas pu être mis à jour."
   Stream Uptime: Durée du direct
@@ -2648,6 +2671,8 @@ Video:
       Note at {time}: Note à {time}
       Note: Note
     Hide Video: Masquer la vidéo
+    Cast Empty: "Aucun appareil répertorié pour le moment. Actualisez pour rechercher sur votre réseau."
+    Cast No Devices Found: "Aucun appareil trouvé. Actualisez pour rechercher à nouveau."
   External Media:
     Open Local Network Link: "Ouvrir {url} ? Ce lien pointe vers cet ordinateur ou votre réseau local."
     Dislikes: "Vote négatif | Votes négatifs | Votes négatifs"

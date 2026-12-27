@@ -25,6 +25,23 @@ Global:
   Retry: "Reintentar"
   Unknown date: "Fecha desconocida"
   Yesterday: "Ayer"
+  Cancel: "Cancelar"
+  Close Tab: "Cerrar pestaña {title}"
+  Main navigation: "Principal"
+  More: "Más"
+  Removed videos: "Videos retirados"
+  Skip to main content: "Saltar al contenido principal"
+  Storage Changed In Another Tab: "Esta aplicación cambió en otra pestaña. Vuelve a cargarla para mantener ese estado; los cambios aquí no se están guardando."
+  Storage Full Minimal: "El almacenamiento está lleno: se descartaron el historial y la caché del canal para guardar tu configuración."
+  Storage Full Trimmed: "El almacenamiento está lleno: se recortó el historial más antiguo para guardar tu configuración."
+  Storage Save Failed: "No se pudieron guardar tus cambios (almacenamiento lleno o bloqueado)."
+  Tab Channel: "Canal {id}"
+  Tab Playlist: "Lista de reproducción {id}"
+  Tab Post: "Publicación {id}"
+  Tab Search: "Buscar: {query}"
+  Tab Watch: "Ver {id}"
+  Untitled: "Sin título"
+  Views: "vistas"
   Tab Session Clear Failed: "No se pudieron borrar tus pestañas guardadas, así que pueden volver la próxima vez."
   Tab Session Load Failed: "No se pudieron cargar tus pestañas guardadas, así que no se restauraron."
   Tab Session Save Failed: "No se pudieron guardar tus pestañas abiertas, así que es posible que no se restauren la próxima vez."
@@ -302,6 +319,7 @@ Subscriptions:
     Follow Settings: "Ajustes de seguimiento"
     Play Live Streams Automatically: Reproducir emisiones en directo automáticamente
     Play Live Streams Automatically Description: "Las reproduce sin sonido en una pestaña en segundo plano mientras OpenTubeX está abierto, incluso desde la bandeja, para que tu cuenta de Twitch conserve sus rachas de visualización."
+  Short: "Suscr."
 Trending:
   Music: Música
   Load Error: No se pudo cargar Tendencias.
@@ -1772,6 +1790,7 @@ Settings:
     Export: "Exportar"
     Import backup formats: "Formatos compatibles: OpenTubeX (.zip), copia de seguridad de NewPipe (.zip)"
     Feeds Skipped: Se omitieron los pódcasts y otras fuentes. Para seguirlos, activa las fuentes RSS en Suscripciones › Fuentes RSS y luego importa el archivo allí.
+    No Matching Channels: "Ningún canal coincide con tu búsqueda"
   Sync Settings:
     Unsupported Sync Data: 'Datos de sincronización cifrados no compatibles o no válidos'
     Incorrect Privacy Passphrase: 'Frase de contraseña de privacidad incorrecta o datos de sincronización dañados'
@@ -1974,6 +1993,7 @@ Settings:
     Delete Single Sign-On Account Hint: 'Se abrirá tu navegador para que confirmes la eliminación con tu proveedor de inicio de sesión.'
     Syncing search history: Sincronizando el historial de búsqueda…
     Syncing pinned comments: Sincronizando los comentarios fijados…
+    Comparison Code Check: "Comprueba que el otro dispositivo muestre el mismo código de comparación. Aprueba solo si coincide."
   Proxy Settings:
     IP Block Recovery Script Path: Script de recuperación del bloqueo de IP
     Running IP block recovery script: Ejecutando script de recuperación tras un bloqueo de IP
@@ -2270,6 +2290,8 @@ Channel:
     Incorrect: "Incorrecto"
     Post Load Error: No se ha podido cargar la publicación.
     Search Posts: Buscar publicaciones
+    Poll: "Encuesta"
+    Quiz: "Cuestionario"
   Shows:
     Shows: Programas
     This channel does not currently have any shows: Este canal no tiene actualmente ningún programa
@@ -2282,6 +2304,7 @@ Channel:
       Most Videos: Más vídeos
       Fewest Videos: Menos vídeos
   Channel tabs: "Pestañas del canal"
+  Followers: "seguidores"
 Video:
   History could not be updated: "No se ha podido actualizar tu historial."
   Stream Uptime: Tiempo en directo
@@ -2634,6 +2657,8 @@ Video:
       Note at {time}: Nota en {time}
       Note: Nota
     Hide Video: Ocultar vídeo
+    Cast Empty: "Aún no hay dispositivos en la lista. Actualiza para buscar en tu red."
+    Cast No Devices Found: "No se encontraron dispositivos. Actualiza para buscar de nuevo."
   External Media:
     Open Local Network Link: "¿Abrir {url}? Este enlace apunta a este ordenador o a tu red local."
     Dislikes: "No me gusta | No me gusta | No me gusta"

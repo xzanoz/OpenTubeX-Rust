@@ -84,6 +84,23 @@ Global:
   Retry: "重试"
   Unknown date: "未知日期"
   Yesterday: "昨天"
+  Cancel: "取消"
+  Close Tab: "关闭标签页 {title}"
+  Main navigation: "主"
+  More: "更多"
+  Removed videos: "已移除的视频"
+  Skip to main content: "跳到主要内容"
+  Storage Changed In Another Tab: "此应用已在另一个标签页中更改。重新加载以保留该状态；此处的更改不会被保存。"
+  Storage Full Minimal: "存储空间已满：已删除历史记录和订阅源缓存以保存您的设置。"
+  Storage Full Trimmed: "存储空间已满：已裁剪较旧的历史记录以保存您的设置。"
+  Storage Save Failed: "无法保存您的更改（存储空间已满或被阻止）。"
+  Tab Channel: "频道 {id}"
+  Tab Playlist: "播放列表 {id}"
+  Tab Post: "帖子 {id}"
+  Tab Search: "搜索：{query}"
+  Tab Watch: "观看 {id}"
+  Untitled: "无标题"
+  Views: "次观看"
   Tab Session Clear Failed: "无法清除你保存的标签页，因此它们下次可能会再次出现。"
   Tab Session Load Failed: "无法加载你保存的标签页，因此它们未被恢复。"
   Tab Session Save Failed: "无法保存你打开的标签页，因此它们下次可能不会被恢复。"
@@ -361,6 +378,7 @@ Subscriptions:
     Follow Settings: "关注设置"
     Play Live Streams Automatically: 自动播放直播
     Play Live Streams Automatically Description: "OpenTubeX 运行期间（包括在托盘中时），在后台标签页中静音播放，让你的 Twitch 账号保持观看连续记录。"
+  Short: "订阅"
 Trending:
   Music: 音乐
   Load Error: 无法加载热门内容。
@@ -1824,6 +1842,7 @@ Settings:
     Export: "导出"
     Import backup formats: 支持的格式：OpenTubeX (.zip)、NewPipe 备份 (.zip)
     Feeds Skipped: 已跳过播客和其他订阅源。如需关注它们，请在“订阅 › RSS 订阅源”中开启 RSS 订阅源，然后在那里导入此文件。
+    No Matching Channels: "没有频道与您的搜索匹配"
   Sync Settings:
     Unsupported Sync Data: '不支持或无效的加密同步数据'
     Incorrect Privacy Passphrase: '隐私口令不正确或同步数据已损坏'
@@ -2026,6 +2045,7 @@ Settings:
     Delete Single Sign-On Account Hint: '浏览器将打开，以便你在登录提供方处确认删除。'
     Syncing search history: 正在同步搜索记录…
     Syncing pinned comments: 正在同步已置顶的评论…
+    Comparison Code Check: "检查其他设备是否显示相同的比较代码。仅当一致时才批准。"
   Proxy Settings:
     IP Block Recovery Script Path: IP 封禁恢复脚本
     Running IP block recovery script: 正在运行 IP 封锁恢复脚本
@@ -2317,6 +2337,8 @@ Channel:
     Incorrect: "错误"
     Post Load Error: 无法加载该帖子。
     Search Posts: 搜索帖子
+    Poll: "投票"
+    Quiz: "测验"
   Show refresh errors: "显示刷新错误"
   Track removed videos: 跟踪已移除的视频
   Tab Load Error: 无法加载此标签页。
@@ -2326,6 +2348,7 @@ Channel:
       Most Videos: 视频最多
       Fewest Videos: 视频最少
   Channel tabs: "频道标签页"
+  Followers: "关注者"
 Video:
   History could not be updated: "无法更新你的历史记录。"
   Stream Uptime: 直播时长
@@ -2676,6 +2699,8 @@ Video:
       Note at {time}: '{time} 的笔记'
       Note: 笔记
     Hide Video: 隐藏视频
+    Cast Empty: "尚未列出任何设备。刷新以搜索您的网络。"
+    Cast No Devices Found: "未找到设备。刷新以再次搜索。"
   External Media:
     Open Local Network Link: "要打开 {url} 吗？此链接指向这台电脑或你的本地网络。"
     Dislikes: "点踩"

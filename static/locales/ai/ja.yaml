@@ -84,6 +84,23 @@ Global:
   Retry: "再試行"
   Unknown date: "不明な日付"
   Yesterday: "昨日"
+  Cancel: "キャンセル"
+  Close Tab: "タブ {title} を閉じる"
+  Main navigation: "メイン"
+  More: "もっと見る"
+  Removed videos: "消えた動画"
+  Skip to main content: "メインコンテンツへスキップ"
+  Storage Changed In Another Tab: "このアプリは別のタブで変更されました。その状態を保持するには再読み込みしてください。ここでの変更は保存されません。"
+  Storage Full Minimal: "ストレージがいっぱいです。設定を保存するため、履歴とフィードのキャッシュが削除されました。"
+  Storage Full Trimmed: "ストレージがいっぱいです。設定を保存するため、古い履歴が切り捨てられました。"
+  Storage Save Failed: "変更を保存できませんでした（ストレージがいっぱいかブロックされています）。"
+  Tab Channel: "チャンネル {id}"
+  Tab Playlist: "再生リスト {id}"
+  Tab Post: "投稿 {id}"
+  Tab Search: "検索: {query}"
+  Tab Watch: "視聴 {id}"
+  Untitled: "無題"
+  Views: "回視聴"
   Tab Session Clear Failed: "保存されたタブを消去できなかったため、次回また表示される可能性があります。"
   Tab Session Load Failed: "保存されたタブを読み込めなかったため、復元されませんでした。"
   Tab Session Save Failed: "開いているタブを保存できなかったため、次回復元されない可能性があります。"
@@ -361,6 +378,7 @@ Subscriptions:
     Follow Settings: "フォローの設定"
     Play Live Streams Automatically: ライブ配信を自動再生
     Play Live Streams Automatically Description: "OpenTubeX の実行中はトレイにあるときも、バックグラウンドのタブで音を出さずに再生し、Twitch アカウントの視聴ストリークを維持します。"
+  Short: "登録"
 Trending:
   Music: 音楽
   Load Error: トレンドを読み込めませんでした。
@@ -1824,6 +1842,7 @@ Settings:
     Export: "エクスポート"
     Import backup formats: "対応形式: OpenTubeX（.zip）、NewPipeバックアップ（.zip）"
     Feeds Skipped: ポッドキャストやその他のフィードはスキップされました。フォローするには、「登録チャンネル › RSS フィード」で RSS フィードをオンにしてから、そこでファイルをインポートしてください。
+    No Matching Channels: "検索に一致するチャンネルがありません"
   Sync Settings:
     Unsupported Sync Data: 'サポートされていないか無効な暗号化同期データです'
     Incorrect Privacy Passphrase: 'プライバシーパスフレーズが正しくないか、同期データが破損しています'
@@ -2026,6 +2045,7 @@ Settings:
     Delete Single Sign-On Account Hint: 'ブラウザーが開き、ログインプロバイダーで削除を確認できます。'
     Syncing search history: 検索履歴を同期しています…
     Syncing pinned comments: 固定したコメントを同期しています…
+    Comparison Code Check: "他のデバイスに同じ比較コードが表示されていることを確認してください。一致する場合のみ承認してください。"
   Proxy Settings:
     IP Block Recovery Script Path: IPブロック復旧スクリプト
     Running IP block recovery script: IPブロック復旧スクリプトを実行中
@@ -2317,6 +2337,8 @@ Channel:
     Incorrect: "不正解"
     Post Load Error: 投稿を読み込めませんでした。
     Search Posts: 投稿を検索
+    Poll: "アンケート"
+    Quiz: "クイズ"
   Show refresh errors: "更新エラーを表示"
   Track removed videos: 消えた動画を追跡
   Tab Load Error: このタブを読み込めませんでした。
@@ -2326,6 +2348,7 @@ Channel:
       Most Videos: 動画が多い順
       Fewest Videos: 動画が少ない順
   Channel tabs: "チャンネルタブ"
+  Followers: "フォロワー"
 Video:
   History could not be updated: "履歴を更新できませんでした。"
   Stream Uptime: 配信時間
@@ -2676,6 +2699,8 @@ Video:
       Note at {time}: '{time} のメモ'
       Note: メモ
     Hide Video: 動画を非表示
+    Cast Empty: "デバイスはまだ一覧にありません。更新してネットワークを検索してください。"
+    Cast No Devices Found: "デバイスが見つかりません。更新して再検索してください。"
   External Media:
     Open Local Network Link: "{url} を開きますか？このリンクはこのコンピューターまたはローカルネットワークを指しています。"
     Dislikes: "低評価"

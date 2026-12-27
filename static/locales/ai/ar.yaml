@@ -84,6 +84,23 @@ Global:
   Retry: "إعادة المحاولة"
   Unknown date: "تاريخ غير معروف"
   Yesterday: "أمس"
+  Cancel: "إلغاء"
+  Close Tab: "إغلاق علامة التبويب {title}"
+  Main navigation: "الرئيسية"
+  More: "المزيد"
+  Removed videos: "الفيديوهات المُزالة"
+  Skip to main content: "تخطَّ إلى المحتوى الرئيسي"
+  Storage Changed In Another Tab: "تغيّر هذا التطبيق في علامة تبويب أخرى. أعد التحميل للاحتفاظ بتلك الحالة؛ لا يتم حفظ التغييرات هنا."
+  Storage Full Minimal: "التخزين ممتلئ: تم حذف السجل وذاكرة التخزين المؤقت للخلاصة لحفظ إعداداتك."
+  Storage Full Trimmed: "التخزين ممتلئ: تم تقليص السجل الأقدم لحفظ إعداداتك."
+  Storage Save Failed: "تعذّر حفظ تغييراتك (التخزين ممتلئ أو محظور)."
+  Tab Channel: "القناة {id}"
+  Tab Playlist: "قائمة التشغيل {id}"
+  Tab Post: "المنشور {id}"
+  Tab Search: "بحث: {query}"
+  Tab Watch: "مشاهدة {id}"
+  Untitled: "بدون عنوان"
+  Views: "مشاهدات"
   Tab Session Clear Failed: "تعذّر مسح علامات التبويب المحفوظة لديك، لذا قد تعود في المرة المقبلة."
   Tab Session Load Failed: "تعذّر تحميل علامات التبويب المحفوظة لديك، لذا لم تتم استعادتها."
   Tab Session Save Failed: "تعذّر حفظ علامات التبويب المفتوحة لديك، لذا قد لا تتم استعادتها في المرة المقبلة."
@@ -363,6 +380,7 @@ Subscriptions:
     Follow Settings: "إعدادات المتابعة"
     Play Live Streams Automatically: تشغيل البث المباشر تلقائيًا
     Play Live Streams Automatically Description: "يشغّلها دون صوت في علامة تبويب في الخلفية أثناء تشغيل OpenTubeX، حتى من علبة النظام، ليحافظ حسابك على Twitch على سلاسل المشاهدة."
+  Short: "اشتراكات"
 Trending:
   Music: موسيقى
   Load Error: تعذر تحميل العناصر الشائعة.
@@ -1848,6 +1866,7 @@ Settings:
     Export: "تصدير"
     Import backup formats: "التنسيقات المدعومة: OpenTubeX (.zip)، النسخ الاحتياطي NewPipe (.zip)"
     Feeds Skipped: تم تخطي البودكاست والخلاصات الأخرى. لمتابعتها، فعّل خلاصات RSS من الاشتراكات › خلاصات RSS، ثم استورد الملف هناك.
+    No Matching Channels: "لا توجد قنوات تطابق بحثك"
   Sync Settings:
     Unsupported Sync Data: 'بيانات مزامنة مشفرة غير مدعومة أو غير صالحة'
     Incorrect Privacy Passphrase: 'عبارة مرور الخصوصية غير صحيحة أو بيانات المزامنة تالفة'
@@ -2050,6 +2069,7 @@ Settings:
     Delete Single Sign-On Account Hint: 'سيفتح متصفحك لتتمكن من تأكيد الحذف لدى مزوّد تسجيل الدخول.'
     Syncing search history: جارٍ مزامنة سجل البحث…
     Syncing pinned comments: جارٍ مزامنة التعليقات المثبتة…
+    Comparison Code Check: "تحقق من أن الجهاز الآخر يعرض رمز المقارنة نفسه. وافق فقط إذا كان متطابقًا."
   Proxy Settings:
     IP Block Recovery Script Path: برنامج استعادة حظر عنوان IP
     Running IP block recovery script: تشغيل البرنامج النصي لاسترداد كتلة IP
@@ -2355,6 +2375,8 @@ Channel:
     Incorrect: "خطأ"
     Post Load Error: تعذّر تحميل المنشور.
     Search Posts: البحث في المنشورات
+    Poll: "استطلاع"
+    Quiz: "اختبار"
   Shows:
     Shows: العروض
     This channel does not currently have any shows: هذه القناة لا تحتوي حاليًا على أي عروض
@@ -2367,6 +2389,7 @@ Channel:
       Most Videos: الأكثر فيديوهات
       Fewest Videos: الأقل فيديوهات
   Channel tabs: "علامات تبويب القناة"
+  Followers: "متابعون"
 Video:
   History could not be updated: "تعذّر تحديث سجلّك."
   Stream Uptime: مدة البث
@@ -2723,6 +2746,8 @@ Video:
       Note at {time}: ملاحظة عند {time}
       Note: ملاحظة
     Hide Video: إخفاء الفيديو
+    Cast Empty: "لا توجد أجهزة مدرجة بعد. حدّث للبحث في شبكتك."
+    Cast No Devices Found: "لم يُعثر على أجهزة. حدّث للبحث مرة أخرى."
   Station: محطة
   Playlist:
     Unavailable videos are hidden: تم إخفاء {count} من مقاطع الفيديو غير المتاحة | تم إخفاء فيديو واحد غير متاح | تم إخفاء {count} من مقاطع الفيديو غير المتاحة | تم إخفاء {count} من مقاطع الفيديو غير المتاحة | تم إخفاء {count} من مقاطع الفيديو غير المتاحة | تم إخفاء {count} من مقاطع الفيديو غير المتاحة

@@ -86,6 +86,23 @@ Global:
   Retry: "Prøv igen"
   Unknown date: "Ukendt dato"
   Yesterday: "I går"
+  Cancel: "Annuller"
+  Close Tab: "Luk fanen {title}"
+  Main navigation: "Hoved"
+  More: "Mere"
+  Removed videos: "Fjernede videoer"
+  Skip to main content: "Spring til hovedindhold"
+  Storage Changed In Another Tab: "Denne app ændrede sig i en anden fane. Genindlæs for at beholde den tilstand; ændringer her gemmes ikke."
+  Storage Full Minimal: "Lageret er fuldt: historik og feedcache blev fjernet for at gemme dine indstillinger."
+  Storage Full Trimmed: "Lageret er fuldt: ældre historik blev beskåret for at gemme dine indstillinger."
+  Storage Save Failed: "Dine ændringer kunne ikke gemmes (lager fuldt eller blokeret)."
+  Tab Channel: "Kanal {id}"
+  Tab Playlist: "Playliste {id}"
+  Tab Post: "Opslag {id}"
+  Tab Search: "Søg: {query}"
+  Tab Watch: "Se {id}"
+  Untitled: "Uden titel"
+  Views: "visninger"
   Tab Session Clear Failed: "Dine gemte faner kunne ikke ryddes, så de kan komme tilbage næste gang."
   Tab Session Load Failed: "Dine gemte faner kunne ikke indlæses, så de blev ikke gendannet."
   Tab Session Save Failed: "Dine åbne faner kunne ikke gemmes, så de bliver måske ikke gendannet næste gang."
@@ -365,6 +382,7 @@ Subscriptions:
     Follow Settings: "Indstillinger for følgning"
     Play Live Streams Automatically: Afspil livestreams automatisk
     Play Live Streams Automatically Description: "Afspiller dem lydløst i en baggrundsfane, mens OpenTubeX kører, også fra systembakken, så din Twitch-konto bevarer sine visningsstreaks."
+  Short: "Abonn."
 Trending:
   Music: Musik
   Load Error: Populært indhold kunne ikke indlæses.
@@ -1868,6 +1886,7 @@ Settings:
     Export: "Eksportér"
     Import backup formats: "Understøttede formater: OpenTubeX (.zip), NewPipe-sikkerhedskopi (.zip)"
     Feeds Skipped: Podcasts og andre feeds blev sprunget over. Slå RSS-feeds til under Abonnementer › RSS-feeds, og importér derefter filen der for at følge dem.
+    No Matching Channels: "Ingen kanaler matcher din søgning"
   Sync Settings:
     Unsupported Sync Data: 'Ikke-understøttede eller ugyldige krypterede synkroniseringsdata'
     Incorrect Privacy Passphrase: 'Forkert adgangssætning til beskyttelse af personlige oplysninger eller beskadigede synkroniseringsdata'
@@ -2070,6 +2089,7 @@ Settings:
     Delete Single Sign-On Account Hint: 'Din browser åbnes, så du kan bekræfte sletningen hos din login-udbyder.'
     Syncing search history: Synkroniserer søgehistorik…
     Syncing pinned comments: Synkroniserer fastgjorte kommentarer…
+    Comparison Code Check: "Kontrollér, at den anden enhed viser den samme sammenligningskode. Godkend kun, hvis den matcher."
   Proxy Settings:
     Proxy Username: Proxybrugernavn
     Proxy Password: Proxyadgangskode
@@ -2381,6 +2401,8 @@ Channel:
     Incorrect: "Forkert"
     Post Load Error: Opslaget kunne ikke indlæses.
     Search Posts: Søg i opslag
+    Poll: "Afstemning"
+    Quiz: "Quiz"
   Shows:
     Shows: Serier
     This channel does not currently have any shows: Denne kanal har i øjeblikket ingen serier
@@ -2393,6 +2415,7 @@ Channel:
       Most Videos: Flest videoer
       Fewest Videos: Færrest videoer
   Channel tabs: "Kanalsider"
+  Followers: "følgere"
 Video:
   History could not be updated: "Din historik kunne ikke opdateres."
   Stream Uptime: Sendetid
@@ -2752,6 +2775,8 @@ Video:
       Note at {time}: Note ved {time}
       Note: Note
     Hide Video: Skjul video
+    Cast Empty: "Ingen enheder på listen endnu. Opdater for at søge på dit netværk."
+    Cast No Devices Found: "Ingen enheder fundet. Opdater for at søge igen."
   Watch:
     'Remaining preroll-ad time: {remindingTimeSeconds}s': 'Resterende tid for preroll-annonce: {remindingTimeSeconds}s'
     'Remaining SABR backoff time: {remindingTimeSeconds}s': 'Resterende SABR-ventetid: {remindingTimeSeconds}s'

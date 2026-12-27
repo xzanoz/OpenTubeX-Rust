@@ -84,6 +84,23 @@ Global:
   Retry: "Yritä uudelleen"
   Unknown date: "Tuntematon päivämäärä"
   Yesterday: "Eilen"
+  Cancel: "Peruuta"
+  Close Tab: "Sulje välilehti {title}"
+  Main navigation: "Pää"
+  More: "Lisää"
+  Removed videos: "Kadonneet videot"
+  Skip to main content: "Siirry pääsisältöön"
+  Storage Changed In Another Tab: "Tämä sovellus muuttui toisessa välilehdessä. Lataa uudelleen säilyttääksesi kyseisen tilan; täällä tehtyjä muutoksia ei tallenneta."
+  Storage Full Minimal: "Tallennustila on täynnä: historia ja syötteen välimuisti poistettiin asetusten tallentamiseksi."
+  Storage Full Trimmed: "Tallennustila on täynnä: vanhempaa historiaa karsittiin asetusten tallentamiseksi."
+  Storage Save Failed: "Muutoksia ei voitu tallentaa (tallennustila täynnä tai estetty)."
+  Tab Channel: "Kanava {id}"
+  Tab Playlist: "Soittolista {id}"
+  Tab Post: "Postaus {id}"
+  Tab Search: "Hae: {query}"
+  Tab Watch: "Katso {id}"
+  Untitled: "Nimetön"
+  Views: "katselukertaa"
   Tab Session Clear Failed: "Tallennettuja välilehtiäsi ei voitu tyhjentää, joten ne saattavat palata ensi kerralla."
   Tab Session Load Failed: "Tallennettuja välilehtiäsi ei voitu ladata, joten niitä ei palautettu."
   Tab Session Save Failed: "Avoimia välilehtiäsi ei voitu tallentaa, joten niitä ei ehkä palauteta ensi kerralla."
@@ -361,6 +378,7 @@ Subscriptions:
     Follow Settings: "Seuraamisen asetukset"
     Play Live Streams Automatically: Toista suoratoistot automaattisesti
     Play Live Streams Automatically Description: "Toistaa ne äänettömästi taustavälilehdellä, kun OpenTubeX on käynnissä, myös ilmaisinalueelta, jotta Twitch-tilisi säilyttää katseluputkensa."
+  Short: "Tilaukset"
 Trending:
   Music: Musiikki
   Load Error: Nousussa olevia videoita ei voitu ladata.
@@ -1826,6 +1844,7 @@ Settings:
     Export: "Vie"
     Import backup formats: "Tuetut muodot: OpenTubeX (.zip), NewPipe-varmuuskopio (.zip)"
     Feeds Skipped: Podcastit ja muut syötteet ohitettiin. Seuraa niitä ottamalla RSS-syötteet käyttöön kohdassa Tilaukset › RSS-syötteet ja tuomalla tiedosto siellä.
+    No Matching Channels: "Yksikään kanava ei vastaa hakuasi"
   Sync Settings:
     Unsupported Sync Data: 'Ei-tuettuja tai virheellisiä salattuja synkronointitietoja'
     Incorrect Privacy Passphrase: 'Väärä tietosuojan tunnuslause tai vioittuneet synkronointitiedot'
@@ -2028,6 +2047,7 @@ Settings:
     Delete Single Sign-On Account Hint: 'Selain avautuu, jotta voit vahvistaa poiston kirjautumispalvelussasi.'
     Syncing search history: Synkronoidaan hakuhistoriaa…
     Syncing pinned comments: Synkronoidaan kiinnitettyjä kommentteja…
+    Comparison Code Check: "Tarkista, että toinen laite näyttää saman vertailukoodin. Hyväksy vain, jos se täsmää."
   Proxy Settings:
     IP Block Recovery Script Path: IP-eston palautusskripti
     Running IP block recovery script: Suoritetaan IP-eston palautuskomentosarjaa
@@ -2320,6 +2340,8 @@ Channel:
     Incorrect: "Väärin"
     Post Load Error: Julkaisua ei voitu ladata.
     Search Posts: Hae julkaisuista
+    Poll: "Kysely"
+    Quiz: "Tietovisa"
   Shows:
     Shows: Ohjelmat
     This channel does not currently have any shows: Tällä kanavalla ei ole tällä hetkellä ohjelmia
@@ -2332,6 +2354,7 @@ Channel:
       Most Videos: Eniten videoita
       Fewest Videos: Vähiten videoita
   Channel tabs: "Kanavan välilehdet"
+  Followers: "seuraajaa"
 Video:
   History could not be updated: "Historiaasi ei voitu päivittää."
   Stream Uptime: Lähetysaika
@@ -2684,6 +2707,8 @@ Video:
       Note at {time}: Muistiinpano kohdassa {time}
       Note: Muistiinpano
     Hide Video: Piilota video
+    Cast Empty: "Luettelossa ei ole vielä laitteita. Päivitä hakeaksesi verkostasi."
+    Cast No Devices Found: "Laitteita ei löytynyt. Päivitä hakeaksesi uudelleen."
   Station: Asema
   External Media:
     Open Local Network Link: "Avataanko {url}? Tämä linkki osoittaa tähän tietokoneeseen tai lähiverkkoosi."

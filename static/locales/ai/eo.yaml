@@ -111,6 +111,23 @@ Global:
   Retry: "Reprovi"
   Unknown date: "Nekonata dato"
   Yesterday: "Hieraŭ"
+  Cancel: "Nuligi"
+  Close Tab: "Fermi langeton {title}"
+  Main navigation: "Ĉefa"
+  More: "Pli"
+  Removed videos: "Forigitaj videaĵoj"
+  Skip to main content: "Salti al ĉefa enhavo"
+  Storage Changed In Another Tab: "Ĉi tiu aplikaĵo ŝanĝiĝis en alia langeto. Reŝargu por konservi tiun staton; ŝanĝoj ĉi tie ne estas konservataj."
+  Storage Full Minimal: "Konservejo estas plena: historio kaj flua kaŝmemoro estis forigitaj por konservi viajn agordojn."
+  Storage Full Trimmed: "Konservejo estas plena: pli malnova historio estis tranĉita por konservi viajn agordojn."
+  Storage Save Failed: "Viaj ŝanĝoj ne povis esti konservitaj (konservejo plena aŭ blokita)."
+  Tab Channel: "Kanalo {id}"
+  Tab Playlist: "Ludlisto {id}"
+  Tab Post: "Afiŝo {id}"
+  Tab Search: "Serĉi: {query}"
+  Tab Watch: "Rigardi {id}"
+  Untitled: "Sentitola"
+  Views: "rigardoj"
   Tab Session Clear Failed: "Viaj konservitaj langetoj ne povis esti forigitaj, do ili povas reveni venontfoje."
   Tab Session Load Failed: "Viaj konservitaj langetoj ne povis esti ŝargitaj, do ili ne estis restarigitaj."
   Tab Session Save Failed: "Viaj malfermitaj langetoj ne povis esti konservitaj, do ili eble ne estos restarigitaj venontfoje."
@@ -405,6 +422,7 @@ Subscriptions:
     Follow Settings: "Agordoj pri sekvado"
     Play Live Streams Automatically: Aŭtomate ludi rektajn elsendojn
     Play Live Streams Automatically Description: "Ludas ilin silente en fona langeto dum OpenTubeX funkcias, ankaŭ el la sistempleto, por ke via Twitch-konto konservu siajn spektoseriojn."
+  Short: "Abonoj"
 Channels:
   Load More Channels: Ŝargi pli da kanaloj
   Activity: Aktiveco
@@ -1908,6 +1926,7 @@ Settings:
     Export: "Eksporti"
     Import backup formats: "Subtenataj formoj: OpenTubeX (.zip), savkopio de NewPipe (.zip)"
     Feeds Skipped: Podkastoj kaj aliaj fluoj estis preterlasitaj. Por sekvi ilin, ŝaltu RSS-fluojn en Abonoj › RSS-fluoj, kaj poste importu la dosieron tie.
+    No Matching Channels: "Neniuj kanaloj kongruas kun via serĉo"
   Sync Settings:
     Unsupported Sync Data: 'Nesubtenataj aŭ nevalidaj ĉifritaj sinkronigaj datumoj'
     Incorrect Privacy Passphrase: 'Malĝusta privateca pasfrazo aŭ difektitaj sinkronigaj datumoj'
@@ -2110,6 +2129,7 @@ Settings:
     Delete Single Sign-On Account Hint: 'Via retumilo malfermiĝos, por ke vi konfirmu la forigon ĉe via ensaluta provizanto.'
     Syncing search history: Sinkronigado de serĉhistorio…
     Syncing pinned comments: Sinkronigado de alpinglitaj komentoj…
+    Comparison Code Check: "Kontrolu, ke la alia aparato montras la saman komparan kodon. Aprobu nur se ĝi kongruas."
   Proxy Settings:
     IP Block Recovery Script Path: Skripto por restariĝo post IP-bloko
     Running IP block recovery script: Rulado de skripto por restariĝo post IP-bloko
@@ -2405,6 +2425,8 @@ Channel:
     Incorrect: "Malĝuste"
     Post Load Error: La afiŝo ne povis esti ŝargita.
     Search Posts: Serĉi afiŝojn
+    Poll: "Enketo"
+    Quiz: "Kvizoj"
   Show refresh errors: "Montri erarojn de aktualigo"
   Track removed videos: Spuri forigitajn videaĵojn
   Tab Load Error: Ĉi tiu langeto ne povis esti ŝargita.
@@ -2414,6 +2436,7 @@ Channel:
       Most Videos: Plej multaj videaĵoj
       Fewest Videos: Plej malmultaj videaĵoj
   Channel tabs: "Kanalaj langetoj"
+  Followers: "sekvantoj"
 Video:
   History could not be updated: "Via historio ne povis esti ĝisdatigita."
   Stream Uptime: Daŭro de elsendo
@@ -2801,6 +2824,8 @@ Video:
       Note at {time}: Noto je {time}
       Note: Noto
     Hide Video: Kaŝi videon
+    Cast Empty: "Ankoraŭ neniuj aparatoj listigitaj. Aktualigu por serĉi vian reton."
+    Cast No Devices Found: "Neniuj aparatoj trovitaj. Aktualigu por serĉi denove."
   Info panel source: 'Fonto: {source}'
   External Player:
     LaunchFailedTemplate: Ne eblis lanĉi {externalPlayer}. Kontrolu, ke ĝi estas instalita, aŭ agordu la vojon al ĝia plenumebla dosiero en la agordoj de ekstera ludilo.

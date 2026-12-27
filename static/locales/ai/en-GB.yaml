@@ -83,6 +83,23 @@ Global:
   Retry: "Retry"
   Unknown date: "Unknown date"
   Yesterday: "Yesterday"
+  Cancel: "Cancel"
+  Close Tab: "Close tab {title}"
+  Main navigation: "Main"
+  More: "More"
+  Removed videos: "Removed videos"
+  Skip to main content: "Skip to main content"
+  Storage Changed In Another Tab: "This app changed in another tab. Reload to keep that state; changes here are not being saved."
+  Storage Full Minimal: "Storage is full: history and feed cache were dropped to save your settings."
+  Storage Full Trimmed: "Storage is full: older history was trimmed to save your settings."
+  Storage Save Failed: "Your changes could not be saved (storage full or blocked)."
+  Tab Channel: "Channel {id}"
+  Tab Playlist: "Playlist {id}"
+  Tab Post: "Post {id}"
+  Tab Search: "Search: {query}"
+  Tab Watch: "Watch {id}"
+  Untitled: "Untitled"
+  Views: "views"
   Tab Session Clear Failed: "Your saved tabs could not be cleared, so they may come back next time."
   Tab Session Load Failed: "Your saved tabs could not be loaded, so they were not restored."
   Tab Session Save Failed: "Your open tabs could not be saved, so they may not be restored next time."
@@ -360,6 +377,7 @@ Subscriptions:
     Follow Settings: "Follow settings"
     Play Live Streams Automatically: Play live streams automatically
     Play Live Streams Automatically Description: "Plays them silently in a background tab while OpenTubeX runs, also from the tray, so your Twitch account keeps its watch streaks."
+  Short: "Subs"
 Trending:
   Music: Music
   Load Error: Trending could not be loaded.
@@ -1761,6 +1779,7 @@ Settings:
     Export: "Export"
     Import backup formats: "Supported formats: OpenTubeX (.zip), NewPipe backup (.zip)"
     Feeds Skipped: Podcasts and other feeds were skipped. To follow them, turn on RSS feeds under Subscriptions › RSS feeds, then import the file there.
+    No Matching Channels: "No channels match your search"
   Sync Settings:
     Unsupported Sync Data: 'Unsupported or invalid encrypted sync data'
     Incorrect Privacy Passphrase: 'Incorrect privacy passphrase or corrupted sync data'
@@ -1963,6 +1982,7 @@ Settings:
     Delete Single Sign-On Account Hint: 'Your browser opens so that you can confirm the deletion with your sign-in provider.'
     Syncing search history: Syncing search history…
     Syncing pinned comments: Syncing pinned comments…
+    Comparison Code Check: "Check that the other device shows the same comparison code. Approve only if it matches."
   Proxy Settings:
     IP Block Recovery Script Path: IP block recovery script
     Running IP block recovery script: Running IP block recovery script
@@ -2195,6 +2215,8 @@ Channel:
     Incorrect: "Incorrect"
     Post Load Error: The post could not be loaded.
     Search Posts: Search Posts
+    Poll: "Poll"
+    Quiz: "Quiz"
   Show refresh errors: "Show refresh errors"
   Track removed videos: Track removed videos
   Tab Load Error: This tab could not be loaded.
@@ -2204,6 +2226,7 @@ Channel:
       Most Videos: Most Videos
       Fewest Videos: Fewest Videos
   Channel tabs: "Channel tabs"
+  Followers: "followers"
 Video:
   History could not be updated: "Your history could not be updated."
   Stream Uptime: Uptime
@@ -2550,6 +2573,8 @@ Video:
       Note at {time}: Note at {time}
       Note: Note
     Hide Video: Hide Video
+    Cast Empty: "No devices listed yet. Refresh to search your network."
+    Cast No Devices Found: "No devices found. Refresh to search again."
   Station: Station
   Playlist:
     Unavailable videos are hidden: 1 unavailable video is hidden | {count} unavailable videos are hidden

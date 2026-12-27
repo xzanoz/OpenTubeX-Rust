@@ -84,6 +84,23 @@ Global:
   Retry: "Riprova"
   Unknown date: "Data sconosciuta"
   Yesterday: "Ieri"
+  Cancel: "Annulla"
+  Close Tab: "Chiudi scheda {title}"
+  Main navigation: "Principale"
+  More: "Altro"
+  Removed videos: "Video rimossi"
+  Skip to main content: "Vai al contenuto principale"
+  Storage Changed In Another Tab: "Questa app è cambiata in un'altra scheda. Ricaricala per mantenere quello stato; le modifiche qui non vengono salvate."
+  Storage Full Minimal: "Lo spazio di archiviazione è pieno: cronologia e cache del feed sono state eliminate per salvare le tue impostazioni."
+  Storage Full Trimmed: "Lo spazio di archiviazione è pieno: la cronologia più vecchia è stata ridotta per salvare le tue impostazioni."
+  Storage Save Failed: "Non è stato possibile salvare le modifiche (archiviazione piena o bloccata)."
+  Tab Channel: "Canale {id}"
+  Tab Playlist: "Playlist {id}"
+  Tab Post: "Post {id}"
+  Tab Search: "Cerca: {query}"
+  Tab Watch: "Guarda {id}"
+  Untitled: "Senza titolo"
+  Views: "visualizzazioni"
   Tab Session Clear Failed: "Non è stato possibile cancellare le tue schede salvate, quindi potrebbero ricomparire la prossima volta."
   Tab Session Load Failed: "Non è stato possibile caricare le tue schede salvate, quindi non sono state ripristinate."
   Tab Session Save Failed: "Non è stato possibile salvare le tue schede aperte, quindi potrebbero non essere ripristinate la prossima volta."
@@ -361,6 +378,7 @@ Subscriptions:
     Follow Settings: "Impostazioni di follow"
     Play Live Streams Automatically: Riproduci automaticamente le dirette
     Play Live Streams Automatically Description: "Le riproduce senza audio in una scheda in background mentre OpenTubeX è in esecuzione, anche dall'area di notifica, così il tuo account Twitch mantiene le sue serie di visione."
+  Short: "Iscrizioni"
 Trending:
   Music: Musica
   Load Error: Impossibile caricare le tendenze.
@@ -1824,6 +1842,7 @@ Settings:
     Export: "Esporta"
     Import backup formats: "Formati supportati: OpenTubeX (.zip), backup di NewPipe (.zip)"
     Feeds Skipped: I podcast e gli altri feed sono stati saltati. Per seguirli, attiva i feed RSS in Iscrizioni › Feed RSS, quindi importa lì il file.
+    No Matching Channels: "Nessun canale corrisponde alla tua ricerca"
   Sync Settings:
     Unsupported Sync Data: 'Dati di sincronizzazione crittografati non supportati o non validi'
     Incorrect Privacy Passphrase: 'Frase segreta per la privacy errata o dati di sincronizzazione danneggiati'
@@ -2026,6 +2045,7 @@ Settings:
     Delete Single Sign-On Account Hint: 'Si aprirà il browser per confermare l''eliminazione con il tuo provider di accesso.'
     Syncing search history: Sincronizzazione della cronologia delle ricerche…
     Syncing pinned comments: Sincronizzazione dei commenti fissati…
+    Comparison Code Check: "Verifica che l'altro dispositivo mostri lo stesso codice di confronto. Approva solo se corrisponde."
   Proxy Settings:
     IP Block Recovery Script Path: Script di recupero dal blocco IP
     Running IP block recovery script: Esecuzione dello script di ripristino dal blocco IP
@@ -2317,6 +2337,8 @@ Channel:
     Incorrect: "Sbagliato"
     Post Load Error: Impossibile caricare il post.
     Search Posts: Cerca nei post
+    Poll: "Sondaggio"
+    Quiz: "Quiz"
   Show refresh errors: "Mostra errori di aggiornamento"
   Track removed videos: Monitora video rimossi
   Tab Load Error: Impossibile caricare questa scheda.
@@ -2326,6 +2348,7 @@ Channel:
       Most Videos: Più video
       Fewest Videos: Meno video
   Channel tabs: "Schede del canale"
+  Followers: "follower"
 Video:
   History could not be updated: "Impossibile aggiornare la cronologia."
   Stream Uptime: Durata della diretta
@@ -2676,6 +2699,8 @@ Video:
       Note at {time}: Nota a {time}
       Note: Nota
     Hide Video: Nascondi video
+    Cast Empty: "Nessun dispositivo ancora elencato. Aggiorna per cercare nella tua rete."
+    Cast No Devices Found: "Nessun dispositivo trovato. Aggiorna per cercare di nuovo."
   External Media:
     Open Local Network Link: "Aprire {url}? Questo link punta a questo computer o alla tua rete locale."
     Dislikes: "Non mi piace | Non mi piace | Non mi piace"

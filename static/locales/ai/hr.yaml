@@ -84,6 +84,23 @@ Global:
   Retry: "Pokušaj ponovno"
   Unknown date: "Nepoznat datum"
   Yesterday: "Jučer"
+  Cancel: "Odustani"
+  Close Tab: "Zatvori karticu {title}"
+  Main navigation: "Glavno"
+  More: "Još"
+  Removed videos: "Uklonjena videa"
+  Skip to main content: "Preskoči na glavni sadržaj"
+  Storage Changed In Another Tab: "Ova se aplikacija promijenila u drugoj kartici. Ponovno učitajte kako biste zadržali to stanje; promjene ovdje se ne spremaju."
+  Storage Full Minimal: "Pohrana je puna: povijest i predmemorija feeda uklonjeni su kako bi se spremile vaše postavke."
+  Storage Full Trimmed: "Pohrana je puna: starija povijest je skraćena kako bi se spremile vaše postavke."
+  Storage Save Failed: "Vaše promjene nije bilo moguće spremiti (pohrana je puna ili blokirana)."
+  Tab Channel: "Kanal {id}"
+  Tab Playlist: "Zbirka {id}"
+  Tab Post: "Objava {id}"
+  Tab Search: "Pretraži: {query}"
+  Tab Watch: "Gledaj {id}"
+  Untitled: "Bez naslova"
+  Views: "prikaza"
   Tab Session Clear Failed: "Tvoje spremljene kartice nije bilo moguće izbrisati, pa se mogu vratiti sljedeći put."
   Tab Session Load Failed: "Tvoje spremljene kartice nije bilo moguće učitati, pa nisu vraćene."
   Tab Session Save Failed: "Tvoje otvorene kartice nije bilo moguće spremiti, pa se sljedeći put možda neće vratiti."
@@ -363,6 +380,7 @@ Subscriptions:
     Follow Settings: "Postavke praćenja"
     Play Live Streams Automatically: Automatski reproduciraj prijenose uživo
     Play Live Streams Automatically Description: "Reproducira ih bez zvuka u kartici u pozadini dok je OpenTubeX pokrenut, i iz programske trake, kako bi vaš Twitch račun zadržao nizove gledanja."
+  Short: "Pretplate"
 Trending:
   Music: Glazba
   Load Error: Popularni sadržaj nije moguće učitati.
@@ -1830,6 +1848,7 @@ Settings:
     Export: "Izvezi"
     Import backup formats: "Podržani formati: OpenTubeX (.zip), sigurnosna kopija NewPipea (.zip)"
     Feeds Skipped: Podcasti i ostali izvori su preskočeni. Da biste ih pratili, uključite RSS izvore u odjeljku Pretplate › RSS izvori, a zatim ondje uvezite datoteku.
+    No Matching Channels: "Nijedan kanal ne odgovara vašem pretraživanju"
   Sync Settings:
     Unsupported Sync Data: 'Nepodržani ili nevažeći šifrirani podaci sinkronizacije'
     Incorrect Privacy Passphrase: 'Netočna pristupna fraza za privatnost ili oštećeni podaci sinkronizacije'
@@ -2032,6 +2051,7 @@ Settings:
     Delete Single Sign-On Account Hint: 'Otvorit će se preglednik kako biste brisanje potvrdili kod svog pružatelja prijave.'
     Syncing search history: Sinkronizacija povijesti pretraživanja…
     Syncing pinned comments: Sinkronizacija prikvačenih komentara…
+    Comparison Code Check: "Provjerite prikazuje li drugi uređaj isti kod za usporedbu. Odobrite samo ako se podudara."
   Proxy Settings:
     IP Block Recovery Script Path: Skripta za oporavak od blokiranja IP-a
     Running IP block recovery script: Izvršavanje skripte za oporavak nakon blokiranja IP adrese
@@ -2333,6 +2353,8 @@ Channel:
     Incorrect: "Netočno"
     Post Load Error: Objava se nije mogla učitati.
     Search Posts: Pretraži objave
+    Poll: "Anketa"
+    Quiz: "Kviz"
   Shows:
     Shows: Emisije
     This channel does not currently have any shows: Ovaj kanal trenutno nema emisije
@@ -2345,6 +2367,7 @@ Channel:
       Most Videos: Najviše videozapisa
       Fewest Videos: Najmanje videozapisa
   Channel tabs: "Kartice kanala"
+  Followers: "pratitelja"
 Video:
   History could not be updated: "Vašu povijest nije bilo moguće ažurirati."
   Stream Uptime: Trajanje prijenosa
@@ -2704,6 +2727,8 @@ Video:
       Note at {time}: Bilješka u {time}
       Note: Bilješka
     Hide Video: Sakrij videozapis
+    Cast Empty: "Još nema navedenih uređaja. Osvježite za pretraživanje mreže."
+    Cast No Devices Found: "Nisu pronađeni uređaji. Osvježite za ponovno pretraživanje."
   Station: Postaja
   Playlist:
     Unavailable videos are hidden: '{count} nedostupan videozapis je skriven | {count} nedostupna videozapisa su skrivena | {count} nedostupnih videozapisa je skriveno'

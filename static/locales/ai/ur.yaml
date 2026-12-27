@@ -111,6 +111,23 @@ Global:
   Retry: "دوبارہ کوشش کریں"
   Unknown date: "نامعلوم تاریخ"
   Yesterday: "کل"
+  Cancel: "منسوخ کریں"
+  Close Tab: "ٹیب {title} بند کریں"
+  Main navigation: "مرکزی"
+  More: "مزید"
+  Removed videos: "ہٹائی گئی ویڈیوز"
+  Skip to main content: "مرکزی مواد پر جائیں"
+  Storage Changed In Another Tab: "یہ ایپ ایک اور ٹیب میں بدل گئی۔ اس حالت کو برقرار رکھنے کے لیے دوبارہ لوڈ کریں؛ یہاں کی تبدیلیاں محفوظ نہیں ہو رہیں۔"
+  Storage Full Minimal: "اسٹوریج بھر گئی ہے: آپ کی سیٹنگز محفوظ کرنے کے لیے تاریخ اور فیڈ کیش ہٹا دی گئی۔"
+  Storage Full Trimmed: "اسٹوریج بھر گئی ہے: آپ کی سیٹنگز محفوظ کرنے کے لیے پرانی تاریخ مختصر کر دی گئی۔"
+  Storage Save Failed: "آپ کی تبدیلیاں محفوظ نہیں ہو سکیں (اسٹوریج بھر گئی یا مسدود ہے)۔"
+  Tab Channel: "چینل {id}"
+  Tab Playlist: "پلے لسٹ {id}"
+  Tab Post: "پوسٹ {id}"
+  Tab Search: "تلاش: {query}"
+  Tab Watch: "دیکھیں {id}"
+  Untitled: "بلا عنوان"
+  Views: "مشاہدات"
   Tab Session Clear Failed: "آپ کے محفوظ کردہ ٹیبز صاف نہیں ہو سکے، اس لیے وہ اگلی بار واپس آ سکتے ہیں۔"
   Tab Session Load Failed: "آپ کے محفوظ کردہ ٹیبز لوڈ نہیں ہو سکے، اس لیے وہ بحال نہیں ہوئے۔"
   Tab Session Save Failed: "آپ کے کھلے ٹیبز محفوظ نہیں ہو سکے، اس لیے شاید وہ اگلی بار بحال نہ ہوں۔"
@@ -416,6 +433,7 @@ Subscriptions:
     Follow Settings: "فالو کی ترتیبات"
     Play Live Streams Automatically: لائیو اسٹریمز خودکار طور پر چلائیں
     Play Live Streams Automatically Description: "جب تک OpenTubeX چل رہا ہے، سسٹم ٹرے سے بھی، انہیں پس منظر کے ٹیب میں بغیر آواز کے چلاتا ہے تاکہ آپ کا Twitch اکاؤنٹ اپنی دیکھنے کی لڑیاں برقرار رکھے۔"
+  Short: "اشتراکات"
 Channels:
   Load More Channels: مزید چینلز لوڈ کریں
   Activity: سرگرمی
@@ -1945,6 +1963,7 @@ Settings:
     Export: "برآمد کریں"
     Import backup formats: "معاون فارمیٹس: OpenTubeX (.zip)، NewPipe بیک اپ (.zip)"
     Feeds Skipped: پوڈکاسٹس اور دیگر فیڈز چھوڑ دی گئیں۔ انہیں فالو کرنے کے لیے سبسکرپشنز › RSS فیڈز میں RSS فیڈز آن کریں، پھر وہیں فائل درآمد کریں۔
+    No Matching Channels: "آپ کی تلاش سے کوئی چینل میل نہیں کھاتا"
   Sync Settings:
     Unsupported Sync Data: 'غیر معاون یا غلط خفیہ کردہ ہم آہنگی ڈیٹا'
     Incorrect Privacy Passphrase: 'رازداری کا پاس فریز غلط ہے یا ہم آہنگی کا ڈیٹا خراب ہے'
@@ -2147,6 +2166,7 @@ Settings:
     Delete Single Sign-On Account Hint: 'آپ کا براؤزر کھلے گا تاکہ آپ اپنے سائن ان فراہم کنندہ کے ساتھ حذف کی تصدیق کر سکیں۔'
     Syncing search history: تلاش کی سرگزشت ہم آہنگ ہو رہی ہے…
     Syncing pinned comments: پن کیے گئے تبصرے ہم آہنگ ہو رہے ہیں…
+    Comparison Code Check: "جانچیں کہ دوسری ڈیوائس بھی وہی موازنہ کوڈ دکھا رہی ہے۔ صرف اسی صورت منظور کریں جب یہ میل کھائے۔"
   Proxy Settings:
     IP Block Recovery Script Path: IP بلاک سے بحالی کا اسکرپٹ
     Running IP block recovery script: IP بلاک سے بحالی کا اسکرپٹ چل رہا ہے
@@ -2459,6 +2479,8 @@ Channel:
     Incorrect: "غلط"
     Post Load Error: پوسٹ لوڈ نہیں ہو سکی۔
     Search Posts: پوسٹس میں تلاش کریں
+    Poll: "رائے شماری"
+    Quiz: "کوئز"
   Shows:
     Shows: شوز
     This channel does not currently have any shows: اس چینل پر فی الحال کوئی شوز نہیں ہیں
@@ -2471,6 +2493,7 @@ Channel:
       Most Videos: سب سے زیادہ ویڈیوز
       Fewest Videos: سب سے کم ویڈیوز
   Channel tabs: "چینل ٹیبز"
+  Followers: "فالوورز"
 Video:
   History could not be updated: "آپ کی ہسٹری اپ ڈیٹ نہیں ہو سکی۔"
   Stream Uptime: نشریات کا دورانیہ
@@ -2864,6 +2887,8 @@ Video:
       Note at {time}: '{time} پر نوٹ'
       Note: نوٹ
     Hide Video: ویڈیو چھپائیں
+    Cast Empty: "ابھی کوئی ڈیوائس درج نہیں۔ اپنے نیٹ ورک کو تلاش کرنے کے لیے ریفریش کریں۔"
+    Cast No Devices Found: "کوئی ڈیوائس نہیں ملا۔ دوبارہ تلاش کے لیے ریفریش کریں۔"
   Playlist:
     Unavailable videos are hidden: 1 غیر دستیاب ویڈیو پوشیدہ ہے | {count} غیر دستیاب ویڈیوز پوشیدہ ہیں
   How this was made: یہ کیسے بنایا گیا

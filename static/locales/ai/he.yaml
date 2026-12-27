@@ -84,6 +84,23 @@ Global:
   Retry: "נסה שוב"
   Unknown date: "תאריך לא ידוע"
   Yesterday: "אתמול"
+  Cancel: "ביטול"
+  Close Tab: "סגירת הלשונית {title}"
+  Main navigation: "ראשי"
+  More: "עוד"
+  Removed videos: "סרטונים שהוסרו"
+  Skip to main content: "דילוג לתוכן הראשי"
+  Storage Changed In Another Tab: "היישום הזה השתנה בלשונית אחרת. יש לטעון מחדש כדי לשמור על המצב הזה; השינויים כאן אינם נשמרים."
+  Storage Full Minimal: "האחסון מלא: ההיסטוריה ומטמון העדכונים הושמטו כדי לשמור את ההגדרות שלך."
+  Storage Full Trimmed: "האחסון מלא: היסטוריה ישנה יותר קוצצה כדי לשמור את ההגדרות שלך."
+  Storage Save Failed: "לא ניתן היה לשמור את השינויים שלך (האחסון מלא או חסום)."
+  Tab Channel: "ערוץ {id}"
+  Tab Playlist: "רשימת נגינה {id}"
+  Tab Post: "פוסט {id}"
+  Tab Search: "חיפוש: {query}"
+  Tab Watch: "צפייה {id}"
+  Untitled: "ללא כותרת"
+  Views: "צפיות"
   Tab Session Clear Failed: "לא ניתן היה למחוק את הכרטיסיות השמורות שלך, ולכן ייתכן שהן יחזרו בפעם הבאה."
   Tab Session Load Failed: "לא ניתן היה לטעון את הכרטיסיות השמורות שלך, ולכן הן לא שוחזרו."
   Tab Session Save Failed: "לא ניתן היה לשמור את הכרטיסיות הפתוחות שלך, ולכן ייתכן שהן לא ישוחזרו בפעם הבאה."
@@ -363,6 +380,7 @@ Subscriptions:
     Follow Settings: "הגדרות מעקב"
     Play Live Streams Automatically: הפעלה אוטומטית של שידורים חיים
     Play Live Streams Automatically Description: "מנגן אותם ללא קול בכרטיסייה ברקע כל עוד OpenTubeX פועל, גם ממגש המערכת, כדי שחשבון ה־Twitch שלך ישמור על רצפי הצפייה שלו."
+  Short: "מינויים"
 Trending:
   Music: מוזיקה
   Load Error: לא ניתן לטעון את התוכן החם.
@@ -1852,6 +1870,7 @@ Settings:
     Export: "ייצוא"
     Import backup formats: "תבניות נתמכות: OpenTubeX (.zip), גיבוי NewPipe (.zip)"
     Feeds Skipped: פודקאסטים ופידים אחרים דולגו. כדי לעקוב אחריהם, יש להפעיל פידי RSS תחת מינויים › פידי RSS ולאחר מכן לייבא שם את הקובץ.
+    No Matching Channels: "אין ערוצים התואמים את החיפוש שלך"
   Sync Settings:
     Unsupported Sync Data: 'נתוני סנכרון מוצפנים לא נתמכים או לא תקינים'
     Incorrect Privacy Passphrase: 'ביטוי סיסמה לפרטיות שגוי או נתוני סנכרון פגומים'
@@ -2054,6 +2073,7 @@ Settings:
     Delete Single Sign-On Account Hint: 'הדפדפן ייפתח כדי שתוכלו לאשר את המחיקה אצל ספק ההתחברות שלכם.'
     Syncing search history: מסנכרן את היסטוריית החיפוש…
     Syncing pinned comments: מסנכרן תגובות מוצמדות…
+    Comparison Code Check: "יש לוודא שהמכשיר האחר מציג את אותו קוד השוואה. יש לאשר רק אם הוא תואם."
   Proxy Settings:
     IP Block Recovery Script Path: סקריפט שחזור מחסימת IP
     Running IP block recovery script: סקריפט ההתאוששות מחסימת IP פועל
@@ -2359,6 +2379,8 @@ Channel:
     Incorrect: "לא נכון"
     Post Load Error: לא ניתן היה לטעון את הפוסט.
     Search Posts: חיפוש ברשומות
+    Poll: "סקר"
+    Quiz: "חידון"
   Shows:
     Shows: תוכניות
     This channel does not currently have any shows: ערוץ זה אינו כולל כרגע תוכניות
@@ -2371,6 +2393,7 @@ Channel:
       Most Videos: הכי הרבה סרטונים
       Fewest Videos: הכי מעט סרטונים
   Channel tabs: "לשוניות ערוץ"
+  Followers: "עוקבים"
 Video:
   History could not be updated: "לא ניתן היה לעדכן את ההיסטוריה שלך."
   Stream Uptime: זמן שידור
@@ -2729,6 +2752,8 @@ Video:
       Note at {time}: הערה ב־{time}
       Note: הערה
     Hide Video: הסתרת הסרטון
+    Cast Empty: "עדיין לא רשומים מכשירים. יש לרענן כדי לחפש ברשת שלך."
+    Cast No Devices Found: "לא נמצאו מכשירים. יש לרענן כדי לחפש שוב."
   Station: תחנה
   Playlist:
     Unavailable videos are hidden: סרטון אחד שאינו זמין מוסתר | {count} סרטונים לא זמינים מוסתרים | {count} סרטונים לא זמינים מוסתרים

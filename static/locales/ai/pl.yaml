@@ -14,6 +14,23 @@ Global:
   Retry: "Spróbuj ponownie"
   Unknown date: "Nieznana data"
   Yesterday: "Wczoraj"
+  Cancel: "Anuluj"
+  Close Tab: "Zamknij kartę {title}"
+  Main navigation: "Główna"
+  More: "Więcej"
+  Removed videos: "Usunięte filmy"
+  Skip to main content: "Przejdź do głównej treści"
+  Storage Changed In Another Tab: "Ta aplikacja zmieniła się w innej karcie. Odśwież, aby zachować ten stan; zmiany tutaj nie są zapisywane."
+  Storage Full Minimal: "Pamięć jest pełna: historia i pamięć podręczna kanału zostały usunięte, aby zapisać ustawienia."
+  Storage Full Trimmed: "Pamięć jest pełna: starsza historia została skrócona, aby zapisać ustawienia."
+  Storage Save Failed: "Nie udało się zapisać zmian (pamięć pełna lub zablokowana)."
+  Tab Channel: "Kanał {id}"
+  Tab Playlist: "Playlista {id}"
+  Tab Post: "Wpis {id}"
+  Tab Search: "Szukaj: {query}"
+  Tab Watch: "Oglądaj {id}"
+  Untitled: "Bez tytułu"
+  Views: "wyświetleń"
   Tab Session Clear Failed: "Nie udało się wyczyścić zapisanych kart, więc mogą wrócić następnym razem."
   Tab Session Load Failed: "Nie udało się wczytać zapisanych kart, więc nie zostały przywrócone."
   Tab Session Save Failed: "Nie udało się zapisać otwartych kart, więc następnym razem mogą nie zostać przywrócone."
@@ -200,6 +217,7 @@ Subscriptions:
     Follow Settings: "Ustawienia obserwowania"
     Play Live Streams Automatically: Automatycznie odtwarzaj transmisje na żywo
     Play Live Streams Automatically Description: "Odtwarza je bez dźwięku w karcie w tle, gdy OpenTubeX jest uruchomiony, także z zasobnika systemowego, aby Twoje konto Twitch zachowało serie oglądania."
+  Short: "Subskr."
 Trending:
   Music: Muzyka
   Load Error: Nie udało się wczytać popularnych treści.
@@ -1312,6 +1330,7 @@ Settings:
     Export: "Eksportuj"
     Import backup formats: "Obsługiwane formaty: OpenTubeX (.zip), kopia zapasowa NewPipe (.zip)"
     Feeds Skipped: Pominięto podcasty i inne kanały. Aby je obserwować, włącz kanały RSS w sekcji Subskrypcje › Kanały RSS, a następnie zaimportuj tam plik.
+    No Matching Channels: "Żaden kanał nie pasuje do wyszukiwania"
   Sync Settings:
     Unsupported Sync Data: 'Nieobsługiwane lub nieprawidłowe zaszyfrowane dane synchronizacji'
     Incorrect Privacy Passphrase: 'Nieprawidłowe hasło dostępu lub uszkodzone dane synchronizacji'
@@ -1471,6 +1490,7 @@ Settings:
     Use Generated Phrase: "Użyj zamiast tego wygenerowanej frazy"
     Syncing search history: Synchronizowanie historii wyszukiwania…
     Syncing pinned comments: Synchronizowanie przypiętych komentarzy…
+    Comparison Code Check: "Sprawdź, czy drugie urządzenie pokazuje ten sam kod porównawczy. Zatwierdź tylko, jeśli się zgadza."
   Proxy Settings:
     IP block recovery script finished, reloading video: Zakończono wykonywanie skryptu omijania blokady IP, przeładowywanie wideo
     Proxy May Be Blocked: "Witryna może blokować Twój serwer proxy. Spróbuj innego serwera proxy lub wyłącz proxy."
@@ -1747,6 +1767,8 @@ Channel:
     Incorrect: "Niepoprawnie"
     Post Load Error: Nie udało się wczytać posta.
     Search Posts: Szukaj we wpisach
+    Poll: "Ankieta"
+    Quiz: "Quiz"
   Show refresh errors: "Pokazuj błędy odświeżania"
   Track removed videos: Śledź usunięte filmy
   Tab Load Error: Nie udało się wczytać tej karty.
@@ -1756,6 +1778,7 @@ Channel:
       Most Videos: Najwięcej filmów
       Fewest Videos: Najmniej filmów
   Channel tabs: "Karty kanału"
+  Followers: "obserwujących"
 Video:
   History could not be updated: "Nie udało się zaktualizować historii."
   Stream Uptime: Czas transmisji
@@ -1979,6 +2002,8 @@ Video:
       Note at {time}: Notatka przy {time}
       Note: Notatka
     Hide Video: Ukryj wideo
+    Cast Empty: "Nie ma jeszcze żadnych urządzeń na liście. Odśwież, aby przeszukać sieć."
+    Cast No Devices Found: "Nie znaleziono urządzeń. Odśwież, aby wyszukać ponownie."
   External Media:
     Open Local Network Link: "Otworzyć {url}? Ten link prowadzi do tego komputera lub Twojej sieci lokalnej."
     Dislikes: "Niepolubienie | Niepolubienia | Niepolubień"

@@ -84,6 +84,23 @@ Global:
   Retry: "Opnieuw proberen"
   Unknown date: "Onbekende datum"
   Yesterday: "Gisteren"
+  Cancel: "Annuleren"
+  Close Tab: "Tabblad {title} sluiten"
+  Main navigation: "Hoofd"
+  More: "Meer"
+  Removed videos: "Verwijderde video's"
+  Skip to main content: "Naar hoofdinhoud springen"
+  Storage Changed In Another Tab: "Deze app is in een ander tabblad gewijzigd. Herlaad om die staat te behouden; wijzigingen hier worden niet opgeslagen."
+  Storage Full Minimal: "Opslag is vol: geschiedenis en feedcache zijn verwijderd om je instellingen op te slaan."
+  Storage Full Trimmed: "Opslag is vol: oudere geschiedenis is ingekort om je instellingen op te slaan."
+  Storage Save Failed: "Je wijzigingen konden niet worden opgeslagen (opslag vol of geblokkeerd)."
+  Tab Channel: "Kanaal {id}"
+  Tab Playlist: "Afspeellijst {id}"
+  Tab Post: "Post {id}"
+  Tab Search: "Zoeken: {query}"
+  Tab Watch: "Bekijken {id}"
+  Untitled: "Naamloos"
+  Views: "weergaven"
   Tab Session Clear Failed: "Je opgeslagen tabbladen konden niet worden gewist, dus ze kunnen de volgende keer terugkomen."
   Tab Session Load Failed: "Je opgeslagen tabbladen konden niet worden geladen, dus ze zijn niet hersteld."
   Tab Session Save Failed: "Je geopende tabbladen konden niet worden opgeslagen, dus ze worden de volgende keer mogelijk niet hersteld."
@@ -363,6 +380,7 @@ Subscriptions:
     Follow Settings: "Volginstellingen"
     Play Live Streams Automatically: Livestreams automatisch afspelen
     Play Live Streams Automatically Description: "Speelt ze zonder geluid af in een achtergrondtabblad zolang OpenTubeX draait, ook vanuit het systeemvak, zodat je Twitch-account zijn kijkreeksen behoudt."
+  Short: "Abonn."
 Trending:
   Music: Muziek
   Load Error: Trending kan niet worden geladen.
@@ -1852,6 +1870,7 @@ Settings:
     Export: "Exporteren"
     Import backup formats: "Ondersteunde indelingen: OpenTubeX (.zip), NewPipe-back-up (.zip)"
     Feeds Skipped: Podcasts en andere feeds zijn overgeslagen. Schakel RSS-feeds in onder Abonnementen › RSS-feeds en importeer het bestand daar om ze te volgen.
+    No Matching Channels: "Geen kanalen komen overeen met je zoekopdracht"
   Sync Settings:
     Unsupported Sync Data: 'Niet-ondersteunde of ongeldige versleutelde synchronisatiegegevens'
     Incorrect Privacy Passphrase: 'Onjuiste privacywachtzin of beschadigde synchronisatiegegevens'
@@ -2054,6 +2073,7 @@ Settings:
     Delete Single Sign-On Account Hint: 'Je browser wordt geopend zodat je het verwijderen kunt bevestigen bij je aanmeldprovider.'
     Syncing search history: Zoekgeschiedenis synchroniseren…
     Syncing pinned comments: Vastgezette reacties synchroniseren…
+    Comparison Code Check: "Controleer of het andere apparaat dezelfde vergelijkingscode toont. Keur alleen goed als deze overeenkomt."
   Proxy Settings:
     IP Block Recovery Script Path: Script voor herstel na IP-blokkering
     Running IP block recovery script: Herstelscript voor IP-blokkade uitvoeren
@@ -2362,6 +2382,8 @@ Channel:
     Incorrect: "Fout"
     Post Load Error: Het bericht kan niet worden geladen.
     Search Posts: Posts doorzoeken
+    Poll: "Peiling"
+    Quiz: "Quiz"
   Shows:
     Shows: Programma's
     This channel does not currently have any shows: Dit kanaal heeft momenteel geen programma's
@@ -2374,6 +2396,7 @@ Channel:
       Most Videos: Meeste video's
       Fewest Videos: Minste video's
   Channel tabs: "Kanaaltabbladen"
+  Followers: "volgers"
 Video:
   History could not be updated: "Je geschiedenis kon niet worden bijgewerkt."
   Stream Uptime: Uitzendduur
@@ -2735,6 +2758,8 @@ Video:
       Note at {time}: Notitie bij {time}
       Note: Notitie
     Hide Video: Video verbergen
+    Cast Empty: "Nog geen apparaten vermeld. Vernieuw om je netwerk te doorzoeken."
+    Cast No Devices Found: "Geen apparaten gevonden. Vernieuw om opnieuw te zoeken."
   Watch:
     'Remaining preroll-ad time: {remindingTimeSeconds}s': 'Resterende tijd van preroll-advertentie: {remindingTimeSeconds}s'
     'Remaining SABR backoff time: {remindingTimeSeconds}s': 'Resterende SABR-wachttijd: {remindingTimeSeconds}s'

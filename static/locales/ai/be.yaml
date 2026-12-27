@@ -86,6 +86,23 @@ Global:
   Retry: "Паўтарыць"
   Unknown date: "Невядомая дата"
   Yesterday: "Учора"
+  Cancel: "Адмена"
+  Close Tab: "Закрыць укладку {title}"
+  Main navigation: "Галоўная"
+  More: "Больш"
+  Removed videos: "Выдаленыя відэа"
+  Skip to main content: "Перайсці да асноўнага зместу"
+  Storage Changed In Another Tab: "Гэтая праграма змянілася ў іншай укладцы. Перазагрузіце, каб захаваць той стан; змены тут не захоўваюцца."
+  Storage Full Minimal: "Сховішча запоўнена: гісторыя і кэш стужкі былі выдалены, каб захаваць вашы налады."
+  Storage Full Trimmed: "Сховішча запоўнена: старая гісторыя была скарочана, каб захаваць вашы налады."
+  Storage Save Failed: "Вашы змены не ўдалося захаваць (сховішча запоўнена або заблакавана)."
+  Tab Channel: "Канал {id}"
+  Tab Playlist: "Плэй-ліст {id}"
+  Tab Post: "Публікацыя {id}"
+  Tab Search: "Пошук: {query}"
+  Tab Watch: "Глядзець {id}"
+  Untitled: "Без назвы"
+  Views: "праглядаў"
   Tab Session Clear Failed: "Вашы захаваныя ўкладкі не ўдалося ачысціць, таму наступным разам яны могуць з’явіцца зноў."
   Tab Session Load Failed: "Вашы захаваныя ўкладкі не ўдалося загрузіць, таму яны не былі адноўлены."
   Tab Session Save Failed: "Вашы адкрытыя ўкладкі не ўдалося захаваць, таму наступным разам яны могуць не аднавіцца."
@@ -377,6 +394,7 @@ Subscriptions:
     Follow Settings: "Налады падпіскі"
     Play Live Streams Automatically: Аўтаматычна прайграваць прамыя трансляцыі
     Play Live Streams Automatically Description: "Прайграе іх без гуку ў фонавай укладцы, пакуль працуе OpenTubeX, нават з сістэмнага трэя, каб ваш уліковы запіс Twitch захоўваў серыі праглядаў."
+  Short: "Падпіскі"
 Trending:
   Music: Музыка
   Load Error: Не ўдалося загрузіць папулярнае.
@@ -1878,6 +1896,7 @@ Settings:
     Export: "Экспартаваць"
     Import backup formats: "Фарматы, якія падтрымліваюцца: OpenTubeX (.zip), рэзервовая копія NewPipe (.zip)"
     Feeds Skipped: Падкасты і іншыя стужкі прапушчаны. Каб сачыць за імі, уключыце RSS-стужкі ў раздзеле «Падпіскі › RSS-стужкі», а потым імпартуйце файл там.
+    No Matching Channels: "Няма каналаў, якія адпавядаюць вашаму пошуку"
   Sync Settings:
     Unsupported Sync Data: 'Непадтрымліваемыя або несапраўдныя зашыфраваныя даныя сінхранізацыі'
     Incorrect Privacy Passphrase: 'Няправільная кодавая фраза прыватнасці або пашкоджаныя даныя сінхранізацыі'
@@ -2080,6 +2099,7 @@ Settings:
     Delete Single Sign-On Account Hint: 'Адкрыецца браўзер, каб вы пацвердзілі выдаленне ў пастаўшчыка ўваходу.'
     Syncing search history: Сінхранізацыя гісторыі пошуку…
     Syncing pinned comments: Сінхранізацыя замацаваных каментарыяў…
+    Comparison Code Check: "Праверце, што іншая прылада паказвае той жа код параўнання. Пацвярджайце толькі калі ён супадае."
   Proxy Settings:
     Proxy Username: Імя карыстальніка проксі
     Proxy Password: Пароль проксі
@@ -2391,6 +2411,8 @@ Channel:
     Incorrect: "Няправільна"
     Post Load Error: Не ўдалося загрузіць допіс.
     Search Posts: Пошук допісаў
+    Poll: "Апытанне"
+    Quiz: "Віктарына"
   Shows:
     Shows: Шоу
     This channel does not currently have any shows: Зараз на гэтым канале няма шоу
@@ -2403,6 +2425,7 @@ Channel:
       Most Videos: Найбольш відэа
       Fewest Videos: Найменш відэа
   Channel tabs: "Укладкі канала"
+  Followers: "падпісчыкаў"
 Video:
   History could not be updated: "Не ўдалося абнавіць вашу гісторыю."
   Stream Uptime: Час трансляцыі
@@ -2767,6 +2790,8 @@ Video:
       Note at {time}: Нататка на {time}
       Note: Нататка
     Hide Video: Схаваць відэа
+    Cast Empty: "Пакуль няма прылад у спісе. Абнавіце, каб пашукаць у вашай сетцы."
+    Cast No Devices Found: "Прылады не знойдзены. Абнавіце, каб пашукаць зноў."
   Watch:
     'Remaining preroll-ad time: {remindingTimeSeconds}s': 'Да канца рэкламы перад відэа: {remindingTimeSeconds} с'
     'Remaining SABR backoff time: {remindingTimeSeconds}s': 'Да паўторнай спробы SABR: {remindingTimeSeconds} с'

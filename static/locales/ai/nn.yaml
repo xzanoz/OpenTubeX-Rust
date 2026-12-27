@@ -84,6 +84,23 @@ Global:
   Retry: "Prøv igjen"
   Unknown date: "Ukjent dato"
   Yesterday: "I går"
+  Cancel: "Avbryt"
+  Close Tab: "Lukk fana {title}"
+  Main navigation: "Hovud"
+  More: "Meir"
+  Removed videos: "Fjerna videoar"
+  Skip to main content: "Hopp til hovudinnhald"
+  Storage Changed In Another Tab: "Denne appen endra seg i ei anna fane. Last inn på nytt for å halde på den tilstanden; endringar her vert ikkje lagra."
+  Storage Full Minimal: "Lagringa er full: historikk og feedbuffer vart fjerna for å lagre innstillingane dine."
+  Storage Full Trimmed: "Lagringa er full: eldre historikk vart forkorta for å lagre innstillingane dine."
+  Storage Save Failed: "Endringane dine kunne ikkje lagrast (lagring full eller blokkert)."
+  Tab Channel: "Kanal {id}"
+  Tab Playlist: "Speleliste {id}"
+  Tab Post: "Innlegg {id}"
+  Tab Search: "Søk: {query}"
+  Tab Watch: "Sjå {id}"
+  Untitled: "Utan tittel"
+  Views: "visningar"
   Tab Session Clear Failed: "Dei lagra fanene dine kunne ikkje ryddast, så dei kan kome tilbake neste gong."
   Tab Session Load Failed: "Dei lagra fanene dine kunne ikkje lastast inn, så dei vart ikkje gjenoppretta."
   Tab Session Save Failed: "Dei opne fanene dine kunne ikkje lagrast, så dei vert kanskje ikkje gjenoppretta neste gong."
@@ -361,6 +378,7 @@ Subscriptions:
     Follow Settings: "Innstillingar for følging"
     Play Live Streams Automatically: Spel av direktesendingar automatisk
     Play Live Streams Automatically Description: "Spelar dei av utan lyd i ei bakgrunnsfane medan OpenTubeX køyrer, også frå systemfeltet, så Twitch-kontoen din held på sjåarrekkjene sine."
+  Short: "Abonn."
 Trending:
   Music: Musikk
   Load Error: Klarte ikkje å laste inn populært innhald.
@@ -1984,6 +2002,7 @@ Settings:
     Export: "Eksporter"
     Import backup formats: "Støtta format: OpenTubeX (.zip), NewPipe-tryggleikskopi (.zip)"
     Feeds Skipped: Podkastar og andre straumar vart hoppa over. Slå på RSS-straumar under Abonnement › RSS-straumar, og importer så fila der for å følgje dei.
+    No Matching Channels: "Ingen kanalar samsvarar med søket ditt"
   Sync Settings:
     Unsupported Sync Data: 'Ikkje-støtta eller ugyldige krypterte synkroniseringsdata'
     Incorrect Privacy Passphrase: 'Feil passfrase for personvern eller skadde synkroniseringsdata'
@@ -2186,6 +2205,7 @@ Settings:
     Delete Single Sign-On Account Hint: 'Nettlesaren opnar seg slik at du kan stadfesta slettinga hjå påloggingstenesta di.'
     Syncing search history: Synkroniserer søkjehistorikk…
     Syncing pinned comments: Synkroniserer festa kommentarar…
+    Comparison Code Check: "Kontroller at den andre eininga viser den same samanlikningskoden. Godkjenn berre viss han samsvarar."
   Proxy Settings:
     Proxy Warning: OpenTubeX har ingen innebygd mellomtenar, men kan kopla til ein ekstern mellomtenar, til dømes Tor som køyrer på maskina di, eller ein SOCKS5-mellomtenar frå enkelte VPN-tenester. Dersom du slår på dette, må du kontrollera at mellomtenaren eller Tor er rett sett opp. Elles kan ikkje OpenTubeX henta data.
     Proxy Username: Brukarnamn for mellomtenar
@@ -2539,6 +2559,8 @@ Channel:
     Incorrect: "Feil"
     Post Load Error: Innlegget kunne ikkje lastast inn.
     Search Posts: Søk i innlegg
+    Poll: "Avrøysting"
+    Quiz: "Quiz"
   Videos:
     This channel has videos but none could be displayed, try fetching more: "Denne kanalen har videoar, men ingen kunne visast. Prøv å hente fleire"
   Shows:
@@ -2553,6 +2575,7 @@ Channel:
       Most Videos: Flest videoar
       Fewest Videos: Færrast videoar
   Channel tabs: "Kanalfaner"
+  Followers: "følgjarar"
 Video:
   History could not be updated: "Historikken din kunne ikkje oppdaterast."
   Stream Uptime: Sendetid
@@ -2956,6 +2979,8 @@ Video:
       Note at {time}: Notat ved {time}
       Note: Notat
     Hide Video: Skjul video
+    Cast Empty: "Ingen einingar er oppførte enno. Last inn på nytt for å søkje på nettverket ditt."
+    Cast No Devices Found: "Ingen einingar funne. Last inn på nytt for å søkje igjen."
   Watch:
     'Remaining preroll-ad time: {remindingTimeSeconds}s': 'Attverande tid for førehandsannonsen: {remindingTimeSeconds}s'
     'Remaining SABR backoff time: {remindingTimeSeconds}s': 'Attverande ventetid for SABR: {remindingTimeSeconds}s'

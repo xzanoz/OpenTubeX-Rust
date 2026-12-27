@@ -86,6 +86,23 @@ Global:
   Retry: "تلاش دوباره"
   Unknown date: "تاریخ نامشخص"
   Yesterday: "دیروز"
+  Cancel: "لغو"
+  Close Tab: "بستن برگه {title}"
+  Main navigation: "اصلی"
+  More: "بیشتر"
+  Removed videos: "ویدیوهای برداشته‌شده"
+  Skip to main content: "پرش به محتوای اصلی"
+  Storage Changed In Another Tab: "این برنامه در برگه دیگری تغییر کرد. برای نگه‌داشتن آن وضعیت دوباره بارگذاری کنید؛ تغییرات اینجا ذخیره نمی‌شوند."
+  Storage Full Minimal: "فضای ذخیره‌سازی پر است: تاریخچه و حافظه پنهان خوراک برای ذخیره تنظیمات شما حذف شدند."
+  Storage Full Trimmed: "فضای ذخیره‌سازی پر است: تاریخچه قدیمی‌تر برای ذخیره تنظیمات شما کوتاه شد."
+  Storage Save Failed: "تغییرات شما ذخیره نشدند (فضای ذخیره‌سازی پر یا مسدود است)."
+  Tab Channel: "کانال {id}"
+  Tab Playlist: "فهرست پخش {id}"
+  Tab Post: "پست {id}"
+  Tab Search: "جستجو: {query}"
+  Tab Watch: "تماشا {id}"
+  Untitled: "بدون عنوان"
+  Views: "بازدید"
   Tab Session Clear Failed: "امکان پاک کردن زبانه‌های ذخیره‌شده شما وجود نداشت، بنابراین ممکن است دفعه بعد برگردند."
   Tab Session Load Failed: "امکان بارگذاری زبانه‌های ذخیره‌شده شما وجود نداشت، بنابراین بازیابی نشدند."
   Tab Session Save Failed: "امکان ذخیره زبانه‌های باز شما وجود نداشت، بنابراین ممکن است دفعه بعد بازیابی نشوند."
@@ -381,6 +398,7 @@ Subscriptions:
     Follow Settings: "تنظیمات دنبال کردن"
     Play Live Streams Automatically: پخش خودکار پخش‌های زنده
     Play Live Streams Automatically Description: "تا زمانی که OpenTubeX در حال اجراست، حتی از سینی سیستم، آن‌ها را بی‌صدا در یک زبانهٔ پس‌زمینه پخش می‌کند تا حساب Twitch شما زنجیرهٔ تماشایش را حفظ کند."
+  Short: "اشتراک‌ها"
 Trending:
   Music: موسیقی
   Load Error: موارد پرطرف‌دار بارگذاری نشدند.
@@ -1881,6 +1899,7 @@ Settings:
     Export: "صادر کردن"
     Import backup formats: "قالب‌های پشتیبانی‌شده: OpenTubeX (.zip)، پشتیبان NewPipe (.zip)"
     Feeds Skipped: پادکست‌ها و خوراک‌های دیگر نادیده گرفته شدند. برای دنبال کردن آن‌ها، خوراک‌های RSS را در «دنبال کرده ها › خوراک‌های RSS» روشن کنید و سپس پرونده را همان‌جا درون‌ریزی کنید.
+    No Matching Channels: "هیچ کانالی با جستجوی شما مطابقت ندارد"
   Sync Settings:
     Unsupported Sync Data: 'داده‌های همگام‌سازی رمزنگاری‌شدهٔ پشتیبانی‌نشده یا نامعتبر'
     Incorrect Privacy Passphrase: 'عبارت عبور حریم خصوصی نادرست است یا داده‌های همگام‌سازی خراب شده‌اند'
@@ -2083,6 +2102,7 @@ Settings:
     Delete Single Sign-On Account Hint: 'مرورگر شما باز می‌شود تا حذف را نزد ارائه‌دهندهٔ ورود خود تأیید کنید.'
     Syncing search history: در حال همگام‌سازی سابقهٔ جستجو…
     Syncing pinned comments: در حال همگام‌سازی نظرهای سنجاق‌شده…
+    Comparison Code Check: "بررسی کنید که دستگاه دیگر همان کد مقایسه را نشان می‌دهد. فقط در صورت مطابقت تأیید کنید."
   Proxy Settings:
     IP Block Recovery Script Path: اسکریپت بازیابی مسدودیت IP
     Running IP block recovery script: در حال اجرای اسکریپت بازیابی مسدودشدن IP
@@ -2391,6 +2411,8 @@ Channel:
     Incorrect: "نادرست"
     Post Load Error: پست بارگیری نشد.
     Search Posts: جستجو در پست‌ها
+    Poll: "نظرسنجی"
+    Quiz: "آزمون"
   Shows:
     Shows: برنامه‌ها
     This channel does not currently have any shows: این کانال در حال حاضر هیچ برنامه‌ای ندارد
@@ -2403,6 +2425,7 @@ Channel:
       Most Videos: بیشترین ویدیو
       Fewest Videos: کمترین ویدیو
   Channel tabs: "برگه‌های کانال"
+  Followers: "دنبال‌کننده"
 Video:
   History could not be updated: "سابقهٔ شما به‌روزرسانی نشد."
   Stream Uptime: مدت پخش
@@ -2766,6 +2789,8 @@ Video:
       Note at {time}: یادداشت در {time}
       Note: یادداشت
     Hide Video: پنهان کردن ویدیو
+    Cast Empty: "هنوز دستگاهی در فهرست نیست. برای جستجوی شبکه خود تازه‌سازی کنید."
+    Cast No Devices Found: "دستگاهی پیدا نشد. برای جستجوی دوباره تازه‌سازی کنید."
   Watch:
     'Remaining preroll-ad time: {remindingTimeSeconds}s': 'زمان باقی‌ماندهٔ تبلیغ پیش از پخش: {remindingTimeSeconds}s'
     'Remaining SABR backoff time: {remindingTimeSeconds}s': 'زمان باقی‌ماندهٔ وقفهٔ SABR: {remindingTimeSeconds}s'

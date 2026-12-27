@@ -37,6 +37,23 @@ Global:
   Retry: "Tentar novamente"
   Unknown date: "Data desconhecida"
   Yesterday: "Ontem"
+  Cancel: "Cancelar"
+  Close Tab: "Fechar guia {title}"
+  Main navigation: "Principal"
+  More: "Mais"
+  Removed videos: "Vídeos removidos"
+  Skip to main content: "Pular para o conteúdo principal"
+  Storage Changed In Another Tab: "Este aplicativo mudou em outra guia. Recarregue para manter esse estado; as alterações aqui não estão sendo salvas."
+  Storage Full Minimal: "O armazenamento está cheio: o histórico e o cache do feed foram removidos para salvar suas configurações."
+  Storage Full Trimmed: "O armazenamento está cheio: o histórico mais antigo foi reduzido para salvar suas configurações."
+  Storage Save Failed: "Não foi possível salvar suas alterações (armazenamento cheio ou bloqueado)."
+  Tab Channel: "Canal {id}"
+  Tab Playlist: "Playlist {id}"
+  Tab Post: "Post {id}"
+  Tab Search: "Pesquisar: {query}"
+  Tab Watch: "Assistir {id}"
+  Untitled: "Sem título"
+  Views: "visualizações"
   Tab Session Clear Failed: "Não foi possível limpar suas guias salvas, então elas podem voltar da próxima vez."
   Tab Session Load Failed: "Não foi possível carregar suas guias salvas, então elas não foram restauradas."
   Tab Session Save Failed: "Não foi possível salvar suas guias abertas, então elas podem não ser restauradas da próxima vez."
@@ -314,6 +331,7 @@ Subscriptions:
     Follow Settings: "Configurações de seguir"
     Play Live Streams Automatically: Reproduzir transmissões ao vivo automaticamente
     Play Live Streams Automatically Description: "Reproduz as transmissões sem som em uma aba em segundo plano enquanto o OpenTubeX estiver aberto, inclusive na bandeja, para que sua conta da Twitch mantenha as sequências de visualização."
+  Short: "Inscrições"
 Trending:
   Music: Música
   Load Error: Não foi possível carregar as tendências.
@@ -1777,6 +1795,7 @@ Settings:
     Export: "Exportar"
     Import backup formats: "Formatos suportados: OpenTubeX (.zip), backup do NewPipe (.zip)"
     Feeds Skipped: Os podcasts e outros feeds foram ignorados. Para segui-los, ative os feeds RSS em Inscrições › Feeds RSS e depois importe o arquivo lá.
+    No Matching Channels: "Nenhum canal corresponde à sua pesquisa"
   Sync Settings:
     Unsupported Sync Data: 'Dados de sincronização criptografados não compatíveis ou inválidos'
     Incorrect Privacy Passphrase: 'Frase secreta de privacidade incorreta ou dados de sincronização corrompidos'
@@ -1979,6 +1998,7 @@ Settings:
     Delete Single Sign-On Account Hint: 'Seu navegador será aberto para você confirmar a exclusão com seu provedor de login.'
     Syncing search history: Sincronizando o histórico de pesquisa…
     Syncing pinned comments: Sincronizando os comentários fixados…
+    Comparison Code Check: "Verifique se o outro dispositivo mostra o mesmo código de comparação. Aprove apenas se corresponder."
   Proxy Settings:
     IP Block Recovery Script Path: Script de recuperação do bloqueio de IP
     Running IP block recovery script: Executando o script de recuperação de bloqueio de IP
@@ -2270,6 +2290,8 @@ Channel:
     Incorrect: "Incorreto"
     Post Load Error: Não foi possível carregar a postagem.
     Search Posts: Pesquisar publicações
+    Poll: "Enquete"
+    Quiz: "Quiz"
   Show refresh errors: "Mostrar erros de atualização"
   Track removed videos: Rastrear vídeos removidos
   Tab Load Error: Não foi possível carregar esta aba.
@@ -2279,6 +2301,7 @@ Channel:
       Most Videos: Mais vídeos
       Fewest Videos: Menos vídeos
   Channel tabs: "Abas do canal"
+  Followers: "seguidores"
 Video:
   History could not be updated: "Não foi possível atualizar seu histórico."
   Stream Uptime: Tempo ao vivo
@@ -2630,6 +2653,8 @@ Video:
       Note at {time}: Nota em {time}
       Note: Nota
     Hide Video: Ocultar vídeo
+    Cast Empty: "Ainda não há dispositivos listados. Recarregue para pesquisar sua rede."
+    Cast No Devices Found: "Nenhum dispositivo encontrado. Recarregue para pesquisar novamente."
   External Media:
     Open Local Network Link: "Abrir {url}? Este link aponta para este computador ou para sua rede local."
     Dislikes: "Desgosto | Desgostos | Desgostos"

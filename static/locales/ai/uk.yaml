@@ -84,6 +84,23 @@ Global:
   Retry: "Повторити"
   Unknown date: "Невідома дата"
   Yesterday: "Вчора"
+  Cancel: "Скасувати"
+  Close Tab: "Закрити вкладку {title}"
+  Main navigation: "Головна"
+  More: "Докладніше"
+  Removed videos: "Видалені відео"
+  Skip to main content: "Перейти до основного вмісту"
+  Storage Changed In Another Tab: "Ця програма змінилася в іншій вкладці. Перезавантажте, щоб зберегти той стан; зміни тут не зберігаються."
+  Storage Full Minimal: "Сховище заповнене: історію та кеш стрічки було видалено, щоб зберегти ваші налаштування."
+  Storage Full Trimmed: "Сховище заповнене: старішу історію було скорочено, щоб зберегти ваші налаштування."
+  Storage Save Failed: "Не вдалося зберегти зміни (сховище заповнене або заблоковане)."
+  Tab Channel: "Канал {id}"
+  Tab Playlist: "Список відтворення {id}"
+  Tab Post: "Допис {id}"
+  Tab Search: "Пошук: {query}"
+  Tab Watch: "Дивитися {id}"
+  Untitled: "Без назви"
+  Views: "переглядів"
   Tab Session Clear Failed: "Збережені вкладки не вдалося очистити, тому наступного разу вони можуть з’явитися знову."
   Tab Session Load Failed: "Збережені вкладки не вдалося завантажити, тому їх не було відновлено."
   Tab Session Save Failed: "Відкриті вкладки не вдалося зберегти, тому наступного разу вони можуть не відновитися."
@@ -361,6 +378,7 @@ Subscriptions:
     Follow Settings: "Налаштування стеження"
     Play Live Streams Automatically: Автоматично відтворювати трансляції
     Play Live Streams Automatically Description: "Відтворює їх без звуку у фоновій вкладці, поки працює OpenTubeX, зокрема із системного трею, щоб ваш обліковий запис Twitch зберігав серії переглядів."
+  Short: "Підписки"
 Trending:
   Music: Музика
   Load Error: Не вдалося завантажити популярне.
@@ -1824,6 +1842,7 @@ Settings:
     Export: "Експортувати"
     Import backup formats: "Підтримувані формати: OpenTubeX (.zip), резервна копія NewPipe (.zip)"
     Feeds Skipped: Подкасти та інші стрічки пропущено. Щоб стежити за ними, увімкніть RSS-стрічки в розділі «Підписки › RSS-стрічки», а потім імпортуйте файл там.
+    No Matching Channels: "Жоден канал не відповідає вашому пошуку"
   Sync Settings:
     Unsupported Sync Data: 'Непідтримувані або недійсні зашифровані дані синхронізації'
     Incorrect Privacy Passphrase: 'Неправильна парольна фраза для захисту даних або пошкоджені дані синхронізації'
@@ -2026,6 +2045,7 @@ Settings:
     Delete Single Sign-On Account Hint: 'Відкриється браузер, щоб ви підтвердили видалення в постачальника входу.'
     Syncing search history: Синхронізація історії пошуку…
     Syncing pinned comments: Синхронізація закріплених коментарів…
+    Comparison Code Check: "Перевірте, що інший пристрій показує той самий код порівняння. Підтверджуйте лише якщо він збігається."
   Proxy Settings:
     IP Block Recovery Script Path: Скрипт відновлення після блокування IP
     Running IP block recovery script: Виконання сценарію відновлення після блокування IP-адреси
@@ -2319,6 +2339,8 @@ Channel:
     Incorrect: "Неправильно"
     Post Load Error: Не вдалося завантажити допис.
     Search Posts: Пошук у дописах
+    Poll: "Опитування"
+    Quiz: "Вікторина"
   Show refresh errors: "Показувати помилки оновлення"
   Track removed videos: Відстежувати видалені відео
   Tab Load Error: Не вдалося завантажити цю вкладку.
@@ -2328,6 +2350,7 @@ Channel:
       Most Videos: Найбільше відео
       Fewest Videos: Найменше відео
   Channel tabs: "Вкладки каналу"
+  Followers: "підписників"
 Video:
   History could not be updated: "Не вдалося оновити історію."
   Stream Uptime: Час трансляції
@@ -2679,6 +2702,8 @@ Video:
       Note at {time}: Нотатка на {time}
       Note: Нотатка
     Hide Video: Приховати відео
+    Cast Empty: "Пристроїв ще немає у списку. Оновіть, щоб пошукати у вашій мережі."
+    Cast No Devices Found: "Пристроїв не знайдено. Оновіть, щоб пошукати знову."
   External Media:
     Open Local Network Link: "Відкрити {url}? Це посилання веде на цей комп’ютер або у вашу локальну мережу."
     Dislikes: "дизлайк | дизлайки | дизлайків"

@@ -84,6 +84,23 @@ Global:
   Retry: "Tentar novamente"
   Unknown date: "Data desconhecida"
   Yesterday: "Ontem"
+  Cancel: "Cancelar"
+  Close Tab: "Fechar separador {title}"
+  Main navigation: "Principal"
+  More: "Mais"
+  Removed videos: "Vídeos removidos"
+  Skip to main content: "Saltar para o conteúdo principal"
+  Storage Changed In Another Tab: "Esta aplicação mudou noutro separador. Recarregue para manter esse estado; as alterações aqui não estão a ser guardadas."
+  Storage Full Minimal: "O armazenamento está cheio: o histórico e a cache do feed foram removidos para guardar as suas configurações."
+  Storage Full Trimmed: "O armazenamento está cheio: o histórico mais antigo foi reduzido para guardar as suas configurações."
+  Storage Save Failed: "Não foi possível guardar as alterações (armazenamento cheio ou bloqueado)."
+  Tab Channel: "Canal {id}"
+  Tab Playlist: "Playlist {id}"
+  Tab Post: "Post {id}"
+  Tab Search: "Pesquisar: {query}"
+  Tab Watch: "Assistir {id}"
+  Untitled: "Sem título"
+  Views: "visualizações"
   Tab Session Clear Failed: "Não foi possível limpar os seus separadores guardados, por isso podem voltar da próxima vez."
   Tab Session Load Failed: "Não foi possível carregar os seus separadores guardados, por isso não foram restaurados."
   Tab Session Save Failed: "Não foi possível guardar os seus separadores abertos, por isso podem não ser restaurados da próxima vez."
@@ -361,6 +378,7 @@ Subscriptions:
     Follow Settings: "Definições de seguir"
     Play Live Streams Automatically: Reproduzir emissões em direto automaticamente
     Play Live Streams Automatically Description: "Reproduz as emissões sem som num separador em segundo plano enquanto o OpenTubeX estiver aberto, também a partir da área de notificação, para que a sua conta da Twitch mantenha as sequências de visualização."
+  Short: "Subscr."
 Trending:
   Music: Música
   Load Error: Não foi possível carregar as tendências.
@@ -1824,6 +1842,7 @@ Settings:
     Export: "Exportar"
     Import backup formats: "Formatos suportados: OpenTubeX (.zip), cópia de segurança do NewPipe (.zip)"
     Feeds Skipped: Os podcasts e outros feeds foram ignorados. Para os seguir, ative os feeds RSS em Inscrições › Feeds RSS e depois importe lá o ficheiro.
+    No Matching Channels: "Nenhum canal corresponde à sua pesquisa"
   Sync Settings:
     Unsupported Sync Data: 'Dados de sincronização encriptados não suportados ou inválidos'
     Incorrect Privacy Passphrase: 'Frase secreta de privacidade incorreta ou dados de sincronização danificados'
@@ -2026,6 +2045,7 @@ Settings:
     Delete Single Sign-On Account Hint: 'O navegador abre para que possa confirmar a eliminação junto do seu fornecedor de autenticação.'
     Syncing search history: A sincronizar o histórico de pesquisa…
     Syncing pinned comments: A sincronizar os comentários afixados…
+    Comparison Code Check: "Verifique se o outro dispositivo mostra o mesmo código de comparação. Aprove apenas se corresponder."
   Proxy Settings:
     IP Block Recovery Script Path: Script de recuperação do bloqueio de IP
     Running IP block recovery script: A executar o script de recuperação de bloqueio de IP
@@ -2317,6 +2337,8 @@ Channel:
     Incorrect: "Incorreto"
     Post Load Error: Não foi possível carregar a publicação.
     Search Posts: Pesquisar publicações
+    Poll: "Sondagem"
+    Quiz: "Quiz"
   Show refresh errors: "Mostrar erros de atualização"
   Track removed videos: Acompanhar vídeos removidos
   Tab Load Error: Não foi possível carregar este separador.
@@ -2326,6 +2348,7 @@ Channel:
       Most Videos: Mais vídeos
       Fewest Videos: Menos vídeos
   Channel tabs: "Separadores do canal"
+  Followers: "seguidores"
 Video:
   History could not be updated: "Não foi possível atualizar o seu histórico."
   Stream Uptime: Tempo em direto
@@ -2677,6 +2700,8 @@ Video:
       Note at {time}: Nota em {time}
       Note: Nota
     Hide Video: Ocultar vídeo
+    Cast Empty: "Ainda não há dispositivos listados. Recarregue para pesquisar a sua rede."
+    Cast No Devices Found: "Nenhum dispositivo encontrado. Recarregue para pesquisar novamente."
   External Media:
     Open Local Network Link: "Abrir {url}? Esta ligação aponta para este computador ou para a sua rede local."
     Dislikes: "Voto negativo | Votos negativos | Votos negativos"

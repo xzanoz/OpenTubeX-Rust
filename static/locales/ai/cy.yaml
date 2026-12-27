@@ -84,6 +84,23 @@ Global:
   Retry: "Ceisio eto"
   Unknown date: "Dyddiad anhysbys"
   Yesterday: "Ddoe"
+  Cancel: "Diddymu"
+  Close Tab: "Cau tab {title}"
+  Main navigation: "Prif"
+  More: "Rhagor"
+  Removed videos: "Fideos wedi'u tynnu"
+  Skip to main content: "Neidio i'r prif gynnwys"
+  Storage Changed In Another Tab: "Newidiodd yr ap hwn mewn tab arall. Ail-lwythwch i gadw'r cyflwr hwnnw; nid yw newidiadau yma'n cael eu cadw."
+  Storage Full Minimal: "Mae'r storfa'n llawn: cafodd yr hanes a storfa'r ffrydiau eu gollwng i gadw'ch gosodiadau."
+  Storage Full Trimmed: "Mae'r storfa'n llawn: cafodd hanes hŷn ei dorri i gadw'ch gosodiadau."
+  Storage Save Failed: "Ni ellid cadw'ch newidiadau (storfa'n llawn neu wedi'i blocio)."
+  Tab Channel: "Sianel {id}"
+  Tab Playlist: "Rhestr chwarae {id}"
+  Tab Post: "Postiad {id}"
+  Tab Search: "Chwilio: {query}"
+  Tab Watch: "Gwylio {id}"
+  Untitled: "Di-deitl"
+  Views: "golwg"
   Tab Session Clear Failed: "Ni ellid clirio'ch tabiau a gadwyd, felly gallant ddod yn ôl y tro nesaf."
   Tab Session Load Failed: "Ni ellid llwytho'ch tabiau a gadwyd, felly ni chawsant eu hadfer."
   Tab Session Save Failed: "Ni ellid cadw'ch tabiau agored, felly efallai na chânt eu hadfer y tro nesaf."
@@ -361,6 +378,7 @@ Subscriptions:
     Follow Settings: "Gosodiadau dilyn"
     Play Live Streams Automatically: Chwarae ffrydiau byw yn awtomatig
     Play Live Streams Automatically Description: "Yn eu chwarae'n dawel mewn tab cefndir tra bod OpenTubeX yn rhedeg, hyd yn oed o'r hambwrdd, fel bod eich cyfrif Twitch yn cadw ei rediadau gwylio."
+  Short: "Tanysgr."
 Trending:
   Music: Cerddoriaeth
   Load Error: Nid oedd modd llwytho Trendio.
@@ -1829,6 +1847,7 @@ Settings:
     Export: "Allforio"
     Import backup formats: "Fformatau a gynhelir: OpenTubeX (.zip), copi wrth gefn NewPipe (.zip)"
     Feeds Skipped: "Cafodd podlediadau a ffrydiau eraill eu hepgor. I'w dilyn, trowch ffrydiau RSS ymlaen o dan Tanysgrifiadau › Ffrydiau RSS, yna mewnforiwch y ffeil yno."
+    No Matching Channels: "Nid oes sianeli'n cyfateb i'ch chwiliad"
   Sync Settings:
     Unsupported Sync Data: 'Data cysoni wedi’i amgryptio sydd heb ei gefnogi neu’n annilys'
     Incorrect Privacy Passphrase: 'Cyfrinymadrodd preifatrwydd anghywir neu ddata cysoni llygredig'
@@ -2031,6 +2050,7 @@ Settings:
     Delete Single Sign-On Account Hint: 'Bydd eich porwr yn agor er mwyn i chi gadarnhau''r dileu gyda''ch darparwr mewngofnodi.'
     Syncing search history: Yn cysoni hanes chwilio…
     Syncing pinned comments: Yn cysoni sylwadau wedi'u pinio…
+    Comparison Code Check: "Gwiriwch fod y ddyfais arall yn dangos yr un cod cymharu. Cymeradwywch dim ond os yw'n cyfateb."
   Proxy Settings:
     IP Block Recovery Script Path: Sgript adfer bloc IP
     Running IP block recovery script: Wrthi'n rhedeg y sgript adfer ar ôl rhwystr IP
@@ -2332,6 +2352,8 @@ Channel:
     Incorrect: "Anghywir"
     Post Load Error: Nid oedd modd llwytho’r postiad.
     Search Posts: Chwilio Postiadau
+    Poll: "Pôl"
+    Quiz: "Cwis"
   Shows:
     Shows: Sioeau
     This channel does not currently have any shows: Nid oes gan y sianel hon unrhyw sioeau ar hyn o bryd
@@ -2344,6 +2366,7 @@ Channel:
       Most Videos: Y Nifer Mwyaf o Fideos
       Fewest Videos: Y Nifer Lleiaf o Fideos
   Channel tabs: "Tabiau sianel"
+  Followers: "dilynwyr"
 Video:
   History could not be updated: "Nid oedd modd diweddaru eich hanes."
   Stream Uptime: Amser darlledu
@@ -2708,6 +2731,8 @@ Video:
       Note at {time}: Nodyn am {time}
       Note: Nodyn
     Hide Video: Cuddio'r fideo
+    Cast Empty: "Dim dyfeisiau wedi'u rhestru eto. Adnewyddwch i chwilio'ch rhwydwaith."
+    Cast No Devices Found: "Dim dyfeisiau wedi'u canfod. Adnewyddwch i chwilio eto."
   Station: Gorsaf
   Playlist:
     Unavailable videos are hidden: Mae {count} o fideos nad ydynt ar gael wedi'u cuddio | Mae 1 fideo nad yw ar gael wedi'i guddio | Mae {count} o fideos nad ydynt ar gael wedi'u cuddio | Mae {count} o fideos nad ydynt ar gael wedi'u cuddio | Mae {count} o fideos nad ydynt ar gael wedi'u cuddio | Mae {count} o fideos nad ydynt ar gael wedi'u cuddio

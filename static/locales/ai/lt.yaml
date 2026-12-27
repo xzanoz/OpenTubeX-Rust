@@ -84,6 +84,23 @@ Global:
   Retry: "Bandyti dar kartą"
   Unknown date: "Nežinoma data"
   Yesterday: "Vakar"
+  Cancel: "Atšaukti"
+  Close Tab: "Uždaryti skirtuką {title}"
+  Main navigation: "Pagrindinis"
+  More: "Daugiau"
+  Removed videos: "Pašalinti vaizdo įrašai"
+  Skip to main content: "Pereiti prie pagrindinio turinio"
+  Storage Changed In Another Tab: "Ši programa pasikeitė kitame skirtuke. Įkelkite iš naujo, kad išlaikytumėte tą būseną; pakeitimai čia neįrašomi."
+  Storage Full Minimal: "Saugykla pilna: istorija ir srauto talpykla buvo pašalintos, kad būtų įrašyti jūsų nustatymai."
+  Storage Full Trimmed: "Saugykla pilna: senesnė istorija buvo sutrumpinta, kad būtų įrašyti jūsų nustatymai."
+  Storage Save Failed: "Nepavyko įrašyti pakeitimų (saugykla pilna arba užblokuota)."
+  Tab Channel: "Kanalas {id}"
+  Tab Playlist: "Grojaraštis {id}"
+  Tab Post: "Įrašas {id}"
+  Tab Search: "Ieškoti: {query}"
+  Tab Watch: "Žiūrėti {id}"
+  Untitled: "Be pavadinimo"
+  Views: "peržiūrų"
   Tab Session Clear Failed: "Nepavyko išvalyti išsaugotų kortelių, todėl kitą kartą jos gali vėl atsirasti."
   Tab Session Load Failed: "Nepavyko įkelti išsaugotų kortelių, todėl jos nebuvo atkurtos."
   Tab Session Save Failed: "Nepavyko išsaugoti atidarytų kortelių, todėl kitą kartą jos gali būti neatkurtos."
@@ -396,6 +413,7 @@ Subscriptions:
     Follow Settings: "Sekimo nustatymai"
     Play Live Streams Automatically: Automatiškai leisti tiesiogines transliacijas
     Play Live Streams Automatically Description: "Leidžia jas be garso fono skirtuke, kol veikia OpenTubeX, net iš sistemos dėklo, kad jūsų Twitch paskyra išlaikytų žiūrėjimo serijas."
+  Short: "Prenum."
 Trending:
   Music: Muzika
   Load Error: Nepavyko įkelti tendencijų.
@@ -2079,6 +2097,7 @@ Settings:
     Export: "Eksportuoti"
     Import backup formats: "Palaikomi formatai: OpenTubeX (.zip), NewPipe atsarginė kopija (.zip)"
     Feeds Skipped: Tinklalaidės ir kiti sklaidos kanalai praleisti. Norėdami juos sekti, įjunkite RSS sklaidos kanalus skiltyje „Prenumeratos › RSS sklaidos kanalai“ ir ten importuokite failą.
+    No Matching Channels: "Nė vienas kanalas neatitinka jūsų paieškos"
   Sync Settings:
     Unsupported Sync Data: 'Nepalaikomi arba netinkami šifruoti sinchronizavimo duomenys'
     Incorrect Privacy Passphrase: 'Neteisinga privatumo slaptafrazė arba sugadinti sinchronizavimo duomenys'
@@ -2281,6 +2300,7 @@ Settings:
     Delete Single Sign-On Account Hint: 'Atsidarys naršyklė, kad galėtumėte patvirtinti ištrynimą savo prisijungimo teikėjo svetainėje.'
     Syncing search history: Sinchronizuojama paieškos istorija…
     Syncing pinned comments: Sinchronizuojami prisegti komentarai…
+    Comparison Code Check: "Patikrinkite, ar kitas įrenginys rodo tą patį palyginimo kodą. Patvirtinkite tik jei jis sutampa."
   Proxy Settings:
     Proxy Warning: OpenTubeX neturi integruoto įgaliotojo serverio, tačiau gali prisijungti prie išorinio, pavyzdžiui, šiame kompiuteryje veikiančio Tor arba kai kurių VPN teikiamo SOCKS5 įgaliotojo serverio. Įjungę įsitikinkite, kad įgaliotasis serveris arba Tor tinkamai sukonfigūruotas, kitaip OpenTubeX negalės gauti duomenų.
     Proxy Username: Įgaliotojo serverio naudotojo vardas
@@ -2642,6 +2662,8 @@ Channel:
     Incorrect: "Neteisingai"
     Post Load Error: Nepavyko įkelti įrašo.
     Search Posts: Ieškoti įrašuose
+    Poll: "Apklausa"
+    Quiz: "Viktorina"
   Videos:
     This channel has videos but none could be displayed, try fetching more: "Šiame kanale yra vaizdo įrašų, bet nė vieno nepavyko parodyti. Pabandykite įkelti daugiau"
   Shows:
@@ -2656,6 +2678,7 @@ Channel:
       Most Videos: Daugiausia vaizdo įrašų
       Fewest Videos: Mažiausiai vaizdo įrašų
   Channel tabs: "Kanalo skirtukai"
+  Followers: "sekėjų"
 Video:
   History could not be updated: "Nepavyko atnaujinti jūsų istorijos."
   Stream Uptime: Transliacijos trukmė
@@ -3067,6 +3090,8 @@ Video:
       Note at {time}: Pastaba ties {time}
       Note: Pastaba
     Hide Video: Slėpti vaizdo įrašą
+    Cast Empty: "Įrenginių sąraše dar nėra. Įkelkite iš naujo, kad ieškotumėte tinkle."
+    Cast No Devices Found: "Įrenginių nerasta. Įkelkite iš naujo, kad ieškotumėte dar kartą."
   Watch:
     'Remaining preroll-ad time: {remindingTimeSeconds}s': 'Reklamos prieš vaizdo įrašą likęs laikas: {remindingTimeSeconds} s'
     'Remaining SABR backoff time: {remindingTimeSeconds}s': 'Likęs SABR delsos laikas: {remindingTimeSeconds} s'

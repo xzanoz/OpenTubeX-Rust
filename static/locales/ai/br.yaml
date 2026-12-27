@@ -84,6 +84,23 @@ Global:
   Retry: "Klask en-dro"
   Unknown date: "Deiziad dianav"
   Yesterday: "Dec’h"
+  Cancel: "Nullañ"
+  Close Tab: "Serriñ an ivinell {title}"
+  Main navigation: "Pennañ"
+  More: "Muioc'h"
+  Removed videos: "Videoioù dilamet"
+  Skip to main content: "Mont d'an endalc'h pennañ"
+  Storage Changed In Another Tab: "Kemmet eo bet an arload-mañ en un ivinell all. Adkargit evit mirout ar stad-se; n'emañ ket ar c'hemmoù amañ o vezañ enrollet."
+  Storage Full Minimal: "Leun eo ar c'hadaviñ: dilamet eo bet an istor ha krubuilhad ar wazh evit enrollañ hoc'h arventennoù."
+  Storage Full Trimmed: "Leun eo ar c'hadaviñ: berraet eo bet an istor koshañ evit enrollañ hoc'h arventennoù."
+  Storage Save Failed: "N'eus ket bet gallet enrollañ ho kemmoù (kadaviñ leun pe stanket)."
+  Tab Channel: "Chadenn {id}"
+  Tab Playlist: "Roll-videoioù {id}"
+  Tab Post: "Pennad {id}"
+  Tab Search: "Klask: {query}"
+  Tab Watch: "Sellet {id}"
+  Untitled: "Dizanv"
+  Views: "sell"
   Tab Session Clear Failed: "N'eus ket bet gallet diverkañ hoc'h ivinelloù enrollet, neuze e c'hallint dont en-dro ar wezh a zeu."
   Tab Session Load Failed: "N'eus ket bet gallet kargañ hoc'h ivinelloù enrollet, neuze n'int ket bet assavet."
   Tab Session Save Failed: "N'eus ket bet gallet enrollañ hoc'h ivinelloù digor, neuze e c'hallint chom hep bezañ assavet ar wezh a zeu."
@@ -361,6 +378,7 @@ Subscriptions:
     Follow Settings: "Arventennoù heuliañ"
     Play Live Streams Automatically: Lenn ar strollañ war-eeun ent emgefreek
     Play Live Streams Automatically Description: "O lenn a ra hep son en un ivinell en drekleur e-pad ma ya OpenTubeX en-dro, eus ar varrenn reizhiad ivez, evit ma viro ho kont Twitch e heuliadoù sellout."
+  Short: "Kouman."
 Trending:
   Music: Sonerezh
   Load Error: "N'eus ket bet gallet kargañ ar re diouzh ar c'hiz."
@@ -1825,6 +1843,7 @@ Settings:
     Export: "Ezporzhiañ"
     Import backup formats: "Mentrezhioù skoret: OpenTubeX (.zip), gwaredadenn NewPipe (.zip)"
     Feeds Skipped: Lammet eo bet ar podkastoù hag ar gwazhioù all. Evit o heuliañ, gweredekait ar gwazhioù RSS e Koumanantoù › Gwazhioù RSS, ha goude enporzhiit ar restr eno.
+    No Matching Channels: "N'eus chadenn ebet o klotañ gant ho klask"
   Sync Settings:
     Unsupported Sync Data: 'Roadennoù goubredañ enrineget direizh pe n’int ket skoret'
     Incorrect Privacy Passphrase: 'Lavarenn-dremen brevezded fall pe roadennoù goubredañ breinet'
@@ -2027,6 +2046,7 @@ Settings:
     Delete Single Sign-On Account Hint: 'Digoret e vo ho merdeer evit ma kadarnafec''h an dilemel gant ho pourchaser kevreañ.'
     Syncing search history: O c'houbredañ roll istor ar c'hlaskoù…
     Syncing pinned comments: O c'houbredañ an evezhiadennoù spilhennet…
+    Comparison Code Check: "Gwiriañ a rit e tiskouez an trobarzhell all ar memes kod keñveriañ. Asantit nemet ma klot."
   Proxy Settings:
     IP Block Recovery Script Path: Skript adtapout goude ur stankadur IP
     Running IP block recovery script: "Oc'h erounit ar skript adtapout goude ur stankadur IP"
@@ -2319,6 +2339,8 @@ Channel:
     Incorrect: "Direizh"
     Post Load Error: N’eus ket bet gallet kargañ an embann.
     Search Posts: Klask er pennadoù
+    Poll: "Sontadeg"
+    Quiz: "Kwiz"
   Show refresh errors: "Diskouez fazioù an adkargañ"
   Track removed videos: Heuliañ ar videoioù dilamet
   Tab Load Error: N’eus ket bet gallet kargañ an ivinell-mañ.
@@ -2328,6 +2350,7 @@ Channel:
       Most Videos: Ar muiañ a videoioù
       Fewest Videos: Ar nebeutañ a videoioù
   Channel tabs: "Onglennoù ar chadenn"
+  Followers: "koumananterien"
 Video:
   History could not be updated: "N'eus ket bet gallet hizivaat ho roll-istor."
   Stream Uptime: Padelezh ar skignañ
@@ -2687,6 +2710,8 @@ Video:
       Note at {time}: Notenn da {time}
       Note: Notenn
     Hide Video: Kuzhat ar video
+    Cast Empty: "N'eus trobarzhell ebet rollet c'hoazh. Freskait evit klask en ho rouedad."
+    Cast No Devices Found: "N'eus trobarzhell ebet kavet. Freskait evit klask en-dro."
   External Media:
     Open Local Network Link: "Digeriñ {url}? Al liamm-mañ a gas d’an urzhiataer-mañ pe d’ho rouedad lec’hel."
     Dislikes: "Displijadenn | Displijadennoù | Displijadennoù | Displijadennoù | Displijadennoù"

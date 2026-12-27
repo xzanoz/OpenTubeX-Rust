@@ -84,6 +84,23 @@ Global:
   Retry: "Încearcă din nou"
   Unknown date: "Dată necunoscută"
   Yesterday: "Ieri"
+  Cancel: "Anulează"
+  Close Tab: "Închide fila {title}"
+  Main navigation: "Principal"
+  More: "Mai multe"
+  Removed videos: "Videoclipuri eliminate"
+  Skip to main content: "Sari la conținutul principal"
+  Storage Changed In Another Tab: "Această aplicație s-a schimbat în altă filă. Reîncarcă pentru a păstra acea stare; modificările de aici nu sunt salvate."
+  Storage Full Minimal: "Spațiul de stocare este plin: istoricul și memoria cache a fluxului au fost eliminate pentru a salva setările."
+  Storage Full Trimmed: "Spațiul de stocare este plin: istoricul mai vechi a fost scurtat pentru a salva setările."
+  Storage Save Failed: "Modificările nu au putut fi salvate (stocare plină sau blocată)."
+  Tab Channel: "Canal {id}"
+  Tab Playlist: "Listă de redare {id}"
+  Tab Post: "Postare {id}"
+  Tab Search: "Caută: {query}"
+  Tab Watch: "Urmărește {id}"
+  Untitled: "Fără titlu"
+  Views: "vizualizări"
   Tab Session Clear Failed: "Filele salvate nu au putut fi șterse, așa că ar putea reapărea data viitoare."
   Tab Session Load Failed: "Filele salvate nu au putut fi încărcate, așa că nu au fost restaurate."
   Tab Session Save Failed: "Filele deschise nu au putut fi salvate, așa că s-ar putea să nu fie restaurate data viitoare."
@@ -361,6 +378,7 @@ Subscriptions:
     Follow Settings: "Setări de urmărire"
     Play Live Streams Automatically: Redă automat transmisiunile live
     Play Live Streams Automatically Description: "Le redă fără sunet într-o filă de fundal cât timp OpenTubeX rulează, chiar și din bara de sistem, pentru ca contul tău Twitch să își păstreze seriile de vizionare."
+  Short: "Abon."
 Trending:
   Music: Muzică
   Load Error: Tendințele nu au putut fi încărcate.
@@ -1824,6 +1842,7 @@ Settings:
     Export: "Exportă"
     Import backup formats: "Formate acceptate: OpenTubeX (.zip), copie de rezervă NewPipe (.zip)"
     Feeds Skipped: Podcasturile și alte fluxuri au fost omise. Pentru a le urmări, activează fluxurile RSS în Abonamente › Fluxuri RSS, apoi importă fișierul acolo.
+    No Matching Channels: "Niciun canal nu corespunde căutării tale"
   Sync Settings:
     Unsupported Sync Data: 'Date de sincronizare criptate neacceptate sau nevalide'
     Incorrect Privacy Passphrase: 'Frază secretă pentru confidențialitate incorectă sau date de sincronizare deteriorate'
@@ -2026,6 +2045,7 @@ Settings:
     Delete Single Sign-On Account Hint: 'Browserul se deschide ca să poți confirma ștergerea la furnizorul tău de autentificare.'
     Syncing search history: Se sincronizează istoricul căutărilor…
     Syncing pinned comments: Se sincronizează comentariile fixate…
+    Comparison Code Check: "Verifică dacă celălalt dispozitiv afișează același cod de comparație. Aprobă doar dacă se potrivește."
   Proxy Settings:
     Proxy Username: Nume de utilizator pentru proxy
     Proxy Password: Parolă pentru proxy
@@ -2321,6 +2341,8 @@ Channel:
     Incorrect: "Greșit"
     Post Load Error: Postarea nu a putut fi încărcată.
     Search Posts: Căutați în postări
+    Poll: "Sondaj"
+    Quiz: "Test"
   Show refresh errors: "Afișează erorile de reîmprospătare"
   Track removed videos: Urmărește videoclipurile eliminate
   Tab Load Error: Această filă nu a putut fi încărcată.
@@ -2330,6 +2352,7 @@ Channel:
       Most Videos: Cele mai multe videoclipuri
       Fewest Videos: Cele mai puține videoclipuri
   Channel tabs: "Filele canalului"
+  Followers: "urmăritori"
 Video:
   History could not be updated: "Istoricul nu a putut fi actualizat."
   Stream Uptime: Durata transmisiunii
@@ -2681,6 +2704,8 @@ Video:
       Note at {time}: Notă la {time}
       Note: Notă
     Hide Video: Ascunde videoclipul
+    Cast Empty: "Încă nu sunt dispozitive listate. Reîncarcă pentru a căuta în rețea."
+    Cast No Devices Found: "Nu s-au găsit dispozitive. Reîncarcă pentru a căuta din nou."
   External Media:
     Open Local Network Link: "Deschizi {url}? Acest link indică spre acest computer sau spre rețeaua ta locală."
     Dislikes: "Apreciere negativă | Aprecieri negative | Aprecieri negative"

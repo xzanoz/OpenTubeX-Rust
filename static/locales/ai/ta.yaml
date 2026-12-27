@@ -84,6 +84,23 @@ Global:
   Retry: "மீண்டும் முயற்சி"
   Unknown date: "தெரியாத தேதி"
   Yesterday: "நேற்று"
+  Cancel: "ரத்துசெய்"
+  Close Tab: "{title} தாவலை மூடு"
+  Main navigation: "முதன்மை"
+  More: "மேலும்"
+  Removed videos: "அகற்றப்பட்ட காணொளிகள்"
+  Skip to main content: "முதன்மை உள்ளடக்கத்திற்குச் செல்"
+  Storage Changed In Another Tab: "இந்தச் செயலி மற்றொரு தாவலில் மாறிவிட்டது. அந்த நிலையை வைத்திருக்க மீண்டும் ஏற்றவும்; இங்குள்ள மாற்றங்கள் சேமிக்கப்படவில்லை."
+  Storage Full Minimal: "சேமிப்பகம் நிறைந்துவிட்டது: உங்கள் அமைப்புகளைச் சேமிக்க வரலாறும் ஊட்டத் தற்காலிகச் சேமிப்பும் நீக்கப்பட்டன."
+  Storage Full Trimmed: "சேமிப்பகம் நிறைந்துவிட்டது: உங்கள் அமைப்புகளைச் சேமிக்க பழைய வரலாறு சுருக்கப்பட்டது."
+  Storage Save Failed: "உங்கள் மாற்றங்களைச் சேமிக்க முடியவில்லை (சேமிப்பகம் நிறைந்தது அல்லது தடுக்கப்பட்டது)."
+  Tab Channel: "சேனல் {id}"
+  Tab Playlist: "பிளேலிச்ட் {id}"
+  Tab Post: "இடுகை {id}"
+  Tab Search: "தேடு: {query}"
+  Tab Watch: "பார் {id}"
+  Untitled: "தலைப்பில்லை"
+  Views: "காட்சிகள்"
   Tab Session Clear Failed: "உங்கள் சேமித்த தாவல்களை அழிக்க முடியவில்லை, எனவே அடுத்த முறை அவை மீண்டும் வரக்கூடும்."
   Tab Session Load Failed: "உங்கள் சேமித்த தாவல்களை ஏற்ற முடியவில்லை, எனவே அவை மீட்டெடுக்கப்படவில்லை."
   Tab Session Save Failed: "உங்கள் திறந்த தாவல்களைச் சேமிக்க முடியவில்லை, எனவே அடுத்த முறை அவை மீட்டெடுக்கப்படாமல் போகலாம்."
@@ -374,6 +391,7 @@ Subscriptions:
     Follow Settings: "பின்தொடர்தல் அமைப்புகள்"
     Play Live Streams Automatically: நேரலைகளைத் தானாக இயக்கு
     Play Live Streams Automatically Description: "OpenTubeX இயங்கும்போது, தட்டிலிருந்தும், அவற்றைப் பின்னணித் தாவலில் ஒலியின்றி இயக்கி, உங்கள் Twitch கணக்கின் பார்வைத் தொடர்களைத் தக்கவைக்கும்."
+  Short: "சந்தா"
 Trending:
   Music: இசை
   Load Error: பிரபலமானவற்றை ஏற்ற முடியவில்லை.
@@ -1859,6 +1877,7 @@ Settings:
     Export: "ஏற்றுமதி"
     Import backup formats: "ஆதரிக்கப்படும் வடிவங்கள்: OpenTubeX (.zip), NewPipe காப்புநகல் (.zip)"
     Feeds Skipped: பாட்காஸ்ட்களும் பிற ஊட்டங்களும் தவிர்க்கப்பட்டன. அவற்றைப் பின்தொடர, சந்தாக்கள் › RSS ஊட்டங்கள் பகுதியில் RSS ஊட்டங்களை இயக்கி, அங்கே கோப்பை இறக்குமதி செய்யுங்கள்.
+    No Matching Channels: "உங்கள் தேடலுடன் பொருந்தும் சேனல்கள் இல்லை"
   Sync Settings:
     Unsupported Sync Data: 'ஆதரிக்கப்படாத அல்லது தவறான மறைகுறியாக்கப்பட்ட ஒத்திசைவுத் தரவு'
     Incorrect Privacy Passphrase: 'தவறான தனியுரிமைக் கடவுச்சொற்றொடர் அல்லது சிதைந்த ஒத்திசைவுத் தரவு'
@@ -2061,6 +2080,7 @@ Settings:
     Delete Single Sign-On Account Hint: 'உங்கள் உள்நுழைவு வழங்குநரிடம் நீக்கத்தை உறுதிப்படுத்த உங்கள் உலாவி திறக்கும்.'
     Syncing search history: தேடல் வரலாறு ஒத்திசைக்கப்படுகிறது…
     Syncing pinned comments: பின் செய்த கருத்துகள் ஒத்திசைக்கப்படுகின்றன…
+    Comparison Code Check: "மற்ற சாதனம் அதே ஒப்பீட்டுக் குறியீட்டைக் காட்டுகிறதா எனச் சரிபார்க்கவும். பொருந்தினால் மட்டும் ஏற்றுக்கொள்ளவும்."
   Proxy Settings:
     IP Block Recovery Script Path: IP தடுப்பு மீட்பு நிரல்
     Running IP block recovery script: IP தடுப்பு மீட்பு நிரலாக்கம் இயங்குகிறது
@@ -2366,6 +2386,8 @@ Channel:
     Incorrect: "தவறு"
     Post Load Error: இடுகையை ஏற்ற முடியவில்லை.
     Search Posts: இடுகைகளில் தேடு
+    Poll: "கருத்துக் கணிப்பு"
+    Quiz: "வினாடி வினா"
   Shows:
     Shows: நிகழ்ச்சிகள்
     This channel does not currently have any shows: இந்த சேனலில் தற்போது எந்த நிகழ்ச்சிகளும் இல்லை
@@ -2378,6 +2400,7 @@ Channel:
       Most Videos: அதிகக் காணொளிகள்
       Fewest Videos: குறைந்த காணொளிகள்
   Channel tabs: "சேனல் தாவல்கள்"
+  Followers: "பின்தொடர்பவர்கள்"
 Video:
   History could not be updated: "உங்கள் வரலாற்றைப் புதுப்பிக்க முடியவில்லை."
   Stream Uptime: ஒளிபரப்பு நேரம்
@@ -2738,6 +2761,8 @@ Video:
       Note at {time}: '{time} இல் குறிப்பு'
       Note: குறிப்பு
     Hide Video: வீடியோவை மறை
+    Cast Empty: "இன்னும் சாதனங்கள் பட்டியலிடப்படவில்லை. உங்கள் வலையமைப்பைத் தேட புதுப்பிக்கவும்."
+    Cast No Devices Found: "சாதனங்கள் கிடைக்கவில்லை. மீண்டும் தேட புதுப்பிக்கவும்."
   Watch:
     'Remaining preroll-ad time: {remindingTimeSeconds}s': 'தொடக்க விளம்பரத்தில் மீதமுள்ள நேரம்: {remindingTimeSeconds}வி.'
   Station: நிலையம்

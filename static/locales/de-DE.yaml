@@ -67,9 +67,31 @@ Global:
     Watching Count: 1 Zuschauer | {count} Zuschauende
     Comment Count: 1 Kommentar | {count} Kommentare
     Like Count: 1 Gefällt mir | {count} Gefällt mir
+
+  Loading: "Wird geladen…"
+  Retry: "Erneut versuchen"
+  Unknown date: "Unbekanntes Datum"
+  Yesterday: "Gestern"
+  Cancel: "Abbrechen"
+  Close Tab: "Tab {title} schließen"
+  Main navigation: "Hauptnavigation"
+  More: "Mehr"
+  Removed videos: "Entfernte Videos"
+  Skip to main content: "Zum Hauptinhalt springen"
+  Storage Changed In Another Tab: "Die App wurde in einem anderen Tab geändert. Lade sie neu, um diesen Stand zu behalten; Änderungen hier werden nicht gespeichert."
+  Storage Full Minimal: "Der Speicher ist voll: Verlauf und Feed-Cache wurden gelöscht, um deine Einstellungen zu speichern."
+  Storage Full Trimmed: "Der Speicher ist voll: Älterer Verlauf wurde gekürzt, um deine Einstellungen zu speichern."
+  Storage Save Failed: "Deine Änderungen konnten nicht gespeichert werden (Speicher voll oder blockiert)."
+  Tab Channel: "Kanal {id}"
+  Tab Playlist: "Playlist {id}"
+  Tab Post: "Beitrag {id}"
+  Tab Search: "Suche: {query}"
   Tab Session Clear Failed: "Deine gespeicherten Tabs konnten nicht gelöscht werden, sodass sie beim nächsten Mal wieder erscheinen können."
   Tab Session Load Failed: "Deine gespeicherten Tabs konnten nicht geladen werden, sodass sie nicht wiederhergestellt wurden."
   Tab Session Save Failed: "Deine offenen Tabs konnten nicht gespeichert werden, sodass sie beim nächsten Mal möglicherweise nicht wiederhergestellt werden."
+  Tab Watch: "Ansehen {id}"
+  Untitled: "Ohne Titel"
+  Views: "Aufrufe"
 Search / Go to URL: Suchen / URL öffnen
   # In Filter Button
 Search Filters:

@@ -84,6 +84,23 @@ Global:
   Retry: "Yenidən cəhd et"
   Unknown date: "Naməlum tarix"
   Yesterday: "Dünən"
+  Cancel: "Ləğv et"
+  Close Tab: "{title} vərəqini bağla"
+  Main navigation: "Əsas"
+  More: "Daha çox"
+  Removed videos: "Silinmiş videolar"
+  Skip to main content: "Əsas məzmuna keç"
+  Storage Changed In Another Tab: "Bu tətbiq başqa vərəqdə dəyişdi. Həmin vəziyyəti saxlamaq üçün yenidən yükləyin; buradakı dəyişikliklər saxlanılmır."
+  Storage Full Minimal: "Yaddaş doludur: parametrlərinizi saxlamaq üçün tarixçə və lent keşi silindi."
+  Storage Full Trimmed: "Yaddaş doludur: parametrlərinizi saxlamaq üçün köhnə tarixçə ixtisar edildi."
+  Storage Save Failed: "Dəyişikliklərinizi saxlamaq mümkün olmadı (yaddaş doludur və ya bloklanıb)."
+  Tab Channel: "Kanal {id}"
+  Tab Playlist: "Pleylist {id}"
+  Tab Post: "Post {id}"
+  Tab Search: "Axtar: {query}"
+  Tab Watch: "İzlə {id}"
+  Untitled: "Başlıqsız"
+  Views: "baxış"
   Tab Session Clear Failed: "Saxlanmış vərəqlərinizi təmizləmək mümkün olmadı, ona görə də onlar növbəti dəfə geri qayıda bilər."
   Tab Session Load Failed: "Saxlanmış vərəqlərinizi yükləmək mümkün olmadı, ona görə də onlar bərpa olunmadı."
   Tab Session Save Failed: "Açıq vərəqlərinizi saxlamaq mümkün olmadı, ona görə də onlar növbəti dəfə bərpa olunmaya bilər."
@@ -361,6 +378,7 @@ Subscriptions:
     Follow Settings: "İzləmə ayarları"
     Play Live Streams Automatically: Canlı yayımları avtomatik oynat
     Play Live Streams Automatically Description: "OpenTubeX işlədikcə, hətta sistem sinisindən də, onları arxa fon tabında səssiz oynadır ki, Twitch hesabınız izləmə seriyalarını saxlasın."
+  Short: "Abunələr"
 Channels:
   Load More Channels: Daha çox kanal yüklə
   Activity: Fəallıq
@@ -1847,6 +1865,7 @@ Settings:
     Export: "İxrac et"
     Import backup formats: "Dəstəklənən formatlar: OpenTubeX (.zip), NewPipe ehtiyat nüsxəsi (.zip)"
     Feeds Skipped: Podkastlar və digər axınlar ötürüldü. Onları izləmək üçün Abunəliklər › RSS Axınları bölməsində RSS axınlarını aktiv edin, sonra faylı orada idxal edin.
+    No Matching Channels: "Axtarışınıza uyğun kanal yoxdur"
   Sync Settings:
     Unsupported Sync Data: 'Dəstəklənməyən və ya etibarsız şifrələnmiş sinxronizasiya məlumatları'
     Incorrect Privacy Passphrase: 'Yanlış məxfilik parol ifadəsi və ya zədələnmiş sinxronizasiya məlumatları'
@@ -2049,6 +2068,7 @@ Settings:
     Delete Single Sign-On Account Hint: 'Brauzeriniz açılacaq ki, silinməni giriş provayderinizdə təsdiqləyəsiniz.'
     Syncing search history: Axtarış tarixçəsi sinxronlaşdırılır…
     Syncing pinned comments: Bərkidilmiş şərhlər sinxronlaşdırılır…
+    Comparison Code Check: "Digər cihazın eyni müqayisə kodunu göstərdiyini yoxlayın. Yalnız uyğun gəldikdə təsdiqləyin."
   Proxy Settings:
     IP Block Recovery Script Path: IP blokundan bərpa skripti
     Running IP block recovery script: IP blokundan bərpa skripti işə salınır
@@ -2340,6 +2360,8 @@ Channel:
     Incorrect: "Səhv"
     Post Load Error: Paylaşım yüklənə bilmədi.
     Search Posts: Paylaşımlarda axtar
+    Poll: "Sorğu"
+    Quiz: "Viktorina"
   Show refresh errors: "Yeniləmə xətalarını göstər"
   Track removed videos: Silinmiş videoları izlə
   Tab Load Error: Bu tab yüklənə bilmədi.
@@ -2349,6 +2371,7 @@ Channel:
       Most Videos: Ən çox video
       Fewest Videos: Ən az video
   Channel tabs: "Kanal nişanları"
+  Followers: "abunəçi"
 Video:
   History could not be updated: "Tarixçəniz yenilənə bilmədi."
   Stream Uptime: Yayım müddəti
@@ -2708,6 +2731,8 @@ Video:
       Note at {time}: '{time} anında qeyd'
       Note: Qeyd
     Hide Video: Videonu gizlət
+    Cast Empty: "Hələ heç bir cihaz siyahıda yoxdur. Şəbəkənizi axtarmaq üçün yeniləyin."
+    Cast No Devices Found: "Cihaz tapılmadı. Yenidən axtarmaq üçün yeniləyin."
   External Media:
     Open Local Network Link: "{url} açılsın? Bu keçid bu kompüterə və ya yerli şəbəkənizə yönəlir."
     Dislikes: "Bəyənməmə | Bəyənməmə"

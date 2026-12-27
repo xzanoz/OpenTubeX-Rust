@@ -50,6 +50,23 @@ Global:
   Retry: "Повторить"
   Unknown date: "Неизвестная дата"
   Yesterday: "Вчера"
+  Cancel: "Отмена"
+  Close Tab: "Закрыть вкладку {title}"
+  Main navigation: "Главная"
+  More: "Больше"
+  Removed videos: "Удалённые видео"
+  Skip to main content: "Перейти к основному содержимому"
+  Storage Changed In Another Tab: "Это приложение изменилось в другой вкладке. Перезагрузите, чтобы сохранить то состояние; изменения здесь не сохраняются."
+  Storage Full Minimal: "Хранилище заполнено: история и кэш ленты были удалены, чтобы сохранить ваши настройки."
+  Storage Full Trimmed: "Хранилище заполнено: старая история была сокращена, чтобы сохранить ваши настройки."
+  Storage Save Failed: "Не удалось сохранить изменения (хранилище заполнено или заблокировано)."
+  Tab Channel: "Канал {id}"
+  Tab Playlist: "Плейлист {id}"
+  Tab Post: "Запись {id}"
+  Tab Search: "Поиск: {query}"
+  Tab Watch: "Смотреть {id}"
+  Untitled: "Без названия"
+  Views: "просмотров"
   Tab Session Clear Failed: "Сохранённые вкладки не удалось очистить, поэтому в следующий раз они могут появиться снова."
   Tab Session Load Failed: "Сохранённые вкладки не удалось загрузить, поэтому они не были восстановлены."
   Tab Session Save Failed: "Открытые вкладки не удалось сохранить, поэтому в следующий раз они могут не восстановиться."
@@ -318,6 +335,7 @@ Subscriptions:
     Follow Settings: "Настройки подписки"
     Play Live Streams Automatically: Автоматически воспроизводить трансляции
     Play Live Streams Automatically Description: "Воспроизводит их без звука в фоновой вкладке, пока работает OpenTubeX, в том числе из системного трея, чтобы ваша учётная запись Twitch сохраняла серии просмотров."
+  Short: "Подписки"
 Trending:
   Music: Музыка
   Load Error: Не удалось загрузить популярные видео.
@@ -1783,6 +1801,7 @@ Settings:
     Export: "Экспортировать"
     Import backup formats: "Поддерживаемые форматы: OpenTubeX (.zip), резервная копия NewPipe (.zip)"
     Feeds Skipped: Подкасты и другие ленты пропущены. Чтобы следить за ними, включите RSS-ленты в разделе «Подписки › RSS-ленты» и импортируйте файл там.
+    No Matching Channels: "Нет каналов, соответствующих вашему поиску"
   Sync Settings:
     Unsupported Sync Data: 'Неподдерживаемые или недействительные зашифрованные данные синхронизации'
     Incorrect Privacy Passphrase: 'Неверная кодовая фраза конфиденциальности или повреждённые данные синхронизации'
@@ -1985,6 +2004,7 @@ Settings:
     Delete Single Sign-On Account Hint: 'Откроется браузер, чтобы вы подтвердили удаление у поставщика входа.'
     Syncing search history: Синхронизация истории поиска…
     Syncing pinned comments: Синхронизация закреплённых комментариев…
+    Comparison Code Check: "Проверьте, что другое устройство показывает тот же код сравнения. Подтверждайте, только если он совпадает."
   Proxy Settings:
     IP Block Recovery Script Path: Скрипт восстановления после блокировки IP
     Running IP block recovery script: Выполняется скрипт восстановления после блокировки IP
@@ -2279,6 +2299,8 @@ Channel:
     Incorrect: "Неправильно"
     Post Load Error: Не удалось загрузить публикацию.
     Search Posts: Поиск по записям
+    Poll: "Опрос"
+    Quiz: "Викторина"
   Shows:
     Shows: Шоу
     This channel does not currently have any shows: На этом канале в настоящее время нет шоу
@@ -2291,6 +2313,7 @@ Channel:
       Most Videos: Больше всего видео
       Fewest Videos: Меньше всего видео
   Channel tabs: "Вкладки канала"
+  Followers: "подписчиков"
 Video:
   History could not be updated: "Не удалось обновить историю."
   Stream Uptime: Время трансляции
@@ -2642,6 +2665,8 @@ Video:
       Note at {time}: Заметка на {time}
       Note: Заметка
     Hide Video: Скрыть видео
+    Cast Empty: "Устройства пока не перечислены. Обновите, чтобы поискать в вашей сети."
+    Cast No Devices Found: "Устройства не найдены. Обновите, чтобы поискать снова."
   External Media:
     Open Local Network Link: "Открыть {url}? Эта ссылка ведёт на этот компьютер или в вашу локальную сеть."
     Dislikes: "Дизлайк | Дизлайки | Дизлайков"
