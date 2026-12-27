@@ -8,8 +8,9 @@
 //! path that already exists, `fetch_external_shell_get` in
 //! [`super::external`], which routes the three Bilibili API hosts
 //! to the shell's `bilibili_fetch` command in the Tauri shell and
-//! to the same-origin `/bilibili-api/<host>/...` relay on the
-//! plain web (no cookies, no origin, no account token either
+//! to the nazuaf.com hosting proxy on the plain web (Bilibili
+//! bans Cloudflare Worker egress, so the same-origin relay
+//! cannot carry it; no cookies, no origin, no account token either
 //! way; a browser fetch straight to Bilibili is rejected, as a
 //! foreign `Origin` answers 403 without CORS headers). Home is
 //! the public web API's popular list

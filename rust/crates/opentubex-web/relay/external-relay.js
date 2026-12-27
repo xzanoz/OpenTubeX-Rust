@@ -19,10 +19,12 @@
 // - Rumble pages present a bot challenge and no CORS headers,
 //   so browsing needs the shell session; its oEmbed endpoint
 //   answers server-side and names the embed ID, so playback of
-//   a known watch page relays through here. Bilibili also bans
+//   a known watch page relays through here. Bilibili bans
 //   Cloudflare Worker egress IPs (412 risk control, verified
-//   27 Dec 2026), so its relay route answers honestly until
-//   the relay moves to a non-Cloudflare egress.
+//   27 Dec 2026), so since 27 Dec 2026 the app sends Bilibili
+//   to a small PHP proxy on the nazuaf.com hosting instead
+//   (relay/bilibili-proxy-snippet.php); the /bilibili-api route
+//   below is no longer called by the app.
 //
 // The other platform-menu APIs (Twitch GraphQL, Dailymotion,
 // media.ccc.de, PeerTube/SepiaSearch, Odysee lighthouse) send

@@ -1669,8 +1669,8 @@ fn external_fetch_body_bytes(status: u16, body: Vec<u8>) -> Result<(u16, String)
 /// `rust/crates/opentubex-web/relay/external-relay.js`;
 /// Bilibili's APIs reject a foreign origin, which the shell
 /// proxy (`bilibili_fetch` in
-/// `rust/shell/src/bilibili_proxy.rs`) and that relay avoid by
-/// sending no origin at all.
+/// `rust/shell/src/bilibili_proxy.rs`) and the nazuaf.com
+/// hosting proxy avoid by sending no origin at all.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ShellFetchPlatform {
     SoundCloud,
@@ -1829,7 +1829,7 @@ fn soundcloud_relay_document(status: u16, body: &str) -> Result<Value, String> {
     let trimmed = body.trim_start();
     if !trimmed.starts_with('{') && !trimmed.starts_with('[') {
         return Err("SoundCloud is not reachable from this web deployment: \
-             its same-origin relay is not deployed here."
+             its hosting proxy is not deployed there."
             .to_owned());
     }
     match status {
@@ -1840,13 +1840,19 @@ fn soundcloud_relay_document(status: u16, body: &str) -> Result<Value, String> {
     }
 }
 
-/// The same-origin relay address for one planned Bilibili API
-/// GET, or `None` for anything else. Bilibili answers a foreign
+/// The hosting proxy address for one planned Bilibili API GET,
+/// or `None` for anything else. Bilibili answers a foreign
 /// `Origin` with 403 and no CORS headers, so the browser fetch
-/// is rejected; the relay (`relay/external-relay.js`) forwards
-/// the GET server-side with no origin, like the shell proxy.
-/// The API host rides in the path because three hosts share the
-/// relay; the relay re-checks it against the same allowlist.
+/// is rejected, and it bans Cloudflare Worker egress with 412
+/// risk control (verified 27 Dec 2026), so the same-origin
+/// relay cannot carry it either. A small PHP proxy on the
+/// nazuaf.com hosting (snippet `yt-uji Bilibili proxy`, source
+/// in the repo at `rust/crates/opentubex-web/relay/
+/// bilibili-proxy-snippet.php`) forwards the GET server-side
+/// with no origin, like the shell proxy, and only for this
+/// site's origin. The API host rides in the path because three
+/// hosts share the proxy; it re-checks host and path against
+/// its allowlist.
 pub fn bilibili_relay_url(url: &str) -> Option<String> {
     if shell_fetch_platform(url) != Some(ShellFetchPlatform::Bilibili) {
         return None;
@@ -1858,21 +1864,21 @@ pub fn bilibili_relay_url(url: &str) -> Option<String> {
         format!("?{}", page.query)
     };
     Some(format!(
-        "/bilibili-api/{}{}{query}",
+        "https://nazuaf.com/wp-json/yt-uji/v1/bilibili/{}{}{query}",
         page.host, page.pathname
     ))
 }
 
-/// One Bilibili relay answer as a document. A non-JSON 404 is
-/// the static host answering for a relay that is not deployed
-/// here, not Bilibili; everything else folds as the shell
+/// One Bilibili proxy answer as a document. A non-JSON 404 is
+/// the hosting answering for a proxy that is not deployed
+/// there, not Bilibili; everything else folds as the shell
 /// answer does.
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 fn bilibili_relay_document(status: u16, body: &str) -> Result<Value, String> {
     let trimmed = body.trim_start();
     if status == 404 && !trimmed.starts_with('{') && !trimmed.starts_with('[') {
         return Err("Bilibili is not reachable from this web deployment: \
-             its same-origin relay is not deployed here."
+             its hosting proxy is not deployed there."
             .to_owned());
     }
     bilibili_body_document(status, body)
@@ -1935,7 +1941,7 @@ fn rumble_oembed_document(status: u16, body: &str) -> Result<Value, String> {
     if status == 404 && !trimmed.starts_with('{') {
         return Err(
             "Rumble playback is not reachable from this web deployment: \
-             its same-origin relay is not deployed here."
+             its hosting proxy is not deployed there."
                 .to_owned(),
         );
     }
@@ -2027,9 +2033,11 @@ pub fn rumble_fetch_step(answer: &Value, challenge_retried: bool) -> RumbleFetch
 /// as `rejected` and retries, like `api()` in soundcloud.js, and
 /// Rumble goes through `rumble_fetch`, opening the challenge
 /// window and retrying once when the answer is challenged. On
-/// the plain web there is no shell to ask: SoundCloud and
-/// Bilibili go through the same-origin relay (api-v2 sends no
-/// CORS headers, Bilibili rejects a foreign origin), and a
+/// the plain web there is no shell to ask: SoundCloud goes
+/// through the same-origin relay (api-v2 sends no CORS
+/// headers), Bilibili through the nazuaf.com hosting proxy
+/// (it rejects a foreign origin and bans Cloudflare egress),
+/// and a
 /// Rumble watch page resolves its embed through the relayed
 /// oEmbed while browsing stays shell-only; nothing reports
 /// success the platform did not give.
@@ -2362,9 +2370,10 @@ mod shell_fetch {
                 );
             }
             (ShellFetchPlatform::Bilibili, false) => {
-                // Bilibili rejects a foreign Origin, so the
-                // same-origin relay forwards the GET with no
-                // origin, like the shell proxy.
+                // Bilibili rejects a foreign Origin and bans
+                // Cloudflare egress, so the nazuaf.com hosting
+                // proxy forwards the GET with no origin, like
+                // the shell proxy.
                 let Some(relay) = bilibili_relay_url(&url) else {
                     done(Err("Bilibili request is not relayable".to_owned()));
                     return;
@@ -2375,7 +2384,7 @@ mod shell_fetch {
                         done(match result {
                             Ok((status, body)) => bilibili_relay_document(status, &body),
                             Err(_) => Err("Bilibili could not be reached through \
-                                 this site's relay."
+                                 the nazuaf.com hosting proxy."
                                 .to_owned()),
                         })
                     }),
@@ -7151,7 +7160,7 @@ mod tests {
         // A static host's HTML 404 means no relay is deployed
         // here; it must not read as SoundCloud's null.
         let missing = soundcloud_relay_document(404, "<!DOCTYPE html>").unwrap_err();
-        assert!(missing.contains("relay is not deployed"), "{missing}");
+        assert!(missing.contains("proxy is not deployed"), "{missing}");
         // A relayed 401 names the relay, whose scrape failed.
         let rejected = soundcloud_relay_document(401, "{\"errors\":[]}").unwrap_err();
         assert!(
@@ -7161,13 +7170,15 @@ mod tests {
     }
 
     #[test]
-    fn bilibili_and_odysee_plain_web_go_through_the_same_origin_relay() {
+    fn bilibili_plain_web_goes_through_the_hosting_proxy_and_odysee_the_relay() {
         // The API host rides in the relay path; the signed query
         // passes through untouched.
         assert_eq!(
             bilibili_relay_url("https://api.bilibili.com/x/web-interface/popular?pn=1&ps=20")
                 .as_deref(),
-            Some("/bilibili-api/api.bilibili.com/x/web-interface/popular?pn=1&ps=20")
+            Some(
+                "https://nazuaf.com/wp-json/yt-uji/v1/bilibili/api.bilibili.com/x/web-interface/popular?pn=1&ps=20"
+            )
         );
         assert_eq!(
             bilibili_relay_url(
@@ -7175,7 +7186,7 @@ mod tests {
             )
             .as_deref(),
             Some(
-                "/bilibili-api/api.live.bilibili.com/xlive/web-room/v2/index/getRoomPlayInfo?room_id=1"
+                "https://nazuaf.com/wp-json/yt-uji/v1/bilibili/api.live.bilibili.com/xlive/web-room/v2/index/getRoomPlayInfo?room_id=1"
             )
         );
         for url in [
@@ -7185,8 +7196,8 @@ mod tests {
         ] {
             assert_eq!(bilibili_relay_url(url), None, "{url}");
         }
-        // Relay JSON folds like the shell answer, risk control
-        // included; a static HTML 404 means no relay here.
+        // Proxy JSON folds like the shell answer, risk control
+        // included; an HTML 404 means no proxy there.
         assert_eq!(
             bilibili_relay_document(200, "{\"code\":0,\"data\":{}}"),
             Ok(json!({ "code": 0, "data": {} }))
@@ -7196,7 +7207,7 @@ mod tests {
             Ok(json!({ "code": -412, "message": "risk" }))
         );
         let missing = bilibili_relay_document(404, "<!DOCTYPE html>").unwrap_err();
-        assert!(missing.contains("relay is not deployed"), "{missing}");
+        assert!(missing.contains("proxy is not deployed"), "{missing}");
         // Only the two anonymous Odysee methods are relayed.
         assert_eq!(
             odysee_relay_url("https://api.na-backend.odysee.com/api/v1/proxy?m=claim_search")
@@ -7240,7 +7251,7 @@ mod tests {
             ))
         );
         let missing = rumble_oembed_document(404, "<!DOCTYPE html>").unwrap_err();
-        assert!(missing.contains("relay is not deployed"), "{missing}");
+        assert!(missing.contains("proxy is not deployed"), "{missing}");
         assert!(rumble_oembed_document(200, "{}").is_err());
     }
 
