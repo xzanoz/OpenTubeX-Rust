@@ -2948,7 +2948,7 @@ input:focus, select:focus, textarea:focus {
   border-radius: var(--radius-sm);
   font-weight: 600;
   white-space: normal;
-  overflow-wrap: anywhere;
+  overflow-wrap: normal;
 }
 .platform-channels button::before {
   content: "";
