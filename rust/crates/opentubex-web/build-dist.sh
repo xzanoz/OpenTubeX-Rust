@@ -144,6 +144,17 @@ copy_harness() {
   mv "$dest/.test-harness.html.tmp.$$" "$dest/test-harness.html"
 }
 
+# Favicon set beside index.html, shipped at dist root so the tab
+# icon resolves instead of the SPA fallback. Trunk copy-file links
+# in index.html cover the CI build; this covers both script paths.
+copy_favicons() {
+  dest=${1:-dist}
+  for f in favicon.svg favicon.ico apple-touch-icon.png; do
+    cp "$f" "$dest/.$f.tmp.$$"
+    mv "$dest/.$f.tmp.$$" "$dest/$f"
+  done
+}
+
 # Mirror the vendored bgutils-js bundle, when one exists, into
 # dist/bgutils/ minus its README (see the header and the vendor
 # folder's README). The whole tree ships: the three shims import
@@ -233,7 +244,8 @@ def need(rel):
     return p
 
 for rel in ("index.html", "_headers", "player-bridge.js", "shaka-player.js",
-            "test-harness.html",
+            "test-harness.html", "favicon.svg", "favicon.ico",
+            "apple-touch-icon.png",
             "static/invidious-instances.json",
             # External-player definitions shipped with static/;
             # the autoplay countdown is pure Rust logic and has
@@ -708,6 +720,7 @@ case "${1:-}" in
     copy_bgutils
     copy_bridge
     copy_harness
+    copy_favicons
     copy_shaka
     write_headers
     verify_dist
@@ -736,6 +749,7 @@ cp styles.css dist.new/
 write_headers dist.new
 copy_bridge dist.new
 copy_harness dist.new
+copy_favicons dist.new
 copy_bgutils dist.new
 copy_shaka dist.new
 cp -R ../../../static dist.new/static
@@ -747,6 +761,9 @@ cat > dist.new/index.html <<'HTML'
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval' 'unsafe-eval' 'unsafe-inline'; style-src 'self'; style-src-attr 'unsafe-inline'; img-src 'self' https: data: blob: http://localhost:* http://127.0.0.1:*; media-src 'self' https: blob: http://localhost:* http://127.0.0.1:*; connect-src 'self' https: ipc: http://ipc.localhost http://localhost:* http://127.0.0.1:*; font-src 'self'; worker-src 'self' blob:; frame-src 'self' https:; manifest-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'">
   <title>OpenTubeX</title>
+  <link rel="icon" type="image/svg+xml" href="favicon.svg">
+  <link rel="icon" type="image/vnd.microsoft.icon" href="favicon.ico">
+  <link rel="apple-touch-icon" href="apple-touch-icon.png">
   <link rel="stylesheet" href="styles.css">
   <link rel="modulepreload" href="player-bridge.js">
   <link rel="modulepreload" href="shaka-player.js">

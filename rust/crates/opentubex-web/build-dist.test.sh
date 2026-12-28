@@ -15,7 +15,8 @@ trap 'rm -rf "$root"' EXIT INT TERM
 web=$root/rust/crates/opentubex-web
 mkdir -p "$web/dist/static/locales" "$root/rust/bridge" \
   "$root/node_modules/shaka-player/dist"
-cp build-dist.sh index.html "$web/"
+cp build-dist.sh index.html favicon.svg favicon.ico \
+  apple-touch-icon.png "$web/"
 # Bridge source: over verify's 10 kB floor, defines the global.
 { echo 'window.OpenTubeXBridge = {}'
   head -c 11000 /dev/zero | tr '\0' '/'; echo
