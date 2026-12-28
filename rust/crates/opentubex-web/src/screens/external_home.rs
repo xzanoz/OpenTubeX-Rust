@@ -255,6 +255,7 @@ pub fn ExternalHomeScreen(
     );
     // `ExternalCardList`'s optional `on_retry` prop takes the
     // callback itself, so it is only passed when one was given.
+    let platform_attr = platform.clone();
     let list = match (custom_empty, on_retry) {
         (Some(empty), _) => view! {
             <p class="externalEmpty" role="status">{empty}</p>
@@ -309,6 +310,7 @@ pub fn ExternalHomeScreen(
         <section
             class="externalHomePage"
             aria-busy=busy
+            data-platform=platform_attr
             data-state=body.as_str()
             data-mode=mode.as_str()
         >

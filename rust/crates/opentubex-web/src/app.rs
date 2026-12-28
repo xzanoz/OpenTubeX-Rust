@@ -11095,10 +11095,15 @@ fn platform_menu_view(navigate: Callback<Destination>) -> AnyView {
                 {platform_nav_items()
                     .into_iter()
                     .map(|(name, destination)| {
+                        let platform_id = match &destination {
+                            Destination::Platform(id) => id.clone(),
+                            _ => String::new(),
+                        };
                         view! {
                             <li>
                                 <button
                                     type="button"
+                                    data-platform=platform_id
                                     on:click=move |_| navigate.run(destination.clone())
                                 >
                                     {name}
@@ -11141,7 +11146,7 @@ fn platform_view(
         }
     });
     view! {
-        <section class="platform-page">
+        <section class="platform-page" data-platform=platform.clone()>
             <h1>{name.clone()}</h1>
             <p class="platform-note">
                 "Watching needs no account. An account is optional, for account follows, chat, rewards, and private playlists."

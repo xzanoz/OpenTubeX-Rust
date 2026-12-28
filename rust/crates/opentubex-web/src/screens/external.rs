@@ -3224,7 +3224,7 @@ pub fn ExternalChannelScreen(
     let resolved_permalink = soundcloud_resolved_permalink(&channel);
     let rumble_ready = channel.platform == "rumble" && status == FeedStatus::Ready;
     view! {
-        <section class="externalChannelPage" aria-busy=busy>
+        <section class="externalChannelPage" aria-busy=busy data-platform=channel.platform.clone()>
             <h2>{heading.clone()}</h2>
             <p class="externalPlatform">{platform_name(&channel.platform).to_owned()}</p>
             {resolved_permalink.map(|permalink| {
@@ -3318,7 +3318,7 @@ pub fn ExternalPlaylistScreen(
     };
     let busy = (status == FeedStatus::Loading).to_string();
     view! {
-        <section class="externalPlaylistPage" aria-busy=busy>
+        <section class="externalPlaylistPage" aria-busy=busy data-platform=playlist.platform.clone()>
             <h2>{heading.clone()}</h2>
             <p class="externalPlatform">{platform_name(&playlist.platform).to_owned()}</p>
             {(!https_url(&playlist.thumbnail).is_empty()).then(|| view! {
@@ -3372,7 +3372,7 @@ pub fn ExternalCategoryScreen(
     let busy = (status == FeedStatus::Loading).to_string();
     let shown = items.len();
     view! {
-        <section class="externalCategoryPage" aria-busy=busy>
+        <section class="externalCategoryPage" aria-busy=busy data-platform=category.platform.clone()>
             <h2>{heading.clone()}</h2>
             <p class="externalPlatform">{platform_name(&category.platform).to_owned()}</p>
             {(!https_url(&category.thumbnail).is_empty()).then(|| view! {
@@ -4491,7 +4491,7 @@ pub fn ExternalMediaScreen(
         original_link(&item.url, &item.platform)
     };
     view! {
-        <section class="externalMediaPage" aria-busy=busy>
+        <section class="externalMediaPage" aria-busy=busy data-platform=item.platform.clone()>
             <h2>{move || match bilibili_state.get() {
                 Some(Ok((part, _))) if !part.title.is_empty() => part.title.clone(),
                 _ => heading.clone(),
@@ -4796,7 +4796,7 @@ pub fn TwitchScreen(
     let busy = (status == FeedStatus::Loading).to_string();
     let settled = status == FeedStatus::Ready;
     view! {
-        <section class="twitchPage" aria-busy=busy>
+        <section class="twitchPage" aria-busy=busy data-platform="twitch">
             <h2>{tr("Twitch Page.Title", "Twitch")}</h2>
             <TwitchAccountPanel
                 account=account
@@ -4868,7 +4868,7 @@ pub fn TwitchScreen(
                                         &category.id,
                                     );
                                     view! {
-                                        <li><article class="externalItemCard">
+                                        <li><article class="externalItemCard externalCategoryCard">
                                             {(!https_url(&category.thumbnail).is_empty()).then(|| view! {
                                                 <img
                                                     class="externalThumb"
