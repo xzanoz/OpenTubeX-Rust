@@ -2842,17 +2842,34 @@ pub fn ExternalItemCard(item: ExternalItem) -> impl IntoView {
     };
     let thumb_label = title.clone();
     let thumbnail = https_url(&item.thumbnail);
+    // SoundCloud cards carry the site's own play button on the
+    // artwork; it starts the persistent bottom bar in place.
+    let sc_play = (item.platform == "soundcloud" && !item.url.is_empty())
+        .then(|| (item.url.clone(), title.clone()));
     view! {
         <article class="externalItemCard">
-            {(!thumbnail.is_empty()).then(|| {
-                let thumb = view! {
-                    <img class="externalThumb" src=thumbnail.clone() alt="" loading="lazy" referrerpolicy="no-referrer" />
+            {(!thumbnail.is_empty() || sc_play.is_some()).then(|| {
+                let thumb = if thumbnail.is_empty() {
+                    ().into_any()
+                } else {
+                    view! {
+                        <img class="externalThumb" src=thumbnail.clone() alt="" loading="lazy" referrerpolicy="no-referrer" />
+                    }.into_any()
                 };
-                match play.clone() {
+                let linked = match play.clone() {
                     Some(href) => view! {
                         <a href=href aria-label=thumb_label.clone()>{thumb}</a>
                     }.into_any(),
-                    None => thumb.into_any(),
+                    None => thumb,
+                };
+                match sc_play.clone() {
+                    Some((url, title)) => view! {
+                        <span class="scCardThumbWrap">
+                            {linked}
+                            <super::soundcloud_player::ScCardPlayButton url=url title=title/>
+                        </span>
+                    }.into_any(),
+                    None => linked,
                 }
             })}
             <h3 class="externalItemTitle">
@@ -4097,6 +4114,48 @@ pub fn ExternalEmbed(
     }
 }
 
+/// Whether a SoundCloud page is a track or set the custom
+/// player takes over: the same segment shape the embed
+/// derivation in `extra` accepts (two segments, or three with
+/// `sets` in the middle, first segment not a reserved page).
+fn soundcloud_playable_url(url: &str) -> bool {
+    const RESERVED: &[&str] = &[
+        "charts",
+        "creators",
+        "discover",
+        "groups",
+        "messages",
+        "notifications",
+        "people",
+        "premium",
+        "pro",
+        "search",
+        "settings",
+        "stream",
+        "tags",
+        "terms",
+        "upload",
+        "you",
+    ];
+    let Some(page) = site_page(url, false, |host| {
+        matches!(host, "soundcloud.com" | "www.soundcloud.com")
+    }) else {
+        return false;
+    };
+    let segments: Vec<&str> = page
+        .pathname
+        .trim_matches('/')
+        .split('/')
+        .filter(|part| !part.is_empty())
+        .collect();
+    (segments.len() == 2 || (segments.len() == 3 && segments[1] == "sets"))
+        && !RESERVED.contains(&segments[0])
+        && segments.iter().all(|part| {
+            part.chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        })
+}
+
 /// External media page shell: what is about to play, the embed it
 /// plays in when the item data names one (the bridge host below
 /// otherwise), and the original page. Like `WatchShell`, the screen
@@ -4185,6 +4244,17 @@ pub fn ExternalMediaScreen(
         TwitchActionState,
     >,
 ) -> impl IntoView {
+    // A SoundCloud track or set gets the custom player page,
+    // shaped like soundcloud.com itself, instead of the embed.
+    if item.platform == "soundcloud" && soundcloud_playable_url(&item.url) {
+        return view! {
+            <super::soundcloud_player::ScTrackPage
+                url=item.url.clone()
+                start_seconds=start_seconds
+            />
+        }
+        .into_any();
+    }
     let (play_state, set_play_state) = signal(ExternalPlayState::Idle);
     let player = RwSignal::new(Player::new());
     let video_id = if item.id.trim().is_empty() {
@@ -4748,6 +4818,7 @@ pub fn ExternalMediaScreen(
             })}
         </section>
     }
+    .into_any()
 }
 
 /// Twitch browse page: the account row, search hand-off, live

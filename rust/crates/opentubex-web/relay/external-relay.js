@@ -95,9 +95,11 @@ const MAX_SCRIPT_BYTES = 8 * 1024 * 1024
 const MAX_SCRIPTS = 32
 
 // The api-v2 paths the app plans (trending, search, channel,
-// playlist, track, resolve); anything else is not relayed.
+// playlist, track, resolve, plus the custom player's related
+// tracks, timestamped comments, and transcoding stream
+// endpoints); anything else is not relayed.
 const SOUNDCLOUD_PATH =
-  /^\/(mixed-selections|search\/(tracks|users|playlists)|users\/\d+(\/(tracks|playlists))?|playlists\/\d+|tracks\/\d+|resolve)$/
+  /^\/(mixed-selections|search\/(tracks|users|playlists)|users\/\d+(\/(tracks|playlists))?|playlists\/\d+|tracks\/\d+(\/(related|comments))?|resolve|media\/soundcloud:tracks:\d+\/[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\/stream\/(hls|progressive))$/
 
 let cachedClientId = null
 let cachedAt = 0

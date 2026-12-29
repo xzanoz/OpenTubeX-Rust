@@ -15912,6 +15912,9 @@ pub fn AppShell(#[prop(optional)] data: Option<AppData>) -> impl IntoView {
     crate::i18n::provide_locale(builtin_locale(
         &locale_yaml_urls(&current_locale_code(&data.get_untracked()), true).resolved,
     ));
+    // The SoundCloud player's state lives at the shell root, so
+    // its bottom bar keeps playing across route changes.
+    crate::screens::soundcloud_player::provide_sc_player();
     let requested_locale = RwSignal::new(None::<String>);
     // Fetch-round generation for `load_locale_yaml`'s request
     // key; the effect's own dedupe key below stays generation-free
@@ -17246,6 +17249,7 @@ pub fn AppShell(#[prop(optional)] data: Option<AppData>) -> impl IntoView {
                     )
                 }}
             </main>
+            <crate::screens::soundcloud_player::ScBottomBar/>
         </div>
     }
 }

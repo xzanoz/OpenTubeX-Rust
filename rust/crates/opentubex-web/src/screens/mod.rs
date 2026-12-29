@@ -12,3 +12,4 @@ pub mod home;
 pub mod library;
 pub mod misc;
 pub mod sabr_status;
+pub mod soundcloud_player;
