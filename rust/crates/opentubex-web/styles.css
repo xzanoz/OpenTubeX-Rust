@@ -1927,9 +1927,27 @@ html[data-theme^="custom:"] textarea { backdrop-filter: var(--search-bar-blur, n
 .videoThumbnail, .thumbnail { border-radius: calc(var(--radius) - 6px); }
 .video-list { gap: 24px 18px; }
 
-/* Slim tab strip. */
-.tab-bar { scrollbar-width: none; }
-.tab-bar::-webkit-scrollbar { display: none; }
+/* Slim tab strip. The scrollbar stays visible (thin) so an
+   overflowing strip shows that it scrolls; the Rust web
+   build has no overlay-scrollbar library like the Vue app,
+   so a thin native bar is the documented exception. Long
+   titles ellipsize instead of pushing later tabs off-screen. */
+.tab-bar {
+  scrollbar-width: thin;
+  scrollbar-color: var(--border) transparent;
+  padding-bottom: 4px;
+}
+.tab-bar::-webkit-scrollbar { height: 6px; }
+.tab-bar::-webkit-scrollbar-thumb {
+  background: var(--border);
+  border-radius: 3px;
+}
+.tab-bar button[role="tab"] {
+  max-width: 12rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .tab-bar button { background: none; border-color: transparent; color: var(--text-muted); }
 .tab-bar button:hover { background: var(--bg-hover); color: var(--text); }
 .tab-bar button[aria-selected="true"] {

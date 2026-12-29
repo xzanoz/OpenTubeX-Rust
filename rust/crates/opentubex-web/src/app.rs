@@ -8169,6 +8169,55 @@ fn focus_tab_button(id: &str) {
     let _ = id;
 }
 
+/// Keeps the active tab visible in the top tab strip, like
+/// the original TabBar: a restored session or a new tab at
+/// the end of the strip can leave the active tab off-screen
+/// to the right, with the hidden scrollbar giving no hint
+/// that the strip scrolls at all.
+fn reveal_active_tab(id: &str) {
+    #[cfg(target_arch = "wasm32")]
+    {
+        use wasm_bindgen::JsValue;
+        // Deferred one frame: the effect that calls this is
+        // created before the tab list view, so on a tab
+        // change it runs before the new tab button reaches
+        // the DOM and the lookup would find nothing.
+        let id = id.to_owned();
+        let reveal = wasm_bindgen::closure::Closure::once_into_js(move || {
+            if let Some(element) = leptos::web_sys::window()
+                .map(JsValue::from)
+                .and_then(|window| promise::get(&window, "document"))
+                .and_then(|document| {
+                    promise::call(
+                        &document,
+                        "getElementById",
+                        &[JsValue::from_str(&format!("tab-item-{id}"))],
+                    )
+                    .ok()
+                })
+            {
+                let options = leptos::web_sys::js_sys::Object::new();
+                let _ = leptos::web_sys::js_sys::Reflect::set(
+                    &options,
+                    &JsValue::from_str("block"),
+                    &JsValue::from_str("nearest"),
+                );
+                let _ = leptos::web_sys::js_sys::Reflect::set(
+                    &options,
+                    &JsValue::from_str("inline"),
+                    &JsValue::from_str("nearest"),
+                );
+                let _ = promise::call(&element, "scrollIntoView", &[options.into()]);
+            }
+        });
+        if let Some(window) = leptos::web_sys::window().map(JsValue::from) {
+            let _ = promise::call(&window, "requestAnimationFrame", &[reveal]);
+        }
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    let _ = id;
+}
+
 fn loading_note(what: &str) -> impl IntoView {
     let message = format!("Loading {what}…");
     view! { <p class="route-loading" role="status">{message}</p> }
@@ -16926,6 +16975,13 @@ pub fn AppShell(#[prop(optional)] data: Option<AppData>) -> impl IntoView {
             );
         });
     }
+    // Reveal the active tab in the strip whenever it changes
+    // or the strip grows: session restore and a new tab at
+    // the end can otherwise leave it off-screen to the right.
+    Effect::new(move |_| {
+        let _ = tabs.with(|open| open.len());
+        reveal_active_tab(&active_tab.get());
+    });
 
     view! {
         <div class="app">
@@ -17140,8 +17196,9 @@ pub fn AppShell(#[prop(optional)] data: Option<AppData>) -> impl IntoView {
                                 let close_id = tab.id.clone();
                                 let key_id = tab.id.clone();
                                 let button_id = format!("tab-button-{}", tab.id);
+                                let item_id = format!("tab-item-{}", tab.id);
                                 view! {
-                                    <span style="display:inline-flex;align-items:center;gap:2px;white-space:nowrap">
+                                    <span id=item_id style="display:inline-flex;align-items:center;gap:2px;white-space:nowrap">
                                         <button
                                             type="button"
                                             id=button_id
