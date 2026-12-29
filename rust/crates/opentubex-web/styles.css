@@ -3534,3 +3534,21 @@ input:focus, select:focus, textarea:focus {
 .scQueueRow { min-width: 0; }
 .scTrackRow, .scQueueRow { width: 100%; box-sizing: border-box; text-align: left; }
 .scTrackMeta, .scQueueMeta { overflow: hidden; }
+
+/* Bar SoundCloud di HP duduk di atas navigasi bawah app
+   (--bottom-nav-h), bukan menutupinya; screenshot Zan 29 Des
+   2026 menunjukkan ikon navigasi mengintip di atas bar.
+   Durasi disembunyikan di layar sempit lewat selector saudara
+   persis, karena :last-of-type kena pembungkus volume. */
+@media (max-width: 720px), (max-width: 1024px) and (pointer: coarse) {
+  .scBar { bottom: var(--bottom-nav-h, 70px); }
+  .scQueue { bottom: calc(var(--bottom-nav-h, 70px) + 60px); }
+  .scBarError { bottom: calc(var(--bottom-nav-h, 70px) + 60px); }
+  .app:has(.scBar) > main {
+    padding-bottom: calc(var(--bottom-nav-h, 70px) + 112px);
+  }
+}
+@media (max-width: 560px) {
+  .scBar > .scBarTime + .scBarProgress + .scBarTime { display: none; }
+  .scBarProgress { min-width: 44px; }
+}
