@@ -6,7 +6,7 @@ be reviewed on its own. Phase 1 (this branch) is only the foundation plus the
 first ported module; the application still runs the existing JavaScript/Vue
 code unchanged.
 
-## Status snapshot (2026-12-25, HEAD `6cdd9359`)
+## Status snapshot (2026-12-30, HEAD `77ac04f8`; history below from 2026-12-25)
 
 This is a phase report, not "full Rust done". As of HEAD `6cdd9359`
 (2026-12-25): logic and wiring keep moving, but no P0 below is closed.
@@ -637,6 +637,35 @@ workflow failed on a core `bot_guard` test with NaN elapsed,
 which is being fixed in this batch; Conflicts succeeded.
 That CI failure is a test defect being repaired, not live
 evidence, and no P0 status rises.
+
+Since `6cdd9359` through HEAD `77ac04f8` (2026-12-29):
+the hardening map closed under its two-round rule
+(`624529ed`, 27/27 regions); plain-web external playback
+moved from embeds to native where a same-origin relay or
+hosting proxy exists (SoundCloud via relay with a custom
+player and persistent bottom bar at `8c08d7e9`, Bilibili
+MP4 and Dailymotion HLS through the nazuaf.com hosting
+proxy, PeerTube playback fixed, Rumble browsing still
+shell-only); every platform page got one finished theme;
+the green "n." favicon set shipped at the web root; and
+the top tab strip reveals the active tab and restores the
+last active tab after reload. CI at HEAD `77ac04f8`:
+Rust and Conflicts both succeeded. Local counts recounted
+2026-12-30: web 603, net 216, storage 94, core 1,913
+module files; `cargo fmt --check` and web clippy with
+`-D warnings` clean. A local dist screenshot check at
+1440x900 and 390x844 (home, SoundCloud landing and home)
+showed clean layout; on localhost the SoundCloud home
+shows its honest relay-unavailable error, which is the
+expected plain-web behavior without the relay. None of
+that is packaged-app, phone, or device evidence:
+watching still needs no account, YouTube stays in front
+with the external platforms behind the one "Platform
+lain" menu, yt.nazuaf.com has not been switched, the
+README has not been replaced, and all five P0s below
+stay open; no P0 status rises. Counts in the dated
+paragraphs and phase bullets below are as of their dates
+unless this paragraph restates them.
 
 - **Pure logic (phase 2): ported in code, not the shipped
   renderer.** Every `src/` JavaScript, Vue, CSS, and SCSS file has a Rust module in `opentubex-core`: 1,908 modules,
