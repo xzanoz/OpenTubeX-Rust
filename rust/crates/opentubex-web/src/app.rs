@@ -1157,13 +1157,21 @@ fn closed_tabs_from_persisted(
 /// reply lands (an explicit startup hash, or a tab opened
 /// while loading): the open tabs append after the restored
 /// ones, keeping their active tab shown, with fresh ids
-/// where a restored tab already uses theirs.
+/// where a restored tab already uses theirs. `saved_active`
+/// is the session's own active tab: when the startup hash
+/// reuses a restored tab (below) and several restored tabs
+/// share that destination, the saved active one is the tab
+/// the user left shown, so it wins over the first match;
+/// without that, a reload landed on the first duplicate
+/// (index 0 when every tab showed Home) instead of the tab
+/// that was active last.
 fn merge_open_tabs(
     mut tabs: Vec<TabState>,
     closed: &[TabState],
     open: Vec<TabState>,
     open_active: &str,
     reuse_duplicates: bool,
+    saved_active: Option<&str>,
 ) -> (Vec<TabState>, String) {
     let mut active = tabs
         .first()
@@ -1180,8 +1188,12 @@ fn merge_open_tabs(
         // startup merge asks for this; a session restore must
         // keep duplicate tabs the user deliberately opened.
         let held = reuse_duplicates.then(|| {
+            let matches = |held: &TabState| {
+                held.destination == tab.destination && held.incognito == tab.incognito
+            };
             tabs.iter()
-                .find(|held| held.destination == tab.destination && held.incognito == tab.incognito)
+                .find(|held| Some(held.id.as_str()) == saved_active && matches(held))
+                .or_else(|| tabs.iter().find(|held| matches(held)))
         });
         if let Some(Some(held)) = held {
             if tab.id == open_active && !active_claimed {
@@ -16321,6 +16333,7 @@ pub fn AppShell(#[prop(optional)] data: Option<AppData>) -> impl IntoView {
                         open,
                         &active_tab.get_untracked(),
                         false,
+                        None,
                     );
                     // No duplicate reuse here, so a shorter
                     // merge only means the cap trimmed saved
@@ -16409,6 +16422,7 @@ pub fn AppShell(#[prop(optional)] data: Option<AppData>) -> impl IntoView {
                             tabs.get_untracked(),
                             &active_tab.get_untracked(),
                             true,
+                            Some(&active),
                         )
                     };
                     let (landed, landed_active) =
@@ -16442,6 +16456,7 @@ pub fn AppShell(#[prop(optional)] data: Option<AppData>) -> impl IntoView {
                             tabs.get_untracked(),
                             &active_tab.get_untracked(),
                             true,
+                            Some(&active),
                         );
                         tabs.set(merged);
                         activate_tab.run(merged_active);
@@ -16593,6 +16608,7 @@ pub fn AppShell(#[prop(optional)] data: Option<AppData>) -> impl IntoView {
                                         tabs.get_untracked(),
                                         &active_tab.get_untracked(),
                                         true,
+                                        Some(&active),
                                     )
                                 };
                                 let (landed, landed_active) =
@@ -16641,6 +16657,7 @@ pub fn AppShell(#[prop(optional)] data: Option<AppData>) -> impl IntoView {
                                     tabs.get_untracked(),
                                     &active_tab.get_untracked(),
                                     true,
+                                    Some(&active),
                                 );
                                 tabs.set(merged);
                                 closed_tabs.set(saved_closed);
@@ -16728,6 +16745,7 @@ pub fn AppShell(#[prop(optional)] data: Option<AppData>) -> impl IntoView {
                             open,
                             &active_tab.get_untracked(),
                             false,
+                            None,
                         );
                         // No duplicate reuse here, so a shorter
                         // merge only means the cap trimmed saved
@@ -19573,6 +19591,7 @@ mod tests {
             vec![TabState::new("main".into(), watch.clone(), false)],
             "main",
             true,
+            None,
         );
         assert_eq!(merged.len(), 2);
         assert_ne!(merged[0].id, merged[1].id);
@@ -19587,9 +19606,46 @@ mod tests {
             vec![TabState::new("main".into(), watch.clone(), false)],
             "main",
             true,
+            Some("saved"),
         );
         assert_eq!(merged.len(), 1);
         assert_eq!(merged_active, "saved");
+
+        // Reloading with several restored tabs on the same
+        // destination (every new tab opens Home) reuses the
+        // saved active tab, not the first duplicate: the tab
+        // active last stays active after the reload.
+        let (merged, merged_active) = merge_open_tabs(
+            vec![
+                TabState::new("first".into(), home.clone(), false),
+                TabState::new("last".into(), home.clone(), false),
+            ],
+            &[],
+            vec![TabState::new("main".into(), home.clone(), false)],
+            "main",
+            true,
+            Some("last"),
+        );
+        assert_eq!(merged.len(), 2);
+        assert_eq!(merged_active, "last");
+
+        // A startup hash naming another destination than the
+        // saved active tab's still wins: the saved active
+        // preference only breaks ties among duplicates of
+        // the destination the hash names.
+        let (merged, merged_active) = merge_open_tabs(
+            vec![
+                TabState::new("first".into(), watch.clone(), false),
+                TabState::new("last".into(), home.clone(), false),
+            ],
+            &[],
+            vec![TabState::new("main".into(), watch.clone(), false)],
+            "main",
+            true,
+            Some("last"),
+        );
+        assert_eq!(merged.len(), 2);
+        assert_eq!(merged_active, "first");
 
         // A session restore (no reuse) keeps duplicate open
         // tabs instead of collapsing them into the restored one.
@@ -19602,6 +19658,7 @@ mod tests {
             ],
             "a",
             false,
+            None,
         );
         assert_eq!(merged.len(), 3);
 
@@ -19656,6 +19713,7 @@ mod tests {
             vec![pinned_open],
             "main",
             false,
+            None,
         );
         assert_eq!(merged.len(), 2);
         assert!(merged[0].pinned);
@@ -19704,6 +19762,7 @@ mod tests {
             vec![tab("open".into(), watch.clone(), false)],
             "open",
             false,
+            None,
         );
         assert_eq!(merged.len(), MAX_SESSION_TABS);
         assert_eq!(merged_active, "open");

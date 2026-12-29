@@ -234,12 +234,16 @@ fn is_launcher_script(file: &Path, app_path: &str) -> bool {
 fn write_file_atomic(file: &Path, data: &str) -> io::Result<()> {
     let temporary = PathBuf::from(format!("{}.tmp", file.display()));
     let result = (|| {
-        let mut handle = fs::File::create(&temporary)?;
-        handle.write_all(data.as_bytes())?;
-        // Otherwise the rename can reach the disk before the data, leaving
-        // an empty or partial file after a power loss.
-        handle.sync_all()?;
-        drop(handle);
+        {
+            let mut handle = fs::File::create(&temporary)?;
+            handle.write_all(data.as_bytes())?;
+            // Otherwise the rename can reach the disk before the data, leaving
+            // an empty or partial file after a power loss.
+            handle.sync_all()?;
+            // The handle closes at the end of this scope, before
+            // the rename; an explicit `drop` is a clippy error on
+            // wasm32, where `File` does not implement `Drop`.
+        }
         fs::rename(&temporary, file)
     })();
     if result.is_err() {
@@ -422,7 +426,7 @@ impl LinuxDesktopEntry {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::os::unix::fs::symlink;
