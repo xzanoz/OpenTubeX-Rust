@@ -8259,19 +8259,23 @@ pub fn WatchShell(
                     state.state,
                     PlayerState::Playing | PlayerState::Buffering
                 );
+                // Only states the viewer cannot already see get a
+                // label; playing/paused/idle show nothing, like
+                // the original player, so no stale text can sit
+                // beside the clock.
+                let failed = matches!(state.state, PlayerState::Error(_));
                 let status = match &state.state {
-                    PlayerState::Idle => tr("Player.Idle", "Idle"),
-                    PlayerState::Loading => tr("Player.Loading", "Loading"),
-                    PlayerState::Playing => tr("Player.Playing", "Playing"),
-                    PlayerState::Paused => tr("Player.Paused", "Paused"),
-                    PlayerState::Buffering => tr("Player.Buffering", "Buffering"),
-                    PlayerState::Ended => tr("Player.Ended", "Ended"),
+                    PlayerState::Loading => Some(tr("Player.Loading", "Loading")),
+                    PlayerState::Buffering => {
+                        Some(tr("Player.Buffering", "Buffering"))
+                    }
                     // Raw bridge errors (Shaka codes) stay in
                     // the console; the controls show one short
                     // honest line instead of a glued code.
                     PlayerState::Error(_) => {
-                        tr("Player.Playback failed", "Playback failed")
+                        Some(tr("Player.Playback failed", "Playback failed"))
                     }
+                    _ => None,
                 };
                 let prompt = state.prompt_segment().map(|segment| segment.category.clone());
                 let quality_options = state.quality_options();
@@ -8329,6 +8333,8 @@ pub fn WatchShell(
                     <div class="player-controls">
                         <button
                             type="button"
+                            class="player-prev"
+                            aria-label=tr("Player.Previous", "Previous")
                             disabled=!state.has_previous()
                             on:click=move |_| {
                                 let mut commands = Vec::new();
@@ -8336,12 +8342,15 @@ pub fn WatchShell(
                                 act.run(commands);
                             }
                         >
-                            {tr("Player.Previous", "Previous")}
+                            "⏮"
                         </button>
                         <button
                             type="button"
+                            class="player-toggle"
                             aria-label=if playing {
                                 tr("Player.Pause", "Pause")
+                            } else if failed {
+                                tr("User Playlists.SinglePlaylistView.Retry", "Retry")
                             } else {
                                 tr("Player.Play", "Play")
                             }
@@ -8352,13 +8361,19 @@ pub fn WatchShell(
                             }
                         >
                             {if playing {
-                                tr("Player.Pause", "Pause")
+                                "⏸".to_owned()
+                            } else if failed {
+                                // Play in the error state reloads
+                                // the video; name it what it does.
+                                tr("User Playlists.SinglePlaylistView.Retry", "Retry")
                             } else {
-                                tr("Player.Play", "Play")
+                                "▶".to_owned()
                             }}
                         </button>
                         <button
                             type="button"
+                            class="player-next"
+                            aria-label=tr("Player.Next", "Next")
                             disabled=!state.has_next()
                             on:click=move |_| {
                                 let mut commands = Vec::new();
@@ -8366,7 +8381,7 @@ pub fn WatchShell(
                                 act.run(commands);
                             }
                         >
-                            {tr("Player.Next", "Next")}
+                            "⏭"
                         </button>
                         <input
                             type="range"
@@ -8393,7 +8408,11 @@ pub fn WatchShell(
                                 format_duration(state.duration as i64)
                             )}
                         </span>
-                        <span class="player-status" role="status">{status}</span>
+                        {status.map(|status| {
+                            view! {
+                                <span class="player-status" role="status">{status}</span>
+                            }
+                        })}
                         <SabrStatusIndicator session=state.sabr_session.clone() />
                         {po_token_status.get()
                             .filter(|status| status.play_without_po_token())
@@ -8637,6 +8656,14 @@ pub fn WatchShell(
                                 <button
                                     type="button"
                                     class="player-pip"
+                                    aria-label=tr(
+                                        "Player.Picture in Picture",
+                                        "Picture in Picture",
+                                    )
+                                    title=tr(
+                                        "Player.Picture in Picture",
+                                        "Picture in Picture",
+                                    )
                                     aria-pressed=active.to_string()
                                     on:click=move |_| {
                                         let mut commands = Vec::new();
@@ -8647,7 +8674,7 @@ pub fn WatchShell(
                                         act.run(commands);
                                     }
                                 >
-                                    {tr("Player.Picture in Picture", "Picture in Picture")}
+                                    "⧉"
                                 </button>
                             }
                         })}
@@ -8657,6 +8684,8 @@ pub fn WatchShell(
                                 <button
                                     type="button"
                                     class="player-fullscreen"
+                                    aria-label=tr("Player.Fullscreen", "Fullscreen")
+                                    title=tr("Player.Fullscreen", "Fullscreen")
                                     aria-pressed=active.to_string()
                                     on:click=move |_| {
                                         let mut commands = Vec::new();
@@ -8666,7 +8695,7 @@ pub fn WatchShell(
                                         act.run(commands);
                                     }
                                 >
-                                    {tr("Player.Fullscreen", "Fullscreen")}
+                                    "⛶"
                                 </button>
                             }
                         })}
@@ -8752,7 +8781,25 @@ pub fn WatchShell(
                     let downloads = info.downloads.clone();
                     view! {
                         <details class="watch-downloads">
-                            <summary>{tr("Downloads.Download", "Download")}</summary>
+                            <summary>
+                                <svg
+                                    class="download-icon"
+                                    viewBox="0 0 24 24"
+                                    width="18"
+                                    height="18"
+                                    fill="none"
+                                    stroke="currentColor"
+                                    stroke-width="2"
+                                    stroke-linecap="round"
+                                    stroke-linejoin="round"
+                                    aria-hidden="true"
+                                >
+                                    <path d="M12 3v12"/>
+                                    <path d="m7 11 5 5 5-5"/>
+                                    <path d="M4 21h16"/>
+                                </svg>
+                                {tr("Downloads.Download", "Download")}
+                            </summary>
                             <ul>
                                 {downloads
                                     .into_iter()

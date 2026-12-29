@@ -2256,6 +2256,15 @@ impl BridgeEvent {
                 duration: number(doc, "duration").unwrap_or(0.0),
             },
             "ended" | "video:ended" => Self::Ended,
+            // Shaka severity 1 is RECOVERABLE: playback continues
+            // (a segment retry, an adaptation hiccup), so it must
+            // never become the error state. Only CRITICAL (2), a
+            // media-element error, or an unclassified error does.
+            "error" | "video:error"
+                if doc.get("error").and_then(|error| number(error, "severity")) == Some(1.0) =>
+            {
+                return None;
+            }
             "error" | "video:error" => Self::Error {
                 message: {
                     let nested = doc
@@ -6144,10 +6153,11 @@ impl Player {
                 Vec::new()
             }
             BridgeEvent::Play | BridgeEvent::Playing => {
-                if !matches!(
-                    self.state,
-                    PlayerState::Idle | PlayerState::Error(_) | PlayerState::Ended
-                ) {
+                // Playing after an error means the media recovered
+                // (or the error was recoverable): the element is
+                // the truth, so the error label must not stick
+                // over a playing video.
+                if !matches!(self.state, PlayerState::Idle | PlayerState::Ended) {
                     self.state = PlayerState::Playing;
                 }
                 // `handlePlay` schedules the boundary, which seeks
@@ -6174,13 +6184,20 @@ impl Player {
                 current_time,
                 duration,
             } => {
-                // Late ticks after stop/error/end are the old
-                // media reporting; they move nothing.
-                if matches!(
-                    self.state,
-                    PlayerState::Idle | PlayerState::Error(_) | PlayerState::Ended
-                ) {
+                // Late ticks after stop/end are the old media
+                // reporting; they move nothing. A tick that
+                // advances past an error is the media playing
+                // again, so it revives instead of freezing the
+                // clock under a stale failure label.
+                if matches!(self.state, PlayerState::Idle | PlayerState::Ended) {
                     return Vec::new();
+                }
+                if matches!(self.state, PlayerState::Error(_)) {
+                    if current_time.is_finite() && current_time > self.current_time + 0.25 {
+                        self.state = PlayerState::Playing;
+                    } else {
+                        return Vec::new();
+                    }
                 }
                 // Dropped drift leaves the playhead (and SponsorBlock
                 // decisions) where the seek/load put it, and its
@@ -11644,5 +11661,49 @@ mod tests {
         assert!(player.autoplay_countdown.is_some());
         assert!(player.set_ab_repeat(10.0, 20.0));
         assert!(player.autoplay_countdown.is_none());
+    }
+
+    #[test]
+    fn recoverable_shaka_error_never_fails_playback() {
+        // Shaka severity 1 is RECOVERABLE: playback continues, so
+        // the event must not reach the state machine at all (the
+        // watch page showed "Playback failed" over a playing
+        // video, 29 Dec 2026). Severity 2 is CRITICAL and stands.
+        assert_eq!(
+            BridgeEvent::from_json(&json!({
+                "type": "error",
+                "error": { "severity": 1, "code": 1001, "message": "segment retry" }
+            })),
+            None
+        );
+        assert!(matches!(
+            BridgeEvent::from_json(&json!({
+                "type": "error",
+                "error": { "severity": 2, "code": 1002, "message": "gone" }
+            })),
+            Some(BridgeEvent::Error { .. })
+        ));
+        // A critical error followed by real playback revives:
+        // the media element is the truth, not the stale label.
+        let mut player = playing_player();
+        player.apply_event(BridgeEvent::TimeUpdate {
+            current_time: 16.0,
+            duration: 396.0,
+        });
+        player.apply_event(BridgeEvent::Error {
+            message: "network".into(),
+        });
+        assert!(matches!(player.state, PlayerState::Error(_)));
+        player.apply_event(BridgeEvent::Playing);
+        assert_eq!(player.state, PlayerState::Playing);
+        player.apply_event(BridgeEvent::Error {
+            message: "network".into(),
+        });
+        player.apply_event(BridgeEvent::TimeUpdate {
+            current_time: 17.5,
+            duration: 396.0,
+        });
+        assert_eq!(player.state, PlayerState::Playing);
+        assert_eq!(player.current_time, 17.5);
     }
 }

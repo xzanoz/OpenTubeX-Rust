@@ -7342,7 +7342,7 @@ fn watch_extras_view(
                 />
             </label>
             <button type="button" on:click=on_add>
-                {crate::i18n::tr("Timestamp Notes.Add", "Add note")}
+                {crate::i18n::tr("Timestamp Notes.Add Note", "Add note")}
             </button>
             {move || {
                 let notice = notice.get();
@@ -8905,7 +8905,7 @@ fn comment_replies_view(
         view! {
             <button
                 type="button"
-                class="load-more"
+                class="comment-replies-toggle"
                 aria-expanded=expanded.then_some("true").or(Some("false"))
                 on:click=move |_| {
                     let mut token = None;
@@ -8964,7 +8964,7 @@ fn comment_replies_view(
             }
         });
         view! {
-            <div style="margin-left:24px">
+            <div class="comment-replies">
                 {replies
                     .into_iter()
                     .map(|reply| {
@@ -8975,7 +8975,7 @@ fn comment_replies_view(
                             &reply,
                         );
                         view! {
-                            <div>
+                            <div class="comment-thread">
                                 <Post post=reply hide_comments=true/>
                                 {nested}
                             </div>
@@ -9001,7 +9001,7 @@ fn comment_replies_view(
         }
     });
     view! {
-        <div>
+        <div class="comment-replies-block">
             {toggle}
             {body}
         </div>
@@ -14902,7 +14902,7 @@ fn render_destination(
                                                                 &post,
                                                             );
                                                             view! {
-                                                                <div>
+                                                                <div class="comment-thread">
                                                                     <Post post=post hide_comments=true/>
                                                                     {replies}
                                                                 </div>

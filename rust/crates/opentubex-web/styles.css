@@ -3553,3 +3553,223 @@ input:focus, select:focus, textarea:focus {
   .scBarProgress { min-width: 44px; }
 }
 .scCommentAt { margin-inline-start: 6px; }
+
+/* ---------- watch tidy 29 Dec 2026 (Zan screenshots) ----------
+   Controls read as one compact bar instead of stacked slabs:
+   seek on its own row, transport buttons sharing one row, time
+   and any honest status beside them, quality/captions as two
+   equal compact fields. The download summary is a pill button,
+   not a full-width white box. A comment and its replies toggle
+   live in one card, and the note form is a proper row. */
+.player-controls { gap: 8px; padding: 10px 12px; }
+.player-controls > input[type="range"] {
+  order: -1;
+  flex: 1 1 100%;
+  min-height: 28px;
+  margin: 0;
+}
+.player-prev { order: 1; }
+.player-toggle { order: 2; font-weight: 600; }
+.player-next { order: 3; }
+.player-time { order: 4; }
+.player-status { order: 5; flex: 0 1 auto; }
+.player-quality { order: 6; }
+.player-captions { order: 7; }
+.player-pip { order: 8; }
+.player-fullscreen { order: 9; }
+.player-chapters { order: 10; }
+.player-controls > button {
+  min-height: 40px;
+  padding: 0.35em 0.8em;
+  font-size: 0.92rem;
+}
+.player-quality, .player-captions { font-size: 0.85rem; gap: 6px; }
+.player-quality select, .player-captions select {
+  width: auto;
+  min-width: 96px;
+  max-width: 150px;
+  min-height: 40px;
+  padding: 0.3em 0.6em;
+  border-radius: 999px;
+}
+/* Focus stays visible without the thick red slab the screenshot
+   showed around the captions field. */
+.player-controls select:focus,
+.player-controls select:focus-visible {
+  outline: 1px solid var(--accent);
+  outline-offset: 0;
+  border-color: var(--accent);
+}
+@media (max-width: 720px) {
+  .player-controls { gap: 6px; padding: 8px 10px; }
+  .player-controls > button {
+    flex: 1 1 0;
+    min-width: 0;
+    min-height: 44px;
+    padding-inline: 0.25em;
+    font-size: 0.85rem;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .player-time { flex: 1 1 auto; font-size: 0.9rem; }
+  .player-status { flex: 0 1 auto; text-align: right; font-size: 0.9rem; }
+  .player-quality, .player-captions {
+    flex: 1 1 0;
+    min-width: 0;
+    flex-direction: row;
+    align-items: center;
+  }
+  .player-quality select, .player-captions select {
+    flex: 1 1 auto;
+    min-width: 0;
+    width: auto;
+    max-width: none;
+    min-height: 44px;
+  }
+}
+
+/* Download: a clear pill button; the format menu opens under it
+   as its own small card instead of stretching the button. */
+.watch-downloads {
+  background: none;
+  border: none;
+  box-shadow: none;
+  padding: 0;
+  margin: 0;
+}
+.watch-downloads > summary {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 44px;
+  padding: 0.45em 1.1em;
+  background: var(--bg-hover);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  font-weight: 600;
+  list-style: none;
+}
+.watch-downloads > summary::-webkit-details-marker { display: none; }
+.watch-downloads > summary::after {
+  content: "▾";
+  color: var(--text-muted);
+  font-size: 0.85em;
+}
+.watch-downloads[open] > summary::after { content: "▴"; }
+.watch-downloads .download-icon { flex: none; }
+.watch-downloads ul {
+  margin-top: 8px;
+  padding: 10px;
+  background: var(--bg-raised);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  box-shadow: var(--shadow-card);
+}
+
+/* Timestamp note form: label above, input and button one row,
+   notice under it. */
+.timestamp-note-add {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: end;
+  gap: 8px;
+  padding: 12px 14px;
+  background: var(--bg-raised);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  box-shadow: var(--shadow-card);
+}
+.timestamp-note-add label {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  flex: 1 1 200px;
+  min-width: 0;
+  font-weight: 600;
+  font-size: 0.92rem;
+}
+.timestamp-note-add input { width: 100%; min-height: 44px; }
+.timestamp-note-add button { min-height: 44px; font-weight: 600; }
+.timestamp-note-add p {
+  flex: 1 1 100%;
+  margin: 0;
+  color: var(--text-muted);
+  font-size: 0.9rem;
+}
+
+/* One card per comment thread: the replies toggle sits inside
+   the card under the likes, never floating between cards.
+   Header parts (author, badges, time) keep real gaps. */
+.comment-thread {
+  background: var(--bg-raised);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  box-shadow: var(--shadow-card);
+  padding: 14px 16px;
+  margin-bottom: 12px;
+}
+.comment-thread > .postCard {
+  background: none;
+  border: none;
+  box-shadow: none;
+  padding: 0;
+  margin: 0;
+}
+.comment-thread .comment-thread {
+  margin: 10px 0 0;
+  box-shadow: none;
+}
+.postCard header {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+  margin-bottom: 6px;
+}
+.postCard .authorThumbnail {
+  width: 32px;
+  height: 32px;
+  border-radius: 50%;
+  object-fit: cover;
+  flex: none;
+}
+.postBadges, .publishedText { color: var(--text-muted); font-size: 0.88rem; }
+.comment-replies-block { margin-top: 6px; }
+.comment-replies-toggle {
+  min-height: 40px;
+  padding: 0.3em 0.9em;
+  font-size: 0.9rem;
+  font-weight: 600;
+  color: var(--accent);
+  background: var(--accent-soft);
+  border-color: transparent;
+}
+.comment-replies { margin-left: 16px; }
+@media (max-width: 720px) {
+  .comment-replies { margin-left: 8px; }
+  .comment-thread { padding: 12px 14px; }
+}
+
+/* Transport buttons are icons like the original player, so the
+   whole bar fits: seek row, then icons + time, then the two
+   compact selects on phones. */
+.player-prev, .player-next, .player-pip, .player-fullscreen {
+  min-width: 44px;
+  font-size: 1.05rem;
+  line-height: 1;
+}
+.player-toggle { min-width: 52px; font-size: 1rem; }
+@media (max-width: 720px) {
+  .player-controls > button {
+    flex: none;
+    min-width: 44px;
+    padding-inline: 0.5em;
+    font-size: 1rem;
+  }
+  .player-time { flex: 1 1 auto; }
+  .player-quality, .player-captions { flex: 1 1 42%; }
+}
+.player-pip { order: 6; }
+.player-fullscreen { order: 7; }
+.player-quality { order: 8; }
+.player-captions { order: 9; }
