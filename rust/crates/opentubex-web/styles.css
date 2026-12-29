@@ -3552,3 +3552,4 @@ input:focus, select:focus, textarea:focus {
   .scBar > .scBarTime + .scBarProgress + .scBarTime { display: none; }
   .scBarProgress { min-width: 44px; }
 }
+.scCommentAt { margin-inline-start: 6px; }

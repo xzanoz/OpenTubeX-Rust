@@ -471,6 +471,21 @@ fn same_track(a: &str, b: &str) -> bool {
     !a.is_empty() && a.trim_end_matches('/') == b.trim_end_matches('/')
 }
 
+/// Point the app router at another hash route without a reload.
+#[cfg(target_arch = "wasm32")]
+fn navigate_hash(href: &str) {
+    if let Some(location) = js::window().and_then(|w| js::get(&w, "location")) {
+        js::set(
+            &location,
+            "hash",
+            wasm_bindgen::JsValue::from_str(href.trim_start_matches('#')),
+        );
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn navigate_hash(_href: &str) {}
+
 // ---------------------------------------------------------------- browser glue
 
 #[cfg(target_arch = "wasm32")]
@@ -1536,6 +1551,25 @@ pub fn ScTrackPage(url: String, #[prop(default = 0.0)] start_seconds: f64) -> im
     let comments = RwSignal::new(Vec::<ScComment>::new());
     let related = RwSignal::new(Vec::<ScTrack>::new());
     let started = StoredValue::new(false);
+    // Follow the bar: when this page's track is the playing one and
+    // the bar moves to another track (next/prev/queue/auto-advance),
+    // the page navigates to that track, like the site. Browsing a
+    // track page while something else plays never hijacks the page.
+    let was_current = StoredValue::new(false);
+    let follow_url = url.clone();
+    Effect::new(move |_| {
+        let Some(track) = player.current.get() else {
+            return;
+        };
+        if same_track(&track.permalink, &follow_url) {
+            was_current.set_value(true);
+        } else if was_current.get_value() {
+            was_current.set_value(false);
+            if let Some(href) = external_media_href(&track.permalink) {
+                navigate_hash(&href);
+            }
+        }
+    });
     let resolve_url = url.clone();
     Effect::new(move |_| {
         if started.get_value() {
