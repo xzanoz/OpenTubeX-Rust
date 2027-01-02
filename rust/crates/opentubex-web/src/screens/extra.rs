@@ -26,7 +26,10 @@
 use std::collections::{BTreeMap, HashSet};
 
 use leptos::prelude::*;
-use opentubex_core::{download_row as core_row, downloads_view as core_view};
+use opentubex_core::{
+    download_errors as core_errors, download_playback as core_playback, download_row as core_row,
+    download_selection as core_selection, download_size as core_size, downloads_view as core_view,
+};
 use serde_json::Value;
 
 use super::home::FeedStatus;
@@ -1627,6 +1630,14 @@ pub struct Download {
     /// The caller computed `isExternalMediaDownload` (a non-YouTube
     /// `retryPayload.externalUrl`); URL classification stays outside.
     pub external_media: bool,
+    /// The user's own file, added rather than downloaded: bulk
+    /// remove-files must never delete it (core `download_selection`).
+    pub imported: bool,
+    /// History id of an external-media download, when the carrier
+    /// carries one; playlist saving keys on it.
+    pub external_history_id: String,
+    /// `retryPayload.externalUrl`, for core's external-media test.
+    pub external_url: String,
 }
 
 impl Download {
@@ -1701,6 +1712,13 @@ impl Download {
             recorded_bytes: number(doc, "recordedBytes"),
             step_started_at_ms: number(doc, "stepStartedAt"),
             external_media: flag(doc, "externalMedia"),
+            imported: flag(doc, "imported"),
+            external_history_id: retry
+                .map(|v| capped_text(v, "externalHistoryId", 255))
+                .unwrap_or_default(),
+            external_url: retry
+                .map(|v| capped_text(v, "externalUrl", 4096))
+                .unwrap_or_default(),
         }
     }
 
@@ -3123,11 +3141,183 @@ pub fn download_destinations(download: &Download) -> (Vec<String>, usize) {
     (all.into_iter().take(visible).collect(), hidden)
 }
 
+/// Core playback view of one web download. Lossy where the web
+/// record carries less than core: no thumbnail/author id, and the
+/// retry payload collapses to the external history id, so an
+/// external download without one stays unplayable here exactly as
+/// core's queue builder treats it.
+pub fn core_playback_download(download: &Download) -> core_playback::Download {
+    fn some(text: &str) -> Option<String> {
+        (!text.is_empty()).then(|| text.to_owned())
+    }
+    core_playback::Download {
+        id: download.id,
+        status: download.status.clone(),
+        mode: download.mode.clone(),
+        title: some(&download.title),
+        thumbnail: None,
+        video_id: some(&download.video_id),
+        playlist_id: some(&download.playlist_id),
+        playlist_key: None,
+        author: some(&download.author),
+        author_id: None,
+        retry_payload: download
+            .has_retry_payload
+            .then(|| core_playback::RetryPayload {
+                external_url: some(&download.external_url),
+                rss_feed_url: None,
+                external_is_youtube: false,
+                external_history_id: some(&download.external_history_id),
+                start_seconds: None,
+                end_seconds: None,
+                has_sections_argument: false,
+                global_sections: false,
+            }),
+        files: Some(
+            download
+                .files
+                .iter()
+                .map(|file| core_playback::DownloadFile {
+                    video_id: some(&file.video_id),
+                    path: some(&file.path),
+                    extension: some(&file.extension),
+                    title: some(&file.title),
+                    author: some(&file.author),
+                    author_id: None,
+                    available: Some(file.available),
+                    is_short: None,
+                    duration: None,
+                })
+                .collect(),
+        ),
+    }
+}
+
+/// Whether Play All / Play from here may offer this download: core's
+/// predicate, so the iOS extension list (including `m4v`) matches.
+pub fn download_can_play_in_order(download: &Download, platform: DownloadPlatform) -> bool {
+    core_playback::can_play_download(
+        &core_playback_download(download),
+        platform.android,
+        platform.ios,
+    )
+}
+
+/// One confirmed bulk action from select mode, carrying only the
+/// visible selected ids in shown order. Removal sends ids, never
+/// paths; the caller refreshes records and runs the shell batches.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DownloadsSelectionAction {
+    AddToPlaylist(Vec<i64>),
+    AddToQueue(Vec<i64>),
+    RemoveFiles(Vec<i64>),
+    ClearFromList(Vec<i64>),
+}
+
+/// Video ids a download can contribute to a playlist: its files'
+/// ids, else its own. Retry ids are not downloaded files, so they
+/// stay out.
+pub fn download_playlist_video_ids(download: &Download) -> Vec<String> {
+    let mut ids: Vec<String> = download
+        .files
+        .iter()
+        .map(|file| file.video_id.clone())
+        .filter(|id| !id.is_empty())
+        .collect();
+    if ids.is_empty() && !download.video_id.is_empty() {
+        ids.push(download.video_id.clone());
+    }
+    ids
+}
+
+/// Whether this download may join a playlist from select mode.
+pub fn download_can_save_in_playlist(download: &Download, hide_playlists: bool) -> bool {
+    core_selection::can_save_download_in_playlist(
+        hide_playlists,
+        download.external_media,
+        !download_playlist_video_ids(download).is_empty(),
+        (!download.external_history_id.is_empty()).then_some(download.external_history_id.as_str()),
+        false,
+    )
+}
+
+/// Whether bulk remove-files may delete this download's files.
+pub fn download_can_remove_files(download: &Download, platform: DownloadPlatform) -> bool {
+    core_selection::can_remove_download_files(
+        &download.status,
+        !download.destination.is_empty() || !download.destinations.is_empty(),
+        Some(download.availability.as_str()),
+        download.imported,
+        platform.capacitor,
+    )
+}
+
+/// The Details Not Loaded banner state for a download prompt lookup:
+/// `None` hides it, `Some(None)` shows it without a reason,
+/// `Some(Some(reason))` shows the cleaned reason. Wraps core's
+/// `download_lookup_error`; the ENOENT wording localizes here.
+pub fn download_lookup_banner(
+    has_formats: bool,
+    live_status: Option<&str>,
+    error: Option<&str>,
+    no_formats_reason: Option<&str>,
+) -> Option<Option<String>> {
+    core_errors::download_lookup_error(has_formats, live_status, error, no_formats_reason, |key| {
+        tr(key, "yt-dlp was not found")
+    })
+    .map(|reason| (!reason.is_empty()).then_some(reason))
+}
+
+/// Whether a size estimate may show beside a download choice:
+/// custom arguments that change the streams hide it, container-only
+/// arguments keep it. Classification only; never an allowlist.
+pub fn download_size_estimate_visible(
+    mode: &str,
+    custom_arguments: &[Option<&str>],
+    is_ios: bool,
+) -> bool {
+    mode != "subtitles" && !core_size::custom_argument_effects(custom_arguments, is_ios).streams
+}
+
+/// Details Not Loaded banner with Retry, for the download prompt
+/// when the format lookup failed. Options stay usable upstream;
+/// this only explains the missing sizes. `error` is
+/// [`download_lookup_banner`]'s result.
+#[component]
+pub fn DownloadDetailsNotLoaded(
+    #[prop(default = None)] error: Option<Option<String>>,
+    #[prop(optional)] on_retry: Option<Callback<()>>,
+) -> impl IntoView {
+    error.map(|reason| {
+        view! {
+            <div class="downloadFileError" role="alert">
+                <span>
+                    {tr("Downloads.Details Not Loaded", "Details not loaded")}
+                    {reason.map(|reason| format!(": {reason}"))}
+                </span>
+                {on_retry.map(|on_retry| {
+                    view! {
+                        <button
+                            type="button"
+                            class="downloadAction"
+                            on:click=move |_| on_retry.run(())
+                        >
+                            {tr("Global.Retry", "Retry")}
+                        </button>
+                    }
+                })}
+            </div>
+        }
+    })
+}
+
 fn download_row(
     download: Download,
     place: Option<QueuePlace>,
     platform: DownloadPlatform,
     on_action: Option<Callback<(i64, String)>>,
+    selection: Option<(RwSignal<core_selection::DownloadSelection>, Vec<i64>)>,
+    play_from_here: Option<Callback<()>>,
 ) -> impl IntoView {
     let id = download.id;
     let channel = if core_view::is_completed(&download.status) {
@@ -3282,8 +3472,46 @@ fn download_row(
             }
         })
     };
+    let row_selection = selection.clone();
+    let shown_ids = selection.as_ref().map(|(_, shown)| shown.clone());
     view! {
-        <li class="downloadRow">
+        <li
+            class="downloadRow"
+            on:click=move |event: leptos::ev::MouseEvent| {
+                // In select mode a row click toggles, Shift extending
+                // the range; the actions and checkbox stop their own
+                // clicks from reaching here twice.
+                if let (Some((selection, _)), Some(shown)) = (&row_selection, &shown_ids) {
+                    if selection.get_untracked().is_selecting() {
+                        selection.update(|selection| {
+                            selection.remember_range_click(event.shift_key());
+                            selection.toggle_row(id, shown);
+                        });
+                    }
+                }
+            }
+        >
+            {selection.map(|(selection, shown)| {
+                view! {
+                    <span
+                        on:click=move |event: leptos::ev::MouseEvent| {
+                            event.stop_propagation();
+                            if selection.get_untracked().is_selecting() {
+                                selection.update(|selection| {
+                                    selection.remember_range_click(event.shift_key());
+                                    selection.toggle_row(id, &shown);
+                                });
+                            }
+                        }
+                    >
+                        <input
+                            type="checkbox"
+                            aria-label=tr("Downloads.Select Download", "Select download")
+                            prop:checked=move || selection.get().is_selected(id)
+                        />
+                    </span>
+                }
+            })}
             <span class="downloadTitle">{download.title}</span>
             {(!channel.is_empty()).then(|| view! { <span>{channel}</span> })}
             {(!current_video.is_empty())
@@ -3365,7 +3593,21 @@ fn download_row(
                     </ul>
                 }
             })}
-            <div class="downloadActions">
+            <div
+                class="downloadActions"
+                on:click=move |event: leptos::ev::MouseEvent| event.stop_propagation()
+            >
+                {play_from_here.map(|play_from_here| {
+                    view! {
+                        <button
+                            type="button"
+                            class="downloadAction"
+                            on:click=move |_| play_from_here.run(())
+                        >
+                            {tr("Downloads.Play From Here", "Play from here")}
+                        </button>
+                    }
+                })}
                 {actions
                     .into_iter()
                     .map(|action| {
@@ -3533,6 +3775,205 @@ fn download_row(
     }
 }
 
+/// Select-mode toolbar: select-all (mixed when partial), the live
+/// visible-selected count, core's toolbar actions, the overflow
+/// Clear From List, Done, and the inline confirmation the two
+/// destructive actions ask first. Actions carry only visible
+/// selected ids; hidden-by-filter selections never execute.
+fn download_selection_toolbar(
+    selection: RwSignal<core_selection::DownloadSelection>,
+    confirming: RwSignal<Option<DownloadsSelectionAction>>,
+    visible_finished: Memo<Vec<Download>>,
+    platform: DownloadPlatform,
+    hide_playlists: bool,
+    has_trash: bool,
+    on_selection_action: Option<Callback<DownloadsSelectionAction>>,
+) -> impl IntoView {
+    move || {
+        if !selection.get().is_selecting() {
+            return view! { <div></div> }.into_any();
+        }
+        let rows = visible_finished.get();
+        let shown_ids: Vec<i64> = rows.iter().map(|d| d.id).collect();
+        let selected = selection.get();
+        let visible_selected = selected.visible_selected_ids(&shown_ids);
+        let count = visible_selected.len();
+        let all_shown = selected.all_shown_selected(&shown_ids);
+        let chosen: Vec<&Download> = rows
+            .iter()
+            .filter(|d| visible_selected.contains(&d.id))
+            .collect();
+        let toolbar = core_selection::selection_toolbar(
+            hide_playlists,
+            platform.ios,
+            shown_ids.len(),
+            count,
+            chosen
+                .iter()
+                .any(|d| download_can_save_in_playlist(d, hide_playlists)),
+            chosen
+                .iter()
+                .any(|d| download_can_play_in_order(d, platform)),
+            chosen
+                .iter()
+                .any(|d| download_can_remove_files(d, platform)),
+            false,
+        );
+        let dispatch = move |action: DownloadsSelectionAction| {
+            if let Some(on_selection_action) = on_selection_action {
+                on_selection_action.run(action);
+            }
+        };
+        let action_buttons = toolbar
+            .actions
+            .into_iter()
+            .map(|(action, enabled)| {
+                let ids = visible_selected.clone();
+                let fallback = match action {
+                    core_selection::SelectionAction::AddToPlaylist => "Add to playlist",
+                    core_selection::SelectionAction::AddToQueue => "Add to queue",
+                    core_selection::SelectionAction::RemoveFiles => "Remove files",
+                };
+                view! {
+                    <button
+                        type="button"
+                        disabled=!enabled || on_selection_action.is_none()
+                        on:click=move |_| match action {
+                            core_selection::SelectionAction::AddToPlaylist => {
+                                dispatch(DownloadsSelectionAction::AddToPlaylist(ids.clone()))
+                            }
+                            core_selection::SelectionAction::AddToQueue => {
+                                dispatch(DownloadsSelectionAction::AddToQueue(ids.clone()))
+                            }
+                            core_selection::SelectionAction::RemoveFiles => {
+                                confirming.set(Some(DownloadsSelectionAction::RemoveFiles(
+                                    ids.clone(),
+                                )))
+                            }
+                        }
+                    >
+                        {tr(action.label_key(), fallback)}
+                    </button>
+                }
+            })
+            .collect_view();
+        let clear_ids = visible_selected.clone();
+        let confirm_view = confirming.get().map(|pending| {
+            let (question, confirm_label) = match &pending {
+                DownloadsSelectionAction::RemoveFiles(ids) => {
+                    let candidates: Vec<core_selection::RemovalCandidate<'_>> = rows
+                        .iter()
+                        .filter(|d| ids.contains(&d.id))
+                        .map(|d| core_selection::RemovalCandidate {
+                            id: d.id,
+                            title: &d.title,
+                            can_remove_files: download_can_remove_files(d, platform),
+                        })
+                        .collect();
+                    let question = core_selection::removal_question(&candidates, has_trash);
+                    let stays = question
+                        .message_keys
+                        .contains(&"Downloads.Downloads Without Removable Files Stay");
+                    (
+                        format!(
+                            "{}{}",
+                            tr(
+                                question.title_key,
+                                "Remove the selected files from disk?",
+                            ),
+                            if stays {
+                                tr(
+                                    "Downloads.Downloads Without Removable Files Stay",
+                                    " Downloads without removable files stay in the list.",
+                                )
+                            } else {
+                                String::new()
+                            },
+                        ),
+                        tr(question.action_key, "Remove files"),
+                    )
+                }
+                _ => (
+                    tr(
+                        core_selection::CLEARED_FILES_STAY_KEY,
+                        "Clear the selected downloads from the list? Their files stay on this device.",
+                    ),
+                    tr(core_selection::CLEAR_FROM_LIST_KEY, "Clear from list"),
+                ),
+            };
+            view! {
+                <div class="downloadConfirm" role="group">
+                    <span>{question}</span>
+                    <button
+                        type="button"
+                        disabled=on_selection_action.is_none()
+                        on:click=move |_| {
+                            confirming.set(None);
+                            dispatch(pending.clone());
+                        }
+                    >
+                        {confirm_label}
+                    </button>
+                    <button type="button" on:click=move |_| confirming.set(None)>
+                        {tr("Global.Cancel", "Cancel")}
+                    </button>
+                </div>
+            }
+        });
+        view! {
+            <div class="downloadsBulk" role="toolbar">
+                <input
+                    type="checkbox"
+                    aria-label=tr(core_selection::SELECT_ALL_KEY, "Select all")
+                    disabled=!toolbar.select_all_enabled
+                    prop:checked=all_shown == core_selection::AllShownSelected::All
+                    prop:indeterminate=all_shown == core_selection::AllShownSelected::Mixed
+                    on:click=move |_| {
+                        let shown: Vec<i64> =
+                            visible_finished.get_untracked().iter().map(|d| d.id).collect();
+                        selection.update(|selection| selection.toggle_all_shown(&shown));
+                    }
+                />
+                <span aria-live="polite">
+                    {tr_format(
+                        core_selection::SELECTED_COUNT_KEY,
+                        "{number} selected",
+                        &[("number", &count.to_string())],
+                    )}
+                </span>
+                {action_buttons}
+                <details>
+                    <summary>{tr(core_selection::MORE_OPTIONS_KEY, "More options")}</summary>
+                    <button
+                        type="button"
+                        disabled=!toolbar.overflow_enabled || on_selection_action.is_none()
+                        on:click=move |_| {
+                            confirming.set(Some(DownloadsSelectionAction::ClearFromList(
+                                clear_ids.clone(),
+                            )))
+                        }
+                    >
+                        {tr(core_selection::CLEAR_FROM_LIST_KEY, "Clear from list")}
+                    </button>
+                </details>
+                <button
+                    type="button"
+                    on:click=move |_| {
+                        confirming.set(None);
+                        selection.update(|selection| {
+                            selection.end();
+                        });
+                    }
+                >
+                    {tr(core_selection::DONE_KEY, "Done")}
+                </button>
+                {confirm_view}
+            </div>
+        }
+        .into_any()
+    }
+}
+
 /// Downloads: total size, bulk actions, and the Downloading / Queue
 /// / Downloaded / Canceled sections. Completed rows filter by the
 /// search box; other finished rows always show after them. An empty
@@ -3544,6 +3985,19 @@ pub fn Downloads(
     #[prop(default = DownloadPlatform::default())] platform: DownloadPlatform,
     #[prop(optional)] on_bulk: Option<Callback<String>>,
     #[prop(optional)] on_action: Option<Callback<(i64, String)>>,
+    /// Play All / Play from here: the visible finished ids in shown
+    /// order (Play from here sends the slice from its row). The
+    /// caller refreshes records and runs core's play plan.
+    #[prop(optional)]
+    on_play_downloads: Option<Callback<Vec<i64>>>,
+    /// Confirmed select-mode bulk actions, visible selected ids.
+    #[prop(optional)]
+    on_selection_action: Option<Callback<DownloadsSelectionAction>>,
+    #[prop(default = false)] hide_playlists: bool,
+    /// Whether remove-files can offer the trash; mobile is always
+    /// permanent, so the caller leaves this false there.
+    #[prop(default = false)]
+    has_trash: bool,
 ) -> impl IntoView {
     if downloads.is_empty() {
         return view! {
@@ -3571,6 +4025,45 @@ pub fn Downloads(
     let sections = partition_downloads(&downloads);
     let finished = sections.finished.clone();
     let has_completed = finished.iter().any(|d| d.status == "completed");
+    let selection = RwSignal::new(core_selection::DownloadSelection::new());
+    let confirming = RwSignal::new(None::<DownloadsSelectionAction>);
+    // The one visible-finished list Play All, Play from here and
+    // select mode all read: completed rows filtered and sorted,
+    // then the other finished rows, as upstream shows them.
+    let visible_finished = {
+        let finished = finished.clone();
+        Memo::new(move |_| {
+            let mut rows = filter_completed_downloads(
+                &finished,
+                &query.get(),
+                &format_filter.get(),
+                &date_filter.get(),
+                &sort_order.get(),
+                now_ms,
+            );
+            rows.extend(
+                finished
+                    .iter()
+                    .filter(|download| download.status != "completed")
+                    .cloned(),
+            );
+            rows
+        })
+    };
+    // Select mode ends itself when its downloads leave the finished
+    // list, as upstream does.
+    {
+        let finished_ids: Vec<i64> = finished.iter().map(|d| d.id).collect();
+        Effect::new(move |_| {
+            let _ = visible_finished.get();
+            if selection.get_untracked().should_end(&finished_ids) {
+                selection.update(|selection| {
+                    selection.end();
+                });
+                confirming.set(None);
+            }
+        });
+    }
     let queued_rows: Vec<(Download, QueuePlace)> = sections
         .queued
         .iter()
@@ -3585,7 +4078,7 @@ pub fn Downloads(
                     <ul>
                         {rows
                             .into_iter()
-                            .map(|download| download_row(download, None, platform, on_action))
+                            .map(|download| download_row(download, None, platform, on_action, None, None))
                             .collect_view()}
                     </ul>
                 </section>
@@ -3593,7 +4086,19 @@ pub fn Downloads(
         })
     };
     view! {
-        <section class="downloadsPage">
+        <section
+            class="downloadsPage"
+            on:keydown=move |event: leptos::ev::KeyboardEvent| {
+                if event.key() == "Escape"
+                    && selection
+                        .try_update(|selection| selection.escape())
+                        .unwrap_or(false)
+                {
+                    confirming.set(None);
+                    event.prevent_default();
+                }
+            }
+        >
             <h2 class="page-title">{tr("Settings.Download Settings.Download Settings", "Downloads")}</h2>
             <p>{tr_format("Downloads.Total Size", "Total Size: {size}", &[("size", &total)])}</p>
             {(!download_shell_available()
@@ -3675,7 +4180,7 @@ pub fn Downloads(
                             {queued_rows
                                 .into_iter()
                                 .map(|(download, place)| {
-                                    download_row(download, Some(place), platform, on_action)
+                                    download_row(download, Some(place), platform, on_action, None, None)
                                 })
                                 .collect_view()}
                         </ul>
@@ -3687,6 +4192,54 @@ pub fn Downloads(
                     <section class="downloadSection">
                         <div class="downloadSectionHeading">
                             <h3>{tr("Downloads.Downloaded", "Downloaded")}</h3>
+                            {move || {
+                                let rows = visible_finished.get();
+                                (!platform.ios
+                                    && rows.iter().any(|d| {
+                                        download_can_play_in_order(d, platform)
+                                    }))
+                                .then(|| {
+                                    view! {
+                                        <button
+                                            type="button"
+                                            disabled=on_play_downloads.is_none()
+                                            on:click=move |_| {
+                                                if let Some(on_play_downloads) =
+                                                    on_play_downloads
+                                                {
+                                                    on_play_downloads.run(
+                                                        visible_finished
+                                                            .get_untracked()
+                                                            .iter()
+                                                            .map(|d| d.id)
+                                                            .collect(),
+                                                    );
+                                                }
+                                            }
+                                        >
+                                            {tr("User Playlists.Play all", "Play all")}
+                                        </button>
+                                    }
+                                })
+                            }}
+                            <button
+                                type="button"
+                                aria-pressed=move || {
+                                    selection.get().is_selecting().to_string()
+                                }
+                                on:click=move |_| {
+                                    confirming.set(None);
+                                    selection.update(|selection| {
+                                        if selection.is_selecting() {
+                                            selection.end();
+                                        } else {
+                                            selection.start();
+                                        }
+                                    });
+                                }
+                            >
+                                {tr(core_selection::SELECT_KEY, "Select downloads")}
+                            </button>
                             {has_completed.then(|| {
                                 view! {
                                     <button
@@ -3700,6 +4253,15 @@ pub fn Downloads(
                                 }
                             })}
                         </div>
+                        {download_selection_toolbar(
+                            selection,
+                            confirming,
+                            visible_finished,
+                            platform,
+                            hide_playlists,
+                            has_trash,
+                            on_selection_action,
+                        )}
                         {move || {
                             (has_completed && show_filters.get()).then(|| {
                                 let format_options = format_values.clone();
@@ -3805,22 +4367,12 @@ pub fn Downloads(
                             })
                         }}
                         {move || {
-                            let completed = filter_completed_downloads(
-                                &finished,
-                                &query.get(),
-                                &format_filter.get(),
-                                &date_filter.get(),
-                                &sort_order.get(),
-                                now_ms,
-                            );
-                            let no_matching = has_completed && completed.is_empty();
-                            let mut rows = completed;
-                            rows.extend(
-                                finished
-                                    .iter()
-                                    .filter(|download| download.status != "completed")
-                                    .cloned(),
-                            );
+                            let rows = visible_finished.get();
+                            let no_matching = has_completed
+                                && !rows.iter().any(|d| d.status == "completed");
+                            let shown_ids: Vec<i64> =
+                                rows.iter().map(|d| d.id).collect();
+                            let selecting = selection.get().is_selecting();
                             view! {
                                 <div>
                                     {no_matching.then(|| {
@@ -3836,8 +4388,36 @@ pub fn Downloads(
                                     <ul>
                                         {rows
                                             .into_iter()
-                                            .map(|download| {
-                                                download_row(download, None, platform, on_action)
+                                            .enumerate()
+                                            .map(|(index, download)| {
+                                                let row_selection = selecting.then(|| {
+                                                    (selection, shown_ids.clone())
+                                                });
+                                                let play_from_here = (!platform.ios
+                                                    && download_can_play_in_order(
+                                                        &download,
+                                                        platform,
+                                                    )
+                                                    && on_play_downloads.is_some())
+                                                .then(|| {
+                                                    let ids: Vec<i64> =
+                                                        shown_ids[index..].to_vec();
+                                                    Callback::new(move |()| {
+                                                        if let Some(on_play_downloads) =
+                                                            on_play_downloads
+                                                        {
+                                                            on_play_downloads.run(ids.clone());
+                                                        }
+                                                    })
+                                                });
+                                                download_row(
+                                                    download,
+                                                    None,
+                                                    platform,
+                                                    on_action,
+                                                    row_selection,
+                                                    play_from_here,
+                                                )
                                             })
                                             .collect_view()}
                                     </ul>
@@ -10695,6 +11275,70 @@ mod tests {
             .iter()
             .map(|action| action.id)
             .collect()
+    }
+
+    #[test]
+    fn download_selection_and_playback_helpers() {
+        let mut download = Download {
+            id: 7,
+            status: "completed".to_owned(),
+            mode: "video".to_owned(),
+            destination: "/tmp/a.mp4".to_owned(),
+            video_id: "vid".to_owned(),
+            files: vec![DownloadFile {
+                video_id: "vid".to_owned(),
+                path: "/tmp/a.mp4".to_owned(),
+                extension: "m4v".to_owned(),
+                available: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let ios = DownloadPlatform {
+            ios: true,
+            ..Default::default()
+        };
+        // Core's iOS list includes m4v.
+        assert!(download_can_play_in_order(&download, ios));
+        assert!(download_can_remove_files(&download, ios));
+        download.imported = true;
+        assert!(!download_can_remove_files(&download, ios));
+        assert!(download_can_save_in_playlist(&download, false));
+        assert!(!download_can_save_in_playlist(&download, true));
+        assert_eq!(download_playlist_video_ids(&download), vec!["vid"]);
+    }
+
+    #[test]
+    fn download_lookup_banner_and_size_visibility() {
+        assert_eq!(download_lookup_banner(true, None, Some("x"), None), None);
+        assert_eq!(
+            download_lookup_banner(false, Some("is_upcoming"), Some("x"), None),
+            None
+        );
+        assert_eq!(download_lookup_banner(false, None, None, None), Some(None));
+        assert!(download_lookup_banner(false, None, Some("ENOENT"), None)
+            .is_some_and(|reason| reason.is_some()));
+        assert!(download_size_estimate_visible(
+            "video",
+            &[Some("--write-description --sub-langs en")],
+            false
+        ));
+        assert!(!download_size_estimate_visible(
+            "video",
+            &[Some("-f best")],
+            false
+        ));
+        assert!(download_size_estimate_visible(
+            "video",
+            &[Some("--merge-output-format mkv")],
+            false
+        ));
+        assert!(!download_size_estimate_visible(
+            "video",
+            &[Some("--merge-output-format mkv")],
+            true
+        ));
+        assert!(!download_size_estimate_visible("subtitles", &[], false));
     }
 
     #[test]

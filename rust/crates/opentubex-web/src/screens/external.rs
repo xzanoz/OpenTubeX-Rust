@@ -1990,6 +1990,142 @@ pub fn bilibili_stream_relay_url(url: &str) -> String {
     format!("/bilibili-stream?url={}", encode_query(url))
 }
 
+/// One format after Bilibili mirror assignment, from the core.
+pub use opentubex_core::bilibili_stream_mirrors::MirroredFormat;
+
+/// Most dash streams one mirror answer may name (video plus
+/// audio variants); the rest of a doctored answer is dropped.
+pub const MAX_BILIBILI_MIRROR_STREAMS: usize = 64;
+/// Most server URLs kept per dash stream: its `baseUrl` plus
+/// backups. Bilibili assigns two servers; four leaves room for
+/// an extra backup without trusting the answer's length.
+pub const MAX_BILIBILI_MIRROR_URLS_PER_STREAM: usize = 4;
+
+/// A mirror candidate the player may be sent to: https only, no
+/// userinfo, within the core length cap, no whitespace or
+/// control characters. The core re-checks on assignment; this
+/// keeps untrusted URLs out of caller state in the first place.
+/// The signed path and query stay byte for byte.
+fn bilibili_mirror_url_acceptable(url: &str) -> bool {
+    if url.len() > opentubex_core::bilibili_stream_mirrors::MAX_MIRROR_URL_LEN
+        || url.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return false;
+    }
+    let Some(rest) = url.strip_prefix("https://") else {
+        return false;
+    };
+    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+    !host.is_empty() && !host.contains('@')
+}
+
+/// Every dash stream's server URLs from a playurl answer, as
+/// `[baseUrl, ...backupUrl]` lists in answer order, capped and
+/// filtered to acceptable mirrors. A refused or malformed
+/// answer names no streams, so assignment falls back to the
+/// assigned servers.
+pub fn bilibili_dash_streams(doc: &Value) -> Vec<Vec<Option<String>>> {
+    if doc.get("code").and_then(Value::as_i64) != Some(0) {
+        return Vec::new();
+    }
+    let Some(dash) = doc.get("data").and_then(|data| data.get("dash")) else {
+        return Vec::new();
+    };
+    let mut streams = Vec::new();
+    for kind in ["video", "audio"] {
+        let Some(entries) = dash.get(kind).and_then(Value::as_array) else {
+            continue;
+        };
+        for entry in entries {
+            if streams.len() >= MAX_BILIBILI_MIRROR_STREAMS {
+                return streams;
+            }
+            let mut urls: Vec<Option<String>> = Vec::new();
+            let mut push = |value: Option<&Value>| {
+                if urls.len() >= MAX_BILIBILI_MIRROR_URLS_PER_STREAM {
+                    return;
+                }
+                if let Some(url) = value.and_then(Value::as_str) {
+                    if bilibili_mirror_url_acceptable(url)
+                        && !urls.iter().any(|known| known.as_deref() == Some(url))
+                    {
+                        urls.push(Some(url.to_owned()));
+                    }
+                }
+            };
+            push(entry.get("baseUrl").or_else(|| entry.get("base_url")));
+            if let Some(backups) = entry
+                .get("backupUrl")
+                .or_else(|| entry.get("backup_url"))
+                .and_then(Value::as_array)
+            {
+                for backup in backups {
+                    push(Some(backup));
+                }
+            }
+            if !urls.is_empty() {
+                streams.push(urls);
+            }
+        }
+    }
+    streams
+}
+
+/// Formats with their mirror server assigned from a playurl
+/// answer, or unchanged when there is no answer. Audio and
+/// video start on the same server; the two URLs keep their
+/// full signed queries, ready to become the two `BaseURL`s of
+/// a dash manifest or the player's alternative URIs.
+pub fn bilibili_mirrored_formats(
+    format_urls: &[Option<&str>],
+    doc: Option<&Value>,
+) -> Vec<MirroredFormat> {
+    let owned = doc.map(bilibili_dash_streams).unwrap_or_default();
+    let streams: Vec<Vec<Option<&str>>> = owned
+        .iter()
+        .map(|urls| urls.iter().map(|url| url.as_deref()).collect())
+        .collect();
+    opentubex_core::bilibili_stream_mirrors::assign_mirrors(format_urls, &streams)
+}
+
+/// Ask Bilibili's playurl API for both servers of each format
+/// and hand back the formats with mirrors assigned
+/// (`addBilibiliStreamMirrors` upstream). The request rides the
+/// same shell/hosting-proxy path as every Bilibili GET and
+/// gives up after the core's 3 s timeout; any failure, a page
+/// that is not a Bilibili video, or formats naming no part
+/// hands the original formats back unchanged, so playback
+/// never waits on or breaks from the mirror lookup.
+///
+/// Helper only for now: this screen's real Bilibili path is
+/// the single progressive MP4 from `bilibili_stream_url`
+/// (html5 playurl, one `durl`), with no DASH format list,
+/// manifest, or alternative-URI slot for a mirror to fill.
+/// Mount this only when such a format path exists here;
+/// calling it for the MP4 would fetch mirrors nothing plays.
+pub fn fetch_bilibili_stream_mirrors(
+    webpage_url: String,
+    format_urls: Vec<Option<String>>,
+    done: Box<dyn FnOnce(Vec<MirroredFormat>)>,
+) {
+    let refs: Vec<Option<&str>> = format_urls.iter().map(|url| url.as_deref()).collect();
+    let Some(query) =
+        opentubex_core::bilibili_stream_mirrors::mirror_request_query(&webpage_url, &refs)
+    else {
+        done(bilibili_mirrored_formats(&refs, None));
+        return;
+    };
+    let url = format!("https://api.bilibili.com/x/player/playurl?{query}");
+    fetch_external_shell_get_timeout(
+        url,
+        opentubex_core::bilibili_stream_mirrors::MIRROR_REQUEST_TIMEOUT_MS,
+        Box::new(move |result| {
+            let refs: Vec<Option<&str>> = format_urls.iter().map(|url| url.as_deref()).collect();
+            done(bilibili_mirrored_formats(&refs, result.ok().as_ref()));
+        }),
+    );
+}
+
 /// The same-origin relay address for one planned Odysee
 /// JSON-RPC POST, or `None` for anything else. The public
 /// proxy's preflight answer carries no
@@ -2156,6 +2292,33 @@ pub fn fetch_external_shell_get(url: String, done: ExternalFetchDone) -> bool {
     #[cfg(not(target_arch = "wasm32"))]
     {
         let _ = &url;
+        done(Err(format!(
+            "{} needs the browser or the Tauri shell; this host \
+             build has neither.",
+            platform.name()
+        )));
+    }
+    true
+}
+
+/// [`fetch_external_shell_get`] with a deadline: whichever of
+/// the answer and the timeout lands first decides, and the
+/// loser is ignored. For lookups playback must not wait on,
+/// like the Bilibili mirror request; the underlying fetch is
+/// not aborted, only its answer stops mattering.
+pub fn fetch_external_shell_get_timeout(
+    url: String,
+    timeout_ms: u64,
+    done: ExternalFetchDone,
+) -> bool {
+    let Some(platform) = shell_fetch_platform(&url) else {
+        return false;
+    };
+    #[cfg(target_arch = "wasm32")]
+    shell_fetch::start_timeout(platform, url, timeout_ms, done);
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = (url, timeout_ms);
         done(Err(format!(
             "{} needs the browser or the Tauri shell; this host \
              build has neither.",
@@ -2460,6 +2623,38 @@ mod shell_fetch {
                     )),
                 )
             }),
+        );
+    }
+
+    /// [`start`] raced against a timer; the first result wins
+    /// and the other finds the callback taken.
+    pub fn start_timeout(
+        platform: ShellFetchPlatform,
+        url: String,
+        timeout_ms: u64,
+        done: ExternalFetchDone,
+    ) {
+        let done = share(done);
+        if let Some(window) = leptos::web_sys::window() {
+            let window: JsValue = window.into();
+            let timed_out = done.clone();
+            let callback = wasm_bindgen::closure::Closure::once_into_js(move || {
+                finish(
+                    &timed_out,
+                    Err(format!("request timed out after {timeout_ms} ms")),
+                );
+            });
+            let _ = call(
+                &window,
+                "setTimeout",
+                &[callback, JsValue::from_f64(timeout_ms as f64)],
+            );
+        }
+        let answered = done.clone();
+        start(
+            platform,
+            url,
+            Box::new(move |result| finish(&answered, result)),
         );
     }
 
@@ -7487,6 +7682,77 @@ mod tests {
             rejected.contains("HTTP 401") && rejected.contains("relay"),
             "{rejected}"
         );
+    }
+
+    #[test]
+    fn bilibili_mirror_caller_extracts_assigns_and_falls_back() {
+        let akamai = "https://upos-hz-mirrorakam.akamaized.net/upgcxcode/89/45/123";
+        let mirror = "https://upos-sz-mirrorcosov.bilivideo.com/upgcxcode/89/45/123";
+        let video = format!("{akamai}/123-30080.m4s?upsig=a");
+        let audio = format!("{mirror}/123-30280.m4s?upsig=b");
+        let formats = [Some(video.as_str()), Some(audio.as_str()), None];
+        let doc = json!({
+            "code": 0,
+            "data": { "dash": {
+                "video": [{
+                    "baseUrl": format!("{mirror}/123-30080.m4s?upsig=d"),
+                    "backupUrl": [
+                        format!("{akamai}/123-30080.m4s?upsig=e"),
+                        "http://mirror.example/upgcxcode/89/45/123/123-30080.m4s",
+                        "https://user@mirror.example/upgcxcode/89/45/123/123-30080.m4s",
+                    ],
+                }],
+                "audio": [{
+                    "base_url": format!("{mirror}/123-30280.m4s?upsig=f"),
+                    "backup_url": [format!("{akamai}/123-30280.m4s?upsig=g")],
+                }],
+            } },
+        });
+        // Extraction keeps both servers with full signed queries
+        // and drops http and userinfo candidates.
+        let streams = bilibili_dash_streams(&doc);
+        assert_eq!(streams.len(), 2);
+        assert_eq!(streams[0].len(), 2);
+        assert_eq!(
+            streams[0][0].as_deref(),
+            Some(format!("{mirror}/123-30080.m4s?upsig=d").as_str())
+        );
+        // Assignment starts audio and video on the same server.
+        let assigned = bilibili_mirrored_formats(&formats, Some(&doc));
+        assert_eq!(assigned[0].url.as_deref(), Some(video.as_str()));
+        assert_eq!(
+            assigned[0].mirror_url.as_deref(),
+            Some(format!("{mirror}/123-30080.m4s?upsig=d").as_str())
+        );
+        assert_eq!(
+            assigned[1].url.as_deref(),
+            Some(format!("{akamai}/123-30280.m4s?upsig=g").as_str())
+        );
+        assert_eq!(assigned[1].mirror_url.as_deref(), Some(audio.as_str()));
+        assert_eq!(assigned[2].url, None);
+        // No answer, or a refused one, keeps the assigned
+        // servers exactly as they were.
+        for doc in [None, Some(&json!({ "code": -412, "data": {} }))] {
+            let assigned = bilibili_mirrored_formats(&formats, doc);
+            assert_eq!(assigned[0].url.as_deref(), Some(video.as_str()));
+            assert!(assigned.iter().all(|format| format.mirror_url.is_none()));
+        }
+        // Caps: a doctored answer cannot name unbounded streams
+        // or server URLs.
+        let many = json!({
+            "code": 0,
+            "data": { "dash": { "video": (0..200).map(|i| json!({
+                "baseUrl": format!("https://cdn.example/upgcxcode/1/2/3/{i}.m4s"),
+                "backupUrl": (0..20)
+                    .map(|j| format!("https://cdn{j}.example/upgcxcode/1/2/3/{i}.m4s"))
+                    .collect::<Vec<_>>(),
+            })).collect::<Vec<_>>() } },
+        });
+        let streams = bilibili_dash_streams(&many);
+        assert_eq!(streams.len(), MAX_BILIBILI_MIRROR_STREAMS);
+        assert!(streams
+            .iter()
+            .all(|urls| urls.len() <= MAX_BILIBILI_MIRROR_URLS_PER_STREAM));
     }
 
     #[test]

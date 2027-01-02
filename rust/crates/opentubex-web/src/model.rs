@@ -29,6 +29,10 @@ pub struct VideoItem {
     pub is_live: bool,
     pub is_upcoming: bool,
     pub is_short: bool,
+    /// Members-only video (`isMembersOnly`); the Home
+    /// recommendations filter hides these unless the channel
+    /// opted in via `showMembersOnly`.
+    pub is_members_only: bool,
 }
 
 impl VideoItem {
@@ -199,6 +203,18 @@ impl VideoItem {
             is_upcoming,
             is_short: flag(&["isShort"])
                 || doc.get("type").and_then(Value::as_str) == Some("shortVideo"),
+            is_members_only: flag(&["isMembersOnly", "membersOnly"])
+                || doc
+                    .get("badgeStyles")
+                    .and_then(Value::as_array)
+                    .is_some_and(|styles| {
+                        let styles: Vec<Option<String>> = styles
+                            .iter()
+                            .take(16)
+                            .map(|style| style.as_str().map(str::to_owned))
+                            .collect();
+                        opentubex_core::members_only_visibility::is_members_only_badge(&styles)
+                    }),
         }
     }
 }
@@ -330,6 +346,14 @@ mod tests {
         assert_eq!(item.view_count, Some(1234));
         assert_eq!(item.published_ms, Some(1_700_000_000_000));
         assert!(item.is_live && item.is_upcoming && !item.is_short);
+        assert!(!item.is_members_only);
+        assert!(VideoItem::from_value(&json!({"isMembersOnly": true})).is_members_only);
+        assert!(
+            VideoItem::from_value(&json!({
+                "badgeStyles": ["BADGE_STYLE_TYPE_MEMBERS_ONLY"]
+            }))
+            .is_members_only
+        );
     }
 
     #[test]

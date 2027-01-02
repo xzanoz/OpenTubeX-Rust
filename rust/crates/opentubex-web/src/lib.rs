@@ -8,9 +8,13 @@
 
 pub mod app;
 pub mod components;
+pub mod controller;
 pub mod data;
+pub mod device_files;
 pub mod i18n;
 pub mod model;
 pub mod persist;
 pub mod player;
+pub mod refresh_errors;
 pub mod screens;
+pub mod seek_history_store;

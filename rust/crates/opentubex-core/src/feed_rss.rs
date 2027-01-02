@@ -62,6 +62,7 @@ struct Entry {
     video_id: Option<String>,
     title: Option<String>,
     published_ms: Option<i64>,
+    date_texts: [Option<String>; 5],
     view_count: Option<i64>,
     is_short: bool,
 }
@@ -83,7 +84,10 @@ const MAX_RSS_TEXT_LENGTH: usize = 16 * 1024;
 /// (descriptions and the like) is dropped instead of
 /// accumulated.
 fn keeps_text(local: &str) -> bool {
-    matches!(local, "videoId" | "title" | "published" | "name")
+    matches!(
+        local,
+        "videoId" | "title" | "published" | "pubDate" | "issued" | "date" | "updated" | "name"
+    )
 }
 
 /// Parse feed entries without DOM access or network enrichment.
@@ -138,11 +142,36 @@ pub fn parse_subscription_rss(rss: &str, channel_id: &str) -> Result<RssFeed, Rs
                         "title" if stack.last().is_some_and(|p| p.local == "entry") => {
                             current.title = Some(node.text.clone());
                         }
-                        "published" => current.published_ms = parse_date_ms(node.text.trim()),
+                        "published" | "pubDate" | "issued" | "date" | "updated" => {
+                            let index = match node.local.as_str() {
+                                "published" => 0,
+                                "pubDate" => 1,
+                                "issued" => 2,
+                                "date" => 3,
+                                _ => 4,
+                            };
+                            current.date_texts[index] = Some(node.text.trim().to_string());
+                        }
                         _ => {}
                     }
                     if node.local == "entry" && stack.len() == 1 {
-                        let done = entry.take().unwrap_or_default();
+                        let mut done = entry.take().unwrap_or_default();
+                        // Upstream order, named zones included; the
+                        // local ISO parser stays as fallback for
+                        // fractional seconds parse_feed_date rejects.
+                        done.published_ms = crate::rss_feed_parser::item_published(
+                            done.date_texts[0].as_deref(),
+                            done.date_texts[1].as_deref(),
+                            done.date_texts[2].as_deref(),
+                            done.date_texts[3].as_deref(),
+                            done.date_texts[4].as_deref(),
+                        )
+                        .or_else(|| {
+                            done.date_texts
+                                .iter()
+                                .flatten()
+                                .find_map(|text| parse_date_ms(text))
+                        });
                         match (done.video_id, done.title, done.published_ms) {
                             (Some(video_id), Some(title), Some(published_ms))
                                 if !video_id.is_empty() =>
@@ -151,6 +180,7 @@ pub fn parse_subscription_rss(rss: &str, channel_id: &str) -> Result<RssFeed, Rs
                                     video_id: Some(video_id),
                                     title: Some(title),
                                     published_ms: Some(published_ms),
+                                    date_texts: Default::default(),
                                     view_count: done.view_count,
                                     is_short: done.is_short,
                                 });
@@ -537,6 +567,22 @@ pub fn is_rss_upcoming_premiere_candidate(view_count: ViewCount) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn entry_dates_follow_upstream_order_with_named_zones() {
+        // pubDate in CET beats a later updated; an unparseable
+        // published falls through to pubDate.
+        let feed = "<feed><author><name>C</name></author>\
+            <entry><yt:videoId>a</yt:videoId><title>A</title>\
+            <updated>2027-01-02T00:00:00Z</updated>\
+            <pubDate>Wed, 30 Dec 2026 10:00:00 CET</pubDate></entry>\
+            <entry><yt:videoId>b</yt:videoId><title>B</title>\
+            <published>not a date</published>\
+            <issued>2026-12-30T10:00:00+01:00</issued></entry></feed>";
+        let parsed = parse_subscription_rss(feed, "UC").unwrap();
+        assert_eq!(parsed.videos[0].published_ms, 1_798_621_200_000);
+        assert_eq!(parsed.videos[1].published_ms, 1_798_621_200_000);
+    }
 
     #[test]
     fn oversized_feeds_are_rejected_but_long_descriptions_are_not() {

@@ -7,7 +7,7 @@
 //! pure logic already ported to `opentubex-core` is reused from
 //! there instead of duplicated here.
 
-use serde_json::{Map, Value};
+use serde_json::{json, Map, Value};
 
 use crate::screens::library::{
     channels_from_values, history_from_values, playlists_from_values, ChannelSummary, HistoryEntry,
@@ -474,10 +474,290 @@ impl AppData {
         self.playlists.iter().find(|playlist| playlist.id == id)
     }
 
+    /// The synced channel-settings entry of one profile
+    /// (`getSubscriptionSettingsForSync`): channel id to
+    /// `{value, updatedAt}`, untouched defaults omitted. A caller
+    /// merging sync state snapshots this before the merge and hands
+    /// it back to [`Self::apply_subscription_settings_sync`], so an
+    /// edit made while merging is caught instead of overwritten.
+    pub fn subscription_settings_for_sync(&self, profile_id: &str) -> Value {
+        let Some(profile) = self.profiles.iter().find(|p| p.id == profile_id) else {
+            return Value::Object(Map::new());
+        };
+        let mut entries = Map::new();
+        for channel in &profile.subscriptions {
+            let Some(id) = channel.get("id").and_then(Value::as_str) else {
+                continue;
+            };
+            if let Some(entry) = channel_settings_sync_entry(channel) {
+                entries.insert(id.to_owned(), entry);
+            }
+        }
+        Value::Object(entries)
+    }
+
+    /// Applies one synced `subscriptionChannelSettings` value to a
+    /// profile (`applySubscriptionSettingsSync`): every changed
+    /// channel is collected through the core
+    /// `synced_batch_updates` decision and written in one batch to
+    /// every profile sharing the root's subscriptions (a separate
+    /// root keeps its own), each keeping its synced edit time.
+    /// Nothing is written when the value is not a plain object,
+    /// nothing changed, or any entry is invalid or raced a local
+    /// edit. Returns how many channels changed; persisting the
+    /// profiles afterwards stays with the caller, like every other
+    /// mutation here.
+    pub fn apply_subscription_settings_sync(
+        &mut self,
+        profile_id: &str,
+        value: &Value,
+        merged: Option<&Value>,
+    ) -> Result<usize, String> {
+        use opentubex_core::subscription_settings_sync::{
+            applied_settings_updated_at, remote_fallbacks, should_apply_settings_field,
+            should_apply_sync_value, synced_batch_updates, BatchApplyError, SyncValueKind,
+            SyncedChannelInput,
+        };
+        let kind = match value {
+            Value::Null => SyncValueKind::Null,
+            Value::Array(_) => SyncValueKind::Array,
+            Value::Object(_) => SyncValueKind::Object,
+            _ => SyncValueKind::NonObject,
+        };
+        if !should_apply_sync_value(kind) {
+            return Ok(0);
+        }
+        let Some(root) = self.profiles.iter().find(|p| p.id == profile_id) else {
+            return Ok(0);
+        };
+        let root_separate = root.separate;
+        let merged = match merged {
+            Some(merged) => merged.clone(),
+            None => self.subscription_settings_for_sync(profile_id),
+        };
+        let mut inputs = Vec::new();
+        for channel in &root.subscriptions {
+            let Some(id) = channel.get("id").and_then(Value::as_str) else {
+                continue;
+            };
+            let entry = value.get(id);
+            let remote = entry
+                .and_then(|entry| entry.get("value"))
+                .filter(|remote| remote.is_object());
+            // Older clients omit these choices; keep this device's.
+            let fallbacks = remote_fallbacks(
+                remote
+                    .and_then(|remote| remote.get("notificationFeedTypes"))
+                    .is_some_and(Value::is_array),
+                remote
+                    .and_then(|remote| remote.get("showRefreshErrors"))
+                    .is_some_and(Value::is_boolean),
+                remote
+                    .and_then(|remote| remote.get("trackRemovedVideos"))
+                    .is_some_and(Value::is_boolean),
+            );
+            let mut settings = remote.cloned().unwrap_or_else(|| json!({}));
+            if fallbacks.keep_local_notification_feed_types {
+                copy_channel_field(channel, &mut settings, "notificationFeedTypes");
+            }
+            if fallbacks.keep_local_show_refresh_errors {
+                copy_channel_field(channel, &mut settings, "showRefreshErrors");
+            }
+            if fallbacks.keep_local_track_removed_videos {
+                copy_channel_field(channel, &mut settings, "trackRemovedVideos");
+            }
+            let normalized = normalize_channel_settings(&settings);
+            let updated_at = entry
+                .and_then(|entry| entry.get("updatedAt"))
+                .and_then(Value::as_i64);
+            inputs.push(SyncedChannelInput {
+                channel_id: id.to_owned(),
+                has_entry: entry.is_some(),
+                updated_at,
+                same_timestamp_and_settings: channel
+                    .get("subscriptionSettingsUpdatedAt")
+                    .and_then(Value::as_i64)
+                    == updated_at
+                    && updated_at.is_some()
+                    && normalize_channel_settings(channel) == normalized,
+                entry_matches_merged: channel_settings_sync_entry(channel).as_ref()
+                    == merged.get(id),
+                normalized_settings: normalized,
+            });
+        }
+        let updates = synced_batch_updates(inputs).map_err(|error| match error {
+            BatchApplyError::InvalidTimestamp => {
+                "Invalid subscription settings timestamp".to_owned()
+            }
+            BatchApplyError::ChangedDuringMerge => {
+                "Subscription settings changed during sync. Try again.".to_owned()
+            }
+        })?;
+        let Some(updates) = updates else {
+            return Ok(0);
+        };
+        // One batch write: every profile in scope, every changed
+        // channel, synced settings replacing saved ones as they are
+        // (`from_sync`), edit times never raised.
+        for profile in self
+            .profiles
+            .iter_mut()
+            .filter(|profile| !root_separate && !profile.separate || profile.id == profile_id)
+        {
+            for channel in profile.subscriptions.iter_mut() {
+                let Some(update) = updates.iter().find(|update| {
+                    channel.get("id").and_then(Value::as_str) == Some(update.channel_id.as_str())
+                }) else {
+                    continue;
+                };
+                let Some(object) = channel.as_object_mut() else {
+                    continue;
+                };
+                let mut field_updated_at = Map::new();
+                for key in CHANNEL_SETTING_KEYS {
+                    let saved = object
+                        .get("subscriptionSettingsUpdatedAtByField")
+                        .and_then(|fields| fields.get(key))
+                        .and_then(Value::as_i64)
+                        .or_else(|| {
+                            object
+                                .get("subscriptionSettingsUpdatedAt")
+                                .and_then(Value::as_i64)
+                        })
+                        .unwrap_or_default();
+                    if should_apply_settings_field(update.from_sync, saved, update.updated_at) {
+                        match update.settings.get(key) {
+                            Some(value) => {
+                                object.insert(key.to_owned(), value.clone());
+                            }
+                            // Only `dailyVideoLimit` is ever absent:
+                            // omission means the global limit.
+                            None => {
+                                object.remove(key);
+                            }
+                        }
+                        field_updated_at.insert(key.to_owned(), json!(update.updated_at));
+                    } else {
+                        field_updated_at.insert(key.to_owned(), json!(saved));
+                    }
+                }
+                let saved_updated_at = object
+                    .get("subscriptionSettingsUpdatedAt")
+                    .and_then(Value::as_i64);
+                object.insert(
+                    "subscriptionSettingsUpdatedAtByField".to_owned(),
+                    Value::Object(field_updated_at),
+                );
+                object.insert(
+                    "subscriptionSettingsUpdatedAt".to_owned(),
+                    json!(applied_settings_updated_at(
+                        update.from_sync,
+                        update.updated_at,
+                        saved_updated_at,
+                    )),
+                );
+            }
+        }
+        Ok(updates.len())
+    }
+
     /// Profile documents for the shell to persist after a change.
     pub fn profiles_to_values(&self) -> Vec<Value> {
         self.profiles.iter().map(Profile::to_value).collect()
     }
+}
+
+/// The per-channel settings sync carries, in upstream order.
+const CHANNEL_SETTING_KEYS: [&str; 6] = [
+    "feedTypes",
+    "notificationFeedTypes",
+    "dailyVideoLimit",
+    "showMembersOnly",
+    "showRefreshErrors",
+    "trackRemovedVideos",
+];
+
+fn copy_channel_field(channel: &Value, settings: &mut Value, key: &str) {
+    if let (Some(value), Some(object)) = (channel.get(key), settings.as_object_mut()) {
+        object.insert(key.to_owned(), value.clone());
+    }
+}
+
+/// `normalizeSubscriptionChannelSettings`: feed types filtered to
+/// the known four in canonical order, a daily limit only when null
+/// (unlimited) or a positive integer, members-only opt-in, refresh
+/// errors and removed-video tracking opt-out. An absent
+/// `dailyVideoLimit` means the global limit.
+fn normalize_channel_settings(channel: &Value) -> Value {
+    let feed_types = |key: &str, fallback: &[&str]| -> Value {
+        match channel.get(key).and_then(Value::as_array) {
+            Some(types) => Value::Array(
+                opentubex_core::home::SUBSCRIPTION_FEED_TYPES
+                    .iter()
+                    .filter(|known| types.iter().any(|t| t.as_str() == Some(known)))
+                    .map(|known| json!(known))
+                    .collect(),
+            ),
+            None => Value::Array(fallback.iter().map(|known| json!(known)).collect()),
+        }
+    };
+    let mut settings = Map::new();
+    settings.insert(
+        "feedTypes".to_owned(),
+        feed_types("feedTypes", &opentubex_core::home::SUBSCRIPTION_FEED_TYPES),
+    );
+    settings.insert(
+        "notificationFeedTypes".to_owned(),
+        feed_types("notificationFeedTypes", &[]),
+    );
+    match channel.get("dailyVideoLimit") {
+        Some(Value::Null) => {
+            settings.insert("dailyVideoLimit".to_owned(), Value::Null);
+        }
+        Some(limit) if limit.as_i64().is_some_and(|limit| limit > 0) => {
+            settings.insert("dailyVideoLimit".to_owned(), limit.clone());
+        }
+        _ => {}
+    }
+    settings.insert(
+        "showMembersOnly".to_owned(),
+        json!(channel.get("showMembersOnly") == Some(&json!(true))),
+    );
+    settings.insert(
+        "showRefreshErrors".to_owned(),
+        json!(channel.get("showRefreshErrors") != Some(&json!(false))),
+    );
+    settings.insert(
+        "trackRemovedVideos".to_owned(),
+        json!(channel.get("trackRemovedVideos") != Some(&json!(false))),
+    );
+    Value::Object(settings)
+}
+
+/// One channel's sync entry, or `None` for an untouched default
+/// subscription (`getChannelSettingsEntry`).
+fn channel_settings_sync_entry(channel: &Value) -> Option<Value> {
+    use opentubex_core::subscription_settings_sync::{
+        channel_settings_entry, ChannelSettingsEntryInput,
+    };
+    let settings = normalize_channel_settings(channel);
+    let entry = channel_settings_entry(ChannelSettingsEntryInput {
+        has_updated_at: channel.get("subscriptionSettingsUpdatedAt").is_some(),
+        equals_defaults: settings == normalize_channel_settings(&json!({})),
+        has_daily_video_limit: settings.get("dailyVideoLimit").is_some(),
+    })?;
+    let mut value = settings;
+    if entry.omit_daily_video_limit {
+        if let Some(object) = value.as_object_mut() {
+            object.remove("dailyVideoLimit");
+        }
+    }
+    let mut doc = Map::new();
+    doc.insert("value".to_owned(), value);
+    if let Some(updated_at) = channel.get("subscriptionSettingsUpdatedAt") {
+        doc.insert("updatedAt".to_owned(), updated_at.clone());
+    }
+    Some(Value::Object(doc))
 }
 
 // ---- shell boundary ----
@@ -4894,7 +5174,9 @@ impl ExternalTarget {
 /// (`#/external-channel?platform=twitch&id=name&tab=clips`)
 /// into the target its view loads. `None` for other routes,
 /// an unknown platform, a missing ID, or a media address that
-/// is not a credential-free http(s) URL. A tab the platform
+/// is not a credential-free http(s) URL or a device file this
+/// page holds (`local:<id>`, core `device_files`: the ID only,
+/// never a name or path). A tab the platform
 /// (or category/Twitch page) does not have falls back to
 /// `None`, the view's first tab, like the views' own checks.
 pub fn parse_external_target(path: &str) -> Option<ExternalTarget> {
@@ -4920,7 +5202,13 @@ pub fn parse_external_target(path: &str) -> Option<ExternalTarget> {
             let url = param("url")?;
             let url = url.trim();
             let https = opentubex_core::platform_normalize::https_url(Some(url));
-            let url = if !https.is_empty() {
+            let url = if opentubex_core::device_files::device_file_id(url).is_some() {
+                // A device file this page holds, named by its
+                // random ID only. Anything else `local:`-shaped
+                // (a path, credentials, a junk ID) falls through
+                // to the http(s) checks and rejects.
+                url.to_owned()
+            } else if !https.is_empty() {
                 https
             } else if let Some(rest) = url.strip_prefix("http://") {
                 // Plain http media keeps its scheme; the
@@ -9562,7 +9850,102 @@ pub trait DataSource {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
+
+    #[test]
+    fn synced_channel_settings_apply_in_one_batch() {
+        let mut data = AppData::from_values(
+            &[
+                json!({"_id": "allChannels", "subscriptions": [
+                    {"id": "UC1", "name": "One", "dailyVideoLimit": 3,
+                     "subscriptionSettingsUpdatedAt": 500},
+                    {"id": "UC2", "name": "Two", "showRefreshErrors": false}
+                ]}),
+                json!({"_id": "shared", "subscriptions": [
+                    {"id": "UC1", "name": "One"}
+                ]}),
+                json!({"_id": "own", "separate": true, "subscriptions": [
+                    {"id": "UC1", "name": "One"}
+                ]}),
+            ],
+            "allChannels",
+            json!({}),
+            &[],
+            &[],
+        );
+        // UC1 changes (older sync time still replaces, daily limit
+        // omission clears it), UC2 is absent from the value.
+        let changed = data
+            .apply_subscription_settings_sync(
+                "allChannels",
+                &json!({"UC1": {"updatedAt": 400, "value": {
+                    "feedTypes": ["shorts", "bogus"],
+                    "showMembersOnly": true
+                }}}),
+                None,
+            )
+            .expect("valid sync value");
+        assert_eq!(changed, 1);
+        let channel = &data.profiles[0].subscriptions[0];
+        assert_eq!(channel["feedTypes"], json!(["shorts"]));
+        assert_eq!(channel["showMembersOnly"], json!(true));
+        assert!(channel.get("dailyVideoLimit").is_none());
+        // The synced edit time is recorded as-is, never raised.
+        assert_eq!(channel["subscriptionSettingsUpdatedAt"], json!(400));
+        assert_eq!(
+            channel["subscriptionSettingsUpdatedAtByField"]["feedTypes"],
+            json!(400)
+        );
+        // Shared profiles get the same batch; separate ones do not.
+        assert_eq!(
+            data.profiles[1].subscriptions[0]["feedTypes"],
+            json!(["shorts"])
+        );
+        assert!(data.profiles[2].subscriptions[0].get("feedTypes").is_none());
+        // Reapplying the same value changes nothing.
+        assert_eq!(
+            data.apply_subscription_settings_sync(
+                "allChannels",
+                &json!({"UC1": {"updatedAt": 400, "value": {
+                    "feedTypes": ["shorts"],
+                    "showMembersOnly": true
+                }}}),
+                None,
+            ),
+            Ok(0)
+        );
+        // One bad timestamp fails the whole apply, writing nothing.
+        let before = data.profiles[0].subscriptions.clone();
+        assert!(data
+            .apply_subscription_settings_sync(
+                "allChannels",
+                &json!({
+                    "UC1": {"updatedAt": 600, "value": {"feedTypes": ["live"]}},
+                    "UC2": {"updatedAt": -1, "value": {}}
+                }),
+                None,
+            )
+            .is_err());
+        assert_eq!(data.profiles[0].subscriptions, before);
+        // Non-object values are ignored, like upstream.
+        assert_eq!(
+            data.apply_subscription_settings_sync("allChannels", &json!([]), None),
+            Ok(0)
+        );
+        // An edit after the merge snapshot is caught, not overwritten.
+        let merged = data.subscription_settings_for_sync("allChannels");
+        data.profiles[0].subscriptions[0]["feedTypes"] = json!(["posts"]);
+        assert!(data
+            .apply_subscription_settings_sync(
+                "allChannels",
+                &json!({"UC1": {"updatedAt": 700, "value": {"feedTypes": ["live"]}}}),
+                Some(&merged),
+            )
+            .is_err());
+        assert_eq!(
+            data.profiles[0].subscriptions[0]["feedTypes"],
+            json!(["posts"])
+        );
+    }
 
     #[test]
     fn parses_static_and_default_routes() {
@@ -12524,6 +12907,31 @@ mod tests {
             parse_external_target("/external-media?url=https%3A%2F%2Fu%3Ap%40x.example%2Fv")
                 .is_none()
         );
+        // A device file is its random ID only, plain or
+        // percent-encoded (`%3A`); paths, `file:` addresses,
+        // credentials, and junk IDs never parse as one.
+        let device = ExternalTarget::Media {
+            url: "local:abc-123_X".into(),
+            timestamp_ms: None,
+        };
+        assert_eq!(
+            parse_external_target("/external-media?url=local:abc-123_X"),
+            Some(device.clone())
+        );
+        assert_eq!(
+            parse_external_target("/external-media?url=local%3Aabc-123_X"),
+            Some(device.clone())
+        );
+        assert_eq!(parse_external_target(&device.to_path()), Some(device));
+        for junk in [
+            "/external-media?url=local:/home/user/movie.mkv",
+            "/external-media?url=local:..%2Fmovie.mkv",
+            "/external-media?url=file:///home/user/movie.mkv",
+            "/external-media?url=local:u%40x.example",
+            "/external-media?url=local:",
+        ] {
+            assert!(parse_external_target(junk).is_none(), "{junk}");
+        }
         assert_eq!(
             parse_external_target("/twitch?tab=channels&query=hello+world"),
             Some(ExternalTarget::Twitch {

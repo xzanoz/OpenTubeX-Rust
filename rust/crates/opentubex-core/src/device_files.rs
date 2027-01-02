@@ -162,6 +162,30 @@ pub fn device_file_route(id: &str) -> Option<String> {
     device_file_address(id).map(|address| format!("/external-media?url={address}"))
 }
 
+/// One query key or value as the route parser reads it:
+/// percent-decoded once, `+` as a space, junk escapes left literal.
+fn percent_decode(value: &str) -> String {
+    let bytes = value.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let hex = |byte: u8| (byte as char).to_digit(16).map(|digit| digit as u8);
+        match bytes[i] {
+            b'+' => out.push(b' '),
+            b'%' if i + 2 < bytes.len() => match (hex(bytes[i + 1]), hex(bytes[i + 2])) {
+                (Some(high), Some(low)) => {
+                    out.push(high * 16 + low);
+                    i += 2;
+                }
+                _ => out.push(b'%'),
+            },
+            byte => out.push(byte),
+        }
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 /// A route as other devices may get it, without what names a file of
 /// this device: `None` for a page that plays a device file, and the
 /// download parameters stripped from any other page.
@@ -169,12 +193,26 @@ pub fn shareable_route(route: &str) -> Option<String> {
     let (path, rest) = route.split_once('?').unwrap_or((route, ""));
     let (query, hash) = rest.split_once('#').unwrap_or((rest, ""));
     let params: Vec<&str> = query.split('&').filter(|param| !param.is_empty()).collect();
-    let value = |key: &str| {
-        params
-            .iter()
-            .find_map(|param| param.strip_prefix(key)?.strip_prefix('='))
+    // Keys and values compare percent-decoded, as the route parser
+    // reads them: the canonical device route encodes the address
+    // (`url=local%3A<id>`), and that spelling must not slip past.
+    let decoded = |param: &str| {
+        let (key, value) = param.split_once('=').unwrap_or((param, ""));
+        (percent_decode(key), percent_decode(value))
     };
-    if path == "/external-media" && value("url").is_some_and(|url| device_file_id(url).is_some()) {
+    let value = |key: &str| {
+        params.iter().find_map(|param| {
+            let (name, value) = decoded(param);
+            (name == key).then_some(value)
+        })
+    };
+    let page = path
+        .strip_prefix('#')
+        .unwrap_or(path)
+        .trim_end_matches('/');
+    if page.eq_ignore_ascii_case("/external-media")
+        && value("url").is_some_and(|url| device_file_id(url.trim()).is_some())
+    {
         return None;
     }
     if value("downloadId").is_none() && value("downloadFilePath").is_none() {
@@ -183,7 +221,7 @@ pub fn shareable_route(route: &str) -> Option<String> {
     let kept: Vec<&str> = params
         .into_iter()
         .filter(|param| {
-            !param.starts_with("downloadId=") && !param.starts_with("downloadFilePath=")
+            !matches!(decoded(param).0.as_str(), "downloadId" | "downloadFilePath")
         })
         .collect();
     let mut shared = path.to_owned();
@@ -484,6 +522,21 @@ mod tests {
             shareable_route("/external-media?url=local:abc"),
             None,
             "a device file page is never shared or synced"
+        );
+        // The canonical route percent-encodes the address, and the
+        // parser also accepts an encoded key: neither spelling of
+        // a device page may become shareable.
+        for route in [
+            "/external-media?url=local%3Aabc",
+            "/external-media?url=local%3aabc-1_X",
+            "#/external-media/?%75rl=local%3Aabc",
+        ] {
+            assert_eq!(shareable_route(route), None, "{route}");
+        }
+        // An encoded download key strips like the plain one.
+        assert_eq!(
+            shareable_route("/watch/abc?downloadFile%50ath=/tmp/x&t=3").as_deref(),
+            Some("/watch/abc?t=3")
         );
         assert_eq!(
             shareable_route("/watch/abc?downloadId=7&downloadFilePath=/tmp/x&t=3").as_deref(),

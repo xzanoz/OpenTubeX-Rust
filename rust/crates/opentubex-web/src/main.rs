@@ -12,6 +12,7 @@ fn main() {
     {
         placeholder.remove();
     }
+    opentubex_web::controller::install();
     leptos::mount::mount_to_body(opentubex_web::app::App);
 }
 

@@ -3773,3 +3773,444 @@ input:focus, select:focus, textarea:focus {
 .player-fullscreen { order: 7; }
 .player-quality { order: 8; }
 .player-captions { order: 9; }
+
+/* ---------- playlist search/sort panel (Eve wiring) ----------
+   Expanded controls shared by collapsed (phone) and wide layouts;
+   core playlist_controls decides which layout shows them. Static
+   in flow, never sticky, so it cannot cover the list or fight
+   the virtual keyboard. 48px targets, visible labels. */
+.playlist-mobile-controls {
+  position: static;
+  display: grid;
+  gap: 12px;
+  width: 100%;
+  min-width: 0;
+  padding: 12px 0;
+  color: var(--text);
+}
+.playlist-mobile-controls__search-row,
+.playlist-mobile-controls__sort-row {
+  display: flex;
+  align-items: end;
+  gap: 8px;
+  min-width: 0;
+}
+.playlist-mobile-controls__field { display: grid; gap: 6px; min-width: 0; }
+.playlist-mobile-controls__field--search,
+.playlist-mobile-controls__field--sort { flex: 1 1 auto; }
+.playlist-mobile-controls__label { font-size: 0.875rem; font-weight: 600; line-height: 1.25; }
+.playlist-mobile-controls__search-box { position: relative; min-width: 0; }
+.playlist-mobile-controls__search-input,
+.playlist-mobile-controls__sort-select {
+  width: 100%;
+  min-width: 0;
+  min-height: 48px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  color: inherit;
+  background: var(--bg-input);
+  font: inherit;
+  font-size: 1rem;
+}
+.playlist-mobile-controls__search-input { padding-inline-end: 56px; }
+.playlist-mobile-controls__clear {
+  position: absolute;
+  inset-block-start: 0;
+  inset-inline-end: 0;
+  min-width: 48px;
+  min-height: 48px;
+  border-color: transparent;
+  background: transparent;
+  font-size: 1.5rem;
+  line-height: 1;
+  touch-action: manipulation;
+}
+.playlist-mobile-controls__status {
+  min-height: 1.25rem;
+  margin: 0;
+  color: var(--text-muted);
+  font-size: 0.875rem;
+}
+@media (max-width: 680px) {
+  .playlist-mobile-controls__sort-row { flex-wrap: wrap; }
+  .playlist-mobile-controls__field--sort { flex-basis: 12rem; }
+}
+
+/* ---------- quick bookmark badge (Eve wiring) ----------
+   Saved-only marker on the thumbnail, top inline-end, clear of
+   the duration badge at bottom inline-end. Non-interactive. */
+.quick-bookmark-badge {
+  position: absolute;
+  top: 6px;
+  inset-inline-end: 6px;
+  display: grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  border-radius: 999px;
+  color: #fff;
+  background: rgba(0, 0, 0, 0.72);
+  pointer-events: none;
+}
+.quick-bookmark-image { width: 18px; height: 18px; object-fit: contain; }
+.quick-bookmark-check {
+  position: absolute;
+  inset-inline-end: -2px;
+  bottom: -2px;
+  display: grid;
+  place-items: center;
+  width: 14px;
+  height: 14px;
+  border-radius: 999px;
+  background: var(--ok);
+  color: #fff;
+  font-size: 0.65rem;
+  font-weight: 700;
+}
+
+/* ---------- edge menu button, queue/playlist rows (Lusi) ----------
+   One always-visible 44px button at the row edge; menu below it,
+   items full-width. Controller navigates role=menu as elsewhere. */
+.edge-menu { position: relative; flex: none; }
+.edge-menu-button {
+  min-width: 44px;
+  min-height: 44px;
+  display: grid;
+  place-items: center;
+  padding: 0;
+  border-color: transparent;
+  background: transparent;
+  touch-action: manipulation;
+}
+.edge-menu-list {
+  position: absolute;
+  inset-inline-end: 0;
+  top: calc(100% + 4px);
+  z-index: 30;
+  display: grid;
+  min-width: 200px;
+  padding: 6px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-raised);
+  box-shadow: var(--shadow);
+}
+.edge-menu-item {
+  min-height: 44px;
+  border-color: transparent;
+  background: transparent;
+  border-radius: 8px;
+  text-align: start;
+  white-space: normal;
+}
+.edge-menu-item:hover:not(:disabled),
+.edge-menu-item:focus-visible { background: var(--bg-hover); }
+
+/* ---------- drag reorder (Lusi) ----------
+   Core grid_reorder class names. Handle owns touch so the page
+   does not scroll with the drag; only transform/opacity move. */
+.reorderGrid [data-playlist-drag-item] { touch-action: none; }
+.reorderActive { user-select: none; -webkit-user-select: none; }
+.reorderDragged { opacity: 0.85; will-change: transform; }
+.reorderDropping { transition: transform 160ms ease; }
+@media (prefers-reduced-motion: reduce) {
+  .reorderDropping { transition: none; }
+}
+
+/* ---------- mini bar centered play/pause (Eve, core geometry) ----------
+   Caller: bar is the inline-size container, row gets
+   .miniBarButtons when core centered() holds plus
+   --mini-before/--mini-after from core style_vars, play button
+   gets .miniBarPlay. --u is 1px on the real bar, scaled in the
+   settings preview. Physical left/right kept in RTL, as core. */
+.miniBarContainer { container-type: inline-size; }
+.miniBarButtons {
+  --u: 1px;
+  --mini-before: 0;
+  --mini-after: 0;
+  --mini-start: 0px;
+  --mini-end: 0px;
+  --mini-gap: calc(8 * var(--u));
+  --mini-play: calc(48 * var(--u));
+  --mini-beside: calc(50cqi - var(--mini-play) / 2);
+  --mini-button: min(
+    var(--mini-play),
+    calc((100cqi - var(--mini-start) - var(--mini-end) - var(--mini-play))
+      / max(calc(var(--mini-before) + var(--mini-after)), 1) - var(--mini-gap)),
+    max(
+      calc(40 * var(--u)),
+      min(
+        calc((var(--mini-beside) - var(--mini-start)) / max(var(--mini-before), 1) - var(--mini-gap)),
+        calc((var(--mini-beside) - var(--mini-end)) / max(var(--mini-after), 1) - var(--mini-gap))
+      )
+    )
+  );
+  direction: ltr;
+  display: flex;
+  align-items: center;
+  gap: var(--mini-gap);
+  padding-left: max(
+    var(--mini-start),
+    min(
+      calc(var(--mini-beside) - var(--mini-before) * (var(--mini-button) + var(--mini-gap))),
+      calc(100cqi - var(--mini-end) - var(--mini-play)
+        - (var(--mini-before) + var(--mini-after)) * (var(--mini-button) + var(--mini-gap)))
+    )
+  );
+}
+.miniBarButtons > button {
+  flex: none;
+  width: var(--mini-button);
+  min-width: 0;
+  height: var(--mini-play);
+  padding: 0;
+  display: grid;
+  place-items: center;
+}
+.miniBarButtons > .miniBarPlay { width: var(--mini-play); }
+/* Single-row untitled: clear of the thumbnail, hide reserve. */
+.miniBarButtons.single-row-untitled {
+  --mini-start: calc(72 * var(--u));
+  --mini-end: calc(4 * var(--u));
+  --mini-gap: 0px;
+}
+.miniBarButtons.single-row-untitled.dismissible { --mini-end: calc(52 * var(--u)); }
+/* Single-row titled: not centered, buttons follow the title. */
+.miniBarButtons.single-row-titled {
+  justify-content: flex-end;
+  gap: 0;
+  padding-left: 0;
+  padding-right: calc(4 * var(--u));
+}
+.miniBarButtons.single-row-titled.dismissible { padding-right: calc(52 * var(--u)); }
+.miniBarButtons.single-row-titled > button { width: var(--mini-play); }
+
+/* ---------- device files (device_files.rs) ----------
+   Prompt card + recent list + File Gone view. The file inputs
+   are the basic-picker fallback, driven by the visible buttons:
+   kept rendered (programmatic click) but out of sight and flow. */
+.deviceFilesPrompt, .deviceFilesGone {
+  display: grid;
+  gap: 10px;
+  min-width: 0;
+  padding: 16px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--bg-raised);
+  color: var(--text);
+}
+.deviceFilesPrompt h3, .deviceFilesPrompt h4,
+.deviceFilesGone h3 { margin: 0; }
+.deviceFilesHint, .deviceFilesEmpty,
+.deviceFilesStatus, .deviceFilesGoneResume {
+  margin: 0;
+  color: var(--text-muted);
+  font-size: 0.875rem;
+}
+.deviceFilesError { margin: 0; color: var(--error); font-size: 0.875rem; }
+.deviceFilesActions { display: flex; flex-wrap: wrap; gap: 8px; }
+.deviceFilesActions button, .deviceFilesGone button {
+  min-height: 48px;
+  padding: 10px 16px;
+  touch-action: manipulation;
+}
+.deviceFilesInput {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  opacity: 0;
+  pointer-events: none;
+}
+.deviceFilesRecent {
+  display: grid;
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.deviceFilesRecentRow {
+  display: grid;
+  gap: 2px;
+  width: 100%;
+  min-height: 48px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg);
+  color: inherit;
+  font: inherit;
+  text-align: start;
+  touch-action: manipulation;
+}
+.deviceFilesRecentRow:hover:not(:disabled),
+.deviceFilesRecentRow:focus-visible { background: var(--bg-hover); }
+.deviceFilesRecentTitle {
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+.deviceFilesRecentMeta { color: var(--text-muted); font-size: 0.875rem; }
+.deviceFilesRecentGone { color: var(--error); font-size: 0.875rem; }
+.deviceFilesGone { border-color: var(--error); }
+.deviceFilesGone p { margin: 0; }
+.deviceFilesGoneTitle { font-weight: 600; overflow-wrap: anywhere; }
+.deviceFilesGone button { justify-self: start; }
+
+/* ---------- refresh errors (refresh_errors.rs) ----------
+   Stays mounted empty for the live region, so the box chrome
+   only appears with .hasErrors; an empty summary takes no room. */
+.refreshErrors { min-width: 0; color: var(--text); }
+.refreshErrors.hasErrors {
+  display: grid;
+  gap: 10px;
+  padding: 14px 16px;
+  border: 1px solid var(--error);
+  border-radius: var(--radius);
+  background: var(--bg-raised);
+}
+.refreshErrorsHeader {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.refreshErrorsSummary { flex: 1 1 12rem; margin: 0; font-weight: 600; }
+.refreshErrorsRetryAll, .refreshErrorsCopy,
+.refreshErrorsDismiss, .refreshErrorAction,
+.refreshErrorsToggle {
+  min-height: 44px;
+  padding: 8px 14px;
+  touch-action: manipulation;
+}
+.refreshErrorsDismiss { min-width: 44px; font-size: 1.25rem; line-height: 1; }
+.refreshErrorList {
+  display: grid;
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.refreshError {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+  min-width: 0;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg);
+}
+.refreshErrorThumb {
+  flex: none;
+  width: 40px;
+  height: 40px;
+  border-radius: 999px;
+  object-fit: cover;
+  background: var(--bg-hover);
+}
+.refreshErrorName { flex: 1 1 8rem; min-width: 0; font-weight: 600; overflow-wrap: anywhere; }
+.refreshErrorReason {
+  flex: 1 1 100%;
+  margin: 0;
+  color: var(--text-muted);
+  font-size: 0.875rem;
+  overflow-wrap: anywhere;
+}
+.refreshErrorActions { display: flex; flex-wrap: wrap; gap: 8px; margin-inline-start: auto; }
+.refreshErrorsToggle { width: 100%; }
+
+/* ---------- mini bar (components/mini_bar.rs) ----------
+   DOM ready, not mounted yet (no mini player surface in the web
+   build). Root is the inline-size container the .miniBarButtons
+   cqi geometry above resolves against; the caller positions it
+   (core mobile_mini_bar_rect) and this only sets the height form:
+   64px single row, 108px two row (core mobile_mini_bar_height).
+   Thumbnail is 64px wide, matching the 72px untitled start
+   reserve; dismiss sits in the 52px end reserve. */
+.mini-bar {
+  position: relative;
+  container-type: inline-size;
+  z-index: 1;
+  min-width: 0;
+  overflow: hidden;
+  border-top: 1px solid var(--border);
+  background: var(--bg-raised);
+  color: var(--text);
+  box-shadow: var(--shadow);
+}
+.mini-bar--single-row { height: 64px; }
+.mini-bar--two-row { height: 108px; }
+.mini-bar__thumb {
+  position: absolute;
+  inset-inline-start: 0;
+  top: 0;
+  width: 64px;
+  height: 100%;
+  object-fit: cover;
+  background: var(--bg-hover);
+}
+.mini-bar--two-row .mini-bar__thumb { height: 60px; }
+.mini-bar__title {
+  display: block;
+  min-width: 0;
+  margin: 0;
+  padding: 8px 12px 0 76px;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-weight: 600;
+  text-align: start;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.mini-bar--single-row .mini-bar__title {
+  position: absolute;
+  inset-inline: 0 0;
+  top: 50%;
+  transform: translateY(-50%);
+  padding-top: 0;
+  padding-inline-end: 156px;
+}
+.mini-bar .miniBarButtons {
+  position: absolute;
+  inset-inline: 0;
+  bottom: 0;
+  height: 48px;
+}
+.mini-bar--single-row .miniBarButtons { height: 64px; align-items: center; }
+.mini-bar .miniBarButtons > button {
+  border-color: transparent;
+  background: transparent;
+  color: inherit;
+  touch-action: manipulation;
+}
+.mini-bar__dismiss {
+  position: absolute;
+  inset-inline-end: 4px;
+  top: 50%;
+  transform: translateY(-50%);
+  min-width: 48px;
+  min-height: 48px;
+  border-color: transparent;
+  background: transparent;
+  color: inherit;
+  font-size: 1.5rem;
+  line-height: 1;
+  touch-action: manipulation;
+}
+.mini-bar--two-row .mini-bar__dismiss { top: 30px; }
+.deviceFilesRecentRow:focus-visible,
+.deviceFilesActions button:focus-visible,
+.deviceFilesGone button:focus-visible,
+.refreshErrors button:focus-visible,
+.mini-bar button:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.seek-history { margin: 8px 0; }
+.seek-history summary { cursor: pointer; min-height: 44px; display: flex; align-items: center; }
+.seek-history button { min-height: 44px; }

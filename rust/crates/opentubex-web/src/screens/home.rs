@@ -133,6 +133,90 @@ pub fn ranked_recommendations(videos: Vec<VideoItem>) -> Vec<VideoItem> {
     deduped(videos)
 }
 
+/// The Home/YouTube Home recommendation filters the shell
+/// supplies: `recommendationMinimumViews` with the
+/// hide-subscribed exemption, and the members-only channels
+/// (`showMembersOnly` subscriptions, only when playback can
+/// authenticate; core `members_only_channels` builds both lists).
+/// Defaults hide nothing.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RecommendationFilter {
+    pub minimum_views: f64,
+    pub hide_subscribed: bool,
+    pub subscribed_ids: Vec<String>,
+    pub subscribed_names: Vec<String>,
+    pub members_only_ids: Vec<String>,
+    pub members_only_names: Vec<String>,
+}
+
+/// Recommendation cards left after the minimum-views /
+/// hide-subscribed rule and the members-only rule, rank order
+/// kept. Filtered before dedupe and paging so later candidates
+/// backfill the slots hidden ones would have taken. `VideoItem`
+/// carries no collaborator ids yet, so matching is by author id,
+/// or by author name for tiles without one.
+pub fn visible_recommendations(
+    videos: Vec<VideoItem>,
+    filter: &RecommendationFilter,
+) -> Vec<VideoItem> {
+    let videos = opentubex_core::minimum_views::without_hidden_recommendations(
+        videos,
+        filter.hide_subscribed,
+        filter.minimum_views,
+        &filter.subscribed_ids,
+        &filter.subscribed_names,
+        |video| opentubex_core::minimum_views::RecommendationFacts {
+            live_now: video.is_live,
+            is_upcoming: video.is_upcoming,
+            view_count: video.view_count.map(|count| count as f64),
+            author_id: (!video.author_id.trim().is_empty()).then_some(video.author_id.trim()),
+            author: (!video.author.trim().is_empty()).then_some(video.author.trim()),
+            collaborator_ids: &[],
+        },
+    );
+    videos
+        .into_iter()
+        .filter(|video| {
+            !opentubex_core::members_only_visibility::is_hidden_members_only_home(
+                video.is_members_only,
+                (!video.author_id.trim().is_empty()).then_some(video.author_id.trim()),
+                (!video.author.trim().is_empty()).then_some(video.author.trim()),
+                &[],
+                &filter.members_only_ids,
+                &filter.members_only_names,
+            )
+        })
+        .collect()
+}
+
+/// The playlist editor's "also remove videos watched elsewhere"
+/// toggle: shown only while remove-watched is on, mirroring
+/// `PlaylistInfo.vue`. The shell persists the change as the
+/// playlist's `removeWatchedVideosElsewhere` field (core
+/// `playlist_preferences_sync` group `watchedElsewhere`).
+#[component]
+pub fn RemoveWatchedElsewhereToggle(
+    remove_watched: bool,
+    checked: bool,
+    on_change: Callback<bool>,
+) -> impl IntoView {
+    remove_watched.then(|| {
+        view! {
+            <label class="remove-watched-elsewhere">
+                <input
+                    type="checkbox"
+                    prop:checked=checked
+                    on:change=move |event| on_change.run(event_target_checked(&event))
+                />
+                {tr(
+                    "User Playlists.Also remove videos watched elsewhere",
+                    "Also remove videos watched elsewhere",
+                )}
+            </label>
+        }
+    })
+}
+
 /// Recommendation cards mounted per page; the section is a shelf
 /// over the feed, not a second copy of it (Vue mounts these in
 /// batches, `RECOMMENDATION_MOUNT_BATCH` in Home.vue).
@@ -687,6 +771,7 @@ pub fn Home(
     #[prop(default = FeedStatus::Ready)] status: FeedStatus,
     #[prop(default = Vec::new())] rss_feeds: Vec<(String, String)>,
     #[prop(default = None)] recommendations: Option<HomeRecommendations>,
+    #[prop(default = RecommendationFilter::default())] recommendation_filter: RecommendationFilter,
     #[prop(optional)] on_enable_recommendations: Option<Callback<()>>,
     #[prop(optional)] on_hide_recommendations: Option<Callback<()>>,
     #[prop(optional)] on_refresh_recommendations: Option<Callback<()>>,
@@ -704,13 +789,17 @@ pub fn Home(
     view! {
         <div class="home" aria-busy=busy>
             <h2 class="page-title">{tr("Channel.Home.Home", "Home")}</h2>
-            {recommendations.map(|recommendations| view! {
+            {recommendations.map(|mut recommendations| {
+                recommendations.videos =
+                    visible_recommendations(recommendations.videos, &recommendation_filter);
+                view! {
                 <RecommendationSection
                     recommendations=recommendations
                     on_enable=on_enable_recommendations
                     on_hide=on_hide_recommendations
                     on_refresh=on_refresh_recommendations
                 />
+                }
             })}
             {show_feed.then(move || view! {
                 {move || {
@@ -1010,6 +1099,44 @@ mod tests {
         ]);
         let ids: Vec<&str> = ranked.iter().map(|v| v.video_id.as_str()).collect();
         assert_eq!(ids, ["older-top", "newer"]);
+    }
+
+    #[test]
+    fn recommendation_filter_hides_low_views_and_members_only() {
+        let mut low = video("low", "Other", "other", None);
+        low.view_count = Some(999);
+        let mut enough = video("enough", "Other", "other", None);
+        enough.view_count = Some(1000);
+        let mut subscribed_low = video("sub", "Mine", "mine", None);
+        subscribed_low.view_count = Some(3);
+        let mut members = video("members", "Other", "other", None);
+        members.view_count = Some(5000);
+        members.is_members_only = true;
+        let mut members_shown = video("shown", "Club", "club", None);
+        members_shown.view_count = Some(5000);
+        members_shown.is_members_only = true;
+        let filter = RecommendationFilter {
+            minimum_views: 1000.0,
+            subscribed_ids: vec!["mine".into()],
+            members_only_ids: vec!["club".into()],
+            ..Default::default()
+        };
+        let ids: Vec<String> = visible_recommendations(
+            vec![low, enough, subscribed_low, members, members_shown],
+            &filter,
+        )
+        .into_iter()
+        .map(|video| video.video_id)
+        .collect();
+        assert_eq!(ids, ["enough", "sub", "shown"]);
+        // Hide-subscribed replaces the exemption.
+        let filter = RecommendationFilter {
+            hide_subscribed: true,
+            ..filter
+        };
+        let mut sub = video("sub", "Mine", "mine", None);
+        sub.view_count = Some(99999);
+        assert!(visible_recommendations(vec![sub], &filter).is_empty());
     }
 
     fn rss(channel: &str, entries: &[(&str, &str)]) -> (String, String) {

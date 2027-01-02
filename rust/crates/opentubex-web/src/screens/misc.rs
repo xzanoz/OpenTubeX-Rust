@@ -13,10 +13,12 @@
 use leptos::prelude::*;
 use serde_json::Value;
 
+use crate::components::row_menu::{EdgeMenuButton, EdgeMenuItem};
 use crate::components::video_card::VideoCard;
 use crate::i18n::{tr, tr_count, tr_format, ACTIVE_LOCALES};
 use crate::model::VideoItem;
 use crate::screens::sabr_status::SabrStatusIndicator;
+use crate::seek_history_store::SeekHistoryStore;
 
 // ---------------------------------------------------------------- helpers
 
@@ -932,7 +934,9 @@ fn select_catalog(key: &str) -> Option<(&'static str, Vec<String>)> {
                     .collect(),
             ))
         }
-        "searchMinimumViews" | "recommendationMinimumViews" => &["0", "100", "1000", "10000", "100000", "1000000"],
+        "searchMinimumViews" | "recommendationMinimumViews" => {
+            &["0", "100", "1000", "10000", "100000", "1000000"]
+        }
         "aiVideoSummaryMode" | "videoDescriptionMode" => &["hide", "collapsed", "expanded"],
         "blockedItemsMode" => &["hide", "blur", "show"],
         // Privacy
@@ -6834,17 +6838,57 @@ pub fn playlist_from_value(doc: &Value) -> (PlaylistInfo, Vec<PlaylistItem>) {
     (PlaylistInfo::from_value(doc), items)
 }
 
+/// Video count as the playlist header shows it: an endless mix
+/// (`RD…`, not `RDCL…`) with unloaded pages reads `100+`, every
+/// other playlist the plain count. Remote playlists only here;
+/// user playlists never gain the suffix.
+pub fn playlist_count_label(info: &PlaylistInfo, loaded: usize, more_available: bool) -> String {
+    let count = info.video_count.unwrap_or(loaded as i64);
+    opentubex_core::playlist::video_count_label(&count.to_string(), &info.id, more_available, false)
+}
+
+/// Whether searching, sorting, preloading, or selecting
+/// downloads may load the remaining pages first. An endless
+/// mix has no last page, so those actions cover only the
+/// videos already loaded; the playlist page has none of those
+/// actions yet, this is their gate when they land.
+pub fn playlist_remaining_pages_available(playlist_id: &str, more_available: bool) -> bool {
+    opentubex_core::playlist::remaining_pages_available(false, playlist_id, more_available)
+}
+
+/// Whether the watch playlist panel may fetch another page:
+/// reverse or a non-custom sort of an endless mix covers the
+/// loaded videos only, never paging to a last page that does
+/// not exist.
+pub fn watch_playlist_can_load_more(
+    playlist_id: &str,
+    has_unloaded: bool,
+    continuation_failed: bool,
+    reverse: bool,
+    sort_is_custom: bool,
+) -> bool {
+    opentubex_core::watch_video_playlist::can_load_more_playlist_videos(
+        has_unloaded,
+        continuation_failed,
+        opentubex_core::playlist::is_mix_playlist(false, playlist_id),
+        reverse,
+        sort_is_custom,
+    )
+}
+
 #[component]
 pub fn PlaylistHeader(
     info: PlaylistInfo,
     items: Vec<PlaylistItem>,
     #[prop(optional)] on_play: Option<Callback<String>>,
+    #[prop(optional)] more_available: bool,
 ) -> impl IntoView {
     let first_playable = items
         .iter()
         .find(|item| !item.unavailable && !item.video_id.is_empty())
         .map(|item| item.video_id.clone());
     let count = info.video_count.unwrap_or(items.len() as i64);
+    let count_label = playlist_count_label(&info, items.len(), more_available);
     view! {
         <header class="playlist-header">
             <h2>{info.title}</h2>
@@ -6855,7 +6899,7 @@ pub fn PlaylistHeader(
                     "Global.Counts.Video Count",
                     "{count} videos",
                     count,
-                    &count.to_string(),
+                    &count_label,
                 )}
                 " · "
                 {format_duration(total_duration(&items))}
@@ -6911,20 +6955,35 @@ pub fn playlist_thumb_src(item: &VideoRow) -> Option<String> {
     plain_id.then(|| format!("https://i.ytimg.com/vi/{}/mqdefault.jpg", item.video_id))
 }
 
+/// Rows of a playlist or the watch queue. The edge menu
+/// (`components::row_menu`) mounts only when the owner passes
+/// `show_edge_menu` (its core verdict: `queue_menu_decision` for
+/// queue rows, `playlist_menu_decision` for watch playlist rows)
+/// plus the row action labels it can actually run through
+/// `on_row_action` (item, action index); without them a row is
+/// just its open button, as before. One menu open at a time:
+/// `open_row` is shared and each row's button signal follows it.
 #[component]
 pub fn PlaylistList(
     items: Vec<PlaylistItem>,
     #[prop(optional)] current_id: Option<String>,
     #[prop(optional)] on_open: Option<Callback<PlaylistItem>>,
+    #[prop(optional)] show_edge_menu: bool,
+    #[prop(optional)] row_action_labels: Vec<String>,
+    #[prop(optional)] on_row_action: Option<Callback<(PlaylistItem, usize)>>,
 ) -> impl IntoView {
+    let open_row = RwSignal::new(None::<usize>);
+    let edge_menu = show_edge_menu && on_row_action.is_some() && !row_action_labels.is_empty();
     view! {
-        <ol class="playlist-items">
+        <ol class="playlist-items" id="playlist-items">
             {items
                 .into_iter()
                 .enumerate()
                 .map(|(index, item)| {
                     let opened = item.clone();
                     let is_current = current_id.as_deref() == Some(item.video_id.as_str());
+                    let menu_item = item.clone();
+                    let menu_labels = row_action_labels.clone();
                     view! {
                         <li>
                             <button
@@ -6981,6 +7040,50 @@ pub fn PlaylistList(
                                     })}
                                 </span>
                             </button>
+                            {edge_menu.then(|| {
+                                let open = RwSignal::new(false);
+                                // One menu at a time: opening this
+                                // row claims `open_row`, and losing
+                                // the claim closes this row.
+                                Effect::new(move |_| {
+                                    if open.get() {
+                                        if open_row.get_untracked() != Some(index) {
+                                            open_row.set(Some(index));
+                                        }
+                                    } else if open_row.get() == Some(index) {
+                                        open_row.set(None);
+                                    }
+                                });
+                                Effect::new(move |_| {
+                                    if open_row.get() != Some(index) && open.get_untracked() {
+                                        open.set(false);
+                                    }
+                                });
+                                let label = format!(
+                                    "{}: {}",
+                                    tr("Global.More options", "More options"),
+                                    menu_item.title
+                                );
+                                let action_item = menu_item.clone();
+                                view! {
+                                    <EdgeMenuButton
+                                        label=label
+                                        items=menu_labels
+                                            .iter()
+                                            .map(|label| EdgeMenuItem {
+                                                label: label.clone(),
+                                                enabled: !menu_item.unavailable,
+                                            })
+                                            .collect()
+                                        open=open
+                                        on_select=Callback::new(move |action: usize| {
+                                            if let Some(on_row_action) = on_row_action {
+                                                on_row_action.run((action_item.clone(), action));
+                                            }
+                                        })
+                                    />
+                                }
+                            })}
                         </li>
                     }
                 })
@@ -7823,8 +7926,16 @@ pub fn watch_player(
     info: &WatchInfo,
     queue: &[VideoRow],
     ump_host: crate::player::SabrUmpHost,
+    handoff: Option<opentubex_core::player_handoff::PlayerHandoffState>,
 ) -> (crate::player::Player, Vec<crate::player::BridgeCommand>) {
     let mut player = crate::player::Player::new();
+    // A replacement player (IP block recovery reload, remount)
+    // starts from the outgoing player's `handoff_state`, applied
+    // before the load below so that load resumes at its
+    // position/speed/caption instead of from the start.
+    if let Some(handoff) = handoff {
+        player.apply_handoff(handoff);
+    }
     player.set_queue(
         queue
             .iter()
@@ -7925,6 +8036,51 @@ pub fn sabr_tick_commands(
     player.sabr_tick(now_ms, mint_request)
 }
 
+/// Records a viewer's own seek in the session [`SeekHistoryStore`]
+/// through the player's pure jump rule
+/// (`crate::player::note_seek_history_jump`): only this video's
+/// list round-trips through the store, the store stays the one
+/// owner. `available` is the caller's gate (setting on, not
+/// live, a real duration); while off nothing records and any
+/// jump in progress ends, in the store too.
+#[allow(clippy::too_many_arguments)]
+fn note_seek_history(
+    store: Option<SeekHistoryStore>,
+    jump: StoredValue<Option<crate::player::SeekJump>>,
+    video_id: &str,
+    from: f64,
+    target: f64,
+    now_ms: i64,
+    mono_ms: f64,
+    available: bool,
+) {
+    let Some(store) = store else {
+        jump.set_value(None);
+        return;
+    };
+    let key = crate::player::seek_history_key(video_id);
+    let mut histories = crate::player::SeekHistories::new();
+    histories.set(&key, store.get(video_id));
+    let mut held = jump.get_value();
+    crate::player::note_seek_history_jump(
+        &mut histories,
+        &mut held,
+        &key,
+        from,
+        target,
+        now_ms,
+        mono_ms,
+        available,
+    );
+    store.set(video_id, histories.get(&key));
+    if held.is_some() {
+        store.begin_jump(video_id);
+    } else {
+        store.end_jump();
+    }
+    jump.set_value(held);
+}
+
 /// Whether a focusin/focusout on the autoplay overlay is focus
 /// moving between its own buttons. `focusout` fires before the
 /// next button's `focusin`, so without this guard tabbing from
@@ -7974,6 +8130,25 @@ pub fn WatchShell(
     #[prop(optional)] autoplay_next: bool,
     #[prop(optional)] autoplay_interval_secs: f64,
     #[prop(optional)] sabr_mint_request: Option<crate::player::PoTokenMintRequest>,
+    /// Handoff from the player this shell replaces (same video,
+    /// remount/reload): applied to the new player before its
+    /// first load. The shell reports its own outgoing state
+    /// through `on_handoff` on unmount, so the owner can hand it
+    /// back here; the error Retry below does the same swap
+    /// in place without leaving the shell.
+    #[prop(optional)] handoff: Option<opentubex_core::player_handoff::PlayerHandoffState>,
+    #[prop(optional)]
+    on_handoff: Option<
+        Callback<(String, opentubex_core::player_handoff::PlayerHandoffState)>,
+    >,
+    /// The `enableSeekHistory` setting (default off upstream).
+    /// Seek history itself lives in the shell-owned
+    /// [`SeekHistoryStore`] context; without that context or
+    /// with the setting off, seeks record nothing.
+    #[prop(optional)] seek_history_enabled: bool,
+    /// The `showQueueMenuButtons` setting (default on upstream),
+    /// fed to core `queue_menu_decision` for the queue rows.
+    #[prop(default = true)] show_queue_menu_buttons: bool,
 ) -> impl IntoView {
     use crate::player::{BridgeCommand, PlayerState};
 
@@ -7984,7 +8159,16 @@ pub fn WatchShell(
     let ump_host = crate::player::bridge::sabr_ump_host();
     #[cfg(not(target_arch = "wasm32"))]
     let ump_host = crate::player::SabrUmpHost::Absent;
-    let (mut initial_player, initial_commands) = watch_player(&info, &queue, ump_host);
+    let (mut initial_player, initial_commands) = watch_player(&info, &queue, ump_host, handoff);
+    // The session seek-history store, provided once by the app
+    // shell at its root; never a per-shell copy, so histories
+    // survive this shell unmounting. `None` until the shell
+    // provides it, and then seeks simply record nothing.
+    let seek_store = SeekHistoryStore::current();
+    let seek_jump = StoredValue::new(None::<crate::player::SeekJump>);
+    // Kept for the error Retry, which builds a fresh player
+    // from the same document and queue (see the toggle button).
+    let watch_info = StoredValue::new(info.clone());
     // PiP/fullscreen buttons only where the browser API exists;
     // probed once per mount, before first render.
     #[cfg(target_arch = "wasm32")]
@@ -8165,6 +8349,25 @@ pub fn WatchShell(
     // directly, not `dispatch`, which the alive gate now drops.
     on_cleanup(move || {
         alive.set_value(false);
+        // Hand the outgoing state over before `stop` clears it,
+        // so a remount of this video (IP block recovery reload)
+        // resumes instead of restarting. An idle shell that
+        // never loaded has nothing to hand over.
+        if let Some(on_handoff) = on_handoff {
+            let mut outgoing = None;
+            player.try_update(|player| {
+                if !player.current_video_id.is_empty() && player.state != PlayerState::Idle {
+                    outgoing = Some((player.current_video_id.clone(), player.handoff_state()));
+                }
+            });
+            if let Some(outgoing) = outgoing {
+                on_handoff.run(outgoing);
+            }
+        }
+        if let Some(store) = seek_store {
+            store.end_jump();
+        }
+        seek_jump.set_value(None);
         let mut commands = Vec::new();
         player.try_update(|player| commands = player.stop());
         #[cfg(target_arch = "wasm32")]
@@ -8345,6 +8548,28 @@ pub fn WatchShell(
                 let has_restart_chapter =
                     chapter_nav(crate::player::ChapterNav::Restart);
                 let has_next_chapter = chapter_nav(crate::player::ChapterNav::Next);
+                // Seek history from the session store (context),
+                // shown only while the setting is on and this
+                // video has places to return to.
+                let seek_available = seek_history_enabled
+                    && seek_store.is_some()
+                    && !state.is_live
+                    && state.duration > 0.0
+                    && !state.current_video_id.is_empty();
+                let seek_entries = if seek_available {
+                    seek_store
+                        .map(|store| store.get(&state.current_video_id).entries)
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                let seek_menu_visible = crate::player::seek_history_menu_visible(
+                    seek_available,
+                    &crate::player::SeekHistory {
+                        entries: seek_entries.clone(),
+                        index: seek_entries.len(),
+                    },
+                );
                 view! {
                     <div class="player-controls">
                         <button
@@ -8371,6 +8596,33 @@ pub fn WatchShell(
                                 tr("Player.Play", "Play")
                             }
                             on:click=move |_| {
+                                if failed {
+                                    // Error reload (the IP block
+                                    // recovery surface): a fresh
+                                    // player replaces the failed
+                                    // one, starting from its
+                                    // handoff state, and its load
+                                    // commands go out as on mount.
+                                    let mut handoff = None;
+                                    player.update(|player| {
+                                        handoff = Some(player.handoff_state())
+                                    });
+                                    let info = watch_info.get_value();
+                                    let queue = queue_rows.get_value();
+                                    let (mut fresh, commands) =
+                                        watch_player(&info, &queue, ump_host, handoff);
+                                    #[cfg(target_arch = "wasm32")]
+                                    {
+                                        let (pip, fullscreen) =
+                                            crate::player::bridge::presentation_support();
+                                        fresh.set_presentation_support(pip, fullscreen);
+                                    }
+                                    fresh.autoplay_next = autoplay_next;
+                                    fresh.autoplay_interval_secs = autoplay_interval_secs;
+                                    player.set(fresh);
+                                    act.run(commands);
+                                    return;
+                                }
                                 let mut commands = Vec::new();
                                 player.update(|player| commands = player.toggle());
                                 act.run(commands);
@@ -8410,10 +8662,33 @@ pub fn WatchShell(
                                     .parse::<f64>()
                                     .unwrap_or(0.0)
                                     / 1000.0;
-                                let mut commands = Vec::new();
+                                let target = fraction * duration;
+                                // The viewer's own seek: record
+                                // the place being left before
+                                // applying it.
+                                let mut from = 0.0;
+                                let mut video_id = String::new();
                                 player.update(|player| {
-                                    commands = player.seek(fraction * duration)
+                                    from = player.current_time;
+                                    video_id = player.current_video_id.clone();
                                 });
+                                #[cfg(target_arch = "wasm32")]
+                                let now_ms =
+                                    leptos::web_sys::js_sys::Date::now().max(0.0);
+                                #[cfg(not(target_arch = "wasm32"))]
+                                let now_ms = 0.0;
+                                note_seek_history(
+                                    seek_store,
+                                    seek_jump,
+                                    &video_id,
+                                    from,
+                                    target,
+                                    now_ms as i64,
+                                    now_ms,
+                                    seek_available,
+                                );
+                                let mut commands = Vec::new();
+                                player.update(|player| commands = player.seek(target));
                                 act.run(commands);
                             }
                         />
@@ -8424,6 +8699,84 @@ pub fn WatchShell(
                                 format_duration(state.duration as i64)
                             )}
                         </span>
+                        {seek_menu_visible.then(|| {
+                            let video_id = state.current_video_id.clone();
+                            view! {
+                                <details class="seek-history">
+                                    <summary>
+                                        {tr(
+                                            "Video.Player.Seek History.Seek History",
+                                            "Seek history",
+                                        )}
+                                    </summary>
+                                    <ul>
+                                        {seek_entries
+                                            .iter()
+                                            .rev()
+                                            .map(|entry| {
+                                                let position = entry.position;
+                                                let video_id = video_id.clone();
+                                                view! {
+                                                    <li>
+                                                        <button
+                                                            type="button"
+                                                            on:click=move |_| {
+                                                                if let Some(store) = seek_store {
+                                                                    store.begin_jump(&video_id);
+                                                                }
+                                                                let mut from = 0.0;
+                                                                player.update(|player| {
+                                                                    from = player.current_time
+                                                                });
+                                                                #[cfg(target_arch = "wasm32")]
+                                                                let now_ms = leptos::web_sys::js_sys::Date::now()
+                                                                    .max(0.0);
+                                                                #[cfg(not(target_arch = "wasm32"))]
+                                                                let now_ms = 0.0;
+                                                                note_seek_history(
+                                                                    seek_store,
+                                                                    seek_jump,
+                                                                    &video_id,
+                                                                    from,
+                                                                    position,
+                                                                    now_ms as i64,
+                                                                    now_ms,
+                                                                    seek_available,
+                                                                );
+                                                                let mut commands = Vec::new();
+                                                                player.update(|player| {
+                                                                    commands = player.seek(position)
+                                                                });
+                                                                act.run(commands);
+                                                            }
+                                                        >
+                                                            {format_duration(position as i64)}
+                                                        </button>
+                                                    </li>
+                                                }
+                                            })
+                                            .collect_view()}
+                                        <li>
+                                            <button
+                                                type="button"
+                                                on:click=move |_| {
+                                                    if let Some(store) = seek_store {
+                                                        store.apply_removal(
+                                                            opentubex_core::seek_history::WatchHistoryRemoval::One(
+                                                                &video_id,
+                                                            ),
+                                                        );
+                                                    }
+                                                    seek_jump.set_value(None);
+                                                }
+                                            >
+                                                {tr("Global.Forget", "Forget")}
+                                            </button>
+                                        </li>
+                                    </ul>
+                                </details>
+                            }
+                        })}
                         {status.map(|status| {
                             view! {
                                 <span class="player-status" role="status">{status}</span>
@@ -8860,6 +9213,27 @@ pub fn WatchShell(
                                         on_queue_open.run(item);
                                     }
                                 })
+                                // Queue rows are YouTube videos
+                                // here; core decides the edge
+                                // button from the setting. The
+                                // only row action this shell can
+                                // run today is opening the row
+                                // (no queue mutation or video
+                                // menu exists yet), so that is
+                                // the menu's one item.
+                                show_edge_menu=opentubex_core::watch_video_queue::queue_menu_decision(
+                                    true,
+                                    show_queue_menu_buttons,
+                                )
+                                .show_edge_menu_button
+                                row_action_labels=vec![tr("Player.Play", "Play")]
+                                on_row_action=Callback::new(
+                                    move |(item, _action): (VideoRow, usize)| {
+                                        if let Some(on_queue_open) = on_queue_open {
+                                            on_queue_open.run(item);
+                                        }
+                                    },
+                                )
                             />
                         </aside>
                     }
@@ -10788,6 +11162,40 @@ mod tests {
     }
 
     #[test]
+    fn mix_count_gains_plus_and_watch_mix_never_pages_for_sort() {
+        let mix = PlaylistInfo {
+            id: "RDTMAKexample".to_owned(),
+            video_count: Some(100),
+            ..Default::default()
+        };
+        assert_eq!(playlist_count_label(&mix, 50, true), "100+");
+        assert_eq!(playlist_count_label(&mix, 50, false), "100");
+        let curated = PlaylistInfo {
+            id: "RDCLAK5uy_example".to_owned(),
+            video_count: Some(100),
+            ..Default::default()
+        };
+        assert_eq!(playlist_count_label(&curated, 50, true), "100");
+        // Watch panel: a mix in reverse or sorted order covers
+        // loaded videos only; plain order may still page.
+        assert!(!watch_playlist_can_load_more(
+            "RDTMAKx", true, false, true, true
+        ));
+        assert!(!watch_playlist_can_load_more(
+            "RDTMAKx", true, false, false, false
+        ));
+        assert!(watch_playlist_can_load_more(
+            "RDTMAKx", true, false, false, true
+        ));
+        assert!(watch_playlist_can_load_more(
+            "PLx", true, false, true, false
+        ));
+        assert!(!watch_playlist_can_load_more(
+            "PLx", true, true, false, true
+        ));
+    }
+
+    #[test]
     fn playlist_total_skips_unavailable() {
         let (info, items) = playlist_from_value(&json!({
             "playlistId": "PL1", "title": "List", "author": "Chan",
@@ -10917,7 +11325,7 @@ mod tests {
         assert!(!info.downloads[0].filename.contains('/'));
 
         info.hide_chapters = true;
-        let (player, _) = watch_player(&info, &[], crate::player::SabrUmpHost::Absent);
+        let (player, _) = watch_player(&info, &[], crate::player::SabrUmpHost::Absent, None);
         assert!(player.is_live);
         assert!(player.chapters.is_empty());
     }
@@ -11072,7 +11480,7 @@ mod tests {
         .map(VideoRow::from_value)
         .collect();
         let (mut player, commands) =
-            watch_player(&info, &queue, crate::player::SabrUmpHost::Absent);
+            watch_player(&info, &queue, crate::player::SabrUmpHost::Absent, None);
         assert_eq!(
             commands,
             [BridgeCommand::Load {
@@ -11107,10 +11515,40 @@ mod tests {
         let (player, commands) = watch_player(
             &WatchInfo::default(),
             &[],
-            crate::player::SabrUmpHost::Absent,
+            crate::player::SabrUmpHost::Absent, None,
         );
         assert_eq!(player.state, PlayerState::Idle);
         assert!(commands.is_empty());
+    }
+
+    #[test]
+    fn watch_player_handoff_resumes_position_and_rate() {
+        use crate::player::BridgeCommand;
+        let info = WatchInfo::from_value(&json!({
+            "videoId": "v1", "title": "Title", "lengthSeconds": 100,
+            "dashUrl": "https://example.com/manifest.mpd"
+        }));
+        // The outgoing player's state, as `handoff_state` gives
+        // it after an error at 42s playing at 1.5x.
+        let handoff = opentubex_core::player_handoff::PlayerHandoffState {
+            was_playing: true,
+            caption: None,
+            captions_turned_off: false,
+            playback_rate: 1.5,
+            position: 42.0,
+        };
+        let (player, commands) = watch_player(
+            &info,
+            &[],
+            crate::player::SabrUmpHost::Absent,
+            Some(handoff),
+        );
+        assert!(matches!(
+            &commands[0],
+            BridgeCommand::Load { start_time, autoplay, .. }
+                if *start_time == 42.0 && *autoplay
+        ));
+        assert_eq!(player.rate, 1.5);
     }
 
     #[test]
@@ -11143,7 +11581,7 @@ mod tests {
         }));
         assert!(info.manifest_src.is_none());
         assert!(info.playback_doc.is_some());
-        let (player, commands) = watch_player(&info, &[], crate::player::SabrUmpHost::Present);
+        let (player, commands) = watch_player(&info, &[], crate::player::SabrUmpHost::Present, None);
         assert_eq!(player.state, PlayerState::Loading);
         assert!(player.sabr_session.is_some());
         assert!(player.source.as_ref().is_some_and(|s| s.is_sabr()));
@@ -11173,7 +11611,7 @@ mod tests {
             "dashUrl": "https://example.com/manifest.mpd",
             "adaptiveFormats": [{ "itag": 140, "mimeType": "audio/mp4" }]
         }));
-        let (player, commands) = watch_player(&info, &[], crate::player::SabrUmpHost::Present);
+        let (player, commands) = watch_player(&info, &[], crate::player::SabrUmpHost::Present, None);
         assert_eq!(player.state, PlayerState::Loading);
         assert!(player.sabr_session.is_none());
         assert!(matches!(
@@ -11215,7 +11653,7 @@ mod tests {
 
         // No fallback stream: honest error state up front, no
         // command, no SABR session pretending to load.
-        let (player, commands) = watch_player(&sabr_doc(json!({})), &[], SabrUmpHost::Absent);
+        let (player, commands) = watch_player(&sabr_doc(json!({})), &[], SabrUmpHost::Absent, None);
         assert!(commands.is_empty(), "{commands:?}");
         assert!(player.sabr_session.is_none());
         assert!(player.source.is_none());
@@ -11227,7 +11665,7 @@ mod tests {
 
         // A broken injection is reported as such, not as the
         // plain web.
-        let (player, commands) = watch_player(&sabr_doc(json!({})), &[], SabrUmpHost::NotAFunction);
+        let (player, commands) = watch_player(&sabr_doc(json!({})), &[], SabrUmpHost::NotAFunction, None);
         assert!(commands.is_empty(), "{commands:?}");
         assert!(
             matches!(&player.state, PlayerState::Error(error) if error.contains("is not a function")),
@@ -11239,7 +11677,7 @@ mod tests {
         // of the doomed SABR source: DASH manifest, then a direct
         // muxed stream when there is no manifest.
         let info = sabr_doc(json!({ "dashUrl": "https://example.com/manifest.mpd" }));
-        let (player, commands) = watch_player(&info, &[], SabrUmpHost::Absent);
+        let (player, commands) = watch_player(&info, &[], SabrUmpHost::Absent, None);
         assert_eq!(player.state, PlayerState::Loading);
         assert!(player.sabr_session.is_none());
         assert!(
@@ -11255,7 +11693,7 @@ mod tests {
             "formatStreams": [{ "itag": 18, "height": 360,
                                 "url": "https://rr.example/v18" }]
         }));
-        let (player, commands) = watch_player(&info, &[], SabrUmpHost::Absent);
+        let (player, commands) = watch_player(&info, &[], SabrUmpHost::Absent, None);
         assert_eq!(player.state, PlayerState::Loading);
         assert!(player.sabr_session.is_none());
         assert!(
@@ -11293,7 +11731,7 @@ mod tests {
             ]
         }));
         assert_eq!(info.chapters.len(), 2);
-        let (mut player, _) = watch_player(&info, &[], crate::player::SabrUmpHost::Absent);
+        let (mut player, _) = watch_player(&info, &[], crate::player::SabrUmpHost::Absent, None);
         // Sorted by set_chapters, ends filled from the next start
         // and the duration.
         let titles: Vec<&str> = player
@@ -11338,13 +11776,13 @@ mod tests {
         }));
         assert_eq!(info.chapters.len(), 1);
         assert_eq!(info.chapters[0].title, "Community");
-        let (player, _) = watch_player(&info, &[], crate::player::SabrUmpHost::Absent);
+        let (player, _) = watch_player(&info, &[], crate::player::SabrUmpHost::Absent, None);
         assert_eq!(player.chapters.len(), 1);
 
         // No chapters anywhere: none reach the player.
         let info = WatchInfo::from_value(&json!({"videoId": "v1"}));
         assert!(info.chapters.is_empty());
-        let (player, _) = watch_player(&info, &[], crate::player::SabrUmpHost::Absent);
+        let (player, _) = watch_player(&info, &[], crate::player::SabrUmpHost::Absent, None);
         assert!(player.chapters.is_empty());
         assert_eq!(player.looped_chapter_index(), None);
 
@@ -11419,7 +11857,7 @@ mod tests {
             auto: vec!["intro".into()],
             prompt: vec!["sponsor".into()],
         });
-        let (mut player, _) = watch_player(&info, &[], crate::player::SabrUmpHost::Absent);
+        let (mut player, _) = watch_player(&info, &[], crate::player::SabrUmpHost::Absent, None);
         assert_eq!(player.chapters.len(), 2);
         assert_eq!(player.chapters[0].end, 30.0);
         player.apply_event(BridgeEvent::Loaded { duration: 100.0 });
@@ -11773,7 +12211,7 @@ mod tests {
 
         // No SABR session: the interval tick decides nothing.
         let info = WatchInfo::from_value(&json!({ "videoId": "v1" }));
-        let (mut player, _) = watch_player(&info, &[], crate::player::SabrUmpHost::Absent);
+        let (mut player, _) = watch_player(&info, &[], crate::player::SabrUmpHost::Absent, None);
         assert!(sabr_tick_commands(&mut player, 1_000, Some(&request)).is_empty());
 
         // Status 2 stores an immediate mint; a tick without a

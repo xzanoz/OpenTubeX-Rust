@@ -326,6 +326,23 @@ pub fn parse_feed_date(text: &str) -> Option<i64> {
         .checked_sub(offset_minutes * 60_000)
 }
 
+/// An item's publication date from its date elements, in upstream
+/// order: publication dates win over update dates, whatever their
+/// order in the feed, and an element that does not parse falls
+/// through to the next one.
+pub fn item_published(
+    published: Option<&str>,
+    pub_date: Option<&str>,
+    issued: Option<&str>,
+    date: Option<&str>,
+    updated: Option<&str>,
+) -> Option<i64> {
+    [published, pub_date, issued, date, updated]
+        .into_iter()
+        .flatten()
+        .find_map(parse_feed_date)
+}
+
 /// A parsed web URL, as far as normalization needs it.
 struct WebUrl {
     scheme: String,

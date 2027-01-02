@@ -78,6 +78,10 @@
 //! is the browser's to give), and request/response are validated
 //! before anything crosses to a host hook.
 
+use opentubex_core::player_handoff::{
+    handoff_playback_rate, player_handoff_state, reload_position, CaptionIdentity, CaptionRestore,
+    CaptionRestorePlan, MediaElementState, PlaybackIntent, PlayerHandoffState,
+};
 use serde_json::{json, Value};
 
 fn text(doc: &Value, keys: &[&str]) -> String {
@@ -3790,14 +3794,21 @@ fn innertube_fallback_source(
 }
 
 /// An external URL this player will hand the host: `http(s)` with
-/// a host, or the inline DASH manifest yt-dlp builds
+/// a host, the inline DASH manifest yt-dlp builds
 /// (`data:application/dash+xml;...`, the shape the playback cache
-/// accepts). Anything else (`javascript:`, relative, host-less) is
-/// refused rather than iframed or loaded. An embed is stricter:
-/// the inline manifest is a direct source only, never an iframe
-/// `src` (a `data:` page is attacker-shaped UI in the player box).
+/// accepts), or a `blob:` object URL this page minted for a
+/// device file it holds. Anything else (`javascript:`, relative,
+/// host-less) is refused rather than iframed or loaded. An embed
+/// is stricter: the inline manifest and `blob:` are direct
+/// sources only, never an iframe `src` (a `data:` page is
+/// attacker-shaped UI in the player box, and a device file is
+/// media, not a page).
 fn external_url_playable(url: &str) -> bool {
-    url_host(url).is_some() || url.starts_with("data:application/dash+xml")
+    url_host(url).is_some()
+        || url.starts_with("data:application/dash+xml")
+        || url
+            .strip_prefix("blob:")
+            .is_some_and(|rest| !rest.is_empty() && !rest.chars().any(char::is_whitespace))
 }
 
 fn external_url_playable_for(url: &str, kind: ExternalKind) -> bool {
@@ -4033,6 +4044,24 @@ pub struct Player {
     /// leaving an active mode is always offered.
     pub picture_in_picture_supported: bool,
     pub fullscreen_supported: bool,
+    /// Whether playback is meant to run, also while an error
+    /// paused the element (core `player_handoff`): an IP block
+    /// reload resumes instead of waiting paused.
+    pub intent: PlaybackIntent,
+    /// Caption to restore in the replacement player, and whether
+    /// the viewer turned captions off, which beats the default.
+    pub caption_restore: CaptionRestore,
+    /// Handoff captured at a media error (or handed in through
+    /// [`Player::apply_handoff`]) for the next load of this video.
+    pending_handoff: Option<PlayerHandoffState>,
+    /// Autoplay of the current load, for the element facts the
+    /// intent decisions read.
+    load_autoplay: bool,
+    /// The element has played in this load (`played.length > 0`).
+    has_played: bool,
+    /// A restored caption selection still owes the bridge a
+    /// `SetCaption` once the new source reports `Loaded`.
+    caption_command_pending: bool,
     pub presentation: PresentationMode,
     /// Layout to return to when fullscreen/PiP/miniplayer leaves:
     /// the inline mode (default or theatre) it was entered from.
@@ -4110,6 +4139,12 @@ impl Default for Player {
             loop_video: false,
             picture_in_picture_supported: true,
             fullscreen_supported: true,
+            intent: PlaybackIntent::default(),
+            caption_restore: CaptionRestore::default(),
+            pending_handoff: None,
+            load_autoplay: false,
+            has_played: false,
+            caption_command_pending: false,
             presentation: PresentationMode::Default,
             presentation_return: PresentationMode::Default,
             default_viewing_mode: DefaultViewingMode::Default,
@@ -4182,6 +4217,68 @@ impl Player {
     /// Routes commands this player decided through the bridge host:
     /// dispatched now when the bridge is ready, queued (coalesced)
     /// while it loads or after it failed. Returns what to dispatch.
+    /// The media element facts the core intent decisions read,
+    /// from this player's own state (the bridge owns the element).
+    fn element_state(&self, has_error: bool) -> MediaElementState {
+        MediaElementState {
+            paused: !matches!(self.state, PlayerState::Playing | PlayerState::Buffering),
+            autoplay: self.load_autoplay,
+            played_empty: !self.has_played,
+            ready_state: if matches!(self.state, PlayerState::Loading) {
+                2
+            } else {
+                4
+            },
+            has_error,
+            ended: self.state == PlayerState::Ended,
+        }
+    }
+
+    fn shown_caption_identity(&self) -> Option<CaptionIdentity> {
+        self.selected_caption
+            .and_then(|index| self.captions.get(index))
+            .map(|track| CaptionIdentity {
+                id: None,
+                original_text_id: None,
+                language: track.language.clone(),
+                label: Some(track.label.clone()),
+            })
+    }
+
+    /// This player's state for the player that replaces it after
+    /// a reload or engine switch (the IP block recovery reload):
+    /// was-playing from the intent, so an error pause is not the
+    /// viewer's, plus the caption itself, speed, and position.
+    pub fn handoff_state(&self) -> PlayerHandoffState {
+        player_handoff_state(
+            &self.element_state(matches!(self.state, PlayerState::Error(_))),
+            &self.intent,
+            self.caption_restore
+                .caption_to_restore(self.shown_caption_identity()),
+            self.caption_restore.captions_turned_off(),
+            self.rate,
+            self.current_time,
+            false,
+        )
+    }
+
+    /// A replacement player starts from the handed-over state:
+    /// the next load resumes at its position and speed, playing
+    /// when it was playing, with its caption restored (or kept
+    /// off) once the caption list arrives.
+    pub fn apply_handoff(&mut self, handoff: PlayerHandoffState) {
+        self.rate = handoff_playback_rate(Some(handoff.playback_rate), self.rate);
+        self.caption_restore = CaptionRestore::new(
+            handoff.caption.clone(),
+            handoff.captions_turned_off,
+            None,
+            false,
+            &[],
+            None,
+        );
+        self.pending_handoff = Some(handoff);
+    }
+
     pub fn submit(&mut self, commands: Vec<BridgeCommand>) -> Vec<BridgeCommand> {
         self.bridge.submit(commands)
     }
@@ -4398,10 +4495,14 @@ impl Player {
         if let Some(session) = &mut self.sabr_session {
             session.media_withheld = false;
         }
-        let autoplay = matches!(
-            self.state,
-            PlayerState::Playing | PlayerState::Buffering | PlayerState::Loading
-        );
+        // The intent, not the element: a reload after an error
+        // pause resumes, a viewer's pause stays paused.
+        let autoplay = !self
+            .intent
+            .is_paused_by_user(&self.element_state(matches!(self.state, PlayerState::Error(_))));
+        self.caption_restore
+            .hold_active_caption(self.shown_caption_identity());
+        self.caption_command_pending = self.caption_restore.has_caption_to_restore();
         self.state = PlayerState::Loading;
         self.seek_pending = Some((self.current_time, self.current_time));
         self.stale_ticks = 0;
@@ -4629,6 +4730,42 @@ impl Player {
         if video_id.is_empty() {
             return Vec::new();
         }
+        // A reload of the same video (IP block recovery, retry
+        // after an error) or a handed-in replacement state keeps
+        // speed, position, playing intent, and caption; a new
+        // video starts its own intent.
+        let same_video = !self.current_video_id.is_empty() && self.current_video_id == video_id;
+        let handoff = match self.pending_handoff.take() {
+            Some(handoff) => Some(handoff),
+            None if same_video && self.state != PlayerState::Idle => Some(self.handoff_state()),
+            None => None,
+        };
+        let (start_time, autoplay) = match &handoff {
+            Some(handoff) => {
+                self.rate = handoff_playback_rate(Some(handoff.playback_rate), self.rate);
+                self.caption_restore = CaptionRestore::new(
+                    handoff.caption.clone(),
+                    handoff.captions_turned_off,
+                    None,
+                    false,
+                    &[],
+                    None,
+                );
+                self.caption_command_pending = self.caption_restore.has_caption_to_restore();
+                (
+                    reload_position(finite(start_time, 0.0).max(0.0), handoff.position),
+                    autoplay || handoff.was_playing,
+                )
+            }
+            None => {
+                self.intent = PlaybackIntent::default();
+                self.caption_restore = CaptionRestore::default();
+                self.caption_command_pending = false;
+                (start_time, autoplay)
+            }
+        };
+        self.load_autoplay = autoplay;
+        self.has_played = false;
         // Exact row for queue navigation (a playlist may repeat a video);
         // `None` for a load outside the queue, never a stale index.
         self.index = index;
@@ -4886,6 +5023,7 @@ impl Player {
     }
 
     pub fn play(&mut self) -> Vec<BridgeCommand> {
+        self.intent.play();
         if self.is_embed() && !matches!(self.state, PlayerState::Idle | PlayerState::Error(_)) {
             return Vec::new();
         }
@@ -4905,7 +5043,13 @@ impl Player {
             PlayerState::Idle | PlayerState::Error(_) => match self.current() {
                 Some(item) if item.playable() => {
                     let video_id = item.video_id.clone();
-                    self.load(&video_id, None, 0.0, true)
+                    // Retry after an error resumes where the
+                    // handoff left it, not from the start.
+                    let start = self
+                        .pending_handoff
+                        .as_ref()
+                        .map_or(0.0, |handoff| handoff.position);
+                    self.load(&video_id, None, start, true)
                 }
                 _ => Vec::new(),
             },
@@ -4913,7 +5057,10 @@ impl Player {
         }
     }
 
-    pub fn pause(&self) -> Vec<BridgeCommand> {
+    pub fn pause(&mut self) -> Vec<BridgeCommand> {
+        // Recorded even when an error already paused the element,
+        // so the replacement player stays paused too.
+        self.intent.pause();
         if self.is_embed() {
             return Vec::new();
         }
@@ -4934,6 +5081,10 @@ impl Player {
     }
 
     pub fn stop(&mut self) -> Vec<BridgeCommand> {
+        self.intent = PlaybackIntent::default();
+        self.caption_restore = CaptionRestore::default();
+        self.pending_handoff = None;
+        self.caption_command_pending = false;
         self.autoplay_countdown = None;
         self.state = PlayerState::Idle;
         self.source = None;
@@ -5190,6 +5341,30 @@ impl Player {
         captions.truncate(512);
         self.captions = captions;
         self.selected_caption = None;
+        // A handed-over caption comes back as itself (language
+        // and label), wherever its track sits in the new list;
+        // turned off stays off. The bridge command goes out on
+        // `Loaded`, when the new source can take it.
+        let identities: Vec<CaptionIdentity> = self
+            .captions
+            .iter()
+            .map(|track| CaptionIdentity {
+                id: None,
+                original_text_id: None,
+                language: track.language.clone(),
+                label: Some(track.label.clone()),
+            })
+            .collect();
+        if let CaptionRestorePlan::SelectTrack(caption) =
+            self.caption_restore
+                .take_restore_plan(&identities, &[], self.is_live)
+        {
+            self.selected_caption = self.captions.iter().position(|track| {
+                track.language == caption.language
+                    && caption.label.as_deref() == Some(track.label.as_str())
+            });
+            self.caption_command_pending = self.selected_caption.is_some();
+        }
     }
 
     /// Exact language match first, then a same-prefix match (`en`
@@ -5219,6 +5394,8 @@ impl Player {
         }
         match index {
             None => {
+                self.caption_restore.handle_captions_picked(false);
+                self.caption_command_pending = false;
                 self.selected_caption = None;
                 vec![BridgeCommand::SetCaption {
                     label: None,
@@ -5232,6 +5409,8 @@ impl Player {
                 // live; refuse here, selection unchanged.
                 Some(track) if self.is_live && !track.url.trim().is_empty() => Vec::new(),
                 Some(track) => {
+                    self.caption_restore.handle_captions_picked(true);
+                    self.caption_command_pending = false;
                     self.selected_caption = Some(index);
                     vec![BridgeCommand::SetCaption {
                         label: Some(track.label.clone()),
@@ -6150,9 +6329,31 @@ impl Player {
                         self.state = PlayerState::Paused;
                     }
                 }
-                Vec::new()
+                // A reload resets the element: hand back the
+                // picked speed and the restored caption.
+                let mut commands = Vec::new();
+                if (self.rate - 1.0).abs() > f64::EPSILON {
+                    commands.push(BridgeCommand::SetRate { rate: self.rate });
+                }
+                if self.caption_command_pending {
+                    self.caption_command_pending = false;
+                    if let Some(track) = self
+                        .selected_caption
+                        .and_then(|index| self.captions.get(index))
+                    {
+                        commands.push(BridgeCommand::SetCaption {
+                            label: Some(track.label.clone()),
+                            language: Some(track.language.clone()),
+                            url: (!track.url.trim().is_empty())
+                                .then(|| caption_url_vtt(track.url.trim())),
+                        });
+                    }
+                }
+                commands
             }
             BridgeEvent::Play | BridgeEvent::Playing => {
+                self.intent.play();
+                self.has_played = true;
                 // Playing after an error means the media recovered
                 // (or the error was recoverable): the element is
                 // the truth, so the error label must not stick
@@ -6166,6 +6367,11 @@ impl Player {
                 self.ab_repeat_check()
             }
             BridgeEvent::Pause => {
+                // The element pausing itself for an error is not
+                // the viewer's pause; any other pause is.
+                if !matches!(self.state, PlayerState::Error(_)) {
+                    self.intent.pause();
+                }
                 if matches!(
                     self.state,
                     PlayerState::Playing | PlayerState::Buffering | PlayerState::Loading
@@ -6302,7 +6508,13 @@ impl Player {
                 if self.state == PlayerState::Idle {
                     return Vec::new();
                 }
+                // Before the state learns of the element's own
+                // pause: was it playing when it failed?
+                let player_paused = matches!(self.state, PlayerState::Paused | PlayerState::Ended);
+                let element = self.element_state(true);
+                self.intent.handle_media_error(player_paused, &element);
                 self.state = PlayerState::Error(message);
+                self.pending_handoff = Some(self.handoff_state());
                 // Nothing autoplays past an error screen, and no
                 // seek is still in flight: an error mid-seek must
                 // not leave the seeking spinner (or the stale-tick
@@ -6386,6 +6598,7 @@ impl Player {
                 Vec::new()
             }
             BridgeEvent::CaptionsChanged { label, enabled } => {
+                self.caption_restore.handle_captions_picked(enabled);
                 if !enabled {
                     self.selected_caption = None;
                 } else if let Some(label) = label {
@@ -7579,6 +7792,106 @@ pub mod bridge {
         closure.forget();
         registered
     }
+}
+
+/// Seek-history wiring (`seekHistory` in `FtShakaVideoPlayer.vue`):
+/// the pure half the watch shell drives. The store itself is the
+/// core session store ([`opentubex_core::seek_history::SeekHistories`],
+/// never persisted: histories last for the app session, survive
+/// player reloads and reopening a video, and are forgotten per
+/// video or all at once, never per entry). The shell owns one
+/// store for the whole session and hands every player showing a
+/// video the same one, so they share its history.
+pub use opentubex_core::seek_history::{
+    record_seek_history_jump, seek_history_key, SeekHistories, SeekHistory,
+    SEEK_HISTORY_MIN_JUMP_SECONDS,
+};
+
+/// Repeated seeks inside this window are one jump (dragging the
+/// seek bar, holding an arrow key): only the position the jump
+/// started from is left behind, once. `SEEK_HISTORY_JUMP_WINDOW_MS`
+/// in the Vue player, which also keeps the jump open while its
+/// seek bar is being dragged; the web controls seek on release
+/// (`change`), so the window alone decides here.
+pub const SEEK_HISTORY_JUMP_WINDOW_MS: f64 = 1000.0;
+
+/// The jump in progress for one video, if any.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SeekJump {
+    pub key: String,
+    pub from: f64,
+    pub recorded: bool,
+    pub last_mono_ms: f64,
+}
+
+/// Notes a viewer's own seek to `target` from `from`, before the
+/// seek is applied, like `noteSeekHistoryJump`. Automatic seeks
+/// (start position, SponsorBlock skip, A-B/chapter loop, autoplay)
+/// never call this. `available` is the caller's gate
+/// (`enableSeekHistory` on, seeking possible, not live, not a
+/// Short, not incognito); while it is off nothing records and any
+/// jump in progress ends, as the Vue watcher on key/enabled does.
+/// A jump records only once it reaches
+/// [`SEEK_HISTORY_MIN_JUMP_SECONDS`] from where it started, so
+/// small adjustments leave no place behind. Returns whether this
+/// seek recorded the place being left.
+#[allow(clippy::too_many_arguments)]
+pub fn note_seek_history_jump(
+    histories: &mut SeekHistories,
+    jump: &mut Option<SeekJump>,
+    key: &str,
+    from: f64,
+    target: f64,
+    now_ms: i64,
+    mono_ms: f64,
+    available: bool,
+) -> bool {
+    if !available || key.is_empty() || !target.is_finite() || !from.is_finite() {
+        *jump = None;
+        return false;
+    }
+    let continuing = jump.as_ref().is_some_and(|held| {
+        held.key == key && mono_ms - held.last_mono_ms <= SEEK_HISTORY_JUMP_WINDOW_MS
+    });
+    if !continuing {
+        *jump = Some(SeekJump {
+            key: key.to_owned(),
+            from,
+            recorded: false,
+            last_mono_ms: mono_ms,
+        });
+    }
+    let held = jump.as_mut().expect("jump just set");
+    held.last_mono_ms = mono_ms;
+    if held.recorded || (target - held.from).abs() < SEEK_HISTORY_MIN_JUMP_SECONDS {
+        return false;
+    }
+    held.recorded = true;
+    let history = record_seek_history_jump(&histories.get(key), held.from, now_ms);
+    histories.set(key, history);
+    true
+}
+
+/// Forgets one video's whole seek history (the menu's Forget):
+/// the core forgets per video, there is no per-entry removal.
+/// A jump in progress on that video ends with it
+/// (`removal_ends_jump` for `WatchHistoryRemoval::One`); another
+/// video's jump carries on. Playback is untouched: no seek
+/// command, the position, state, and queue stay exactly as they
+/// were, only the menu empties and hides.
+pub fn forget_seek_history(histories: &mut SeekHistories, jump: &mut Option<SeekJump>, key: &str) {
+    histories.forget([key]);
+    if jump.as_ref().is_some_and(|held| held.key == key) {
+        *jump = None;
+    }
+}
+
+/// Whether the seek-history menu shows at all: the core menu
+/// hides its button while the history is empty
+/// (`seek_history_menu::visibility`), and the Vue player only
+/// offers it while seek history is available.
+pub fn seek_history_menu_visible(available: bool, history: &SeekHistory) -> bool {
+    available && !history.entries.is_empty()
 }
 
 #[cfg(test)]
@@ -11705,5 +12018,242 @@ mod tests {
         });
         assert_eq!(player.state, PlayerState::Playing);
         assert_eq!(player.current_time, 17.5);
+    }
+
+    #[test]
+    fn ip_block_reload_resumes_speed_position_and_caption() {
+        let mut player = playing_player();
+        player.set_rate(2.0);
+        player.set_captions(vec![
+            CaptionTrack {
+                label: "English".into(),
+                language: "en".into(),
+                url: "https://x/en.vtt".into(),
+            },
+            CaptionTrack {
+                label: "German".into(),
+                language: "de".into(),
+                url: "https://x/de.vtt".into(),
+            },
+        ]);
+        player.select_caption(Some(1));
+        player.apply_event(BridgeEvent::TimeUpdate {
+            current_time: 5.25,
+            duration: 100.0,
+        });
+        player.apply_event(BridgeEvent::Error {
+            message: "ip blocked".into(),
+        });
+        // The element pauses itself for the error; not the viewer.
+        player.apply_event(BridgeEvent::Pause);
+        let handoff = player.handoff_state();
+        assert!(handoff.was_playing);
+        assert_eq!(handoff.playback_rate, 2.0);
+        assert_eq!(handoff.position, 5.25);
+        // Reload of the same video resumes there, playing.
+        let commands = player.load("a", None, 0.0, false);
+        assert!(
+            matches!(&commands[0], BridgeCommand::Load { start_time, autoplay, .. } if *start_time == 5.25 && *autoplay)
+        );
+        // Caption list arrives reversed; German returns as itself.
+        player.set_captions(vec![
+            CaptionTrack {
+                label: "German".into(),
+                language: "de".into(),
+                url: "https://x/de.vtt".into(),
+            },
+            CaptionTrack {
+                label: "English".into(),
+                language: "en".into(),
+                url: "https://x/en.vtt".into(),
+            },
+        ]);
+        assert_eq!(player.selected_caption, Some(0));
+        let commands = player.apply_event(BridgeEvent::Loaded { duration: 100.0 });
+        assert!(commands.contains(&BridgeCommand::SetRate { rate: 2.0 }));
+        assert!(commands.iter().any(
+            |c| matches!(c, BridgeCommand::SetCaption { language: Some(l), .. } if l == "de")
+        ));
+    }
+
+    #[test]
+    fn pause_before_error_and_captions_off_survive_reload() {
+        let mut player = playing_player();
+        player.set_captions(vec![CaptionTrack {
+            label: "English".into(),
+            language: "en".into(),
+            url: "https://x/en.vtt".into(),
+        }]);
+        player.select_caption(Some(0));
+        player.select_caption(None);
+        player.apply_event(BridgeEvent::TimeUpdate {
+            current_time: 5.0,
+            duration: 100.0,
+        });
+        player.pause();
+        player.apply_event(BridgeEvent::Pause);
+        player.apply_event(BridgeEvent::Error {
+            message: "ip blocked".into(),
+        });
+        assert!(!player.handoff_state().was_playing);
+        let commands = player.load("a", None, 0.0, false);
+        assert!(
+            matches!(&commands[0], BridgeCommand::Load { start_time, autoplay, .. } if *start_time == 5.0 && !*autoplay)
+        );
+        player.set_captions(vec![CaptionTrack {
+            label: "English".into(),
+            language: "en".into(),
+            url: "https://x/en.vtt".into(),
+        }]);
+        assert_eq!(player.selected_caption, None);
+        let commands = player.apply_event(BridgeEvent::Loaded { duration: 100.0 });
+        assert!(!commands
+            .iter()
+            .any(|c| matches!(c, BridgeCommand::SetCaption { .. })));
+    }
+    #[test]
+    fn seek_history_records_only_big_viewer_jumps_once_per_jump() {
+        let mut histories = SeekHistories::new();
+        let mut jump = None;
+        // A 10s adjustment leaves no place behind.
+        assert!(!note_seek_history_jump(
+            &mut histories,
+            &mut jump,
+            "v",
+            100.0,
+            110.0,
+            0,
+            0.0,
+            true
+        ));
+        assert!(histories.get("v").entries.is_empty());
+        // Dragging further inside the window records the jump's
+        // start (100), not the intermediate position, once.
+        assert!(note_seek_history_jump(
+            &mut histories,
+            &mut jump,
+            "v",
+            110.0,
+            400.0,
+            1,
+            500.0,
+            true
+        ));
+        assert!(!note_seek_history_jump(
+            &mut histories,
+            &mut jump,
+            "v",
+            400.0,
+            900.0,
+            2,
+            900.0,
+            true
+        ));
+        let positions: Vec<f64> = histories
+            .get("v")
+            .entries
+            .iter()
+            .map(|entry| entry.position)
+            .collect();
+        assert_eq!(positions, [100.0]);
+        // Past the window a new jump starts from where it leaves.
+        assert!(note_seek_history_jump(
+            &mut histories,
+            &mut jump,
+            "v",
+            900.0,
+            60.0,
+            3,
+            5_000.0,
+            true
+        ));
+        let positions: Vec<f64> = histories
+            .get("v")
+            .entries
+            .iter()
+            .map(|entry| entry.position)
+            .collect();
+        assert_eq!(positions, [100.0, 900.0]);
+    }
+
+    #[test]
+    fn seek_history_unavailable_or_other_video_records_nothing() {
+        let mut histories = SeekHistories::new();
+        let mut jump = None;
+        // Disabled/live/incognito: no record, no jump kept.
+        assert!(!note_seek_history_jump(
+            &mut histories,
+            &mut jump,
+            "v",
+            0.0,
+            600.0,
+            0,
+            0.0,
+            false
+        ));
+        assert!(jump.is_none());
+        assert!(histories.get("v").entries.is_empty());
+        // Switching video mid-window starts that video's own jump
+        // from its own position, never the previous video's.
+        assert!(note_seek_history_jump(
+            &mut histories,
+            &mut jump,
+            "a",
+            10.0,
+            600.0,
+            0,
+            0.0,
+            true
+        ));
+        assert!(note_seek_history_jump(
+            &mut histories,
+            &mut jump,
+            "b",
+            30.0,
+            600.0,
+            0,
+            100.0,
+            true
+        ));
+        assert_eq!(histories.get("a").entries[0].position, 10.0);
+        assert_eq!(histories.get("b").entries[0].position, 30.0);
+    }
+
+    #[test]
+    fn forget_seek_history_empties_one_video_and_ends_only_its_jump() {
+        let mut histories = SeekHistories::new();
+        let mut jump = None;
+        for key in ["a", "b"] {
+            note_seek_history_jump(&mut histories, &mut jump, key, 10.0, 600.0, 0, 0.0, true);
+        }
+        // Forgetting the other video leaves this jump running.
+        forget_seek_history(&mut histories, &mut jump, "a");
+        assert!(histories.get("a").entries.is_empty());
+        assert_eq!(histories.get("b").entries.len(), 1);
+        assert!(jump.is_some());
+        // Forgetting its own video ends the jump; the next seek
+        // starts fresh instead of recording a stale start.
+        forget_seek_history(&mut histories, &mut jump, "b");
+        assert!(histories.get("b").entries.is_empty());
+        assert!(jump.is_none());
+        assert!(!seek_history_menu_visible(true, &histories.get("b")));
+        assert!(!seek_history_menu_visible(false, &histories.get("a")));
+    }
+
+    #[test]
+    fn blob_object_urls_play_direct_only() {
+        let blob = "blob:https://yt-uji.example/9f2c-uuid";
+        assert!(external_url_playable_for(blob, ExternalKind::Direct));
+        assert!(!external_url_playable_for(blob, ExternalKind::Embed));
+        for junk in ["blob:", "blob: ", "blob:a b", "javascript:alert(1)"] {
+            assert!(
+                !external_url_playable_for(junk, ExternalKind::Direct),
+                "{junk}"
+            );
+            assert!(
+                !external_url_playable_for(junk, ExternalKind::Embed),
+                "{junk}"
+            );
+        }
     }
 }

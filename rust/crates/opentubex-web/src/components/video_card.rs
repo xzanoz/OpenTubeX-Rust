@@ -382,10 +382,91 @@ fn meta_line(views: Option<String>, published: Option<String>) -> Option<String>
     }
 }
 
+/// Quick bookmark badge inputs (Eve wiring, core truth): the badge
+/// only marks a video already saved in the quick bookmark
+/// playlist, on phone/TV card layouts where the thumbnail button
+/// moved into the menu. It is a `role="img"` marker labelled with
+/// the playlist name, not a toggle button; toggling stays in the
+/// menu. Caller passes `saved` from its playlist lookup.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct QuickBookmarkBadgeProp {
+    pub saved: bool,
+    pub phone_layout: bool,
+    pub tv_layout: bool,
+    /// Quick bookmark enabled (playlists shown, playlist exists).
+    pub enabled: bool,
+    /// False inside the quick bookmark playlist itself.
+    pub button_enabled: bool,
+    /// Stored playlist icon: built-in name, emoji, or image URL.
+    pub icon: String,
+    pub playlist_name: String,
+}
+
+fn quick_bookmark_badge_view(prop: &QuickBookmarkBadgeProp) -> Option<impl IntoView> {
+    use opentubex_core::quick_bookmark_badge::{
+        quick_bookmark_badge, QuickBookmarkBadgeIcon, QuickBookmarkBadgeSurface,
+    };
+    use opentubex_core::quick_bookmark_icons::QuickBookmarkIconInput;
+    let badge = quick_bookmark_badge(
+        QuickBookmarkBadgeSurface::Card {
+            capacitor: false,
+            phone_layout: prop.phone_layout,
+            tv_layout: prop.tv_layout,
+            enabled: prop.enabled,
+            button_enabled: prop.button_enabled,
+        },
+        prop.saved,
+        false,
+        QuickBookmarkIconInput::Named(&prop.icon),
+        &prop.playlist_name,
+    )?;
+    let label = badge.label.to_owned();
+    let inner = match badge.icon {
+        QuickBookmarkBadgeIcon::Glyph(_, name) => {
+            let path = match name {
+                "clock-filled" => "M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20Zm1 5h-2v6l5 3 1-1.7-4-2.3Z",
+                "heart-filled" => "M12 21s-7.5-4.7-10-9C.4 8.9 2.3 5 5.7 5c2 0 3.4 1.1 4.3 2.4h4C15 6.1 16.4 5 18.3 5c3.4 0 5.3 3.9 3.7 7-2.5 4.3-10 9-10 9Z",
+                "list-filled" => "M4 6h16v2H4Zm0 5h16v2H4Zm0 5h10v2H4Z",
+                "play-filled" => "M7 4l13 8-13 8Z",
+                "film-filled" => "M4 3h16a1 1 0 0 1 1 1v16a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1Zm3 2v4h2V5Zm10 0v4h2V5ZM7 11v2h2v-2Zm10 0v2h2v-2ZM7 15v4h2v-4Zm10 0v4h2v-4Z",
+                _ => "M6 3h12a1 1 0 0 1 1 1v17l-7-4.5L5 21V4a1 1 0 0 1 1-1Z",
+            };
+            view! {
+                <svg aria-hidden="true" focusable="false" width="16" height="16" viewBox="0 0 24 24">
+                    <path d=path fill="currentColor" />
+                </svg>
+            }
+            .into_any()
+        }
+        QuickBookmarkBadgeIcon::Emoji { value, checked } => {
+            let value = value.to_owned();
+            view! {
+                <span aria-hidden="true">{value}</span>
+                {checked.then(|| view! { <span class="quick-bookmark-check" aria-hidden="true">"\u{2713}"</span> })}
+            }
+            .into_any()
+        }
+        QuickBookmarkBadgeIcon::Image { value, checked } => {
+            let src = image_src(value).unwrap_or_default();
+            view! {
+                <img class="quick-bookmark-image" src=src alt="" loading="lazy" decoding="async" />
+                {checked.then(|| view! { <span class="quick-bookmark-check" aria-hidden="true">"\u{2713}"</span> })}
+            }
+            .into_any()
+        }
+    };
+    Some(view! {
+        <span class="quick-bookmark-badge" role="img" title=label.clone() aria-label=label>
+            {inner}
+        </span>
+    })
+}
+
 #[component]
 pub fn VideoCard(
     video: VideoItem,
     #[prop(optional)] on_open: Option<Callback<String>>,
+    #[prop(optional)] quick_bookmark: Option<QuickBookmarkBadgeProp>,
 ) -> impl IntoView {
     let href = watch_href(&video.video_id);
     let channel = channel_href(&video.author_id);
@@ -421,6 +502,7 @@ pub fn VideoCard(
     let head = view! {
         <div class="videoThumbnail">
             {thumbnail}
+            {quick_bookmark.as_ref().and_then(quick_bookmark_badge_view)}
             {overlay.map(|(text, class)| view! {
                 <div class=class>{text}</div>
             })}
@@ -629,6 +711,7 @@ pub fn external_view_count_label(item: &ExternalItem) -> Option<String> {
 pub fn ExternalVideoCard(
     item: ExternalItem,
     #[prop(optional)] on_open: Option<Callback<String>>,
+    #[prop(optional)] quick_bookmark: Option<QuickBookmarkBadgeProp>,
 ) -> impl IntoView {
     let href = external_media_href(&item.url);
     let channel = external_channel_href(&item.platform, &item.channel_id);
@@ -673,6 +756,7 @@ pub fn ExternalVideoCard(
     let head = view! {
         <div class="videoThumbnail">
             {thumbnail}
+            {quick_bookmark.as_ref().and_then(quick_bookmark_badge_view)}
             {overlay.map(|(text, class)| view! {
                 <div class=class>{text}</div>
             })}

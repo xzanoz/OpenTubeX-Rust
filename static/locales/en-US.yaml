@@ -452,6 +452,7 @@ Subscriptions:
   Empty Posts: Your subscribed channels currently do not have any posts.
   Cache Load Error: Your saved subscription feeds could not be loaded.
   Refresh Cancel Failed: The refresh could not be canceled. Try again.
+  Refresh Timed Out: The request timed out
   Load More Videos: Load More Videos
   Load More Posts: Load More Posts
   Subscriptions Tabs: Subscriptions Tabs
@@ -4749,6 +4750,9 @@ Downloads:
   Share: Share
   Open With: Open With…
   Play Download: Play download
+  Play From Here: Play from here
+  Select Download: Select download
+  Details Not Loaded: Details not loaded
   Retry Download: Retry download
   Pause Download: Pause download
   Stop Recording: Stop recording

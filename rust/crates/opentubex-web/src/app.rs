@@ -205,6 +205,8 @@ use opentubex_core::tab_session_store::{
 };
 use serde_json::{json, Value};
 
+use crate::components::playlist_controls::PlaylistControlsPanel;
+use crate::components::row_menu::NewTabSearchFocus;
 #[cfg(any(target_arch = "wasm32", test))]
 use crate::data::comments_first_page_url;
 #[cfg(target_arch = "wasm32")]
@@ -240,6 +242,15 @@ use crate::data::{
 };
 #[cfg(target_arch = "wasm32")]
 use crate::data::{innertube_search_document, innertube_search_request};
+use crate::device_files::{
+    held_device_file_ids, load_recent_device_files, rebind_device_file, register_device_file,
+    release_device_file_url, resolve_device_file, save_recent_device_files, DeviceFileGone,
+    DeviceFileResolution, DeviceFilesPrompt, PickedDeviceFile,
+};
+use crate::refresh_errors::{
+    hidden_show_refresh_errors_value, platform_refresh_failure, RefreshErrorBox,
+    RefreshErrorSource, RefreshErrorTracker,
+};
 use crate::screens::external::cards_from_value;
 use crate::screens::external::{
     categories_from_value, channels_from_value, items_from_value, playlists_from_value,
@@ -267,7 +278,10 @@ use crate::screens::extra::{
     RemovedVideos, Stats, TimestampNote, TimestampNotes, Trending, YoutubeLiveChat,
     YoutubeLiveChatReplayEvent, TIMESTAMP_NOTES_MAX,
 };
-use crate::screens::home::{FeedStatus, Home, HomeRecommendations, Subscriptions};
+use crate::screens::extra::{download_file_command, download_reply_error, DownloadPlatform};
+use crate::screens::home::{
+    FeedStatus, Home, HomeRecommendations, RecommendationFilter, Subscriptions,
+};
 use crate::screens::library::{History, HistoryEntry, SubscribedChannels, UserPlaylists};
 use crate::screens::misc::{
     invidious_manifest_src, landing_page_route, pairing_state_from_reply, playlist_from_value,
@@ -278,6 +292,7 @@ use crate::screens::misc::{
 };
 #[cfg(target_arch = "wasm32")]
 use crate::screens::misc::{INVIDIOUS_INSTANCES_STATIC_PATH, INVIDIOUS_INSTANCES_URL};
+use crate::seek_history_store::SeekHistoryStore;
 
 /// Top-level screens the shell can show, one per route kind plus
 /// the about screen `parse_route` folds into `RedirectRoot`.
@@ -7377,6 +7392,8 @@ fn watch_shell_with_sabr(
     queue: Vec<VideoRow>,
     autoplay: AutoplayHostConfig,
     sabr_request: Option<crate::player::PoTokenMintRequest>,
+    seek_history_enabled: bool,
+    show_queue_menu_buttons: bool,
     on_queue_open: Callback<VideoRow>,
 ) -> impl IntoView {
     match sabr_request {
@@ -7389,6 +7406,8 @@ fn watch_shell_with_sabr(
                 sabr_mint_request=request
                 on_player_bridge=player_bridge_callback()
                 on_queue_open=on_queue_open
+                seek_history_enabled=seek_history_enabled
+                show_queue_menu_buttons=show_queue_menu_buttons
             />
         }
         .into_any(),
@@ -7400,6 +7419,8 @@ fn watch_shell_with_sabr(
                 autoplay_interval_secs=autoplay.interval_secs
                 on_player_bridge=player_bridge_callback()
                 on_queue_open=on_queue_open
+                seek_history_enabled=seek_history_enabled
+                show_queue_menu_buttons=show_queue_menu_buttons
             />
         }
         .into_any(),
@@ -11313,10 +11334,99 @@ fn external_view(
     fetch_cache: RouteFetchCache,
     go: Callback<Route>,
     data: RwSignal<AppData>,
+    incognito: bool,
 ) -> AnyView {
     let retry = Callback::new(move |()| fetch_cache.set(None));
     match &target {
         ExternalTarget::Media { url, timestamp_ms } => {
+            // A device file this page holds (`local:<id>`): play
+            // the registry's object URL natively, or show File
+            // Gone with the prompt to pick it again. The name
+            // and path never reach the route; Recent (per
+            // profile, gated) keeps only name, size, position.
+            if opentubex_core::device_files::device_file_id(url).is_some() {
+                let snapshot = data.get_untracked();
+                let saves = device_files_save(&snapshot, incognito);
+                let recent = if saves {
+                    load_recent_device_files(&snapshot.active_profile_id, snapshot.setting_bool("rememberHistory", true), incognito)
+                } else {
+                    Vec::new()
+                };
+                let record = recent
+                    .iter()
+                    .find(|record| {
+                        Some(record.id.as_str())
+                            == opentubex_core::device_files::device_file_id(url)
+                    })
+                    .cloned();
+                let navigate = Callback::new(move |destination: Destination| {
+                    if let Destination::Route(route) = destination {
+                        go.run(route);
+                    }
+                });
+                return match resolve_device_file(url) {
+                    DeviceFileResolution::Ready {
+                        id,
+                        title,
+                        mime_type,
+                        object_url,
+                        ..
+                    } => {
+                        let start = timestamp_ms
+                            .map(|ms| ms as f64 / 1000.0)
+                            .filter(|seconds| *seconds > 0.0)
+                            .or_else(|| record.as_ref().map(|record| record.position))
+                            .unwrap_or(0.0);
+                        match object_url {
+                            Some(object_url) => view! {
+                                <DeviceFilePlayer
+                                    title=title
+                                    object_url=object_url
+                                    mime_type=mime_type.to_owned()
+                                    start_seconds=start
+                                    profile_id=snapshot.active_profile_id.clone()
+                                    file_id=id
+                                    saves=saves
+                                    remember_history=snapshot.setting_bool("rememberHistory", true)
+                                    incognito=incognito
+                                />
+                            }
+                            .into_any(),
+                            // Off wasm no File exists to name; say
+                            // so instead of mounting a dead player.
+                            None => view! {
+                                <DeviceFileGone title=title/>
+                            }
+                            .into_any(),
+                        }
+                    }
+                    DeviceFileResolution::FileGone { title, .. } => {
+                        let prompt = device_files_prompt(&snapshot, incognito, navigate);
+                        view! {
+                            <div>
+                                <DeviceFileGone
+                                    title=title
+                                        .or_else(|| {
+                                            record.as_ref().map(|record| {
+                                                opentubex_core::device_files::device_file_title(
+                                                    &record.name,
+                                                )
+                                                .to_owned()
+                                            })
+                                        })
+                                        .unwrap_or_default()
+                                    position=record
+                                        .as_ref()
+                                        .map(|record| record.position)
+                                        .unwrap_or_default()
+                                />
+                                {prompt}
+                            </div>
+                        }
+                        .into_any()
+                    }
+                };
+            }
             // PeerTube has no fixed domain, so the URL lookup
             // never names it; a watch/embed address on an
             // instance host is PeerTube by shape.
@@ -12411,7 +12521,20 @@ fn load_more_view(
         return view! { <span></span> }.into_any();
     }
     let error = page.load_error.clone();
-    let button = page.next.as_ref().map(|_| {
+    // An endless mix (`RD…`) has no last page: scrolling in the
+    // plain order may page on, but a search or non-custom sort
+    // (neither exists on this page yet, so custom/no-search)
+    // must never keep loading. Core decides.
+    let next_available = match &route {
+        Route::Playlist { id } => opentubex_core::playlist::next_page_available(
+            page.next.is_some(),
+            opentubex_core::playlist::is_mix_playlist(false, id),
+            false,
+            true,
+        ),
+        _ => page.next.is_some(),
+    };
+    let button = next_available.then(|| {
         let label = if page.loading_more {
             crate::i18n::tr("Global.Loading More", "Loading more")
         } else if matches!(&route, Route::Channel { tab: Some(tab), .. } if tab == "playlists") {
@@ -12473,7 +12596,7 @@ fn load_more_view(
 // hash access above: no `web-sys` fetch feature and no
 // `wasm-bindgen-futures` dependency in this crate.
 #[cfg(target_arch = "wasm32")]
-mod promise {
+pub(crate) mod promise {
     use leptos::web_sys::js_sys::{Function, Reflect, JSON};
     use wasm_bindgen::{JsCast, JsValue};
 
@@ -13842,6 +13965,585 @@ fn shell_action_failed_after(
     }
 }
 
+// ---------------------------------------------------------------------
+// Wiring for the downloads selection, Home recommendation filter,
+// device files, playlist controls, and refresh-error box. Each
+// helper reads only surfaces this shell already has; where a
+// worker's surface has no caller here yet (the download prompt's
+// Details Not Loaded banner, the quick-bookmark badge on cards
+// other screens mount), nothing is mounted and the gap is named
+// in the integration report instead of faked.
+// ---------------------------------------------------------------------
+
+/// The downloads screen's platform flags from the page itself:
+/// Capacitor injects `window.Capacitor`, and the user agent names
+/// Android/iOS. The plain web and the desktop shell are neither.
+fn download_platform() -> DownloadPlatform {
+    #[cfg(target_arch = "wasm32")]
+    {
+        use wasm_bindgen::JsValue;
+        let window = leptos::web_sys::window().map(JsValue::from);
+        let capacitor = window
+            .as_ref()
+            .and_then(|window| promise::get(window, "Capacitor"))
+            .is_some();
+        let agent = window
+            .as_ref()
+            .and_then(|window| promise::get(window, "navigator"))
+            .and_then(|navigator| promise::get(&navigator, "userAgent"))
+            .and_then(|agent| agent.as_string())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        DownloadPlatform {
+            android: agent.contains("android"),
+            ios: agent.contains("iphone") || agent.contains("ipad") || agent.contains("ipod"),
+            capacitor,
+        }
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        DownloadPlatform::default()
+    }
+}
+
+/// Whether bulk remove-files may offer the trash: only the
+/// desktop shell has one; mobile and the plain web delete
+/// permanently or not at all.
+fn downloads_has_trash(platform: DownloadPlatform) -> bool {
+    in_tauri_shell() && !platform.android && !platform.ios && !platform.capacitor
+}
+
+/// The Home recommendation filter from settings and
+/// subscriptions: `recommendationMinimumViews` with the
+/// hide-subscribed exemption, and the members-only channels
+/// (root profile `showMembersOnly`, only while restricted
+/// playback can authenticate, core `members_only_channels`).
+fn recommendation_filter(data: &AppData) -> RecommendationFilter {
+    let platform = download_platform();
+    let can_authenticate =
+        opentubex_core::members_only_visibility::has_configured_restricted_playback_authentication(
+            data.setting_str("ytDlpPlaybackAuthMode", "none"),
+            data.setting("ytDlpPlaybackCookiesPath")
+                .and_then(Value::as_str),
+            data.setting("ytDlpPlaybackCookiesBrowser")
+                .and_then(Value::as_str),
+            in_tauri_shell() && !platform.ios,
+            platform.capacitor,
+        );
+    let root_subscriptions: Vec<opentubex_core::members_only_visibility::Subscription> = data
+        .profiles
+        .first()
+        .map(|profile| {
+            profile
+                .subscriptions
+                .iter()
+                .filter_map(|channel| {
+                    let id = channel.get("id").and_then(Value::as_str)?;
+                    (!id.is_empty()).then(|| {
+                        opentubex_core::members_only_visibility::Subscription {
+                            id: id.to_owned(),
+                            name: channel
+                                .get("name")
+                                .and_then(Value::as_str)
+                                .filter(|name| !name.is_empty())
+                                .map(str::to_owned),
+                            show_members_only: channel
+                                .get("showMembersOnly")
+                                .and_then(Value::as_bool),
+                        }
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let (members_only_ids, members_only_names) =
+        opentubex_core::members_only_visibility::members_only_channels(
+            &root_subscriptions,
+            can_authenticate,
+        );
+    let subscriptions = data.subscriptions();
+    RecommendationFilter {
+        minimum_views: data
+            .setting("recommendationMinimumViews")
+            .and_then(Value::as_f64)
+            .filter(|views| views.is_finite() && *views > 0.0)
+            .unwrap_or(0.0),
+        hide_subscribed: data.setting_bool("hideSubscribedInRecommendations", false),
+        subscribed_ids: subscriptions.iter().map(|c| c.id.clone()).collect(),
+        subscribed_names: subscriptions
+            .iter()
+            .map(|c| c.name.clone())
+            .filter(|name| !name.is_empty())
+            .collect(),
+        members_only_ids,
+        members_only_names,
+    }
+}
+
+/// One refresh-error tracker per feed source, provided at the
+/// shell root so dismissals survive route changes. The
+/// subscriptions feed is one refresh either way; `useRssFeeds`
+/// only changes which box lists its failures.
+#[derive(Clone, Copy)]
+struct RefreshTrackers {
+    subscriptions: RwSignal<RefreshErrorTracker>,
+    rss: RwSignal<RefreshErrorTracker>,
+    /// Signature of the last feed document recorded, so a
+    /// re-render of the same document never re-records (and a
+    /// dismissed box stays dismissed until new failures land).
+    recorded: RwSignal<String>,
+}
+
+/// A feed document's per-channel failures as tracker entries,
+/// keyed by channel ID, the only identity the document carries.
+fn feed_document_failures(
+    doc: &Value,
+    snapshot: &AppData,
+) -> Vec<(
+    String,
+    opentubex_core::followed_feed_errors::FollowedFeedError,
+)> {
+    use opentubex_core::followed_feed_errors::FeedErrorKind;
+    let names: std::collections::HashMap<String, String> = snapshot
+        .subscriptions()
+        .into_iter()
+        .map(|channel| (channel.id, channel.name))
+        .collect();
+    doc.get("errors")
+        .and_then(Value::as_array)
+        .map(|errors| {
+            errors
+                .iter()
+                .filter_map(|error| {
+                    let id = error.get("channelId").and_then(Value::as_str)?;
+                    let message = ["error", "message"]
+                        .iter()
+                        .filter_map(|key| error.get(key).and_then(Value::as_str))
+                        .find(|message| !message.trim().is_empty())?;
+                    let name = names.get(id).map_or(id, String::as_str);
+                    Some(platform_refresh_failure(
+                        id,
+                        name,
+                        FeedErrorKind::Other,
+                        message,
+                        message,
+                    ))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Rows for the subscriptions refresh-error box: every followed
+/// channel whose last refresh failed, minus the ones whose
+/// errors the user hid (`showRefreshErrors: false` on the
+/// subscription record).
+fn subscription_error_rows(
+    snapshot: &AppData,
+    tracker: &RefreshErrorTracker,
+    rss: bool,
+) -> Vec<opentubex_core::followed_feed_errors::RefreshErrorRow> {
+    let channels: Vec<opentubex_core::followed_feed_errors::FollowedChannel> = snapshot
+        .active_profile()
+        .subscriptions
+        .iter()
+        .filter_map(|channel| {
+            let id = channel.get("id").and_then(Value::as_str)?;
+            (!id.is_empty()).then(|| opentubex_core::followed_feed_errors::FollowedChannel {
+                key: id.to_owned(),
+                name: channel
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .filter(|name| !name.is_empty())
+                    .unwrap_or(id)
+                    .to_owned(),
+                avatar: channel
+                    .get("thumbnail")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned(),
+                platform_name: if rss { "RSS" } else { "YouTube" }.to_owned(),
+                show_refresh_errors: channel.get("showRefreshErrors") != Some(&json!(false)),
+            })
+        })
+        .collect();
+    opentubex_core::followed_feed_errors::platform_error_rows(&channels, &tracker.errors)
+}
+
+/// Hides one channel's refresh errors for good: the subscription
+/// record gains `showRefreshErrors: false` (the value
+/// [`hidden_show_refresh_errors_value`] names), which the save
+/// effect persists and the row builder then skips.
+fn hide_subscription_refresh_errors(data: &mut AppData, channel_id: &str) -> bool {
+    let Some(value) = hidden_show_refresh_errors_value(false) else {
+        return false;
+    };
+    let profile_id = data.active_profile_id.clone();
+    let profile_index = data
+        .profiles
+        .iter()
+        .position(|profile| profile.id == profile_id)
+        .unwrap_or(0);
+    let Some(profile) = data.profiles.get_mut(profile_index) else {
+        return false;
+    };
+    let Some(channel) = profile
+        .subscriptions
+        .iter_mut()
+        .find(|channel| channel.get("id").and_then(Value::as_str) == Some(channel_id))
+    else {
+        return false;
+    };
+    if let Some(object) = channel.as_object_mut() {
+        object.insert("showRefreshErrors".to_owned(), json!(value));
+        true
+    } else {
+        false
+    }
+}
+
+/// Retries only the failed subscription channels: the same
+/// feed-retry attempt the backend fallback uses, merging the
+/// retried rows over the document already shown. Keys are the
+/// box's failed channel IDs, never the whole subscription list.
+fn retry_subscription_channels(cache: RouteFetchCache, snapshot: AppData, keys: Vec<String>) {
+    if keys.is_empty() {
+        return;
+    }
+    let Some((_, FetchState::Ready(page))) = cache.get_untracked() else {
+        // Nothing shown to merge over; a plain refetch is the
+        // honest retry.
+        cache.set(None);
+        return;
+    };
+    let route = Route::Subscriptions;
+    let instance = invidious_instance(&snapshot);
+    let plan = route_backend_plan(&snapshot, &route);
+    let base = route_fetch_base_key(
+        instance.as_deref().unwrap_or_default(),
+        &plan,
+        &route,
+        None,
+        &trending_region(&snapshot),
+    );
+    let key = stamped_fetch_key(&base);
+    cache.set(Some((key.clone(), FetchState::Loading)));
+    #[cfg(target_arch = "wasm32")]
+    {
+        let done_route = route.clone();
+        let done: Box<dyn FnOnce(Result<Value, String>)> = Box::new(move |result| {
+            if cache
+                .get_untracked()
+                .is_some_and(|(cached_key, _)| cached_key == key)
+            {
+                cache.set(Some((
+                    key,
+                    match result {
+                        Ok(doc) => FetchState::Ready(initial_page(&done_route, doc)),
+                        Err(message) => FetchState::Error(message),
+                    },
+                )));
+            }
+        });
+        attempt_route_fetch(
+            route,
+            instance,
+            plan,
+            innertube_context_from_settings(&snapshot),
+            snapshot,
+            String::new(),
+            promise::share(done),
+            Some((keys, page.doc)),
+        );
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = (instance, plan, keys, page);
+        cache.set(Some((
+            key,
+            FetchState::Error(
+                "Fetching needs the browser or the Tauri shell; this host build has neither."
+                    .to_owned(),
+            ),
+        )));
+    }
+}
+
+/// Whether device-file Recent records may be kept for this
+/// profile/tab (core `saves_device_files`): remember-history
+/// on, never incognito.
+fn device_files_save(snapshot: &AppData, incognito: bool) -> bool {
+    opentubex_core::device_files::saves_device_files(
+        snapshot.setting_bool("rememberHistory", true),
+        incognito,
+    )
+}
+
+/// Records picked files in Recent (when the gate allows) and
+/// opens the first playable one. A file picked again after File
+/// Gone takes over its old record by name and size (core
+/// `previous_file_id`), so its kept position resumes.
+fn open_picked_device_files(
+    picked: Vec<PickedDeviceFile>,
+    snapshot: &AppData,
+    incognito: bool,
+    navigate: Callback<Destination>,
+) {
+    let profile_id = snapshot.active_profile_id.clone();
+    let saves = device_files_save(snapshot, incognito);
+    let mut recent = if saves {
+        load_recent_device_files(&profile_id, snapshot.setting_bool("rememberHistory", true), incognito)
+    } else {
+        Vec::new()
+    };
+    let mut first_route: Option<String> = None;
+    for file in picked {
+        let previous = opentubex_core::device_files::previous_file_id(
+            &recent,
+            "",
+            &file.meta.name,
+            file.meta.size,
+            crate::device_files::holds_device_file,
+        );
+        let registered = match &previous {
+            Some(id) => rebind_device_file(id, file.clone())
+                .unwrap_or_else(|| register_device_file(file.clone())),
+            None => register_device_file(file.clone()),
+        };
+        if saves {
+            recent = opentubex_core::device_files::record_recent(
+                &recent,
+                opentubex_core::device_files::RecentDeviceFile {
+                    id: registered.id.clone(),
+                    name: registered.name.clone(),
+                    size: registered.size,
+                    position: 0.0,
+                    duration: None,
+                    played_at: now_ms(),
+                },
+                previous.as_deref(),
+                true,
+            );
+        }
+        if first_route.is_none() {
+            first_route = Some(registered.route.clone());
+        }
+    }
+    if saves {
+        save_recent_device_files(
+            &profile_id,
+            &recent,
+            snapshot.setting_bool("rememberHistory", true),
+            incognito,
+        );
+    }
+    if let Some(route) = first_route {
+        navigate.run(destination_from_hash(&format!("#{route}")));
+    }
+}
+
+/// The device-files prompt with this profile's Recent rows,
+/// mounted where files are picked (Downloads, File Gone).
+/// Recent only shows while the save gate allows keeping it.
+fn device_files_prompt(
+    snapshot: &AppData,
+    incognito: bool,
+    navigate: Callback<Destination>,
+) -> AnyView {
+    let saves = device_files_save(snapshot, incognito);
+    let recent = if saves {
+        load_recent_device_files(&snapshot.active_profile_id, snapshot.setting_bool("rememberHistory", true), incognito)
+    } else {
+        Vec::new()
+    };
+    let pick_snapshot = snapshot.clone();
+    view! {
+        <DeviceFilesPrompt
+            recent=recent
+            held_ids=held_device_file_ids()
+            on_pick=Callback::new(move |picked: Vec<PickedDeviceFile>| {
+                open_picked_device_files(picked, &pick_snapshot, incognito, navigate);
+            })
+            on_recent=Callback::new(move |record: opentubex_core::device_files::RecentDeviceFile| {
+                navigate.run(destination_from_hash(&format!(
+                    "#/external-media?url=local:{}",
+                    record.id
+                )));
+            })
+        />
+    }
+    .into_any()
+}
+
+/// One held device file playing natively: the object URL the
+/// registry minted, released when this player unmounts. The
+/// kept position resumes and keeps updating in Recent while
+/// the save gate allows.
+#[component]
+fn DeviceFilePlayer(
+    title: String,
+    object_url: String,
+    mime_type: String,
+    start_seconds: f64,
+    profile_id: String,
+    file_id: String,
+    saves: bool,
+    remember_history: bool,
+    incognito: bool,
+) -> impl IntoView {
+    on_cleanup({
+        let object_url = object_url.clone();
+        move || release_device_file_url(&object_url)
+    });
+    let audio = mime_type.starts_with("audio/");
+    let src = if start_seconds > 0.0 {
+        format!("{object_url}#t={start_seconds}")
+    } else {
+        object_url
+    };
+    let last_saved = StoredValue::new(start_seconds);
+    let on_time = Callback::new(move |event: leptos::ev::Event| {
+        if !saves {
+            return;
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            use wasm_bindgen::JsValue;
+            let Some(target) = event.target().map(JsValue::from) else {
+                return;
+            };
+            let Some(position) =
+                promise::get(&target, "currentTime").and_then(|value| value.as_f64())
+            else {
+                return;
+            };
+            if (position - last_saved.get_value()).abs() < 5.0 {
+                return;
+            }
+            last_saved.set_value(position);
+            let mut recent = load_recent_device_files(&profile_id, remember_history, incognito);
+            if let Some(record) = recent.iter_mut().find(|record| record.id == file_id) {
+                record.position = position;
+                if let Some(duration) =
+                    promise::get(&target, "duration").and_then(|value| value.as_f64())
+                {
+                    if duration.is_finite() && duration > 0.0 {
+                        record.duration = Some(duration);
+                    }
+                }
+                record.played_at = now_ms();
+                save_recent_device_files(&profile_id, &recent, remember_history, incognito);
+            }
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        let _ = event;
+    });
+    view! {
+        <section class="deviceFilePlayer">
+            <h2 class="page-title">{title}</h2>
+            {if audio {
+                view! {
+                    <audio src=src controls=true autoplay=true on:timeupdate=move |event| on_time.run(event)></audio>
+                }
+                .into_any()
+            } else {
+                view! {
+                    <video
+                        src=src
+                        controls=true
+                        autoplay=true
+                        style="width:100%"
+                        on:timeupdate=move |event| on_time.run(event)
+                    ></video>
+                }
+                .into_any()
+            }}
+        </section>
+    }
+}
+
+/// Playlist rows after the controls panel's search and sort,
+/// over the rows already loaded. Published-date sorts keep the
+/// loaded order: `VideoRow` carries no publish date, and
+/// inventing one would reorder by a guess.
+fn playlist_visible_items(items: &[VideoRow], query: &str, sort: &str) -> Vec<VideoRow> {
+    let query = query.trim().to_ascii_lowercase();
+    let mut rows: Vec<(usize, VideoRow)> = items
+        .iter()
+        .cloned()
+        .enumerate()
+        .filter(|(_, item)| {
+            query.is_empty()
+                || item.title.to_ascii_lowercase().contains(&query)
+                || item.author.to_ascii_lowercase().contains(&query)
+        })
+        .collect();
+    let by_title = |a: &VideoRow, b: &VideoRow| {
+        a.title
+            .to_ascii_lowercase()
+            .cmp(&b.title.to_ascii_lowercase())
+    };
+    match sort {
+        "date_added_ascending" => rows.sort_by_key(|(index, _)| *index),
+        "date_added_descending" => rows.sort_by_key(|(index, _)| std::cmp::Reverse(*index)),
+        "author_ascending" => rows.sort_by(|(_, a), (_, b)| {
+            a.author
+                .to_ascii_lowercase()
+                .cmp(&b.author.to_ascii_lowercase())
+                .then_with(|| by_title(a, b))
+        }),
+        "author_descending" => rows.sort_by(|(_, a), (_, b)| {
+            b.author
+                .to_ascii_lowercase()
+                .cmp(&a.author.to_ascii_lowercase())
+                .then_with(|| by_title(a, b))
+        }),
+        "video_title_ascending" => rows.sort_by(|(_, a), (_, b)| by_title(a, b)),
+        "video_title_descending" => rows.sort_by(|(_, a), (_, b)| by_title(b, a)),
+        "video_duration_ascending" => rows.sort_by_key(|(_, item)| item.length_seconds),
+        "video_duration_descending" => {
+            rows.sort_by_key(|(_, item)| std::cmp::Reverse(item.length_seconds))
+        }
+        // Custom and the published sorts: loaded order.
+        _ => {}
+    }
+    rows.into_iter().map(|(_, item)| item).collect()
+}
+
+/// A tab's numeric identity for the new-tab search-focus
+/// marker: `tab-<n>` is `n`, the first tab is 0.
+fn tab_focus_number(id: &str) -> u64 {
+    id.strip_prefix("tab-")
+        .and_then(|number| number.parse().ok())
+        .unwrap_or(0)
+}
+
+/// Whether this page is phone-width (the 720px breakpoint the
+/// stylesheet stacks at), where new-tab focus must not pop the
+/// keyboard.
+fn phone_layout() -> bool {
+    #[cfg(target_arch = "wasm32")]
+    {
+        use wasm_bindgen::JsValue;
+        if let Some(window) = leptos::web_sys::window().map(JsValue::from) {
+            if let Ok(query) = promise::call(
+                &window,
+                "matchMedia",
+                &[JsValue::from_str("(max-width: 720px)")],
+            ) {
+                return promise::get(&query, "matches")
+                    .and_then(|matches| matches.as_bool())
+                    .unwrap_or(false);
+            }
+        }
+        false
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        false
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_destination(
     destination: Destination,
@@ -14054,6 +14756,183 @@ fn render_destination(
                     notice.set(format!("\"{action}\" is not available in this shell yet."));
                 }
             });
+            // Play All / Play from here: queue every shown
+            // download's playable files in shown order, then
+            // open the first one from the queue (which leaves
+            // the carrier as it opens, like Home's queue rows).
+            let play_rows = downloads.clone();
+            let on_play_downloads = Callback::new(move |ids: Vec<i64>| {
+                let mut first: Option<(String, String)> = None;
+                let mut queued = 0usize;
+                data.update(|data| {
+                    for id in &ids {
+                        let queue_item_id = unique_local_id("queue", now_ms());
+                        if let Ok(added) = queue_download(data, *id, &queue_item_id) {
+                            queued += added;
+                            if first.is_none() {
+                                if let Some(video_id) = play_rows
+                                    .iter()
+                                    .find(|download| download.id == *id)
+                                    .and_then(|download| {
+                                        download
+                                            .files
+                                            .iter()
+                                            .find(|file| {
+                                                file.available && !file.video_id.is_empty()
+                                            })
+                                            .map(|file| file.video_id.clone())
+                                    })
+                                {
+                                    first = Some((format!("{queue_item_id}-0"), video_id));
+                                }
+                            }
+                        }
+                    }
+                });
+                match first {
+                    Some((queue_item_id, video_id)) => {
+                        open_watch_queue_item(data, go, queue_item_id, video_id);
+                    }
+                    None => notice.set(if queued > 0 {
+                        "Queued the downloads; none has a video to open first.".to_owned()
+                    } else {
+                        "These downloads have no file to play.".to_owned()
+                    }),
+                }
+            });
+            // Confirmed select-mode actions over the visible
+            // selected ids. Add to playlist has no picker
+            // surface in this shell yet (playlists are summaries
+            // here), so it says so instead of pretending.
+            let on_selection_action = Callback::new(
+                move |action: crate::screens::extra::DownloadsSelectionAction| {
+                    use crate::screens::extra::DownloadsSelectionAction;
+                    match action {
+                        DownloadsSelectionAction::AddToQueue(ids) => {
+                            let mut queued = 0usize;
+                            data.update(|data| {
+                                for id in &ids {
+                                    let queue_item_id = unique_local_id("queue", now_ms());
+                                    if let Ok(added) =
+                                        queue_download(data, *id, &queue_item_id)
+                                    {
+                                        queued += added;
+                                    }
+                                }
+                            });
+                            notice.set(if queued > 0 {
+                                crate::i18n::tr("Video.Added to Queue", "Video added to queue")
+                            } else {
+                                "These downloads have no file to queue.".to_owned()
+                            });
+                        }
+                        DownloadsSelectionAction::AddToPlaylist(_) => {
+                            notice.set(
+                                "Adding downloads to a playlist is not available in this shell yet."
+                                    .to_owned(),
+                            );
+                        }
+                        DownloadsSelectionAction::ClearFromList(ids) => {
+                            let mut cleared = 0usize;
+                            data.update(|data| {
+                                for id in &ids {
+                                    if apply_download_list_action(data, *id, "clear") {
+                                        cleared += 1;
+                                    }
+                                }
+                            });
+                            notice.set(format!(
+                                "Cleared {cleared} of {} downloads from the list.",
+                                ids.len()
+                            ));
+                        }
+                        DownloadsSelectionAction::RemoveFiles(ids) => {
+                            if !in_tauri_shell() {
+                                notice.set(
+                                    "Removing files needs the desktop app; this build cannot delete them."
+                                        .to_owned(),
+                                );
+                                return;
+                            }
+                            let jobs: Vec<(i64, &'static str, Value)> = ids
+                                .iter()
+                                .filter_map(|id| {
+                                    download_file_command("remove-file", *id)
+                                        .map(|(command, args)| (*id, command, args))
+                                })
+                                .collect();
+                            let total = jobs.len();
+                            if total == 0 {
+                                notice.set("These downloads have no file to remove.".to_owned());
+                                return;
+                            }
+                            notice.set(format!("Asking the shell to remove {total} files…"));
+                            let progress = std::rc::Rc::new(std::cell::RefCell::new((
+                                0usize,
+                                0usize,
+                                None::<String>,
+                            )));
+                            for (id, command, args) in jobs {
+                                let progress = std::rc::Rc::clone(&progress);
+                                invoke_shell(
+                                    command,
+                                    args,
+                                    Box::new(move |reply| {
+                                        let removed = match &reply {
+                                            Ok(Value::Bool(false) | Value::Null) => false,
+                                            Ok(value) => {
+                                                download_reply_error(value).is_none()
+                                            }
+                                            Err(_) => false,
+                                        };
+                                        if removed {
+                                            data.update(|data| {
+                                                apply_download_list_action(data, id, "clear");
+                                            });
+                                        }
+                                        let mut progress = progress.borrow_mut();
+                                        progress.0 += 1;
+                                        if removed {
+                                            progress.1 += 1;
+                                        }
+                                        match reply {
+                                            Err(message) => progress.2 = Some(message),
+                                            Ok(value) => {
+                                                if let Some(error) =
+                                                    download_reply_error(&value)
+                                                {
+                                                    progress.2 = Some(error);
+                                                } else if matches!(
+                                                    value,
+                                                    Value::Bool(false) | Value::Null
+                                                ) {
+                                                    progress.2 = Some(
+                                                        "The shell has no download with that id."
+                                                            .to_owned(),
+                                                    );
+                                                }
+                                            }
+                                        }
+                                        if progress.0 == total {
+                                            let mut message = format!(
+                                                "Removed {} of {total} files.",
+                                                progress.1
+                                            );
+                                            if let Some(error) = &progress.2 {
+                                                message
+                                                    .push_str(&format!(" Last error: {error}"));
+                                            }
+                                            notice.set(message);
+                                        }
+                                    }),
+                                );
+                            }
+                        }
+                    }
+                },
+            );
+            let platform = download_platform();
+            let device_prompt = device_files_prompt(&snapshot, incognito, navigate);
             view! {
                 <div>
                     {move || {
@@ -14064,9 +14943,15 @@ fn render_destination(
                     <Downloads
                         downloads=downloads
                         now_ms=now_ms()
+                        platform=platform
                         on_bulk=on_bulk
                         on_action=on_action
+                        on_play_downloads=on_play_downloads
+                        on_selection_action=on_selection_action
+                        hide_playlists=snapshot.setting_bool("hidePlaylists", false)
+                        has_trash=downloads_has_trash(platform)
                     />
+                    {device_prompt}
                 </div>
             }
             .into_any()
@@ -14104,6 +14989,7 @@ fn render_destination(
                         status=status
                         on_retry=Some(Callback::new(move |()| fetch_cache.set(None)))
                         recommendations=recommendations
+                        recommendation_filter=recommendation_filter(&snapshot)
                         on_refresh_recommendations=Callback::new(move |()| {
                             fetch_cache.set(None);
                             data.update(|data| {
@@ -14135,6 +15021,94 @@ fn render_destination(
             Route::Subscriptions => {
                 let carrier = feed_videos(&snapshot, "subscriptionVideos");
                 let has_subscriptions = !snapshot.subscriptions().is_empty();
+                // Refresh-error box over the fetched feed: the
+                // document's per-channel failures record into
+                // the shell-root tracker (RSS box while
+                // `useRssFeeds`, platform box otherwise), retry
+                // reloads only the failed channel keys, and
+                // hiding a channel saves `showRefreshErrors:
+                // false` on its subscription record. The
+                // carrier feed carries no per-channel errors,
+                // so the box only mounts on the fetched path.
+                let rss = snapshot.setting_bool("useRssFeeds", false);
+                let trackers = use_context::<RefreshTrackers>();
+                let fetched = carrier.is_empty().then(|| {
+                    route_fetch(fetch_cache, &Route::Subscriptions, &snapshot)
+                });
+                let error_box = match (&fetched, trackers) {
+                    (Some(state), Some(trackers))
+                        if matches!(state, FetchState::Ready(_) | FetchState::Loading) =>
+                    {
+                        let page_doc = match state {
+                            FetchState::Ready(page) => Some(&page.doc),
+                            _ => None,
+                        };
+                        let tracker = if rss {
+                            trackers.rss
+                        } else {
+                            trackers.subscriptions
+                        };
+                        let failures = page_doc
+                            .map(|doc| feed_document_failures(doc, &snapshot))
+                            .unwrap_or_default();
+                        let signature = failures
+                            .iter()
+                            .map(|(id, failure)| format!("{id}\0{}", failure.trace))
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        if page_doc.is_some()
+                            && trackers.recorded.get_untracked() != signature
+                        {
+                            trackers.recorded.set(signature);
+                            let followed: Vec<String> = snapshot
+                                .subscriptions()
+                                .into_iter()
+                                .map(|channel| channel.id)
+                                .collect();
+                            let followed_refs: Vec<&str> =
+                                followed.iter().map(String::as_str).collect();
+                            tracker.update(|tracker| {
+                                tracker.record_refresh(None, failures, &followed_refs);
+                            });
+                        }
+                        let rows = subscription_error_rows(
+                            &snapshot,
+                            &tracker.get(),
+                            rss,
+                        );
+                        let dismissed = tracker.get().dismissed();
+                        let retry_snapshot = snapshot.clone();
+                        view! {
+                            <RefreshErrorBox
+                                rows=rows
+                                source=if rss {
+                                    RefreshErrorSource::Rss
+                                } else {
+                                    RefreshErrorSource::Platforms
+                                }
+                                dismissed=dismissed
+                                refreshing=page_doc.is_none()
+                                on_retry=Some(Callback::new(move |keys: Vec<String>| {
+                                    retry_subscription_channels(
+                                        fetch_cache,
+                                        retry_snapshot.clone(),
+                                        keys,
+                                    );
+                                }))
+                                on_hide=Some(Callback::new(move |channel_id: String| {
+                                    data.update(|data| {
+                                        hide_subscription_refresh_errors(data, &channel_id);
+                                    });
+                                }))
+                                on_dismiss=Some(Callback::new(move |()| {
+                                    tracker.update(|tracker| tracker.dismiss());
+                                }))
+                            />
+                        }
+                        .into_any()
+                    }
+                    _ => view! { <span></span> }.into_any(),
+                };
                 if !carrier.is_empty() {
                     view! {
                         <Subscriptions
@@ -14146,17 +15120,19 @@ fn render_destination(
                     }
                     .into_any()
                 } else {
-                    let (videos, status) =
-                        feed_state(route_fetch(fetch_cache, &Route::Subscriptions, &snapshot));
+                    let (videos, status) = feed_state(fetched.unwrap_or(FetchState::Loading));
                     view! {
-                        <Subscriptions
-                            videos=videos
-                            status=status
-                            on_retry=Some(Callback::new(move |()| fetch_cache.set(None)))
-                            now_ms=now_ms()
-                            utc_offset_minutes=utc_offset_minutes() as i32
-                            has_subscriptions=has_subscriptions
-                        />
+                        <div>
+                            {error_box}
+                            <Subscriptions
+                                videos=videos
+                                status=status
+                                on_retry=Some(Callback::new(move |()| fetch_cache.set(None)))
+                                now_ms=now_ms()
+                                utc_offset_minutes=utc_offset_minutes() as i32
+                                has_subscriptions=has_subscriptions
+                            />
+                        </div>
                     }
                     .into_any()
                 }
@@ -14197,19 +15173,49 @@ fn render_destination(
                     view! { <Popular videos=videos status=status on_retry=Some(Callback::new(move |()| fetch_cache.set(None)))/> }.into_any()
                 }
             }
-            Route::History => view! {
-                <History
-                    entries=snapshot.history.clone()
-                    now_ms=now_ms()
-                    utc_offset_minutes=utc_offset_minutes()
-                    on_remove=Callback::new(move |video_id: String| {
-                        data.update(|data| {
-                            data.history.retain(|entry| entry.video_id != video_id);
-                        });
-                    })
-                />
+            Route::History => {
+                // Removing a history entry also forgets its
+                // session seek history (ending that video's jump
+                // in progress, core `removal_ends_jump`) and
+                // reports through the shell-owned live region.
+                // Persisted history extras have no forget API in
+                // `persist` yet, so a rewatched entry's stale
+                // extras stay guarded by their `timeWatched`
+                // match there, as before.
+                let seek = SeekHistoryStore::current();
+                let notice = seek.map(|seek| seek.history_notice);
+                view! {
+                    <div>
+                        {move || {
+                            notice
+                                .map(|notice| notice.get())
+                                .filter(|notice| !notice.is_empty())
+                                .map(|notice| view! { <p role="status">{notice}</p> })
+                        }}
+                        <History
+                            entries=snapshot.history.clone()
+                            now_ms=now_ms()
+                            utc_offset_minutes=utc_offset_minutes()
+                            on_remove=Callback::new(move |video_id: String| {
+                                if let Some(seek) = seek {
+                                    seek.apply_removal(
+                                        opentubex_core::seek_history::WatchHistoryRemoval::One(
+                                            &video_id,
+                                        ),
+                                    );
+                                    seek.history_notice
+                                        .set("Removed from history.".to_owned());
+                                }
+                                data.update(|data| {
+                                    data.history
+                                        .retain(|entry| entry.video_id != video_id);
+                                });
+                            })
+                        />
+                    </div>
+                }
+                .into_any()
             }
-            .into_any(),
             Route::UserPlaylists => {
                 view! { <UserPlaylists playlists=snapshot.playlists.clone()/> }.into_any()
             }
@@ -14698,26 +15704,71 @@ fn render_destination(
                             }
                         }
                         let empty = items.is_empty();
+                        // Search/sort panel between header and
+                        // list, caller-owned query and sort over
+                        // the loaded rows. The list element
+                        // carries no id in `PlaylistList`
+                        // (misc.rs), so `aria-controls` names the
+                        // wrapper below until it grows one.
+                        let (query, set_query) = signal(String::new());
+                        let (sort, set_sort) =
+                            signal("date_added_ascending".to_owned());
+                        let panel_items = items.clone();
+                        let result_count = Memo::new(move |_| {
+                            playlist_visible_items(&panel_items, &query.get(), &sort.get())
+                                .len()
+                        });
+                        let list_items = items.clone();
                         view! {
                             <div>
                                 <PlaylistHeader
                                     info=info
                                     items=items.clone()
+                                    more_available=page.next.is_some()
                                     on_play=Callback::new(move |video_id: String| {
                                         go.run(Route::Watch { id: video_id });
                                     })
                                 />
+                                {(!empty).then(|| view! {
+                                    <PlaylistControlsPanel
+                                        query=Signal::from(query)
+                                        on_query=Callback::new(move |value: String| {
+                                            set_query.set(value);
+                                        })
+                                        sort=Signal::from(sort)
+                                        on_sort=Callback::new(move |value: String| {
+                                            set_sort.set(value);
+                                        })
+                                        result_count=Signal::from(result_count)
+                                        list_id="playlist-items".to_owned()
+                                    />
+                                })}
                                 {if empty {
                                     view! { <p class="empty">"No videos in this playlist"</p> }
                                         .into_any()
                                 } else {
                                     view! {
-                                        <PlaylistList
-                                            items=items
-                                            on_open=Callback::new(move |item: VideoRow| {
-                                                go.run(Route::Watch { id: item.video_id });
-                                            })
-                                        />
+                                        <div id="playlist-items">
+                                            {move || {
+                                                let shown = playlist_visible_items(
+                                                    &list_items,
+                                                    &query.get(),
+                                                    &sort.get(),
+                                                );
+                                                view! {
+                                                    <PlaylistList
+                                                        items=shown
+                                                        on_open=Callback::new(
+                                                            move |item: VideoRow| {
+                                                                go.run(Route::Watch {
+                                                                    id: item.video_id,
+                                                                });
+                                                            },
+                                                        )
+                                                    />
+                                                }
+                                            }}
+                                        </div>
                                     }
                                     .into_any()
                                 }}
@@ -15407,6 +16458,8 @@ fn render_destination(
                                     queue,
                                     autoplay,
                                     sabr_request,
+                                    snapshot.setting_bool("enableSeekHistory", false),
+                                    snapshot.setting_bool("showQueueMenuButtons", true),
                                     Callback::new(move |item: VideoRow| {
                                         // A queued row leaves the
                                         // carrier as it opens, by
@@ -15585,7 +16638,7 @@ fn render_destination(
                     }
                 }
             }
-            Route::External(target) => external_view(target, fetch_cache, go, data),
+            Route::External(target) => external_view(target, fetch_cache, go, data, incognito),
         },
     }
 }
@@ -15886,6 +16939,7 @@ fn top_header(navigate: Callback<Destination>) -> impl IntoView {
                 }
             >
                 <input
+                    id="header-search-input"
                     type="search"
                     placeholder=move || crate::i18n::tr("Search / Go to URL", "Search / Go to URL")
                     aria-label=move || crate::i18n::tr("Search / Go to URL", "Search / Go to URL")
@@ -15983,6 +17037,16 @@ pub fn AppShell(#[prop(optional)] data: Option<AppData>) -> impl IntoView {
     // The SoundCloud player's state lives at the shell root, so
     // its bottom bar keeps playing across route changes.
     crate::screens::soundcloud_player::provide_sc_player();
+    // Session seek histories, shared by every player through
+    // context; history removal forgets through the same store.
+    SeekHistoryStore::provide();
+    // Refresh-error trackers, so a dismissed box stays
+    // dismissed across route changes until new failures land.
+    provide_context(RefreshTrackers {
+        subscriptions: RwSignal::new(RefreshErrorTracker::new()),
+        rss: RwSignal::new(RefreshErrorTracker::new()),
+        recorded: RwSignal::new(String::new()),
+    });
     let requested_locale = RwSignal::new(None::<String>);
     // Fetch-round generation for `load_locale_yaml`'s request
     // key; the effect's own dedupe key below stays generation-free
@@ -16221,27 +17285,74 @@ pub fn AppShell(#[prop(optional)] data: Option<AppData>) -> impl IntoView {
     // again) or a tab actually opening clears it.
     let tab_limit_reached = RwSignal::new(false);
 
-    let open_tab_at = Callback::new(move |(target, incognito): (Destination, bool)| {
-        let mut open = tabs.get_untracked();
-        // At the cap nothing opens and the current tab stays
-        // shown, instead of a tab the session cannot save;
-        // the banner says why.
-        match open_tab(&mut open, &closed_tabs.get_untracked(), target, incognito) {
-            Some(id) => {
-                tab_limit_reached.set(false);
-                tabs.set(open);
-                activate_tab.run(id);
+    // New-tab search focus: a blank tab marks itself pending,
+    // and presenting it focuses the header search input
+    // without opening suggestions (phone/Vim/Settings drop the
+    // marker, core `new_tab_focus_decision`). There is no Vim
+    // or settings-window surface in this shell yet, so those
+    // inputs read false / the Settings destination.
+    let search_focus = StoredValue::new(NewTabSearchFocus::default());
+    {
+        Effect::new(move |_| {
+            let presented = tab_focus_number(&active_tab.get());
+            let settings_open =
+                matches!(destination.get(), Destination::Route(Route::RedirectRoot));
+            let decision = search_focus.try_update_value(|focus| {
+                focus.presented(Some(presented), phone_layout(), false, settings_open, false)
+            });
+            if decision
+                == Some(
+                    opentubex_core::new_tab_search_focus::NewTabFocusDecision::FocusWithoutOptions,
+                )
+            {
+                #[cfg(target_arch = "wasm32")]
+                let already_focused = {
+                    use wasm_bindgen::JsValue;
+                    leptos::web_sys::window()
+                        .map(JsValue::from)
+                        .and_then(|window| promise::get(&window, "document"))
+                        .and_then(|document| promise::get(&document, "activeElement"))
+                        .and_then(|element| promise::get(&element, "id"))
+                        .and_then(|id| id.as_string())
+                        .is_some_and(|id| id == "header-search-input")
+                };
+                #[cfg(not(target_arch = "wasm32"))]
+                let already_focused = false;
+                search_focus.update_value(|focus| {
+                    focus.focus_input("header-search-input", already_focused);
+                });
             }
-            None => tab_limit_reached.set(true),
-        }
-    });
+        });
+    }
+    let open_tab_at = Callback::new(
+        move |(target, incognito, blank): (Destination, bool, bool)| {
+            let mut open = tabs.get_untracked();
+            // At the cap nothing opens and the current tab stays
+            // shown, instead of a tab the session cannot save;
+            // the banner says why.
+            match open_tab(&mut open, &closed_tabs.get_untracked(), target, incognito) {
+                Some(id) => {
+                    tab_limit_reached.set(false);
+                    if blank {
+                        search_focus.update_value(|focus| {
+                            focus.mark_new_tab(tab_focus_number(&id));
+                        });
+                    }
+                    tabs.set(open);
+                    activate_tab.run(id);
+                }
+                None => tab_limit_reached.set(true),
+            }
+        },
+    );
 
     let open_new_tab = Callback::new(move |target: Destination| {
-        open_tab_at.run((target, false));
+        let blank = target == Destination::Route(Route::Home);
+        open_tab_at.run((target, false, blank));
     });
 
     let open_incognito_tab = Callback::new(move |()| {
-        open_tab_at.run((Destination::Route(Route::Home), true));
+        open_tab_at.run((Destination::Route(Route::Home), true, true));
     });
 
     let close_one_tab = Callback::new(move |id: String| {
@@ -16835,7 +17946,7 @@ pub fn AppShell(#[prop(optional)] data: Option<AppData>) -> impl IntoView {
                 incognito,
             }) = context_menu_action(&payload)
             {
-                open_tab_at.run((destination, incognito));
+                open_tab_at.run((destination, incognito, false));
             }
         });
         // Live yt-dlp progress: listen first, then take the
@@ -17339,6 +18450,51 @@ pub fn AppShell(#[prop(optional)] data: Option<AppData>) -> impl IntoView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wiring_helpers_read_settings_and_filter_playlist_rows() {
+        let mut data = AppData::default();
+        data.settings
+            .insert("recommendationMinimumViews".into(), json!(1000));
+        data.settings
+            .insert("hideSubscribedInRecommendations".into(), json!(true));
+        data.profiles[0].subscriptions = vec![json!({
+            "id": "UC1", "name": "One", "showMembersOnly": true,
+            "showRefreshErrors": true,
+        })];
+        let filter = recommendation_filter(&data);
+        assert_eq!(filter.minimum_views, 1000.0);
+        assert!(filter.hide_subscribed);
+        assert_eq!(filter.subscribed_ids, vec!["UC1"]);
+        // No authenticated playback on the host: members-only
+        // channels stay hidden even when opted in.
+        assert!(filter.members_only_ids.is_empty());
+        assert!(hide_subscription_refresh_errors(&mut data, "UC1"));
+        assert_eq!(
+            data.profiles[0].subscriptions[0]["showRefreshErrors"],
+            json!(false)
+        );
+        assert!(!hide_subscription_refresh_errors(&mut data, "missing"));
+
+        let row = |title: &str, author: &str, length: i64| VideoRow {
+            video_id: title.to_owned(),
+            title: title.to_owned(),
+            author: author.to_owned(),
+            length_seconds: length,
+            unavailable: false,
+            thumbnail: String::new(),
+        };
+        let items = vec![row("Beta", "Ann", 30), row("alpha", "Bob", 10)];
+        let shown = playlist_visible_items(&items, "ALP", "custom");
+        assert_eq!(shown.len(), 1);
+        assert_eq!(shown[0].title, "alpha");
+        let shown = playlist_visible_items(&items, "", "video_duration_ascending");
+        assert_eq!(shown[0].title, "alpha");
+        let shown = playlist_visible_items(&items, "", "date_added_descending");
+        assert_eq!(shown[0].title, "alpha");
+        assert_eq!(tab_focus_number("tab-7"), 7);
+        assert_eq!(tab_focus_number("main"), 0);
+    }
 
     #[test]
     fn autoplay_host_config_defaults_clamps_and_reads_settings() {
