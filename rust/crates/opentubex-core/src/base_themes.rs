@@ -21,7 +21,6 @@ pub const BUILTIN_BASE_THEMES: &[(&str, &str)] = &[
     ("materialDark", "Material Dark"),
     ("materialBlack", "Material Black"),
     ("nordic", "Nordic"),
-    ("hotPink", "Hot Pink"),
     ("pastelPink", "Pastel Pink"),
     ("catppuccinFrappe", "Catppuccin Frappe"),
     ("catppuccinLatte", "Catppuccin Latte"),

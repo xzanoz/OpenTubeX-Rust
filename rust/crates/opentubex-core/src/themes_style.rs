@@ -223,13 +223,12 @@ pub const NON_INHERITED_REGISTERED_PROPERTIES: [&str; 27] = [
 /// Base theme classes the stylesheet paints as dark (the
 /// `system` and `custom` themes join through attribute
 /// selectors, not this list).
-pub const DARK_BASE_THEMES: [&str; 25] = [
+pub const DARK_BASE_THEMES: [&str; 24] = [
     "dark",
     "openTubeXDark",
     "black",
     "dracula",
     "catppuccinMocha",
-    "hotPink",
     "nordic",
     "solarizedDark",
     "gruvboxDark",
@@ -377,6 +376,7 @@ mod tests {
         assert!(!is_dark_base_theme("catppuccinLatte"));
         assert!(is_light_base_theme("catppuccinLatte"));
         assert!(is_light_base_theme("pastelPink"));
+        assert!(!is_dark_base_theme("hotPink"));
         assert!(!is_light_base_theme("hotPink"));
         // No class is both.
         assert!(DARK_BASE_THEMES

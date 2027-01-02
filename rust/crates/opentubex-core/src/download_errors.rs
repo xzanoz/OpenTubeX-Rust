@@ -74,6 +74,92 @@ pub fn download_start_failed_message(
     translate("Downloads.Download Failed", None)
 }
 
+/// Why the lookup before a download found no formats, or `None` when it
+/// found some or there are none yet (an upcoming premiere). An empty
+/// string shows the banner without a reason, when yt-dlp gave none.
+/// `error` wins over `no_formats_reason`: a bot check, for example, is
+/// no error to yt-dlp, which then only finds no formats.
+pub fn download_lookup_error(
+    has_formats: bool,
+    live_status: Option<&str>,
+    error: Option<&str>,
+    no_formats_reason: Option<&str>,
+    translate: impl Fn(&str) -> String,
+) -> Option<String> {
+    if has_formats || live_status == Some("is_upcoming") {
+        return None;
+    }
+    let error = error
+        .filter(|error| !error.is_empty())
+        .or(no_formats_reason);
+    let Some(error) = error.filter(|error| !error.is_empty()) else {
+        return Some(String::new());
+    };
+    if error == "ENOENT" {
+        return Some(translate("Downloads.yt-dlp Not Found"));
+    }
+    // Android and iOS pass on all of yt-dlp's output, which ends with
+    // the error. Only its reason fits above the options, without the
+    // extractor, the ID, the exception and advice for the command line.
+    let message = download_error_message(error.trim(), translate);
+    let last_line = message.lines().last().unwrap_or("");
+    Some(clean_lookup_reason(last_line))
+}
+
+/// Strips `ERROR: [extractor] id:` and cuts the trailing
+/// `(caused by ...)`, report-this-issue and cookie advice.
+fn clean_lookup_reason(line: &str) -> String {
+    let mut rest = line.strip_prefix("ERROR: ").unwrap_or(line);
+    if let Some(after_bracket) = rest
+        .strip_prefix('[')
+        .and_then(|inner| inner.split_once("] "))
+        .map(|(_, after)| after)
+    {
+        rest = after_bracket;
+        // An optional `id:` token: non-space characters ending in a colon
+        if let Some((token, after)) = rest.split_once(' ') {
+            if token.ends_with(':') && token.len() > 1 {
+                rest = after;
+            }
+        }
+    }
+    for cut in [
+        " (caused by ",
+        "; please report this issue on ",
+        " Use --cookies",
+    ] {
+        if let Some(index) = rest.find(cut) {
+            rest = &rest[..index];
+        }
+    }
+    rest.to_owned()
+}
+
+/// Why yt-dlp found no formats, from its stderr warnings (port of
+/// `getNoFormatsReason` in `src/ytDlpMetadata.js`, whose parser is not
+/// in core yet). The last extractor warning before the closing
+/// "No video formats found!" or "Only images are available" line, the
+/// DRM line itself, or `None`.
+pub fn no_formats_reason(stderr: &str) -> Option<String> {
+    let lines: Vec<&str> = stderr.lines().map(str::trim).collect();
+    let end = lines.iter().position(|line| {
+        *line == "WARNING: No video formats found!"
+            || *line == "WARNING: This video is DRM protected"
+            || line.starts_with("WARNING: Only images are available for download.")
+    })?;
+    if lines[end].ends_with("DRM protected") {
+        return Some(lines[end]["WARNING: ".len()..].to_owned());
+    }
+    lines[..end]
+        .iter()
+        .rev()
+        .find(|line| {
+            line.strip_prefix("WARNING: [")
+                .is_some_and(|rest| rest.contains("] "))
+        })
+        .map(|line| line["WARNING: ".len()..].to_owned())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -161,5 +247,81 @@ mod tests {
                 "Downloads.Download Failed"
             );
         }
+    }
+
+    #[test]
+    fn lookup_error_tells_why_sizes_are_missing() {
+        let key = |key: &str| key.to_owned();
+        // Formats found, or none yet for a premiere: no banner
+        assert_eq!(
+            download_lookup_error(true, None, Some("x"), None, key),
+            None
+        );
+        assert_eq!(
+            download_lookup_error(false, Some("is_upcoming"), None, None, key),
+            None
+        );
+        // No reason from yt-dlp: banner with an empty description
+        assert_eq!(
+            download_lookup_error(false, None, None, None, key),
+            Some(String::new())
+        );
+        assert_eq!(
+            download_lookup_error(false, None, Some(""), Some(""), key),
+            Some(String::new())
+        );
+        // yt-dlp itself missing
+        assert_eq!(
+            download_lookup_error(false, None, Some("ENOENT"), None, key),
+            Some("Downloads.yt-dlp Not Found".to_owned())
+        );
+        // Only the last line's reason, without extractor, ID or advice
+        assert_eq!(
+            download_lookup_error(
+                false,
+                None,
+                Some("WARNING: Retrying\nERROR: [generic] video-1: Unable to download webpage: HTTP Error 429: Too Many Requests (caused by <HTTPError 429: Too Many Requests>)\n"),
+                None,
+                key
+            ),
+            Some("Unable to download webpage: HTTP Error 429: Too Many Requests".to_owned())
+        );
+        // A bot check is no error to yt-dlp; the warning reason shows
+        assert_eq!(
+            download_lookup_error(
+                false,
+                None,
+                None,
+                Some("[youtube] Sign in to confirm you\u{2019}re not a bot. Use --cookies-from-browser or --cookies for the authentication."),
+                key
+            ),
+            Some("Sign in to confirm you\u{2019}re not a bot.".to_owned())
+        );
+        // The error wins over the no-formats reason
+        assert_eq!(
+            download_lookup_error(false, None, Some("ERROR: [youtube] abc: Private video; please report this issue on https://example.invalid"), Some("[youtube] other"), key),
+            Some("Private video".to_owned())
+        );
+    }
+
+    #[test]
+    fn no_formats_reason_reads_the_warnings() {
+        // Mirrors tests/unit/yt-dlp-storyboard.test.mjs
+        assert_eq!(
+            no_formats_reason("WARNING: [Instagram] There is no video in this post\nWARNING: No video formats found!"),
+            Some("[Instagram] There is no video in this post".to_owned())
+        );
+        assert_eq!(
+            no_formats_reason("WARNING: This video is DRM protected"),
+            Some("This video is DRM protected".to_owned())
+        );
+        assert_eq!(no_formats_reason("WARNING: No video formats found!"), None);
+        // YouTube's bot check can leave the storyboards
+        assert_eq!(
+            no_formats_reason("WARNING: [youtube] Sign in to confirm you\u{2019}re not a bot.\nWARNING: Only images are available for download. use --list-formats to see them"),
+            Some("[youtube] Sign in to confirm you\u{2019}re not a bot.".to_owned())
+        );
+        assert_eq!(no_formats_reason(""), None);
+        assert_eq!(no_formats_reason("WARNING: [youtube] something else"), None);
     }
 }

@@ -16,6 +16,8 @@ pub const PLAYLIST_PREFERENCES_SYNC_KEY: &str = "playlistPreferences";
 /// `playlistPreferences` entries without fields they do not know, so
 /// later preferences sync under their own key and edit time.
 pub const PLAYLIST_WATCHED_THRESHOLD_SYNC_KEY: &str = "playlistWatchedThresholds";
+/// Sync key of the remove-watched-elsewhere group.
+pub const PLAYLIST_WATCHED_ELSEWHERE_SYNC_KEY: &str = "playlistRemoveWatchedElsewhere";
 /// Sync key of the audio-only group.
 pub const PLAYLIST_AUDIO_ONLY_SYNC_KEY: &str = "playlistAudioOnly";
 
@@ -24,14 +26,16 @@ pub const PLAYLIST_AUDIO_ONLY_SYNC_KEY: &str = "playlistAudioOnly";
 pub enum SyncKey {
     Preferences,
     WatchedThreshold,
+    WatchedElsewhere,
     AudioOnly,
 }
 
 impl SyncKey {
     /// All groups, in the order `Object.keys(PREFERENCE_GROUPS)` gives.
-    pub const ALL: [SyncKey; 3] = [
+    pub const ALL: [SyncKey; 4] = [
         SyncKey::Preferences,
         SyncKey::WatchedThreshold,
+        SyncKey::WatchedElsewhere,
         SyncKey::AudioOnly,
     ];
 
@@ -39,6 +43,7 @@ impl SyncKey {
         match self {
             SyncKey::Preferences => PLAYLIST_PREFERENCES_SYNC_KEY,
             SyncKey::WatchedThreshold => PLAYLIST_WATCHED_THRESHOLD_SYNC_KEY,
+            SyncKey::WatchedElsewhere => PLAYLIST_WATCHED_ELSEWHERE_SYNC_KEY,
             SyncKey::AudioOnly => PLAYLIST_AUDIO_ONLY_SYNC_KEY,
         }
     }
@@ -48,6 +53,7 @@ impl SyncKey {
         match self {
             SyncKey::Preferences => "preferencesUpdatedAt",
             SyncKey::WatchedThreshold => "watchedThresholdUpdatedAt",
+            SyncKey::WatchedElsewhere => "watchedElsewhereUpdatedAt",
             SyncKey::AudioOnly => "audioOnlyUpdatedAt",
         }
     }
@@ -61,16 +67,18 @@ impl SyncKey {
 }
 
 /// `PLAYLIST_PREFERENCES_SYNC_KEYS`, in source order.
-pub const PLAYLIST_PREFERENCES_SYNC_KEYS: [&str; 3] = [
+pub const PLAYLIST_PREFERENCES_SYNC_KEYS: [&str; 4] = [
     PLAYLIST_PREFERENCES_SYNC_KEY,
     PLAYLIST_WATCHED_THRESHOLD_SYNC_KEY,
+    PLAYLIST_WATCHED_ELSEWHERE_SYNC_KEY,
     PLAYLIST_AUDIO_ONLY_SYNC_KEY,
 ];
 
 /// `PLAYLIST_PREFERENCE_TIMESTAMP_KEYS`, in source order.
-pub const PLAYLIST_PREFERENCE_TIMESTAMP_KEYS: [&str; 3] = [
+pub const PLAYLIST_PREFERENCE_TIMESTAMP_KEYS: [&str; 4] = [
     "preferencesUpdatedAt",
     "watchedThresholdUpdatedAt",
+    "watchedElsewhereUpdatedAt",
     "audioOnlyUpdatedAt",
 ];
 
@@ -81,6 +89,7 @@ pub struct RawPreferences {
     pub shuffle_by_default: Option<bool>,
     pub remove_watched_videos: Option<bool>,
     pub remove_watched_videos_threshold: Option<f64>,
+    pub remove_watched_videos_elsewhere: Option<bool>,
     pub audio_only: Option<bool>,
 }
 
@@ -95,6 +104,9 @@ pub enum GroupPreferences {
     WatchedThreshold {
         /// `None` uses the global watched percentage threshold.
         remove_watched_videos_threshold: Option<i64>,
+    },
+    WatchedElsewhere {
+        remove_watched_videos_elsewhere: bool,
     },
     AudioOnly {
         audio_only: bool,
@@ -129,6 +141,9 @@ pub fn normalize_group_preferences(
                 raw.remove_watched_videos_threshold,
             ),
         },
+        SyncKey::WatchedElsewhere => GroupPreferences::WatchedElsewhere {
+            remove_watched_videos_elsewhere: raw.remove_watched_videos_elsewhere == Some(true),
+        },
         SyncKey::AudioOnly => GroupPreferences::AudioOnly {
             audio_only: raw.audio_only == Some(true),
         },
@@ -136,7 +151,7 @@ pub fn normalize_group_preferences(
 }
 
 /// `normalizePlaylistPreferences` without a sync key: every group.
-pub fn normalize_all_preferences(playlist: Option<&RawPreferences>) -> [GroupPreferences; 3] {
+pub fn normalize_all_preferences(playlist: Option<&RawPreferences>) -> [GroupPreferences; 4] {
     SyncKey::ALL.map(|group| normalize_group_preferences(playlist, group))
 }
 
@@ -165,6 +180,7 @@ pub struct PreferenceChanges {
     pub shuffle_by_default: Option<Option<bool>>,
     pub remove_watched_videos: Option<Option<bool>>,
     pub remove_watched_videos_threshold: Option<Option<f64>>,
+    pub remove_watched_videos_elsewhere: Option<Option<bool>>,
     pub audio_only: Option<Option<bool>>,
 }
 
@@ -184,7 +200,7 @@ pub fn stamp_preference_edits(
     changes: &PreferenceChanges,
     current: Option<&RawPreferences>,
     now: i64,
-    current_timestamps: [Option<f64>; 3],
+    current_timestamps: [Option<f64>; 4],
 ) -> Vec<(SyncKey, i64)> {
     let raw = current.copied().unwrap_or_default();
     let has_current = current.is_some();
@@ -212,6 +228,11 @@ pub fn stamp_preference_edits(
             }
             None => false,
         },
+        boolean_edited(
+            changes.remove_watched_videos_elsewhere,
+            raw.remove_watched_videos_elsewhere,
+            has_current,
+        ),
         boolean_edited(changes.audio_only, raw.audio_only, has_current),
     ];
     SyncKey::ALL
@@ -368,6 +389,7 @@ mod tests {
             shuffle_by_default: Some(false),
             remove_watched_videos: None,
             remove_watched_videos_threshold: Some(50.0),
+            remove_watched_videos_elsewhere: Some(true),
             audio_only: Some(true),
         }
     }
@@ -379,6 +401,7 @@ mod tests {
             [
                 "playlistPreferences",
                 "playlistWatchedThresholds",
+                "playlistRemoveWatchedElsewhere",
                 "playlistAudioOnly"
             ]
         );
@@ -387,6 +410,7 @@ mod tests {
             [
                 "preferencesUpdatedAt",
                 "watchedThresholdUpdatedAt",
+                "watchedElsewhereUpdatedAt",
                 "audioOnlyUpdatedAt"
             ]
         );
@@ -434,6 +458,9 @@ mod tests {
                 GroupPreferences::WatchedThreshold {
                     remove_watched_videos_threshold: None,
                 },
+                GroupPreferences::WatchedElsewhere {
+                    remove_watched_videos_elsewhere: false,
+                },
                 GroupPreferences::AudioOnly { audio_only: false },
             ]
         );
@@ -462,19 +489,24 @@ mod tests {
         let mut current = raw();
         current.remove_watched_videos_threshold = Some(101.0);
         assert_eq!(
-            stamp_preference_edits(&changes, Some(&current), 2_000, [Some(10.0), None, None]),
+            stamp_preference_edits(
+                &changes,
+                Some(&current),
+                2_000,
+                [Some(10.0), None, None, None]
+            ),
             vec![(SyncKey::Preferences, 2_000)]
         );
         // Without a current playlist, having the field at all edits.
         assert_eq!(
-            stamp_preference_edits(&changes, None, 2_000, [None, Some(3_000.0), None]),
+            stamp_preference_edits(&changes, None, 2_000, [None, Some(3_000.0), None, None]),
             vec![
                 (SyncKey::Preferences, 2_000),
                 (SyncKey::WatchedThreshold, 3_001),
             ]
         );
         assert!(
-            stamp_preference_edits(&PreferenceChanges::default(), None, 2_000, [None; 3])
+            stamp_preference_edits(&PreferenceChanges::default(), None, 2_000, [None; 4])
                 .is_empty()
         );
     }

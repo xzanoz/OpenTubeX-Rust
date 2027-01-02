@@ -88,9 +88,12 @@ pub fn deleted_theme_repairs<'a>(
     }
     repairs.push(ThemeRepair {
         setting_id: "baseTheme",
-        value: deleted_theme
-            .and_then(|deleted| deleted.based_on)
-            .unwrap_or("system"),
+        // A removed built-in base (Hot Pink) repairs to System
+        // Default, like `resolveBaseTheme(basedOn, 'system')`.
+        value: match deleted_theme.and_then(|deleted| deleted.based_on) {
+            Some("hotPink") | None => "system",
+            Some(based_on) => based_on,
+        },
         requires_still_shown: true,
     });
     repairs

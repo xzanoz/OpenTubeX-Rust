@@ -7,7 +7,8 @@
 //! the copy icon and loading message) and dispatches
 //! `showAddToPlaylistPromptForManyVideos` right away, attaching the load's
 //! promise/cancel handles to the pending videos. For a user playlist it
-//! dispatches the videos it already has.
+//! dispatches the videos it already has, and for an endless mix the
+//! videos the page lists, without the hidden ones or loading it again.
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NewPlaylistDefaultProperties {
@@ -25,7 +26,8 @@ pub struct PendingVideos<V> {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CopyPlaylist<V> {
-    /// A user playlist: hand over its videos without loading anything.
+    /// A user playlist or an endless mix: hand over the listed videos
+    /// without loading anything.
     User {
         videos: Vec<V>,
         new_playlist_default_properties: NewPlaylistDefaultProperties,
@@ -42,6 +44,9 @@ pub enum CopyPlaylist<V> {
 pub struct PlaylistCopyInput<V> {
     pub id: String,
     pub videos: Vec<V>,
+    /// The videos the page lists in shown order, without the ones it
+    /// hides; a mix copies these.
+    pub sorted_videos: Vec<V>,
     pub video_count: Option<u64>,
     pub title: String,
     pub channel_name: String,
@@ -65,9 +70,13 @@ pub fn copy_playlist<V: Clone>(input: PlaylistCopyInput<V>) -> CopyPlaylist<V> {
             Some(input.id.clone())
         },
     };
-    if input.is_user_playlist {
+    if crate::playlist::uses_listed_videos(input.is_user_playlist, &input.id) {
         CopyPlaylist::User {
-            videos: input.videos,
+            videos: if input.is_user_playlist {
+                input.videos
+            } else {
+                input.sorted_videos
+            },
             new_playlist_default_properties,
         }
     } else {
@@ -90,6 +99,7 @@ mod tests {
         PlaylistCopyInput {
             id: "source".to_string(),
             videos: vec!["a", "b", "c", "d"],
+            sorted_videos: vec!["a", "b", "c", "d"],
             video_count: Some(102),
             title: "Source".to_string(),
             channel_name: String::new(),
@@ -145,6 +155,30 @@ mod tests {
                 .source_playlist_id
                 .as_deref(),
             Some("source")
+        );
+    }
+
+    // Mirrors tests/unit/playlist-copy.test.mjs.
+    #[test]
+    fn copying_a_mix_hands_over_the_listed_videos_without_loading() {
+        let mut mix = input(false);
+        mix.id = "RDTMAKmix".to_string();
+        mix.videos = vec!["a", "hidden", "b"];
+        mix.sorted_videos = vec!["b", "a"];
+        let copied = copy_playlist(mix);
+        let CopyPlaylist::User {
+            videos,
+            new_playlist_default_properties,
+        } = copied
+        else {
+            panic!("a mix must not load in the background");
+        };
+        assert_eq!(videos, vec!["b", "a"]);
+        assert_eq!(
+            new_playlist_default_properties
+                .source_playlist_id
+                .as_deref(),
+            Some("RDTMAKmix")
         );
     }
 

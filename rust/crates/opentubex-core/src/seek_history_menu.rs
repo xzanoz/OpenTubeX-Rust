@@ -4,7 +4,8 @@
 //! The caller owns Shaka, Vue, and the DOM: it builds one button per
 //! [`MenuRow`], refreshes the left-at labels with its relative-time
 //! formatter, emits `seekHistorySelect` with [`click_position`] on a row
-//! click, and applies [`visibility`] to the menu button. Timestamps are
+//! click, forgets the video's history on [`MenuClick::Forget`], and
+//! applies [`visibility`] to the menu button. Timestamps are
 //! formatted by the caller (`formatDurationAsTimestamp`) and passed in
 //! aligned with the entries.
 
@@ -31,6 +32,14 @@ pub const ICON_VIEW_BOX: &str = "0 0 24 24";
 pub const LABEL_KEY: &str = "Video.Player.Seek History.Seek History";
 /// The i18n key for the position-count status, pluralized by the count.
 pub const POSITIONS_KEY: &str = "Video.Player.Seek History.Positions";
+/// The forget button's classes, in the order the original adds them.
+pub const FORGET_BUTTON_CLASSES: &[&str] = &["seek-history-forget", "ft-submenu-header-action"];
+/// The forget button's icon.
+pub const FORGET_ICON_NAME: &str = "trash";
+/// The i18n key for the forget button's label.
+pub const FORGET_LABEL_KEY: &str = "Video.Player.Seek History.Forget";
+/// The class of the one element wrapping the entry rows.
+pub const ENTRIES_CLASS: &str = "seek-history-entries";
 
 /// One seek-history entry: where the viewer was, and when they left it
 /// (epoch milliseconds).
@@ -178,6 +187,42 @@ pub struct Visibility {
     pub clamp_scroll: bool,
 }
 
+/// The forget button hides when no entries are listed: removing the video
+/// from the watch history can empty the open list.
+pub fn forget_button_hidden(listed_len: usize) -> bool {
+    listed_len == 0
+}
+
+/// What a click in the menu does.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum MenuClick {
+    Select(f64),
+    Forget,
+    None,
+}
+
+/// Resolves a menu click: an entry row wins, else the forget button.
+pub fn menu_click(entry_dataset: Option<&str>, forget_clicked: bool) -> MenuClick {
+    match entry_dataset {
+        Some(dataset) => MenuClick::Select(click_position(dataset)),
+        None if forget_clicked => MenuClick::Forget,
+        None => MenuClick::None,
+    }
+}
+
+/// Whether hiding the menu button must move focus to the first visible
+/// button of the parent menu: only when it held the focus and the empty
+/// history, not the opening submenu, hid it.
+pub fn focus_fallback_needed(
+    entries_len: usize,
+    submenu_open: bool,
+    was_hidden: bool,
+    had_focus: bool,
+) -> bool {
+    let visibility = visibility(entries_len, submenu_open, was_hidden);
+    visibility.hidden && !was_hidden && !submenu_open && had_focus
+}
+
 /// The button hides when the history is empty or its submenu is open.
 pub fn visibility(entries_len: usize, submenu_open: bool, was_hidden: bool) -> Visibility {
     let hidden = entries_len == 0 || submenu_open;
@@ -322,5 +367,26 @@ mod tests {
         assert!(clamp_after_rebuild(true, 2, 3));
         assert!(!clamp_after_rebuild(true, 3, 3));
         assert!(!clamp_after_rebuild(false, 2, 3));
+    }
+
+    #[test]
+    fn forget_button_and_clicks() {
+        assert!(forget_button_hidden(0));
+        assert!(!forget_button_hidden(1));
+
+        assert_eq!(menu_click(Some("95.5"), false), MenuClick::Select(95.5));
+        // An entry row wins over the forget button.
+        assert_eq!(menu_click(Some("95.5"), true), MenuClick::Select(95.5));
+        assert_eq!(menu_click(None, true), MenuClick::Forget);
+        assert_eq!(menu_click(None, false), MenuClick::None);
+    }
+
+    #[test]
+    fn focus_fallback_only_when_empty_history_hides_focused_button() {
+        assert!(focus_fallback_needed(0, false, false, true));
+        assert!(!focus_fallback_needed(0, false, false, false));
+        assert!(!focus_fallback_needed(0, true, false, true));
+        assert!(!focus_fallback_needed(0, false, true, true));
+        assert!(!focus_fallback_needed(3, false, false, true));
     }
 }

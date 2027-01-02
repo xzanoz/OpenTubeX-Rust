@@ -6,6 +6,7 @@
 //! `signal.throwIfAborted()`. A fresh snapshot is built without exposing
 //! partially loaded pages; any failure rejects the whole snapshot.
 
+use crate::playlist::is_endless_mix;
 use std::collections::HashSet;
 use std::fmt;
 
@@ -47,7 +48,7 @@ pub struct LocalPlaylistPage<I> {
 }
 
 /// Loads every local continuation page, including pages with no playable
-/// videos. `on_progress` receives the number of videos loaded so far and
+/// videos. An endless mix is only its first page. `on_progress` receives the number of videos loaded so far and
 /// the playlist's reported size, when `get_total` knows it.
 #[allow(clippy::too_many_arguments)]
 pub fn load_local_playlist_snapshot<I, V, E>(
@@ -73,7 +74,7 @@ pub fn load_local_playlist_snapshot<I, V, E>(
         }
         videos.extend(parse_videos(&page.items));
         on_progress(videos.len(), total);
-        if !page.has_continuation {
+        if !page.has_continuation || is_endless_mix(id) {
             break;
         }
         page = get_continuation(&page)
@@ -245,6 +246,29 @@ mod tests {
                 videos: vec![video("a", 0), video("b", 2), video("a", 3)],
             }
         );
+    }
+
+    #[test]
+    fn a_snapshot_of_an_endless_mix_is_its_first_page_unlike_a_curated_playlist() {
+        let load = |id: &str| {
+            let continuations = Cell::new(0usize);
+            let result = load_local_playlist_snapshot(
+                id,
+                |_| Ok::<_, String>(local_page(Some("Mix"), None, vec![video("a", 0)], true)),
+                |_| {
+                    continuations.set(continuations.get() + 1);
+                    Ok(Some(local_page(None, None, vec![video("b", 1)], false)))
+                },
+                |items| items.to_vec(),
+                |_| None,
+                || false,
+                |_, _| {},
+            )
+            .unwrap();
+            (result.videos.len(), continuations.get())
+        };
+        assert_eq!(load("RDTMAKendlessmix"), (1, 0));
+        assert_eq!(load("RDCLAKcurated"), (2, 1));
     }
 
     #[test]

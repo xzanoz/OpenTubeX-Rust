@@ -149,7 +149,7 @@ pub fn collection_label_key(collection: &str) -> Option<&'static str> {
 
 /// Detail label keys for subscription-channel and
 /// playlist-preference entries.
-pub const DETAIL_LABELS: [(&str, &str); 11] = [
+pub const DETAIL_LABELS: [(&str, &str); 12] = [
     ("feedTypes", "Channel.Show in subscription feed"),
     ("notificationFeedTypes", "Channel.Notify about new uploads"),
     ("dailyVideoLimit", "Channel.Videos per day"),
@@ -167,6 +167,10 @@ pub const DETAIL_LABELS: [(&str, &str); 11] = [
     (
         "removeWatchedVideos",
         "User Playlists.Remove videos once watched",
+    ),
+    (
+        "removeWatchedVideosElsewhere",
+        "User Playlists.Also remove videos watched elsewhere",
     ),
     (
         "removeWatchedVideosThreshold",

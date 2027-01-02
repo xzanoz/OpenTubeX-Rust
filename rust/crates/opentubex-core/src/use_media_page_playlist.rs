@@ -213,6 +213,96 @@ pub fn removed_entry_key(playlist_id: &str, playlist_item_id: &str) -> String {
     format!("{playlist_id}\n{playlist_item_id}")
 }
 
+/// Whether a playlist also loses videos watched outside it: only
+/// with both removal preferences on.
+pub fn removes_watched_elsewhere(
+    remove_watched_videos: bool,
+    remove_watched_videos_elsewhere: bool,
+) -> bool {
+    remove_watched_videos && remove_watched_videos_elsewhere
+}
+
+/// Playback that goes back to within this position starts over.
+pub const REPLAY_START_SECONDS: f64 = 5.0;
+
+/// One playlist considered for a watched-elsewhere removal. The
+/// threshold is already normalized; `None` uses the global watched
+/// percentage threshold.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ElsewherePlaylist<'a> {
+    pub id: &'a str,
+    pub remove_watched_videos: bool,
+    pub remove_watched_videos_elsewhere: bool,
+    pub threshold: Option<i64>,
+    pub contains_video: bool,
+}
+
+/// `createWatchedElsewhereRemovals`: finds the playlists that lose
+/// the playing video although it does not play from them. Each
+/// playlist is handled once until the video starts over, so a video
+/// saved again after it was removed stays, and time updates do not
+/// search the playlists again. Create one for each video that plays;
+/// `scope` separates profiles that can share a playlist ID.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct WatchedElsewhereRemovals {
+    handled: Vec<String>,
+    position: f64,
+}
+
+impl WatchedElsewhereRemovals {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The playlist IDs to remove the video from now.
+    /// `has_watched_enough` answers for a playlist's own threshold,
+    /// or the global one when it is `None`. Nothing is removed in
+    /// incognito, before the playlists are ready, or before the
+    /// video has played long enough to join the history
+    /// (`engaged`); the playing playlist only loses its playing
+    /// entry, never the video through this path.
+    pub fn take_removals(
+        &mut self,
+        playlists: &[ElsewherePlaylist],
+        playing_playlist_id: Option<&str>,
+        scope: &str,
+        seconds: f64,
+        playlists_ready: bool,
+        engaged: bool,
+        incognito: bool,
+        has_watched_enough: impl Fn(Option<i64>) -> bool,
+    ) -> Vec<String> {
+        // From the position, as Repeat, the queue, skips, the seek
+        // bar and opening it again all start it over differently.
+        if seconds < self.position && seconds < REPLAY_START_SECONDS {
+            self.handled.clear();
+        }
+        self.position = seconds;
+        if !playlists_ready || !engaged || incognito {
+            return Vec::new();
+        }
+        let mut removals = Vec::new();
+        for playlist in playlists {
+            if !removes_watched_elsewhere(
+                playlist.remove_watched_videos,
+                playlist.remove_watched_videos_elsewhere,
+            ) || Some(playlist.id) == playing_playlist_id
+            {
+                continue;
+            }
+            let key = format!("{scope}\n{}", playlist.id);
+            if self.handled.contains(&key) || !has_watched_enough(playlist.threshold) {
+                continue;
+            }
+            self.handled.push(key);
+            if playlist.contains_video {
+                removals.push(playlist.id.to_string());
+            }
+        }
+        removals
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -309,5 +399,117 @@ mod tests {
         assert!(!should_remove_watched(true, true, true, true, true));
         assert!(!should_remove_watched(false, false, true, true, true));
         assert_eq!(removed_entry_key("p1", "i1"), "p1\ni1");
+    }
+    fn elsewhere(id: &str, threshold: Option<i64>) -> ElsewherePlaylist<'_> {
+        ElsewherePlaylist {
+            id,
+            remove_watched_videos: true,
+            remove_watched_videos_elsewhere: true,
+            threshold,
+            contains_video: true,
+        }
+    }
+
+    #[test]
+    fn watched_elsewhere_needs_both_preferences_and_outside_playback() {
+        assert!(removes_watched_elsewhere(true, true));
+        assert!(!removes_watched_elsewhere(true, false));
+        assert!(!removes_watched_elsewhere(false, true));
+        let mut off = elsewhere("off", None);
+        off.remove_watched_videos_elsewhere = false;
+        let playlists = [elsewhere("playing", None), elsewhere("other", None), off];
+        let mut removals = WatchedElsewhereRemovals::new();
+        // Played from History/search: no playing playlist, both
+        // elsewhere playlists lose the video, the off one stays.
+        assert_eq!(
+            removals.take_removals(&playlists, None, "", 60.0, true, true, false, |_| true),
+            ["playing", "other"]
+        );
+        // Played from "playing": it is excluded here, its entry goes
+        // through the playing-entry path instead.
+        let mut removals = WatchedElsewhereRemovals::new();
+        assert_eq!(
+            removals.take_removals(
+                &playlists,
+                Some("playing"),
+                "",
+                60.0,
+                true,
+                true,
+                false,
+                |_| true
+            ),
+            ["other"]
+        );
+    }
+
+    #[test]
+    fn watched_elsewhere_own_threshold_else_global_and_gates() {
+        let playlists = [elsewhere("own", Some(50)), elsewhere("global", None)];
+        let mut removals = WatchedElsewhereRemovals::new();
+        // Watched enough for the global threshold, not the own 50.
+        assert_eq!(
+            removals.take_removals(&playlists, None, "", 60.0, true, true, false, |threshold| {
+                threshold.is_none()
+            }),
+            ["global"]
+        );
+        // The own-threshold playlist was not handled, so reaching
+        // its threshold later still removes.
+        assert_eq!(
+            removals.take_removals(&playlists, None, "", 90.0, true, true, false, |_| true),
+            ["own"]
+        );
+        for (ready, engaged, incognito) in [
+            (false, true, false),
+            (true, false, false),
+            (true, true, true),
+        ] {
+            let mut removals = WatchedElsewhereRemovals::new();
+            assert!(removals
+                .take_removals(
+                    &playlists,
+                    None,
+                    "",
+                    60.0,
+                    ready,
+                    engaged,
+                    incognito,
+                    |_| true
+                )
+                .is_empty());
+        }
+    }
+
+    #[test]
+    fn watched_elsewhere_once_until_replay_and_per_scope() {
+        let playlists = [elsewhere("p1", None)];
+        let mut removals = WatchedElsewhereRemovals::new();
+        let take = |removals: &mut WatchedElsewhereRemovals, scope: &str, seconds: f64| {
+            removals.take_removals(&playlists, None, scope, seconds, true, true, false, |_| {
+                true
+            })
+        };
+        assert_eq!(take(&mut removals, "a", 60.0), ["p1"]);
+        // Saved again after removal: stays until the video restarts.
+        assert!(take(&mut removals, "a", 61.0).is_empty());
+        // Another profile's same-ID playlist is separate.
+        assert_eq!(take(&mut removals, "b", 62.0), ["p1"]);
+        // Back near the start counts as played again.
+        assert_eq!(take(&mut removals, "a", 2.0), ["p1"]);
+        // A seek back that stays past the start does not reset.
+        assert!(take(&mut removals, "a", 30.0).is_empty());
+        assert!(take(&mut removals, "a", 10.0).is_empty());
+        // Not containing the video is still handled once.
+        let mut missing = elsewhere("p2", None);
+        missing.contains_video = false;
+        let mut removals = WatchedElsewhereRemovals::new();
+        assert!(removals
+            .take_removals(&[missing], None, "", 60.0, true, true, false, |_| true)
+            .is_empty());
+        missing.contains_video = true;
+        assert!(removals
+            .take_removals(&[missing], None, "", 61.0, true, true, false, |_| true)
+            .is_empty());
     }
 }

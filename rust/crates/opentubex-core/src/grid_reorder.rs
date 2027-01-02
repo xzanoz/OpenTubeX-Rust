@@ -20,6 +20,9 @@ pub const TOUCH_SLOP: f64 = 8.0;
 pub const SCROLL_EDGE: f64 = 64.0;
 /// Auto-scroll speed, CSS px per millisecond at the scroller's edge.
 pub const SCROLL_SPEED: f64 = 0.9;
+/// Holding at the edge crosses a playlist of hundreds of videos in
+/// seconds: the hold boost multiple for the edge auto-scroll.
+pub const SCROLL_HOLD_BOOST: f64 = 4.0;
 /// Classes the drag sets on the list and the dragged item.
 pub const ACTIVE_CLASS: &str = "reorderActive";
 pub const GRID_CLASS: &str = "reorderGrid";
@@ -171,9 +174,10 @@ pub fn measure_layout(slots: &[Slot]) -> Option<Layout> {
 }
 
 /// The auto-scroll edge zone: [`SCROLL_EDGE`], capped at a quarter of
-/// the view height.
+/// the visible height, but never under a pixel, so a view mostly
+/// covered by pinned bars still has an edge to hold against.
 pub fn scroll_edge_zone(view_top: f64, view_bottom: f64) -> f64 {
-    SCROLL_EDGE.min((view_bottom - view_top) / 4.0)
+    1.0f64.max(SCROLL_EDGE.min((view_bottom - view_top) / 4.0))
 }
 
 /// JS `clamp`: `Math.min(Math.max(value, min), max)`, NaN-propagating.
@@ -368,6 +372,93 @@ pub fn overflow_scrolls(overflow_y: &str) -> bool {
     overflow_y.contains("auto") || overflow_y.contains("scroll")
 }
 
+/// What `addItems` does when rows join or leave mid-drag.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JoinedItems {
+    /// The measured items no longer match: the drag ends, and a drop
+    /// that still settles is canceled too.
+    Cancel,
+    /// Dropping: joining rows are ignored, the settle stands.
+    Ignore,
+    /// Rows joined at either end; `prepended` shifted the source
+    /// index, so a drag past the rows rendered at its start keeps
+    /// going into rows that join later.
+    Accept { prepended: usize },
+}
+
+/// `addItems`: items may join at either end, such as from a next
+/// page or a row window extending. `prepended` is where the first
+/// measured item now sits (`None` when it is gone),
+/// `any_removed_item` whether a removed node was an item (other
+/// removed nodes, such as placeholders, do not count), and
+/// `existing_unchanged` whether every measured item still sits at
+/// its index plus `prepended`.
+pub fn joined_items_decision(
+    dropping: bool,
+    prepended: Option<usize>,
+    any_removed_item: bool,
+    existing_unchanged: bool,
+) -> JoinedItems {
+    let Some(prepended) = prepended else {
+        return JoinedItems::Cancel;
+    };
+    if any_removed_item || !existing_unchanged {
+        return JoinedItems::Cancel;
+    }
+    if dropping {
+        return JoinedItems::Ignore;
+    }
+    JoinedItems::Accept { prepended }
+}
+
+/// The source index after rows joined: it moves with its item.
+pub fn source_index_after_join(source_index: usize, prepended: usize) -> usize {
+    source_index + prepended
+}
+
+/// One ancestor of the list, innermost first, as `findScrollers`
+/// walks it. The walk stops before `body`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ScrollerAncestor<'a> {
+    pub overflow_y: &'a str,
+    pub position_fixed: bool,
+    pub is_body: bool,
+}
+
+/// `findScrollers`: what can scroll the list, innermost first, as
+/// ancestor indices plus whether the document scroller joins as the
+/// outermost. A fixed ancestor, such as a dialog, ends the walk
+/// without the document: the page behind it does not move it.
+pub fn find_scrollers(ancestors: &[ScrollerAncestor]) -> (Vec<usize>, bool) {
+    let mut scrollers = Vec::new();
+    for (index, ancestor) in ancestors.iter().enumerate() {
+        if ancestor.is_body {
+            break;
+        }
+        if overflow_scrolls(ancestor.overflow_y) {
+            scrollers.push(index);
+        }
+        if ancestor.position_fixed {
+            return (scrollers, false);
+        }
+    }
+    (scrollers, true)
+}
+
+/// Whether a row's translate is rewritten this frame. Offsets are
+/// sums whose rounding errors change with every measurement, so a
+/// sub-hundredth-pixel change keeps the old value instead of
+/// restarting every passed row's transition.
+pub fn offset_changed(previous: (f64, f64), next: (f64, f64)) -> bool {
+    (next.0 - previous.0).abs() >= 0.01 || (next.1 - previous.1).abs() >= 0.01
+}
+
+/// Whether a window resize restarts the edge auto-scroll: the edge
+/// can reach a pointer that rests, unless the drop is settling.
+pub fn resize_restarts_edge_scroll(dropping: bool) -> bool {
+    !dropping
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -521,5 +612,96 @@ mod tests {
         assert_eq!(parse_translate("10px -5.5px"), (10.0, -5.5));
         assert!(overflow_scrolls("auto"));
         assert!(!overflow_scrolls("hidden"));
+    }
+    #[test]
+    fn rows_joining_at_either_end_keep_the_drag_going() {
+        // A next page appends: nothing prepended.
+        assert_eq!(
+            joined_items_decision(false, Some(0), false, true),
+            JoinedItems::Accept { prepended: 0 }
+        );
+        // The row window extends upward past the initial render:
+        // the source index shifts with its item.
+        assert_eq!(
+            joined_items_decision(false, Some(100), false, true),
+            JoinedItems::Accept { prepended: 100 }
+        );
+        assert_eq!(source_index_after_join(250, 100), 350);
+        // A removed item, a vanished first item, or a moved measured
+        // item cancels; dropping ignores joins instead.
+        assert_eq!(
+            joined_items_decision(false, Some(0), true, true),
+            JoinedItems::Cancel
+        );
+        assert_eq!(
+            joined_items_decision(false, None, false, true),
+            JoinedItems::Cancel
+        );
+        assert_eq!(
+            joined_items_decision(false, Some(5), false, false),
+            JoinedItems::Cancel
+        );
+        assert_eq!(
+            joined_items_decision(true, Some(0), false, true),
+            JoinedItems::Ignore
+        );
+        // A mostly covered view still keeps a 1px edge zone.
+        assert_eq!(scroll_edge_zone(100.0, 102.0), 1.0);
+    }
+
+    #[test]
+    fn scrollers_are_found_inside_out_and_dialogs_stop_at_fixed() {
+        let ancestors = [
+            ScrollerAncestor {
+                overflow_y: "auto",
+                position_fixed: false,
+                is_body: false,
+            },
+            ScrollerAncestor {
+                overflow_y: "visible",
+                position_fixed: false,
+                is_body: false,
+            },
+            ScrollerAncestor {
+                overflow_y: "scroll",
+                position_fixed: false,
+                is_body: false,
+            },
+            ScrollerAncestor {
+                overflow_y: "visible",
+                position_fixed: false,
+                is_body: true,
+            },
+        ];
+        assert_eq!(find_scrollers(&ancestors), (vec![0, 2], true));
+        // A fixed dialog ancestor: no document scroller behind it.
+        let dialog = [
+            ScrollerAncestor {
+                overflow_y: "auto",
+                position_fixed: false,
+                is_body: false,
+            },
+            ScrollerAncestor {
+                overflow_y: "visible",
+                position_fixed: true,
+                is_body: false,
+            },
+            ScrollerAncestor {
+                overflow_y: "scroll",
+                position_fixed: false,
+                is_body: false,
+            },
+        ];
+        assert_eq!(find_scrollers(&dialog), (vec![0], false));
+        assert_eq!(find_scrollers(&[]), (vec![], true));
+    }
+
+    #[test]
+    fn unchanged_offsets_do_not_restart_row_transitions() {
+        assert!(!offset_changed((0.0, 120.0), (0.004, 120.009)));
+        assert!(offset_changed((0.0, 120.0), (0.0, 120.01)));
+        assert!(offset_changed((0.0, 0.0), (-30.0, 0.0)));
+        assert!(resize_restarts_edge_scroll(false));
+        assert!(!resize_restarts_edge_scroll(true));
     }
 }

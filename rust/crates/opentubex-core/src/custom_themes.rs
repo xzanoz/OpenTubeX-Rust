@@ -236,7 +236,13 @@ pub fn deleted_custom_theme_repairs(
             value: deleted.secondary_color.clone(),
         });
         repairs.push(DeletedThemeRepair::BaseTheme {
-            value: deleted.based_on.clone(),
+            // A removed built-in base (Hot Pink) repairs to
+            // System Default, not back to the removed theme.
+            value: if deleted.based_on == "hotPink" {
+                "system".to_string()
+            } else {
+                deleted.based_on.clone()
+            },
         });
     }
     repairs

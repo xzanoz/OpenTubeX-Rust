@@ -77,7 +77,8 @@ pub const SYNC_SETTING_LABELS: &[(&str, &[&str])] = &[
     ("defaultPlayback", &["Settings.Player Settings.Default Playback Rate"]),
     ("defaultProfile", &["Profile.Make Default Profile"]),
     ("defaultQuality", &["Settings.Player Settings.Default Quality.Default Quality"]),
-    ("defaultSkipInterval", &["Settings.Player Settings.Fast-Forward / Rewind Interval"]),
+    ("defaultRewindInterval", &["Settings.Player Settings.Rewind Interval"]),
+    ("defaultSkipInterval", &["Settings.Player Settings.Fast-Forward Interval"]),
     ("defaultVideoFormat", &["Settings.Player Settings.Default Media Format.Default Media Format"]),
     ("defaultViewingMode", &["Settings.Player Settings.Default Viewing Mode.Default Viewing Mode"]),
     ("defaultVolume", &["Settings.Player Settings.Default Volume"]),
@@ -309,6 +310,7 @@ pub const SYNC_SETTING_LABELS: &[(&str, &[&str])] = &[
     ("scrollbarTrackClicks", &["Settings.Theme Settings.Click Scrollbar Track to Scroll"]),
     ("searchHistoryRetentionDays", &["Settings.Privacy Settings.Automatic History Deletion", "Settings.Privacy Settings.Search History Retention"]),
     ("searchMinimumViews", &["Settings.Distraction Free Settings.Minimum Views in Search Results"]),
+    ("recommendationMinimumViews", &["Settings.Distraction Free Settings.Minimum Views in Recommendations"]),
     ("secColor", &["Settings.Theme Settings.Secondary Color Theme"]),
     ("seekIntervalMultiplyByPlaybackRate", &["Settings.Player Settings.Multiply Seek Interval by Playback Rate"]),
     ("segmentPrefetchLimit", &["Settings.Player Settings.Parallel Segment Loading"]),
@@ -380,6 +382,7 @@ pub const SYNC_SETTING_LABELS: &[(&str, &[&str])] = &[
     ("subscriptionChannelSettings", &["Channel.Subscription settings"]),
     ("playlistPreferences", &["Playlists"]),
     ("playlistWatchedThresholds", &["Playlists"]),
+    ("playlistRemoveWatchedElsewhere", &["Playlists"]),
     ("playlistAudioOnly", &["Playlists"]),
     ("subscriptionFeedAutoRefreshInterval", &["Settings.Subscription Settings.Videos Auto Refresh Interval"]),
     ("subscriptionFeedsRefreshedTogether", &["Settings.Subscription Settings.Refresh These Feeds Together"]),
@@ -545,11 +548,6 @@ pub const SYNC_SETTING_VALUE_LABELS: &[(&str, &str, &str)] = &[
         "baseTheme",
         "nordic",
         "Settings.Theme Settings.Base Theme.Nordic",
-    ),
-    (
-        "baseTheme",
-        "hotPink",
-        "Settings.Theme Settings.Base Theme.Hot Pink",
     ),
     (
         "baseTheme",
@@ -1342,6 +1340,7 @@ pub const SYNC_SETTING_VALUE_LABELS: &[(&str, &str, &str)] = &[
         "Settings.Player Settings.Screenshot.Modes.Clipboard",
     ),
     ("searchMinimumViews", "0", "Global.Off"),
+    ("recommendationMinimumViews", "0", "Global.Off"),
     (
         "startupBehavior",
         "loadAllTabs",
@@ -1421,11 +1420,6 @@ pub const SYNC_SETTING_VALUE_LABELS: &[(&str, &str, &str)] = &[
         "systemDarkTheme",
         "nordic",
         "Settings.Theme Settings.Base Theme.Nordic",
-    ),
-    (
-        "systemDarkTheme",
-        "hotPink",
-        "Settings.Theme Settings.Base Theme.Hot Pink",
     ),
     (
         "systemDarkTheme",
@@ -1636,11 +1630,6 @@ pub const SYNC_SETTING_VALUE_LABELS: &[(&str, &str, &str)] = &[
         "systemLightTheme",
         "nordic",
         "Settings.Theme Settings.Base Theme.Nordic",
-    ),
-    (
-        "systemLightTheme",
-        "hotPink",
-        "Settings.Theme Settings.Base Theme.Hot Pink",
     ),
     (
         "systemLightTheme",
@@ -2163,7 +2152,7 @@ mod tests {
             )
         );
         assert_eq!(sync_setting_label_keys("noSuchSetting"), None);
-        assert_eq!(SYNC_SETTING_LABELS.len(), 438);
+        assert_eq!(SYNC_SETTING_LABELS.len(), 441);
     }
 
     #[test]

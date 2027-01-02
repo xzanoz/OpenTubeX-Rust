@@ -188,6 +188,27 @@ impl<V: WatchQueueVideo> WatchQueueState<V> {
         videos: Vec<V>,
         queue_item_ids: Option<Vec<String>>,
     ) {
+        self.add_videos_to_watch_queue_in_place_of(videos, false, &[], queue_item_ids);
+    }
+
+    /// Adds many videos as one persisted operation, at the front
+    /// with `play_next`, in place of the items in `replaced_item_ids`:
+    /// those are removed first, so a video that was queued already
+    /// moves to the front instead of playing twice. Entries whose
+    /// queue item ID is already queued (and not replaced) are
+    /// ignored, as in the appending form.
+    pub fn add_videos_to_watch_queue_in_place_of(
+        &mut self,
+        videos: Vec<V>,
+        play_next: bool,
+        replaced_item_ids: &[String],
+        queue_item_ids: Option<Vec<String>>,
+    ) {
+        if !replaced_item_ids.is_empty() {
+            let replaced: HashSet<&str> = replaced_item_ids.iter().map(String::as_str).collect();
+            self.items
+                .retain(|item| !replaced.contains(item.queue_item_id.as_str()));
+        }
         let existing_ids: HashSet<&str> = self
             .items
             .iter()
@@ -205,7 +226,13 @@ impl<V: WatchQueueVideo> WatchQueueState<V> {
             })
             .filter(|item| !existing_ids.contains(item.queue_item_id.as_str()))
             .collect();
-        self.items.extend(added);
+        if play_next {
+            let mut items = added;
+            items.append(&mut self.items);
+            self.items = items;
+        } else {
+            self.items.extend(added);
+        }
     }
 
     pub fn remove_video_from_watch_queue(&mut self, queue_item_id: &str) {
@@ -468,5 +495,34 @@ mod tests {
         }
         assert!(!is_persisted_mutation("setWatchQueue"));
         assert!(!is_persisted_mutation("restoreWatchQueue"));
+    }
+
+    #[test]
+    fn a_batch_at_the_front_replaces_queued_items() {
+        // Mirrors the upstream shared-watch-queue batch test, on one
+        // queue: the replaced copy moves to the front with the batch.
+        let mut state = create_watch_queue_state();
+        for id in ["one", "two", "three"] {
+            state.add_video_to_watch_queue(video(id), false, Some(id.to_string()));
+        }
+        state.add_videos_to_watch_queue_in_place_of(
+            vec![video("new"), video("two")],
+            true,
+            &["two".to_string()],
+            Some(vec!["new".to_string(), "two-again".to_string()]),
+        );
+        assert_eq!(queued_ids(&state), ["new", "two", "one", "three"]);
+        assert_eq!(
+            state
+                .items()
+                .iter()
+                .map(|item| item.queue_item_id.as_str())
+                .collect::<Vec<_>>(),
+            ["new", "two-again", "one", "three"]
+        );
+        // Replacing nothing and appending keeps the old behavior,
+        // and an empty batch still removes the replaced items.
+        state.add_videos_to_watch_queue_in_place_of(Vec::new(), true, &["one".to_string()], None);
+        assert_eq!(queued_ids(&state), ["new", "two", "three"]);
     }
 }

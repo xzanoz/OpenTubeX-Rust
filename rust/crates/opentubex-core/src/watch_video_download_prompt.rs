@@ -198,15 +198,11 @@ pub fn can_look_up(has_active_download: bool, is_playlist: bool) -> bool {
     !has_active_download && !is_playlist
 }
 
-/// Size estimates need the lookup and no custom arguments, which could
-/// pick other streams.
-pub fn can_estimate(
-    can_look_up: bool,
-    mode: &str,
-    custom_args: &str,
-    stored_custom_args: bool,
-) -> bool {
-    can_look_up && !subtitles_only(mode) && custom_args.is_empty() && !stored_custom_args
+/// Size estimates need the lookup, and custom arguments that keep the
+/// streams (`custom_argument_effects` in download_size.rs): arguments
+/// for the container only keep their sizes.
+pub fn can_estimate(can_look_up: bool, mode: &str, streams_changed: bool) -> bool {
+    can_look_up && !subtitles_only(mode) && !streams_changed
 }
 
 /// Caps that pick the same stream offer one choice: the selected cap, or
@@ -479,9 +475,9 @@ mod tests {
         assert!(!video_selection(5, 2, 5, true, 9).valid);
         assert!(can_look_up(false, false));
         assert!(!can_look_up(true, false));
-        assert!(can_estimate(true, "video", "", false));
-        assert!(!can_estimate(true, "subtitles", "", false));
-        assert!(!can_estimate(true, "video", "--x", false));
+        assert!(can_estimate(true, "video", false));
+        assert!(!can_estimate(true, "subtitles", false));
+        assert!(!can_estimate(true, "video", true));
     }
 
     #[test]

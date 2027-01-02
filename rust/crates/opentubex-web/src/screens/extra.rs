@@ -1584,6 +1584,7 @@ pub struct DownloadFile {
 pub struct Download {
     pub id: i64,
     pub title: String,
+    pub author: String,
     pub status: String,
     pub started: bool,
     pub live: bool,
@@ -1634,6 +1635,7 @@ impl Download {
         Self {
             id: number(doc, "id").unwrap_or(0),
             title: capped_text(doc, "title", 255),
+            author: capped_text(doc, "author", 255),
             status: capped_text(doc, "status", 32),
             started: flag(doc, "started"),
             live: flag(doc, "live"),
@@ -1984,6 +1986,7 @@ fn core_download(download: &Download) -> opentubex_core::download_filters::Downl
                 path: None,
             })
             .collect(),
+        author: Some(download.author.clone()),
         destinations: download.destinations.clone(),
         destination: Some(download.destination.clone()),
         completed_at: download.completed_at_ms,
@@ -2020,7 +2023,7 @@ pub fn download_period_start_ms(now_ms: i64, period: &str) -> i64 {
 }
 
 /// `filterCompletedDownloads`: query over title and file
-/// title/author, format, completion period, and the four sort
+/// title/author, format, completion period, and the eight sort
 /// orders with their id tie-breaks. Query, period and sort are
 /// core's (`download_filters`, fuzzy per-term search like
 /// `localSearch.js`); this screen only restricts the input to
@@ -2113,6 +2116,10 @@ pub fn download_date_filter_label(value: &str, fallback: &str) -> String {
 pub const DOWNLOAD_SORTS: &[(&str, &str)] = &[
     ("date-desc", "Newest first"),
     ("date-asc", "Oldest first"),
+    ("title-asc", "Video title (A-Z)"),
+    ("title-desc", "Video title (Z-A)"),
+    ("channel-asc", "Author (A-Z)"),
+    ("channel-desc", "Author (Z-A)"),
     ("size-desc", "Largest first"),
     ("size-asc", "Smallest first"),
 ];
@@ -2122,6 +2129,10 @@ pub fn download_sort_label(value: &str, fallback: &str) -> String {
     let key = match value {
         "date-desc" => "Subscriptions.Newest First",
         "date-asc" => "Subscriptions.Oldest First",
+        "title-asc" => "Playlist.Sort By.VideoTitleAscending",
+        "title-desc" => "Playlist.Sort By.VideoTitleDescending",
+        "channel-asc" => "Playlist.Sort By.AuthorAscending",
+        "channel-desc" => "Playlist.Sort By.AuthorDescending",
         "size-desc" => "Downloads.Largest First",
         "size-asc" => "Downloads.Smallest First",
         _ => return fallback.to_owned(),
@@ -8616,7 +8627,8 @@ pub const SETTINGS_PANEL_ROWS: &[SettingsPanelRow] = &[
     row("playback", "videoVolumeInterval", "Settings.Player Settings.Video Volume Interval", "Volume steps", Number),
     row("playback", "normalizeLoudness", "Settings.Player Settings.Normalize Loudness", "Normalize loudness", Toggle),
     row("playback", "pauseWhenMuted", "Settings.Player Settings.Pause When Muted", "Pause when muted", Toggle),
-    row("playback", "defaultSkipInterval", "Settings.Player Settings.Fast-Forward / Rewind Interval", "Fast-forward / rewind interval", Number),
+    row("playback", "defaultSkipInterval", "Settings.Player Settings.Fast-Forward Interval", "Fast-forward interval", Number),
+    row("playback", "defaultRewindInterval", "Settings.Player Settings.Rewind Interval", "Rewind interval", Number),
     row("playback", "seekIntervalMultiplyByPlaybackRate", "Settings.Player Settings.Multiply Seek Interval by Playback Rate", "Skip farther at higher speeds", Toggle),
     row("playback", "rewindOnResume", "Settings.Player Settings.Rewind on Resume", "Rewind on resume", Number),
     row("playback", "rewindOnResumeMinimumPause", "Settings.Player Settings.Minimum Pause Before Rewinding", "Minimum pause before rewinding", Number),
@@ -8739,6 +8751,7 @@ pub const SETTINGS_PANEL_ROWS: &[SettingsPanelRow] = &[
     row("download", "enableThumbnailSaving", "Settings.Thumbnail Saving.Enable", "Enable thumbnail saving", Toggle),
     row("download", "thumbnailFilenamePattern", "Settings.Thumbnail Saving.File Name Label", "Filename pattern", Text),
     row("focus", "searchMinimumViews", "Settings.Distraction Free Settings.Minimum Views in Search Results", "Minimum views in search results", Number),
+    row("focus", "recommendationMinimumViews", "Settings.Distraction Free Settings.Minimum Views in Recommendations", "Minimum views in recommendations", Number),
     row("focus", "aiVideoSummaryMode", "Settings.Distraction Free Settings.AI Video Summaries", "AI video summaries", Text),
     row("focus", "videoCardAiSummaries", "Settings.Distraction Free Settings.Video Card AI Summaries.Video Card AI Summaries", "AI summaries on video cards", Json),
     row("focus", "videoDescriptionMode", "Settings.Distraction Free Settings.Video Descriptions", "Video descriptions", Text),
@@ -9009,6 +9022,7 @@ pub fn settings_panel_default(key: &str) -> Option<Value> {
         "normalizeLoudness" => Some(serde_json::json!(true)),
         "pauseWhenMuted" => Some(serde_json::json!(false)),
         "defaultSkipInterval" => Some(serde_json::json!(5)),
+        "defaultRewindInterval" => Some(serde_json::json!(5)),
         "seekIntervalMultiplyByPlaybackRate" => Some(serde_json::json!(false)),
         "rewindOnResume" => Some(serde_json::json!(0)),
         "rewindOnResumeMinimumPause" => Some(serde_json::json!(0)),
@@ -9131,6 +9145,7 @@ pub fn settings_panel_default(key: &str) -> Option<Value> {
         "enableThumbnailSaving" => Some(serde_json::json!(false)),
         "thumbnailFilenamePattern" => Some(serde_json::json!("%c - %v [%i]")),
         "searchMinimumViews" => Some(serde_json::json!(0)),
+        "recommendationMinimumViews" => Some(serde_json::json!(0)),
         "aiVideoSummaryMode" => Some(serde_json::json!("hide")),
         "videoCardAiSummaries" => Some(serde_json::json!([])),
         "videoDescriptionMode" => Some(serde_json::json!("collapsed")),
@@ -10611,7 +10626,16 @@ mod tests {
         );
         assert_eq!(
             DOWNLOAD_SORTS.iter().map(|(v, _)| *v).collect::<Vec<_>>(),
-            ["date-desc", "date-asc", "size-desc", "size-asc"]
+            [
+                "date-desc",
+                "date-asc",
+                "title-asc",
+                "title-desc",
+                "channel-asc",
+                "channel-desc",
+                "size-desc",
+                "size-asc"
+            ]
         );
         assert_eq!(download_date_filter_label("week", "This Week"), "This Week");
         assert_eq!(

@@ -47,7 +47,6 @@ static BUILTIN_BASE_THEMES: &[(&str, Option<ThemeClassification>, bool)] = &[
     ("materialDark", Some(ThemeClassification::Dark), true),
     ("materialBlack", Some(ThemeClassification::Dark), true),
     ("nordic", Some(ThemeClassification::Dark), false),
-    ("hotPink", Some(ThemeClassification::Dark), true),
     ("pastelPink", Some(ThemeClassification::Light), false),
     ("catppuccinFrappe", Some(ThemeClassification::Dark), false),
     ("catppuccinLatte", Some(ThemeClassification::Light), false),
@@ -177,6 +176,15 @@ pub fn resolve_base_theme<'a>(
     } else {
         fallback
     }
+}
+
+/// The `basedOn` a custom theme editor starts from: `based_on`
+/// when it still names a built-in theme, `dark`/`light` by the
+/// theme's own `isDark` otherwise, so a theme based on a removed
+/// built-in (Hot Pink) edits from dark and keeps its colors.
+/// Port of the `basedOn` half of `toEditableCustomTheme`.
+pub fn to_editable_based_on(based_on: Option<&str>, is_dark: bool) -> &str {
+    resolve_base_theme(based_on, if is_dark { "dark" } else { "light" }, &[], true)
 }
 
 /// The theme the System Default mode uses for `classification`:
@@ -321,6 +329,23 @@ mod tests {
             "system"
         );
         assert_eq!(resolve_base_theme(None, "system", &custom, true), "system");
+    }
+
+    #[test]
+    fn removed_hot_pink_falls_back_and_edits_from_dark() {
+        // Saved Hot Pink selections are no longer a built-in, so
+        // repair resolves them to the caller's fallback.
+        assert_eq!(
+            resolve_base_theme(Some("hotPink"), "dark", &[], true),
+            "dark"
+        );
+        assert_eq!(get_theme_classification(Some("hotPink"), &[]), None);
+        assert!(!has_fixed_theme_colors(Some("hotPink")));
+        // A custom theme based on Hot Pink edits from dark.
+        assert_eq!(to_editable_based_on(Some("hotPink"), true), "dark");
+        assert_eq!(to_editable_based_on(Some("hotPink"), false), "light");
+        assert_eq!(to_editable_based_on(Some("nordic"), true), "nordic");
+        assert_eq!(to_editable_based_on(None, true), "dark");
     }
 
     #[test]

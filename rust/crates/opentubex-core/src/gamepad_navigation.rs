@@ -589,6 +589,360 @@ pub fn adjusted_range_value(
         .max(minimum)
 }
 
+/// Sliders with two axes, such as the color picker's area. Like range
+/// inputs, they take the directions only once activated.
+pub const AREA_SLIDER_SELECTOR: &str = "[role=\"slider\"]";
+/// Groups with a single focus stop, whose items the arrow keys move
+/// between, such as a calendar's days.
+pub const ARROW_KEY_GROUP_SELECTOR: &str = "[data-arrow-key-group]";
+/// A menu's fly-out, which its entry holds.
+pub const NESTED_MENU_SELECTOR: &str = "[role=\"menu\"] [role=\"menu\"]";
+
+/// `isInlineMenu`: narrow windows show the entries of a fly-out below
+/// the one that opened it, as one menu in their own order.
+pub fn is_inline_menu(position: &str) -> bool {
+    position == "static"
+}
+
+/// Whether the navigation root of a nested menu is its parent menu
+/// instead: entries that show within their menu move along with its
+/// other ones. A real fly-out keeps its own root.
+pub fn navigation_root_is_parent_menu(in_nested_menu: bool, position: &str) -> bool {
+    in_nested_menu && is_inline_menu(position)
+}
+
+/// Whether a fly-out is positioned beside its entry at all. An inline
+/// submenu keeps its rows' order below the entry, unpositioned.
+pub fn should_position_submenu(position: &str) -> bool {
+    !is_inline_menu(position)
+}
+
+/// `findFlyoutOpener`'s decision: a fly-out keeps the focus to itself,
+/// except toward the menu it opened from, where the focus returns to
+/// the entry that opened it. A fly-out can cover part of its menu, so
+/// the centers tell its side (`is_candidate` with inside counting).
+/// Inline submenus are one menu already and never hand focus back here.
+pub fn flyout_opener_available(
+    direction: GamepadAction,
+    in_nested_menu: bool,
+    submenu_position: &str,
+    focused: &Rect,
+    opener: Option<&Rect>,
+) -> bool {
+    if direction != GamepadAction::Left && direction != GamepadAction::Right {
+        return false;
+    }
+    if !in_nested_menu || is_inline_menu(submenu_position) {
+        return false;
+    }
+    match opener {
+        Some(opener) => is_candidate(focused, opener, direction, true),
+        None => false,
+    }
+}
+
+/// What activating a submenu entry does (`openSubmenuOrRun`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SubmenuClick {
+    /// The entry's own action runs.
+    Run,
+    /// Focus moves into the submenu.
+    FocusSubmenu,
+    /// The opener itself takes focus, showing its submenu.
+    FocusOpener,
+}
+
+/// Entries with their own action run it. Touch has no hover, so a tap
+/// opens their submenu instead. Keys and gamepads, whose clicks have
+/// no count (`detail` 0), move into the submenu; a counted pointer
+/// click only focuses the opener.
+pub fn submenu_click(
+    has_own_action: bool,
+    pointer_type: Option<&str>,
+    detail: i64,
+) -> SubmenuClick {
+    let touch_like = matches!(pointer_type, Some("touch") | Some("pen"));
+    if has_own_action && !touch_like {
+        return SubmenuClick::Run;
+    }
+    if detail == 0 {
+        SubmenuClick::FocusSubmenu
+    } else {
+        SubmenuClick::FocusOpener
+    }
+}
+
+/// Which submenu button `focusSubmenu` focuses first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SubmenuFirstTarget {
+    /// The first enabled button marked near the anchor.
+    NearAnchor,
+    /// The first enabled button.
+    FirstEnabled,
+    /// No enabled button; focus stays where it is.
+    None,
+}
+
+pub fn submenu_first_target(near_anchor_enabled: bool, any_enabled: bool) -> SubmenuFirstTarget {
+    if near_anchor_enabled {
+        SubmenuFirstTarget::NearAnchor
+    } else if any_enabled {
+        SubmenuFirstTarget::FirstEnabled
+    } else {
+        SubmenuFirstTarget::None
+    }
+}
+
+/// Which side a fly-out shows on, from its container's classes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FlyoutSide {
+    OpenStart,
+    OpenEnd,
+    Unknown,
+}
+
+/// What a horizontal arrow key does in a context menu.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SubmenuKey {
+    /// Back out of the submenu to the entry that opened it.
+    LeaveToOpener,
+    /// Forward into the focused entry's submenu.
+    EnterSubmenu,
+    /// Not a submenu key; the menu's other handling decides.
+    None,
+}
+
+/// The menu keydown decision: forward enters a submenu, backward
+/// leaves it. A TV remote's arrows follow the side the fly-out shows
+/// on, physically in both text directions; without a known side, and
+/// for every other input, the text direction decides.
+pub fn submenu_key(
+    direction: GamepadAction,
+    rtl: bool,
+    television: bool,
+    flyout_side: FlyoutSide,
+    in_submenu: bool,
+    focused_in_menu: bool,
+    focused_has_submenu: bool,
+) -> SubmenuKey {
+    let opens_left = if television {
+        flyout_side == FlyoutSide::OpenStart || (rtl && flyout_side != FlyoutSide::OpenEnd)
+    } else {
+        rtl
+    };
+    let forward = direction
+        == if opens_left {
+            GamepadAction::Left
+        } else {
+            GamepadAction::Right
+        };
+    let backward = direction
+        == if opens_left {
+            GamepadAction::Right
+        } else {
+            GamepadAction::Left
+        };
+    if in_submenu && backward {
+        SubmenuKey::LeaveToOpener
+    } else if forward && focused_in_menu && focused_has_submenu {
+        SubmenuKey::EnterSubmenu
+    } else {
+        SubmenuKey::None
+    }
+}
+
+/// The arrow key a direction sends, and how it is contained: the
+/// boundary stops its propagation, so page shortcuts listening for
+/// the same arrows never see a key meant for the control.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ArrowKeyDispatch {
+    pub key: &'static str,
+    pub shift_key: bool,
+    pub stop_at_boundary: bool,
+}
+
+pub fn arrow_key_dispatch(direction: GamepadAction, shift_key: bool) -> ArrowKeyDispatch {
+    ArrowKeyDispatch {
+        key: match direction {
+            GamepadAction::Up => "ArrowUp",
+            GamepadAction::Down => "ArrowDown",
+            GamepadAction::Left => "ArrowLeft",
+            _ => "ArrowRight",
+        },
+        shift_key,
+        stop_at_boundary: true,
+    }
+}
+
+/// The state `moveGamepadFocus` decides from, before spatial lookup.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DirectionContext {
+    /// A TV remote, whose own arrow key already reached any group.
+    pub remote: bool,
+    /// The direction is held, so this is a repeat.
+    pub repeat: bool,
+    pub focus_scrolled_away: bool,
+    /// The focused element is an area slider the controller selected.
+    pub area_slider_active: bool,
+    /// The focused element sits in an arrow-key group.
+    pub in_arrow_key_group: bool,
+    /// The group was sent the key and did not use it.
+    pub group_key_unused: bool,
+    /// `flyout_opener_available` for this direction.
+    pub flyout_opener: bool,
+}
+
+/// The first thing a controller direction does. Exactly one step runs
+/// per press: a control that takes the key never also moves focus,
+/// and a remote never re-sends a key its own press already delivered.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DirectionStep {
+    /// Send the arrow key to the selected area slider; holding the
+    /// direction takes the larger steps of Shift.
+    AreaSlider { shift_key: bool },
+    /// Send the arrow key into the group (calendar, emote picker,
+    /// stats chart). If it goes unused, decide again with
+    /// `group_key_unused` set.
+    ArrowKeyGroup,
+    /// Focus returns to the fly-out's opener.
+    FlyoutOpener,
+    /// Ordinary spatial focus movement.
+    Spatial,
+}
+
+pub fn direction_step(context: &DirectionContext) -> DirectionStep {
+    if context.area_slider_active && !context.focus_scrolled_away {
+        return DirectionStep::AreaSlider {
+            shift_key: context.repeat,
+        };
+    }
+    if !context.remote
+        && context.in_arrow_key_group
+        && !context.focus_scrolled_away
+        && !context.group_key_unused
+    {
+        return DirectionStep::ArrowKeyGroup;
+    }
+    if context.flyout_opener {
+        return DirectionStep::FlyoutOpener;
+    }
+    DirectionStep::Spatial
+}
+
+/// `isRemoteActivationTarget`: what a remote's Enter activates
+/// directly instead of clicking through. An area slider is selected
+/// and let go like a range input.
+pub fn is_remote_activation_target(
+    is_html_element: bool,
+    is_body: bool,
+    visible: bool,
+    is_area_slider: bool,
+    input_type: Option<&str>,
+) -> bool {
+    !is_html_element
+        || is_body
+        || !visible
+        || is_area_slider
+        || matches!(input_type, Some("checkbox") | Some("radio") | Some("range"))
+}
+
+/// Activating a range input or area slider selects it, or lets it go
+/// when it is already selected. Returns the new selected state, or
+/// `None` when the element is neither.
+pub fn toggled_range_active(is_range_or_area_slider: bool, currently_active: bool) -> Option<bool> {
+    is_range_or_area_slider.then_some(!currently_active)
+}
+
+/// Back lets go of a selected range or area slider before it closes
+/// anything: true when there was one to deactivate.
+pub fn deactivates_active_range(is_html_element: bool, has_active_attribute: bool) -> bool {
+    is_html_element && has_active_attribute
+}
+
+/// Whether a disabled element is skipped as a focus stop. A group's
+/// `aria-disabled` items keep the focus arrow keys gave them, such as
+/// locked emotes; a truly disabled element never takes focus.
+pub fn skipped_as_disabled(disabled: bool, aria_disabled: bool, in_arrow_key_group: bool) -> bool {
+    disabled || (aria_disabled && !in_arrow_key_group)
+}
+
+/// `getArrowKeyGroupRect`: what shows of the group whose arrow keys
+/// lead to the element. Its other items are no stops, so the one that
+/// is stands for the whole group, clipped to the visible area.
+pub fn arrow_key_group_rect(group: &Rect, visible_area: &Rect) -> Option<Rect> {
+    if !rects_overlap(group, visible_area) {
+        return None;
+    }
+    Some(Rect {
+        left: group.left.max(visible_area.left),
+        top: group.top.max(visible_area.top),
+        right: group.right.min(visible_area.right),
+        bottom: group.bottom.min(visible_area.bottom),
+    })
+}
+
+/// Whether a calendar grid key leaves the days instead of moving in
+/// the month: at the ends, up and down move on to the buttons around
+/// the days for input without Tab. With Tab, the month turns instead.
+pub fn calendar_key_leaves_days(
+    direction: GamepadAction,
+    moves_without_tab: bool,
+    next_month_differs: bool,
+    next_out_of_range: bool,
+) -> bool {
+    (direction == GamepadAction::Up || direction == GamepadAction::Down)
+        && moves_without_tab
+        && (next_month_differs || next_out_of_range)
+}
+
+/// Where a stats chart key lands: past either end, input without Tab
+/// leaves the chart; otherwise the focus clamps to the end point.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StatsPointKey {
+    LeaveChart,
+    FocusPoint(i64),
+}
+
+pub fn stats_point_key(target: i64, last: i64, moves_without_tab: bool) -> StatsPointKey {
+    if (target < 0 || target > last) && moves_without_tab {
+        StatsPointKey::LeaveChart
+    } else {
+        StatsPointKey::FocusPoint(target.clamp(0, last))
+    }
+}
+
+/// The color area's step for an arrow key, or `None` when the key is
+/// a TV remote moving past the unselected area. Remotes have no Shift
+/// key, so with it a keyboard still takes the larger steps; the
+/// synthetic key a selected area receives is untrusted and moves it.
+pub fn saturation_value_step(is_trusted: bool, shift_key: bool, television: bool) -> Option<f64> {
+    if is_trusted && !shift_key && television {
+        None
+    } else if shift_key {
+        Some(10.0)
+    } else {
+        Some(1.0)
+    }
+}
+
+/// `adjustSaturationValue`'s next saturation and value, each clamped
+/// to 0..=100. Left/right move saturation, up/down the value.
+pub fn adjusted_saturation_value(
+    saturation: f64,
+    value: f64,
+    direction: GamepadAction,
+    step: f64,
+) -> (f64, f64) {
+    let clamp = |number: f64| number.clamp(0.0, 100.0);
+    match direction {
+        GamepadAction::Left => (clamp(saturation - step), value),
+        GamepadAction::Right => (clamp(saturation + step), value),
+        GamepadAction::Up => (saturation, clamp(value + step)),
+        GamepadAction::Down => (saturation, clamp(value - step)),
+        _ => (saturation, value),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -921,6 +1275,374 @@ mod tests {
         assert_eq!(
             adjusted_range_value(10.0, 20.0, 0.0, f64::NAN, GamepadAction::Right),
             10.1
+        );
+    }
+
+    #[test]
+    fn flyout_leaves_toward_its_opener_only() {
+        // Fly-out right of its menu: left returns, right stays inside.
+        let focused = rect(300.0, 100.0, 420.0, 130.0);
+        let opener = rect(100.0, 100.0, 280.0, 130.0);
+        assert!(flyout_opener_available(
+            GamepadAction::Left,
+            true,
+            "fixed",
+            &focused,
+            Some(&opener)
+        ));
+        assert!(!flyout_opener_available(
+            GamepadAction::Right,
+            true,
+            "fixed",
+            &focused,
+            Some(&opener)
+        ));
+        // Vertical directions never leave through the opener.
+        assert!(!flyout_opener_available(
+            GamepadAction::Up,
+            true,
+            "fixed",
+            &focused,
+            Some(&opener)
+        ));
+        // A fly-out covering part of its menu: centers tell the side.
+        let covering = rect(200.0, 100.0, 420.0, 130.0);
+        assert!(flyout_opener_available(
+            GamepadAction::Left,
+            true,
+            "fixed",
+            &covering,
+            Some(&opener)
+        ));
+        // Inline narrow submenu is one menu: no hand-back, no positioning,
+        // and its navigation root is the parent menu.
+        assert!(!flyout_opener_available(
+            GamepadAction::Left,
+            true,
+            "static",
+            &focused,
+            Some(&opener)
+        ));
+        assert!(is_inline_menu("static") && !should_position_submenu("static"));
+        assert!(should_position_submenu("fixed"));
+        assert!(navigation_root_is_parent_menu(true, "static"));
+        assert!(!navigation_root_is_parent_menu(true, "fixed"));
+        assert!(!navigation_root_is_parent_menu(false, "static"));
+        // No nested menu or no opener entry: spatial movement decides.
+        assert!(!flyout_opener_available(
+            GamepadAction::Left,
+            false,
+            "fixed",
+            &focused,
+            Some(&opener)
+        ));
+        assert!(!flyout_opener_available(
+            GamepadAction::Left,
+            true,
+            "fixed",
+            &focused,
+            None
+        ));
+    }
+
+    #[test]
+    fn submenu_entry_click_detail_zero_enters() {
+        // Own action runs for keys, gamepads, and mouse alike.
+        assert_eq!(submenu_click(true, None, 0), SubmenuClick::Run);
+        assert_eq!(submenu_click(true, Some("mouse"), 1), SubmenuClick::Run);
+        // Touch and pen open the submenu instead of running.
+        assert_eq!(
+            submenu_click(true, Some("touch"), 1),
+            SubmenuClick::FocusOpener
+        );
+        assert_eq!(
+            submenu_click(true, Some("pen"), 1),
+            SubmenuClick::FocusOpener
+        );
+        // No own action: detail 0 (keys, gamepads) moves in, a counted
+        // pointer click only focuses the opener.
+        assert_eq!(submenu_click(false, None, 0), SubmenuClick::FocusSubmenu);
+        assert_eq!(
+            submenu_click(false, Some("mouse"), 1),
+            SubmenuClick::FocusOpener
+        );
+        assert_eq!(
+            submenu_first_target(true, true),
+            SubmenuFirstTarget::NearAnchor
+        );
+        assert_eq!(
+            submenu_first_target(false, true),
+            SubmenuFirstTarget::FirstEnabled
+        );
+        assert_eq!(submenu_first_target(false, false), SubmenuFirstTarget::None);
+    }
+
+    #[test]
+    fn submenu_keys_follow_side_for_television() {
+        use FlyoutSide::*;
+        // Plain LTR: right enters, left leaves.
+        assert_eq!(
+            submenu_key(
+                GamepadAction::Right,
+                false,
+                false,
+                Unknown,
+                false,
+                true,
+                true
+            ),
+            SubmenuKey::EnterSubmenu
+        );
+        assert_eq!(
+            submenu_key(
+                GamepadAction::Left,
+                false,
+                false,
+                Unknown,
+                true,
+                true,
+                false
+            ),
+            SubmenuKey::LeaveToOpener
+        );
+        // RTL mirrors both.
+        assert_eq!(
+            submenu_key(GamepadAction::Left, true, false, Unknown, false, true, true),
+            SubmenuKey::EnterSubmenu
+        );
+        assert_eq!(
+            submenu_key(
+                GamepadAction::Right,
+                true,
+                false,
+                Unknown,
+                true,
+                true,
+                false
+            ),
+            SubmenuKey::LeaveToOpener
+        );
+        // Television follows the fly-out's physical side, even in RTL:
+        // opened to the end (right), right enters and left leaves.
+        assert_eq!(
+            submenu_key(GamepadAction::Right, true, true, OpenEnd, false, true, true),
+            SubmenuKey::EnterSubmenu
+        );
+        assert_eq!(
+            submenu_key(GamepadAction::Left, true, true, OpenEnd, true, true, false),
+            SubmenuKey::LeaveToOpener
+        );
+        assert_eq!(
+            submenu_key(
+                GamepadAction::Left,
+                false,
+                true,
+                OpenStart,
+                false,
+                true,
+                true
+            ),
+            SubmenuKey::EnterSubmenu
+        );
+        // Television with no known side falls back to text direction.
+        assert_eq!(
+            submenu_key(GamepadAction::Left, true, true, Unknown, false, true, true),
+            SubmenuKey::EnterSubmenu
+        );
+        // Vertical keys and entries without a submenu are not submenu keys.
+        assert_eq!(
+            submenu_key(GamepadAction::Down, false, false, Unknown, true, true, true),
+            SubmenuKey::None
+        );
+        assert_eq!(
+            submenu_key(
+                GamepadAction::Right,
+                false,
+                false,
+                Unknown,
+                false,
+                true,
+                false
+            ),
+            SubmenuKey::None
+        );
+    }
+
+    #[test]
+    fn direction_precedence_never_double_handles() {
+        let base = DirectionContext::default();
+        // Selected area slider wins over group and fly-out; holding the
+        // direction is Shift, a fresh press is not.
+        let area = DirectionContext {
+            area_slider_active: true,
+            in_arrow_key_group: true,
+            flyout_opener: true,
+            ..base
+        };
+        assert_eq!(
+            direction_step(&area),
+            DirectionStep::AreaSlider { shift_key: false }
+        );
+        assert_eq!(
+            direction_step(&DirectionContext {
+                repeat: true,
+                ..area
+            }),
+            DirectionStep::AreaSlider { shift_key: true }
+        );
+        // Scrolled away, the slider lets go instead of changing.
+        assert_eq!(
+            direction_step(&DirectionContext {
+                focus_scrolled_away: true,
+                ..area
+            }),
+            DirectionStep::FlyoutOpener
+        );
+        // Group before fly-out; unused group key falls through once.
+        let group = DirectionContext {
+            in_arrow_key_group: true,
+            flyout_opener: true,
+            ..base
+        };
+        assert_eq!(direction_step(&group), DirectionStep::ArrowKeyGroup);
+        assert_eq!(
+            direction_step(&DirectionContext {
+                group_key_unused: true,
+                ..group
+            }),
+            DirectionStep::FlyoutOpener
+        );
+        // A remote's own key already reached the group: never re-sent,
+        // so the fly-out (or spatial) is next, even on repeat.
+        assert_eq!(
+            direction_step(&DirectionContext {
+                remote: true,
+                repeat: true,
+                ..group
+            }),
+            DirectionStep::FlyoutOpener
+        );
+        // Repeat does not gate leaving a fly-out.
+        assert_eq!(
+            direction_step(&DirectionContext {
+                repeat: true,
+                flyout_opener: true,
+                ..base
+            }),
+            DirectionStep::FlyoutOpener
+        );
+        assert_eq!(direction_step(&base), DirectionStep::Spatial);
+        // The dispatched key stops at its boundary either way.
+        let dispatch = arrow_key_dispatch(GamepadAction::Left, true);
+        assert_eq!(dispatch.key, "ArrowLeft");
+        assert!(dispatch.shift_key && dispatch.stop_at_boundary);
+    }
+
+    #[test]
+    fn area_slider_activation_and_disabled_group_items() {
+        assert!(is_remote_activation_target(true, false, true, true, None));
+        assert!(is_remote_activation_target(
+            true,
+            false,
+            true,
+            false,
+            Some("range")
+        ));
+        assert!(!is_remote_activation_target(
+            true,
+            false,
+            true,
+            false,
+            Some("text")
+        ));
+        assert_eq!(toggled_range_active(true, false), Some(true));
+        assert_eq!(toggled_range_active(true, true), Some(false));
+        assert_eq!(toggled_range_active(false, false), None);
+        assert!(deactivates_active_range(true, true));
+        assert!(!deactivates_active_range(true, false));
+        // Locked emotes keep arrow-key focus; disabled never does.
+        assert!(!skipped_as_disabled(false, true, true));
+        assert!(skipped_as_disabled(false, true, false));
+        assert!(skipped_as_disabled(true, false, true));
+        // The group stands for its one stop, clipped to what shows.
+        let group = rect(0.0, 0.0, 400.0, 300.0);
+        let area = rect(100.0, 50.0, 500.0, 200.0);
+        assert_eq!(
+            arrow_key_group_rect(&group, &area),
+            Some(rect(100.0, 50.0, 400.0, 200.0))
+        );
+        assert_eq!(
+            arrow_key_group_rect(&group, &rect(500.0, 0.0, 600.0, 100.0)),
+            None
+        );
+    }
+
+    #[test]
+    fn arrow_groups_leave_at_their_ends_without_tab() {
+        // Calendar: up/down past the month leave only without Tab.
+        assert!(calendar_key_leaves_days(
+            GamepadAction::Up,
+            true,
+            true,
+            false
+        ));
+        assert!(calendar_key_leaves_days(
+            GamepadAction::Down,
+            true,
+            false,
+            true
+        ));
+        assert!(!calendar_key_leaves_days(
+            GamepadAction::Up,
+            false,
+            true,
+            false
+        ));
+        assert!(!calendar_key_leaves_days(
+            GamepadAction::Left,
+            true,
+            true,
+            true
+        ));
+        assert!(!calendar_key_leaves_days(
+            GamepadAction::Down,
+            true,
+            false,
+            false
+        ));
+        // Stats chart: past either end leaves, otherwise clamps.
+        assert_eq!(stats_point_key(-1, 9, true), StatsPointKey::LeaveChart);
+        assert_eq!(stats_point_key(10, 9, true), StatsPointKey::LeaveChart);
+        assert_eq!(stats_point_key(-1, 9, false), StatsPointKey::FocusPoint(0));
+        assert_eq!(stats_point_key(10, 9, false), StatsPointKey::FocusPoint(9));
+        assert_eq!(stats_point_key(4, 9, true), StatsPointKey::FocusPoint(4));
+    }
+
+    #[test]
+    fn color_area_moves_only_once_selected() {
+        // A trusted remote arrow passes the unselected area by.
+        assert_eq!(saturation_value_step(true, false, true), None);
+        // Shift still means a keyboard's larger steps on television.
+        assert_eq!(saturation_value_step(true, true, true), Some(10.0));
+        // The synthetic key for a selected area is untrusted and moves.
+        assert_eq!(saturation_value_step(false, false, true), Some(1.0));
+        assert_eq!(saturation_value_step(false, true, true), Some(10.0));
+        assert_eq!(saturation_value_step(true, false, false), Some(1.0));
+        assert_eq!(
+            adjusted_saturation_value(50.0, 50.0, GamepadAction::Right, 1.0),
+            (51.0, 50.0)
+        );
+        assert_eq!(
+            adjusted_saturation_value(50.0, 50.0, GamepadAction::Down, 10.0),
+            (50.0, 40.0)
+        );
+        assert_eq!(
+            adjusted_saturation_value(99.0, 1.0, GamepadAction::Right, 10.0),
+            (100.0, 1.0)
+        );
+        assert_eq!(
+            adjusted_saturation_value(0.0, 100.0, GamepadAction::Up, 1.0),
+            (0.0, 100.0)
         );
     }
 }

@@ -112,6 +112,7 @@ pub static DEFAULT_SETTINGS: &[(&str, SettingValue)] = &[
     ("defaultQuality", SettingValue::String("1080")),
     ("meteredNetworkQualityLimit", SettingValue::String("none")),
     ("defaultSkipInterval", SettingValue::Number(5.0)),
+    ("defaultRewindInterval", SettingValue::Number(5.0)),
     ("videoVolumeInterval", SettingValue::Number(5.0)),
     ("rewindOnResume", SettingValue::Number(0.0)),
     ("rewindOnResumeMinimumPause", SettingValue::Number(0.0)),
@@ -288,6 +289,7 @@ pub static DEFAULT_SETTINGS: &[(&str, SettingValue)] = &[
     ("hideSubscribedInUpNext", SettingValue::Bool(false)),
     ("hideSavedInUpNext", SettingValue::String("off")),
     ("searchMinimumViews", SettingValue::Number(0.0)),
+    ("recommendationMinimumViews", SettingValue::Number(0.0)),
     ("hideUploader", SettingValue::Bool(false)),
     ("unsubscriptionPopupStatus", SettingValue::Bool(false)),
     ("hideLabelsSideBar", SettingValue::Bool(false)),
@@ -644,7 +646,7 @@ mod tests {
     #[test]
     fn main_variant_matches_the_javascript_defaults() {
         let settings = create_default_settings(true, true);
-        assert_eq!(settings.len(), 558);
+        assert_eq!(settings.len(), 560);
         for (index, (key, _)) in settings.iter().enumerate() {
             assert!(
                 !settings[..index].iter().any(|(id, _)| id == key),
@@ -663,6 +665,14 @@ mod tests {
         assert_eq!(
             get(&settings, "autoPictureInPictureTriggers"),
             SettingValue::List(&[])
+        );
+        assert_eq!(
+            get(&settings, "defaultSkipInterval"),
+            SettingValue::Number(5.0)
+        );
+        assert_eq!(
+            get(&settings, "defaultRewindInterval"),
+            SettingValue::Number(5.0)
         );
         assert_eq!(
             get(&settings, "recommendationExploration"),

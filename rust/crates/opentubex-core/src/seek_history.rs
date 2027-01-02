@@ -3,6 +3,8 @@
 //! The caller owns reactivity (Vue `shallowReactive`) and passes `now` in
 //! milliseconds since the epoch; [`SeekHistories`] is the session store.
 
+use crate::external_media_history::get_external_media_history_id;
+
 /// The places a viewer jumped away from in a video, so that a misclicked
 /// seek never loses their position. Like an editor's jump list, stepping
 /// back and forward walks the entries, and a new jump keeps the newer
@@ -67,8 +69,56 @@ impl SeekHistories {
         }
     }
 
+    /// Forgets the histories of the given keys, leaving the others alone.
+    pub fn forget<'a>(&mut self, keys: impl IntoIterator<Item = &'a str>) {
+        let keys: Vec<&str> = keys.into_iter().collect();
+        self.histories
+            .retain(|(stored, _)| !keys.contains(&stored.as_str()));
+    }
+
     pub fn clear(&mut self) {
         self.histories.clear();
+    }
+
+    /// Videos that leave the watch history take the places that the viewer
+    /// left in them along; clearing it forgets every seek history.
+    pub fn apply_watch_history_removal(&mut self, removal: WatchHistoryRemoval<'_>) {
+        match removal {
+            WatchHistoryRemoval::One(key) => self.forget([key]),
+            WatchHistoryRemoval::Many(keys) | WatchHistoryRemoval::SyncDeletions(keys) => {
+                self.forget(keys.iter().copied());
+            }
+            WatchHistoryRemoval::ClearAll => self.clear(),
+        }
+    }
+}
+
+/// The key a video's seek history is stored under: its ID in the watch
+/// history, so external media is keyed by its normalized address and a
+/// watch-history removal forgets it too.
+pub fn seek_history_key(media_key: &str) -> String {
+    get_external_media_history_id(media_key).unwrap_or_else(|| media_key.to_owned())
+}
+
+/// A way videos leave the watch history, each forgetting seek histories.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WatchHistoryRemoval<'a> {
+    One(&'a str),
+    Many(&'a [&'a str]),
+    SyncDeletions(&'a [&'a str]),
+    ClearAll,
+}
+
+/// Whether forgetting ends the jump in progress: only the forgotten
+/// video's own jump ends, another video's jump carries on. Clearing ends
+/// any jump.
+pub fn removal_ends_jump(removal: WatchHistoryRemoval<'_>, jump_key: Option<&str>) -> bool {
+    match removal {
+        WatchHistoryRemoval::ClearAll => jump_key.is_some(),
+        WatchHistoryRemoval::One(key) => jump_key == Some(key),
+        WatchHistoryRemoval::Many(keys) | WatchHistoryRemoval::SyncDeletions(keys) => {
+            jump_key.is_some_and(|jump| keys.contains(&jump))
+        }
     }
 }
 
@@ -244,5 +294,79 @@ mod tests {
 
         histories.set("video-50", SeekHistory::default());
         assert_eq!(histories.get("video-50"), SeekHistory::default());
+    }
+
+    fn stocked() -> SeekHistories {
+        let mut histories = SeekHistories::new();
+        for (key, from) in [("one", 10.0), ("two", 20.0), ("three", 30.0)] {
+            let history = record_seek_history_jump(&SeekHistory::default(), from, 0);
+            histories.set(key, history);
+        }
+        histories
+    }
+
+    #[test]
+    fn forgetting_one_video_leaves_the_others() {
+        let mut histories = stocked();
+        histories.forget(["one"]);
+        assert_eq!(histories.get("one"), SeekHistory::default());
+        assert_eq!(positions(&histories.get("two")), [20.0]);
+        assert_eq!(positions(&histories.get("three")), [30.0]);
+
+        // Forgetting a key that was never stored changes nothing.
+        histories.forget(["missing"]);
+        assert_eq!(positions(&histories.get("two")), [20.0]);
+    }
+
+    #[test]
+    fn watch_history_removals_forget_their_seek_histories() {
+        let mut histories = stocked();
+        histories.apply_watch_history_removal(WatchHistoryRemoval::One("one"));
+        assert_eq!(histories.get("one"), SeekHistory::default());
+        assert_eq!(positions(&histories.get("two")), [20.0]);
+
+        histories.apply_watch_history_removal(WatchHistoryRemoval::Many(&["two"]));
+        assert_eq!(histories.get("two"), SeekHistory::default());
+
+        histories.apply_watch_history_removal(WatchHistoryRemoval::SyncDeletions(&["three"]));
+        assert_eq!(histories.get("three"), SeekHistory::default());
+
+        let mut histories = stocked();
+        histories.apply_watch_history_removal(WatchHistoryRemoval::ClearAll);
+        for key in ["one", "two", "three"] {
+            assert_eq!(histories.get(key), SeekHistory::default());
+        }
+    }
+
+    #[test]
+    fn external_media_is_keyed_by_its_watch_history_id() {
+        let key = seek_history_key("HTTPS://Example.COM/watch?v=1");
+        assert_eq!(key, "https://example.com/watch?v=1");
+        assert_eq!(seek_history_key("dQw4w9WgXcQ"), "dQw4w9WgXcQ");
+
+        let mut histories = SeekHistories::new();
+        let history = record_seek_history_jump(&SeekHistory::default(), 42.0, 0);
+        histories.set(&key, history);
+        // The watch history removes it under the same normalized ID.
+        histories.apply_watch_history_removal(WatchHistoryRemoval::One(&key));
+        assert_eq!(histories.get(&key), SeekHistory::default());
+    }
+
+    #[test]
+    fn only_the_forgotten_videos_jump_ends() {
+        let jump = Some("two");
+        assert!(!removal_ends_jump(WatchHistoryRemoval::One("one"), jump));
+        assert!(removal_ends_jump(WatchHistoryRemoval::One("two"), jump));
+        assert!(!removal_ends_jump(
+            WatchHistoryRemoval::Many(&["one", "three"]),
+            jump
+        ));
+        assert!(removal_ends_jump(
+            WatchHistoryRemoval::SyncDeletions(&["two"]),
+            jump
+        ));
+        assert!(removal_ends_jump(WatchHistoryRemoval::ClearAll, jump));
+        assert!(!removal_ends_jump(WatchHistoryRemoval::ClearAll, None));
+        assert!(!removal_ends_jump(WatchHistoryRemoval::One("one"), None));
     }
 }

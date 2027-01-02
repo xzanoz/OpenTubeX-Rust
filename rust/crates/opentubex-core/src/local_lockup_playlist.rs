@@ -88,7 +88,7 @@ pub fn parse_lockup_playlist(
     let playlist_id = lockup.content_id.as_deref().filter(|id| !id.is_empty())?;
     // Filter out mixes without playlist pages (we don't
     // support watch page-only mixes).
-    if playlist_id.starts_with("RD") && !playlist_id.starts_with("RDCL") {
+    if crate::playlist::is_endless_mix(playlist_id) {
         return None;
     }
 

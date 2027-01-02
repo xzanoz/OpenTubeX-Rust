@@ -102,6 +102,19 @@ pub fn can_load_more(has_unloaded: bool, continuation_failed: bool) -> bool {
     has_unloaded && !continuation_failed
 }
 
+/// Until the last page loads, the loaded videos are not the whole
+/// playlist. A mix has no last page to sort or reverse from, so those
+/// orders cover its loaded videos and never load more.
+pub fn can_load_more_playlist_videos(
+    has_unloaded: bool,
+    continuation_failed: bool,
+    is_mix: bool,
+    reverse: bool,
+    sort_is_custom: bool,
+) -> bool {
+    can_load_more(has_unloaded, continuation_failed) && !(is_mix && (reverse || !sort_is_custom))
+}
+
 /// While later pages can still load, do not select or wrap to the
 /// next video from the end, from outside the list, or under a
 /// non-custom sort (a later page may reorder the neighbors).
@@ -114,9 +127,44 @@ pub fn is_waiting_for_next_video(
     can_load_more && (is_last || is_not_item || !sort_is_custom)
 }
 
+/// As [`is_waiting_for_next_video`], except that YouTube generates a
+/// mix anew each time, which can leave the current video out: its
+/// absence never waits for a later page.
+pub fn is_waiting_for_next_video_in_mix(
+    can_load_more: bool,
+    is_last: bool,
+    is_not_item: bool,
+    sort_is_custom: bool,
+    is_mix: bool,
+) -> bool {
+    can_load_more && (is_last || (is_not_item && !is_mix) || !sort_is_custom)
+}
+
 /// The current video may still be on an unloaded page.
 pub fn current_video_may_be_unloaded(has_unloaded: bool, is_not_item: bool) -> bool {
     has_unloaded && is_not_item
+}
+
+/// As [`current_video_may_be_unloaded`], except a mix regenerated
+/// without the current video does not hold it on an unloaded page.
+pub fn current_video_may_be_unloaded_in_mix(
+    has_unloaded: bool,
+    is_not_item: bool,
+    is_mix: bool,
+) -> bool {
+    has_unloaded && is_not_item && !is_mix
+}
+
+/// Finding the current video by its playlist item index: a found
+/// index stands, and so does a miss while later pages may hold it,
+/// except in a mix, where a miss falls through to the video-id
+/// search. `None` means fall through.
+pub fn exact_index_result(index: i64, has_unloaded: bool, is_mix: bool) -> Option<i64> {
+    if index != -1 || (has_unloaded && !is_mix) {
+        Some(index)
+    } else {
+        None
+    }
 }
 
 /// Whether another playlist page is needed now.
@@ -131,19 +179,30 @@ pub struct NeedsMoreInputs {
     pub requested_count: i64,
     pub current_index_zero_based: i64,
     pub loop_enabled: bool,
+    /// An endless mix (`RD…`, not `RDCL…`); see
+    /// `crate::playlist::is_endless_mix`.
+    pub is_mix: bool,
+    /// Index in the playlist items, which the mix preload distance
+    /// measures from.
+    pub index_in_items: i64,
 }
 
 pub fn needs_more_playlist_videos(inputs: NeedsMoreInputs) -> bool {
     if !inputs.can_load_more {
         return false;
     }
+    if inputs.panel_near_end || inputs.loaded < inputs.requested_count {
+        return true;
+    }
+    if inputs.is_mix {
+        // A mix never ends, so reverse, shuffle, and sort cover the
+        // loaded videos; sequential playback alone pages ahead.
+        return inputs.index_in_items >= inputs.loaded - PLAYLIST_PRELOAD_DISTANCE;
+    }
     // Reversed playback starts at the end, shuffle picks from the
     // whole playlist, and a sorted remote playlist needs every
     // page to order its videos accurately.
-    if inputs.reverse || inputs.shuffle || inputs.panel_near_end || !inputs.sort_is_custom {
-        return true;
-    }
-    if inputs.loaded < inputs.requested_count {
+    if inputs.reverse || inputs.shuffle || !inputs.sort_is_custom {
         return true;
     }
     // -1: the current video is on a later page. Loop steps back
@@ -308,6 +367,90 @@ mod tests {
             can_load_more: false,
             shuffle: true,
             ..base
+        }));
+    }
+
+    #[test]
+    fn endless_mix_watch_guards() {
+        // Reverse and sort never load a mix; plain order still can.
+        assert!(!can_load_more_playlist_videos(
+            true, false, true, true, true
+        ));
+        assert!(!can_load_more_playlist_videos(
+            true, false, true, false, false
+        ));
+        assert!(can_load_more_playlist_videos(
+            true, false, true, false, true
+        ));
+        assert!(can_load_more_playlist_videos(
+            true, false, false, true, false
+        ));
+        assert!(!can_load_more_playlist_videos(
+            true, true, false, false, true
+        ));
+        // A current video absent from a regenerated mix is not
+        // waiting on an unloaded page.
+        assert!(!is_waiting_for_next_video_in_mix(
+            true, false, true, true, true
+        ));
+        assert!(is_waiting_for_next_video_in_mix(
+            true, false, true, true, false
+        ));
+        assert!(is_waiting_for_next_video_in_mix(
+            true, true, false, true, true
+        ));
+        assert!(!current_video_may_be_unloaded_in_mix(true, true, true));
+        assert!(current_video_may_be_unloaded_in_mix(true, true, false));
+        assert_eq!(exact_index_result(-1, true, true), None);
+        assert_eq!(exact_index_result(-1, true, false), Some(-1));
+        assert_eq!(exact_index_result(3, true, true), Some(3));
+        assert_eq!(exact_index_result(-1, false, false), None);
+    }
+
+    #[test]
+    fn endless_mix_preloads_only_near_the_loaded_end() {
+        let mix = NeedsMoreInputs {
+            can_load_more: true,
+            sort_is_custom: true,
+            loaded: 100,
+            requested_count: 100,
+            current_index_zero_based: 10,
+            is_mix: true,
+            index_in_items: 10,
+            ..Default::default()
+        };
+        // Shuffle and reverse do not page a mix in the background.
+        assert!(!needs_more_playlist_videos(NeedsMoreInputs {
+            shuffle: true,
+            ..mix
+        }));
+        assert!(!needs_more_playlist_videos(NeedsMoreInputs {
+            reverse: true,
+            ..mix
+        }));
+        assert!(!needs_more_playlist_videos(NeedsMoreInputs {
+            sort_is_custom: false,
+            ..mix
+        }));
+        // Sequential playback pages ahead within the preload distance.
+        assert!(needs_more_playlist_videos(NeedsMoreInputs {
+            index_in_items: 50,
+            ..mix
+        }));
+        // Panel near its end and a short loaded list still page.
+        assert!(needs_more_playlist_videos(NeedsMoreInputs {
+            panel_near_end: true,
+            ..mix
+        }));
+        assert!(needs_more_playlist_videos(NeedsMoreInputs {
+            loaded: 90,
+            ..mix
+        }));
+        // No unloaded pages, no load, whatever the mode.
+        assert!(!needs_more_playlist_videos(NeedsMoreInputs {
+            can_load_more: false,
+            panel_near_end: true,
+            ..mix
         }));
     }
 

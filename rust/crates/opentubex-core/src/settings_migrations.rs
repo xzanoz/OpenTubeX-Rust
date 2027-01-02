@@ -2,7 +2,8 @@
 //! `src/renderer/helpers/settings-migrations.js`.
 //!
 //! Caller boundary: reading, persisting, and retrying settings stay
-//! with the caller; this only decides the migrated sync server URL.
+//! with the caller; this decides the migrated sync server URL and
+//! the pure skip-interval rules split out with the rewind interval.
 //! The unit tests below mirror the `migrateSyncServerUrl` case of
 //! `tests/unit/settings-migrations.test.mjs`.
 //!
@@ -122,6 +123,59 @@ pub fn migrate_sync_server_url(value: Option<&str>) -> Option<&str> {
     }
 }
 
+/// Bounds of the Fast-Forward and Rewind Interval sliders, in seconds.
+pub const SKIP_INTERVAL_MIN: f64 = 1.0;
+pub const SKIP_INTERVAL_MAX: f64 = 70.0;
+pub const SKIP_INTERVAL_DEFAULT: f64 = 5.0;
+
+/// Whether an imported or synced skip interval is one the sliders
+/// could have saved. Anything else is rejected on import instead of
+/// stored.
+pub fn is_valid_skip_interval(value: f64) -> bool {
+    value.is_finite() && (SKIP_INTERVAL_MIN..=SKIP_INTERVAL_MAX).contains(&value)
+}
+
+/// A saved skip interval as the player uses it: clamped to the
+/// slider bounds, the default for a value that is not a finite
+/// number. Mirrors `settingNumber(state.defaultSkipInterval, 1, 70, 5)`
+/// and applies the same bounds to the rewind interval.
+pub fn skip_interval(value: f64) -> f64 {
+    if value.is_finite() {
+        value.clamp(SKIP_INTERVAL_MIN, SKIP_INTERVAL_MAX)
+    } else {
+        SKIP_INTERVAL_DEFAULT
+    }
+}
+
+/// How far one skip of a key, the mouse wheel or a double tap goes,
+/// in seconds, negative when rewinding. Port of `getSkipDistance` in
+/// `useSeeking.js`: the interval is chosen per direction, and
+/// multiplied by the playback rate only while
+/// `seekIntervalMultiplyByPlaybackRate` is on. A direction of zero
+/// goes nowhere; a non-finite rate counts as normal speed.
+pub fn skip_distance(
+    direction: f64,
+    skip_interval_seconds: f64,
+    rewind_interval_seconds: f64,
+    multiply_by_playback_rate: bool,
+    playback_rate: f64,
+) -> f64 {
+    if !direction.is_finite() || direction == 0.0 {
+        return 0.0;
+    }
+    let interval = if direction < 0.0 {
+        skip_interval(rewind_interval_seconds)
+    } else {
+        skip_interval(skip_interval_seconds)
+    };
+    let rate = if multiply_by_playback_rate && playback_rate.is_finite() {
+        playback_rate
+    } else {
+        1.0
+    };
+    direction.signum() * interval * rate
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -180,6 +234,32 @@ mod tests {
             "not a url",
         ] {
             assert_eq!(migrate_sync_server_url(Some(value)), Some(value), "{value}");
+        }
+    }
+
+    #[test]
+    fn skip_distance_uses_the_interval_of_its_direction() {
+        // Fast-forward 10s, rewind 20s, as in seek-osd.test.mjs.
+        assert_eq!(skip_distance(1.0, 10.0, 20.0, false, 2.0), 10.0);
+        assert_eq!(skip_distance(-1.0, 10.0, 20.0, false, 2.0), -20.0);
+        // Multiply by playback rate only while the setting is on.
+        assert_eq!(skip_distance(1.0, 10.0, 20.0, true, 2.0), 20.0);
+        assert_eq!(skip_distance(-1.0, 10.0, 20.0, true, 0.5), -10.0);
+        assert_eq!(skip_distance(1.0, 10.0, 20.0, true, f64::NAN), 10.0);
+        assert_eq!(skip_distance(0.0, 10.0, 20.0, true, 2.0), 0.0);
+        // Out-of-slider values clamp, non-numbers fall back to 5.
+        assert_eq!(skip_distance(1.0, 500.0, 20.0, false, 1.0), 70.0);
+        assert_eq!(skip_distance(-1.0, 10.0, 0.0, false, 1.0), -1.0);
+        assert_eq!(skip_distance(-1.0, 10.0, f64::NAN, false, 1.0), -5.0);
+    }
+
+    #[test]
+    fn imported_skip_intervals_must_fit_the_slider() {
+        for value in [1.0, 5.0, 70.0] {
+            assert!(is_valid_skip_interval(value), "{value}");
+        }
+        for value in [0.0, 0.5, 70.5, -5.0, f64::NAN, f64::INFINITY] {
+            assert!(!is_valid_skip_interval(value), "{value}");
         }
     }
 }

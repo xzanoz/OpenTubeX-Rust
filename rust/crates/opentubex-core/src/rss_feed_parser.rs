@@ -30,6 +30,302 @@ pub fn compare_feed_items(a_published: Option<f64>, b_published: Option<f64>) ->
     b_published.unwrap_or(f64::NEG_INFINITY) - a_published.unwrap_or(f64::NEG_INFINITY)
 }
 
+/// Time zone names that feeds use although `Date.parse` only knows the
+/// North American ones, without those that name several zones, such as
+/// BST and IST. Offsets are minutes east of UTC.
+const TIME_ZONE_OFFSETS: [(&str, i64); 20] = [
+    ("WET", 0),
+    ("WEST", 60),
+    ("CET", 60),
+    ("MET", 60),
+    ("CEST", 120),
+    ("MEST", 120),
+    ("EET", 120),
+    ("SAST", 120),
+    ("EEST", 180),
+    ("MSK", 180),
+    ("HKT", 480),
+    ("AWST", 480),
+    ("JST", 540),
+    ("KST", 540),
+    ("ACST", 570),
+    ("AEST", 600),
+    ("ACDT", 630),
+    ("AEDT", 660),
+    ("NZST", 720),
+    ("NZDT", 780),
+];
+
+/// The zone names `Date.parse` itself knows, which the original reaches
+/// before it ever consults the table above.
+const DATE_PARSE_ZONE_OFFSETS: [(&str, i64); 11] = [
+    ("EST", -300),
+    ("EDT", -240),
+    ("CST", -360),
+    ("CDT", -300),
+    ("MST", -420),
+    ("MDT", -360),
+    ("PST", -480),
+    ("PDT", -420),
+    ("GMT", 0),
+    ("UTC", 0),
+    ("UT", 0),
+];
+
+fn zone_offset_minutes(name: &str) -> Option<i64> {
+    TIME_ZONE_OFFSETS
+        .iter()
+        .chain(&DATE_PARSE_ZONE_OFFSETS)
+        .find(|(zone, _)| zone.eq_ignore_ascii_case(name))
+        .map(|(_, offset)| *offset)
+}
+
+/// A numeric zone offset such as `+0100`, `+01:00`, or `+01`, in
+/// minutes east of UTC.
+fn numeric_offset_minutes(text: &str) -> Option<i64> {
+    let (sign, digits) = match text.strip_prefix('+') {
+        Some(digits) => (1, digits),
+        None => (-1, text.strip_prefix('-')?),
+    };
+    let digits: String = digits.chars().filter(|c| *c != ':').collect();
+    if digits.is_empty() || digits.len() > 4 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let padded = format!("{digits:0<4}");
+    let hours: i64 = padded[..2].parse().ok()?;
+    let minutes: i64 = padded[2..].parse().ok()?;
+    if hours > 14 || minutes > 59 || (hours == 14 && minutes != 0) {
+        return None;
+    }
+    Some(sign * (hours * 60 + minutes))
+}
+
+/// Splits the zone off the end of a feed date, returning the rest and
+/// the offset in minutes east of UTC. A trailing name that no table
+/// knows, such as BST or IST, leaves the item undated, as upstream.
+/// A date without a zone is read as UTC, as elsewhere in this crate,
+/// where JavaScript would read it as local time.
+fn split_zone(text: &str) -> Option<(&str, i64)> {
+    if let Some(body) = text.strip_suffix(['Z', 'z']) {
+        if body.chars().next_back().is_some_and(|c| c.is_ascii_digit()) {
+            return Some((body, 0));
+        }
+    }
+    let (body, last) = match text.rsplit_once(char::is_whitespace) {
+        Some((body, last)) => (body.trim_end(), last),
+        None => ("", text),
+    };
+    if !body.is_empty() {
+        if last.bytes().all(|b| b.is_ascii_alphabetic())
+            && (2..=4).contains(&last.len())
+            && !last.eq_ignore_ascii_case("am")
+            && !last.eq_ignore_ascii_case("pm")
+        {
+            return zone_offset_minutes(last).map(|offset| (body, offset));
+        }
+        if let Some(offset) = numeric_offset_minutes(last) {
+            return Some((body, offset));
+        }
+    }
+    // An offset written against the time, as ISO dates write it.
+    if let Some(at) = text.rfind(['+', '-']) {
+        let (body, offset) = text.split_at(at);
+        if body.contains(':') {
+            if let Some(offset) = numeric_offset_minutes(offset) {
+                return Some((body, offset));
+            }
+        }
+    }
+    Some((text, 0))
+}
+
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = if year >= 0 { year } else { year - 399 } / 400;
+    let year_of_era = year - era * 400;
+    let month_prime = (month + 9) % 12;
+    let day_of_year = (153 * month_prime + 2) / 5 + day - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    era * 146_097 + day_of_era - 719_468
+}
+
+fn month_days(year: i64, month: i64) -> i64 {
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    [
+        31,
+        if leap { 29 } else { 28 },
+        31,
+        30,
+        31,
+        30,
+        31,
+        31,
+        30,
+        31,
+        30,
+        31,
+    ][(month - 1) as usize]
+}
+
+/// `hh:mm`, `hh:mm:ss`, or with a fraction, as milliseconds into the
+/// day. `meridiem` is `Some(true)` for PM, `Some(false)` for AM.
+fn time_of_day_ms(text: &str, meridiem: Option<bool>) -> Option<i64> {
+    let mut parts = text.split(':');
+    let hour: i64 = parts.next()?.parse().ok()?;
+    let minute: i64 = parts.next()?.parse().ok()?;
+    let (second, fraction_ms) = match parts.next() {
+        Some(second) => match second.split_once('.') {
+            Some((second, fraction))
+                if !fraction.is_empty() && fraction.bytes().all(|b| b.is_ascii_digit()) =>
+            {
+                let fraction: String = fraction.chars().chain("000".chars()).take(3).collect();
+                (second.parse().ok()?, fraction.parse::<i64>().ok()?)
+            }
+            Some(_) => return None,
+            None => (second.parse().ok()?, 0),
+        },
+        None => (0, 0),
+    };
+    if parts.next().is_some() || minute > 59 || second > 60 {
+        return None;
+    }
+    let hour = match meridiem {
+        Some(pm) if (1..=12).contains(&hour) => hour % 12 + if pm { 12 } else { 0 },
+        Some(_) => return None,
+        None if hour <= 23 => hour,
+        None => return None,
+    };
+    Some(((hour * 60 + minute) * 60 + second) * 1000 + fraction_ms)
+}
+
+const MONTH_NAMES: [&str; 12] = [
+    "january",
+    "february",
+    "march",
+    "april",
+    "may",
+    "june",
+    "july",
+    "august",
+    "september",
+    "october",
+    "november",
+    "december",
+];
+
+const WEEKDAY_NAMES: [&str; 7] = [
+    "monday",
+    "tuesday",
+    "wednesday",
+    "thursday",
+    "friday",
+    "saturday",
+    "sunday",
+];
+
+/// A month or weekday name as feeds write it: the full name or an
+/// abbreviation of at least three letters, in any case.
+fn name_index(names: &[&str], token: &str) -> Option<usize> {
+    let token = token.to_ascii_lowercase();
+    if token.len() < 3 || !token.bytes().all(|b| b.is_ascii_alphabetic()) {
+        return None;
+    }
+    names.iter().position(|name| name.starts_with(&token))
+}
+
+/// Milliseconds since 1970 for a feed date, or `None` when it does not
+/// parse, which leaves the item undated. The shapes feeds use are the
+/// RFC 822 one (`Wed, 30 Dec 2026 10:00:00 CET`) and ISO 8601
+/// (`2026-12-30T10:00:00+01:00`), with a numeric offset, a zone name
+/// from the tables above in any case, or no zone at all. Impossible
+/// dates such as 30 February are rejected rather than rolled over.
+pub fn parse_feed_date(text: &str) -> Option<i64> {
+    let text = text.trim();
+    if text.is_empty() || text.chars().any(char::is_control) {
+        return None;
+    }
+    let (body, offset_minutes) = split_zone(text)?;
+    let (year, month, day, time_ms) = if body.len() > 4
+        && body.as_bytes()[..4].iter().all(|b| b.is_ascii_digit())
+        && body.as_bytes()[4] == b'-'
+    {
+        let (date, time) = match body.split_once(['T', 't', ' ']) {
+            Some((date, time)) => (date, Some(time.trim())),
+            None => (body, None),
+        };
+        let mut parts = date.split('-');
+        let year: i64 = parts.next()?.parse().ok()?;
+        let month: i64 = parts.next()?.parse().ok()?;
+        let day: i64 = parts.next()?.parse().ok()?;
+        if parts.next().is_some() {
+            return None;
+        }
+        let time_ms = match time {
+            Some(time) if !time.is_empty() => time_of_day_ms(time, None)?,
+            _ => 0,
+        };
+        (year, month, day, time_ms)
+    } else {
+        let mut year = None;
+        let mut month = None;
+        let mut day = None;
+        let mut time = None;
+        let mut meridiem = None;
+        for token in body.split_whitespace() {
+            let token = token.trim_matches(',');
+            if token.is_empty() || name_index(&WEEKDAY_NAMES, token).is_some() {
+                continue;
+            }
+            if let Some(index) = name_index(&MONTH_NAMES, token) {
+                if month.replace(index as i64 + 1).is_some() {
+                    return None;
+                }
+            } else if token.contains(':') {
+                if time.replace(token).is_some() {
+                    return None;
+                }
+            } else if token.eq_ignore_ascii_case("am") || token.eq_ignore_ascii_case("pm") {
+                if meridiem.replace(token.eq_ignore_ascii_case("pm")).is_some() {
+                    return None;
+                }
+            } else if token.bytes().all(|b| b.is_ascii_digit()) {
+                let value: i64 = token.parse().ok()?;
+                if token.len() == 4 || value > 31 {
+                    if year.replace(value).is_some() {
+                        return None;
+                    }
+                } else if day.is_none() {
+                    day = Some(value);
+                } else if year.replace(value).is_some() {
+                    return None;
+                }
+            } else {
+                return None;
+            }
+        }
+        let year = year?;
+        // Two-digit years follow RFC 2822: 00-49 are 2000s, 50-99 1900s.
+        let year = if year < 100 {
+            year + if year < 50 { 2000 } else { 1900 }
+        } else {
+            year
+        };
+        let time_ms = match time {
+            Some(time) => time_of_day_ms(time, meridiem)?,
+            None if meridiem.is_some() => return None,
+            None => 0,
+        };
+        (year, month?, day?, time_ms)
+    };
+    if !(1..=12).contains(&month) || day < 1 || day > month_days(year, month) {
+        return None;
+    }
+    days_from_civil(year, month, day)
+        .checked_mul(86_400_000)?
+        .checked_add(time_ms)?
+        .checked_sub(offset_minutes * 60_000)
+}
+
 /// A parsed web URL, as far as normalization needs it.
 struct WebUrl {
     scheme: String,
@@ -664,6 +960,72 @@ pub fn repair_entities(source: &str, decoded: &[(&str, &str)]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn feed_dates_read_named_time_zones() {
+        // The upstream case: CET is an hour ahead of UTC, EST five
+        // behind, and IST names several zones, so it stays undated.
+        assert_eq!(
+            parse_feed_date("Wed, 30 Dec 2026 10:00:00 CET"),
+            Some(1_798_621_200_000)
+        );
+        assert_eq!(
+            parse_feed_date("Wed, 30 Dec 2026 10:00:00 EST"),
+            Some(1_798_642_800_000)
+        );
+        assert_eq!(parse_feed_date("Wed, 30 Dec 2026 10:00:00 IST"), None);
+        assert_eq!(parse_feed_date("Wed, 30 Dec 2026 10:00:00 BST"), None);
+        assert_eq!(parse_feed_date("Wed, 30 Dec 2026 10:00:00 bst"), None);
+        // Lowercase names read as `Date.parse` reads them.
+        assert_eq!(
+            parse_feed_date("Wed, 30 Dec 2026 10:00:00 cet"),
+            Some(1_798_621_200_000)
+        );
+        assert_eq!(
+            parse_feed_date("Wed, 30 Dec 2026 10:00:00 CEST"),
+            Some(1_798_621_200_000 - 3_600_000)
+        );
+        assert_eq!(
+            parse_feed_date("Wed, 30 Dec 2026 10:00:00 JST"),
+            Some(1_798_624_800_000 - 9 * 3_600_000)
+        );
+        // Every name in the upstream table, written lowercase.
+        for (name, offset) in TIME_ZONE_OFFSETS {
+            assert_eq!(
+                parse_feed_date(&format!(
+                    "Wed, 30 Dec 2026 10:00:00 {}",
+                    name.to_ascii_lowercase()
+                )),
+                Some(1_798_624_800_000 - offset * 60_000),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn feed_dates_read_numeric_and_iso_forms() {
+        assert_eq!(
+            parse_feed_date("Wed, 30 Dec 2026 10:00:00 +0100"),
+            Some(1_798_621_200_000)
+        );
+        assert_eq!(
+            parse_feed_date("2026-12-30T10:00:00+01:00"),
+            Some(1_798_621_200_000)
+        );
+        assert_eq!(
+            parse_feed_date("2026-12-30T10:00:00Z"),
+            Some(1_798_624_800_000)
+        );
+        assert_eq!(
+            parse_feed_date("2026-12-30T10:00:00 CET"),
+            Some(1_798_621_200_000)
+        );
+        assert_eq!(parse_feed_date("2026-12-30"), Some(1_798_588_800_000));
+        assert_eq!(parse_feed_date("not a date"), None);
+        assert_eq!(parse_feed_date(""), None);
+        assert_eq!(parse_feed_date("Wed, 30 Feb 2026 10:00:00 CET"), None);
+        assert_eq!(parse_feed_date("Wed, 30 Dec 2026 10:00:00 XYZ"), None);
+    }
 
     #[test]
     fn normalize_accepts_only_plain_web_urls() {

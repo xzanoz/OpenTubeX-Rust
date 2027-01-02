@@ -61,7 +61,7 @@ pub struct Route {
     pub query: Vec<(String, String)>,
 }
 
-const IOS_PLAYABLE_EXTENSIONS: [&str; 5] = ["mp4", "m4a", "mp3", "mov", "aac"];
+const IOS_PLAYABLE_EXTENSIONS: [&str; 6] = ["mp4", "m4v", "m4a", "mp3", "mov", "aac"];
 
 /// From `DOWNLOADED_MEDIA_MIME_TYPES` in `src/constants.js`.
 fn downloaded_media_mime_type(extension: &str) -> Option<&'static str> {
@@ -595,6 +595,195 @@ pub fn download_queue_videos(download: &Download, is_ios: bool) -> Vec<QueueVide
     videos
 }
 
+/// Whether the app itself can play a file of the download.
+pub fn can_play_download(download: &Download, is_android: bool, is_ios: bool) -> bool {
+    is_download_playback_supported(download, is_android)
+        && download.files.as_ref().is_some_and(|files| {
+            files
+                .iter()
+                .any(|file| plays_download_file(download, file, is_ios))
+        })
+}
+
+/// The queue entries of the downloads that still play, in the order of
+/// the IDs. `refreshed` is what refreshing those IDs returned; a
+/// download the refresh no longer knows, or that can't play anymore,
+/// is skipped, and a multi-file download expands to all its files.
+pub fn playable_queue_videos(
+    download_ids: &[i64],
+    refreshed: &[Download],
+    is_android: bool,
+    is_ios: bool,
+) -> Vec<QueueVideo> {
+    download_ids
+        .iter()
+        .filter_map(|id| refreshed.iter().find(|download| download.id == *id))
+        .filter(|download| can_play_download(download, is_android, is_ios))
+        .flat_map(|download| download_queue_videos(download, is_ios))
+        .collect()
+}
+
+/// One item already in the watch queue, as far as playing downloads
+/// in order cares: its identity, and the route it plays, if any.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QueuedRoute {
+    pub queue_item_id: String,
+    pub route: Option<Route>,
+}
+
+/// Names the file a queued video plays: its download, the file path
+/// when the route names one, and the route path. `None` when it
+/// isn't one of a download, so a queued copy of the same video from
+/// elsewhere never matches.
+fn queued_file_key(route: &Route) -> Option<(String, Option<String>, String)> {
+    let query = |name: &str| {
+        route
+            .query
+            .iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.clone())
+    };
+    Some((
+        query("downloadId")?,
+        query("downloadFilePath"),
+        route.path.clone(),
+    ))
+}
+
+/// What playing downloads in order does, decided before anything is
+/// mutated, so a refusal leaves the queue untouched.
+#[derive(Clone, Debug, PartialEq)]
+pub enum PlayDownloadsPlan {
+    /// Nothing playable: the caller shows the file-not-found toast.
+    FileNotFound,
+    /// The queue would pass its cap; nothing is queued or opened.
+    QueueFull { needed: usize, cap: usize },
+    Play {
+        /// The first file, which the caller opens.
+        first: QueueVideo,
+        /// The rest, prepended before what is queued already.
+        prepend: Vec<QueueVideo>,
+        /// Queued copies of these files, removed so they move to
+        /// the front instead of playing twice. Includes a queued
+        /// copy of the first file, which opens instead of queueing.
+        replaced_item_ids: Vec<String>,
+        /// Whether the queue write happens at all: only when there
+        /// is something to prepend or something replaced.
+        queue_mutation_needed: bool,
+        /// The played queue video to record, so another download of
+        /// the same video that follows it is kept. Always `first`.
+        played_queue_video: QueueVideo,
+        /// The one-use autoplay request: this tab and the full path
+        /// of the first file's route, taken once when its page loads
+        /// so it starts even where videos don't start automatically.
+        autoplay_tab_id: Option<String>,
+        autoplay_full_path: String,
+    },
+}
+
+/// Decides `playDownloadsInOrder`: refresh first (the caller passes
+/// the refreshed records), skip what can't play, expand multi-file
+/// downloads, and strip the playlist a video was downloaded from so
+/// the list decides what plays next. `queue_cap` bounds the queue
+/// after replacing; exceeding it refuses the whole plan before any
+/// mutation. `to_full_path` is the address the first file's page
+/// opens with, for the one-use autoplay request.
+pub fn plan_play_downloads_in_order(
+    download_ids: &[i64],
+    refreshed: &[Download],
+    queued: &[QueuedRoute],
+    queue_cap: Option<usize>,
+    presented_or_active_tab_id: Option<&str>,
+    is_android: bool,
+    is_ios: bool,
+    to_full_path: impl Fn(&Route) -> String,
+) -> PlayDownloadsPlan {
+    let videos: Vec<QueueVideo> =
+        playable_queue_videos(download_ids, refreshed, is_android, is_ios)
+            .into_iter()
+            .map(|mut video| {
+                video
+                    .route
+                    .query
+                    .retain(|(key, _)| key != "playlistId" && key != "playlistType");
+                video
+            })
+            .collect();
+    let Some((first, rest)) = videos.split_first() else {
+        return PlayDownloadsPlan::FileNotFound;
+    };
+    let files: Vec<_> = videos
+        .iter()
+        .filter_map(|video| queued_file_key(&video.route))
+        .collect();
+    let replaced_item_ids: Vec<String> = queued
+        .iter()
+        .filter(|item| {
+            item.route
+                .as_ref()
+                .and_then(queued_file_key)
+                .is_some_and(|key| files.contains(&key))
+        })
+        .map(|item| item.queue_item_id.clone())
+        .collect();
+    if let Some(cap) = queue_cap {
+        let needed = queued.len() - replaced_item_ids.len() + rest.len();
+        if needed > cap {
+            return PlayDownloadsPlan::QueueFull { needed, cap };
+        }
+    }
+    PlayDownloadsPlan::Play {
+        first: first.clone(),
+        prepend: rest.to_vec(),
+        queue_mutation_needed: !rest.is_empty() || !replaced_item_ids.is_empty(),
+        replaced_item_ids,
+        played_queue_video: first.clone(),
+        autoplay_tab_id: presented_or_active_tab_id.map(str::to_string),
+        autoplay_full_path: to_full_path(&first.route),
+    }
+}
+
+/// Whether a Short that the queue played makes way for the next
+/// queued video instead of looping.
+pub fn queue_continues_after_short(opened_from_queue: bool, has_next_queued: bool) -> bool {
+    opened_from_queue && has_next_queued
+}
+
+/// Autoplay on a watch page: a standalone Short follows the next
+/// Short setting, unless the queue that played it goes on, in which
+/// case the queue decides like any other video.
+pub fn watch_autoplay_enabled(
+    is_standalone_short: bool,
+    queue_continues_after_short: bool,
+    autoplays_next_short: bool,
+    has_next_queued: bool,
+    autoplay_toggle_enabled: bool,
+) -> bool {
+    if is_standalone_short && !queue_continues_after_short {
+        return autoplays_next_short;
+    }
+    has_next_queued || autoplay_toggle_enabled
+}
+
+/// Whether the end of a video hands over to the next queued video:
+/// a YouTube-style standalone Short stops for the replay control
+/// unless its feed autoplays the next Short or the queue that played
+/// it goes on. Queued videos were chosen by the user, so a wellbeing
+/// block waits until the queue has finished; a block that stops
+/// playback itself keeps the queue for later.
+pub fn plays_next_queued_at_end(
+    custom_shorts_player_active: bool,
+    is_standalone_short: bool,
+    queue_continues_after_short: bool,
+    wellbeing_playback_blocked: bool,
+    has_next_queued: bool,
+) -> bool {
+    let youtube_style_standalone_short = custom_shorts_player_active && is_standalone_short;
+    (!youtube_style_standalone_short || queue_continues_after_short)
+        && !wellbeing_playback_blocked
+        && has_next_queued
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -829,5 +1018,351 @@ mod tests {
             plan_play_downloaded_file(&[download], 42, Some(&missing), false, false),
             PlayPlan::NotFound
         );
+    }
+
+    fn saved(id: i64, files: &[&str]) -> Download {
+        Download {
+            id,
+            title: Some(format!("Download {id}")),
+            status: "completed".to_string(),
+            mode: "video".to_string(),
+            files: Some(
+                files
+                    .iter()
+                    .map(|name| file(name, &format!("/{name}.mp4")))
+                    .collect(),
+            ),
+            ..Download::default()
+        }
+    }
+
+    fn queued_route(queue_item_id: &str, video: &QueueVideo) -> QueuedRoute {
+        QueuedRoute {
+            queue_item_id: queue_item_id.to_string(),
+            route: Some(video.route.clone()),
+        }
+    }
+
+    fn full_path(route: &Route) -> String {
+        let query: Vec<String> = route
+            .query
+            .iter()
+            .map(|(key, value)| format!("{key}={value}"))
+            .collect();
+        if query.is_empty() {
+            route.path.clone()
+        } else {
+            format!("{}?{}", route.path, query.join("&"))
+        }
+    }
+
+    #[test]
+    fn plays_downloads_in_order_before_the_queue_and_moves_queued_copies() {
+        // Mirrors the upstream playDownloadsInOrder test.
+        let mut playlist_download = saved(2, &["two", "three"]);
+        playlist_download.playlist_id = Some("playlist".to_string());
+        let mut gone = saved(3, &["gone"]);
+        gone.files.as_mut().expect("files")[0].available = Some(false);
+        let mut subtitles = saved(4, &["subtitles"]);
+        subtitles.mode = "subtitles".to_string();
+        let records = vec![
+            saved(1, &["one"]),
+            playlist_download,
+            gone,
+            subtitles,
+            saved(5, &["one"]),
+        ];
+        // Already queued: an unrelated video, both files of download
+        // 2, and the same video from elsewhere (no download route).
+        let mut queued = vec![QueuedRoute {
+            queue_item_id: "other".to_string(),
+            route: Some(Route {
+                path: "/watch/other".to_string(),
+                query: Vec::new(),
+            }),
+        }];
+        queued.extend(
+            download_queue_videos(&records[1], false)
+                .iter()
+                .enumerate()
+                .map(|(index, video)| queued_route(&format!("queued-{index}"), video)),
+        );
+        queued.push(QueuedRoute {
+            queue_item_id: "elsewhere".to_string(),
+            route: Some(Route {
+                path: "/watch/one".to_string(),
+                query: Vec::new(),
+            }),
+        });
+
+        let plan = plan_play_downloads_in_order(
+            &[5, 3, 4, 2, 1],
+            &records,
+            &queued,
+            None,
+            Some("tab"),
+            false,
+            false,
+            full_path,
+        );
+        let PlayDownloadsPlan::Play {
+            first,
+            prepend,
+            replaced_item_ids,
+            queue_mutation_needed,
+            played_queue_video,
+            autoplay_tab_id,
+            autoplay_full_path,
+        } = plan
+        else {
+            panic!("expected a play plan");
+        };
+        assert_eq!(first.video_id, "one");
+        assert_eq!(
+            first.route.query,
+            vec![
+                ("downloadId".to_string(), "5".to_string()),
+                ("downloadFilePath".to_string(), "/one.mp4".to_string()),
+            ]
+        );
+        // The multi-file download expands, the unavailable and
+        // subtitle downloads are skipped, and the playlist the
+        // download came from does not play again after the queue.
+        assert_eq!(
+            prepend
+                .iter()
+                .map(|video| video.video_id.as_str())
+                .collect::<Vec<_>>(),
+            ["two", "three", "one"]
+        );
+        assert!(prepend.iter().all(|video| video
+            .route
+            .query
+            .iter()
+            .all(|(key, _)| key != "playlistId")));
+        // Queued copies of downloads 2's files move; the unrelated
+        // and elsewhere copies stay.
+        assert_eq!(replaced_item_ids, ["queued-0", "queued-1"]);
+        assert!(queue_mutation_needed);
+        assert_eq!(played_queue_video, first);
+        assert_eq!(autoplay_tab_id.as_deref(), Some("tab"));
+        assert_eq!(
+            autoplay_full_path,
+            "/watch/one?downloadId=5&downloadFilePath=/one.mp4"
+        );
+
+        // Playing from download 1 opens it and prepends download 2,
+        // whose queued copies are again the replaced ones.
+        let plan = plan_play_downloads_in_order(
+            &[1, 2],
+            &records,
+            &queued,
+            None,
+            Some("tab"),
+            false,
+            false,
+            full_path,
+        );
+        let PlayDownloadsPlan::Play {
+            first,
+            prepend,
+            replaced_item_ids,
+            ..
+        } = plan
+        else {
+            panic!("expected a play plan");
+        };
+        assert_eq!(
+            first.route.query.first(),
+            Some(&("downloadId".to_string(), "1".to_string()))
+        );
+        assert_eq!(
+            prepend
+                .iter()
+                .map(|video| video.video_id.as_str())
+                .collect::<Vec<_>>(),
+            ["two", "three"]
+        );
+        assert_eq!(replaced_item_ids, ["queued-0", "queued-1"]);
+
+        // Nothing playable left: the toast, and no queue write.
+        assert_eq!(
+            plan_play_downloads_in_order(
+                &[3],
+                &records,
+                &queued,
+                None,
+                Some("tab"),
+                false,
+                false,
+                full_path
+            ),
+            PlayDownloadsPlan::FileNotFound
+        );
+        // A download the refresh no longer knows is skipped too.
+        assert_eq!(
+            plan_play_downloads_in_order(
+                &[99],
+                &records,
+                &queued,
+                None,
+                Some("tab"),
+                false,
+                false,
+                full_path
+            ),
+            PlayDownloadsPlan::FileNotFound
+        );
+    }
+
+    #[test]
+    fn a_single_download_needs_no_queue_write_unless_it_was_queued() {
+        let records = vec![saved(1, &["one"])];
+        let plan =
+            plan_play_downloads_in_order(&[1], &records, &[], None, None, false, false, full_path);
+        let PlayDownloadsPlan::Play {
+            prepend,
+            replaced_item_ids,
+            queue_mutation_needed,
+            autoplay_tab_id,
+            ..
+        } = plan
+        else {
+            panic!("expected a play plan");
+        };
+        assert!(prepend.is_empty());
+        assert!(replaced_item_ids.is_empty());
+        assert!(!queue_mutation_needed);
+        assert_eq!(autoplay_tab_id, None);
+
+        // The open download was queued: its copy is replaced even
+        // though nothing is prepended, so the write still happens.
+        let queued = vec![queued_route(
+            "queued",
+            &download_queue_videos(&records[0], false)[0],
+        )];
+        let plan = plan_play_downloads_in_order(
+            &[1],
+            &records,
+            &queued,
+            None,
+            None,
+            false,
+            false,
+            full_path,
+        );
+        let PlayDownloadsPlan::Play {
+            replaced_item_ids,
+            queue_mutation_needed,
+            ..
+        } = plan
+        else {
+            panic!("expected a play plan");
+        };
+        assert_eq!(replaced_item_ids, ["queued"]);
+        assert!(queue_mutation_needed);
+    }
+
+    #[test]
+    fn the_queue_cap_refuses_the_whole_plan_before_any_mutation() {
+        let records = vec![saved(1, &["one"]), saved(2, &["two", "three"])];
+        let queued = vec![
+            QueuedRoute {
+                queue_item_id: "a".to_string(),
+                route: None,
+            },
+            QueuedRoute {
+                queue_item_id: "b".to_string(),
+                route: None,
+            },
+        ];
+        // Two queued plus two prepended passes a cap of three.
+        assert_eq!(
+            plan_play_downloads_in_order(
+                &[1, 2],
+                &records,
+                &queued,
+                Some(3),
+                None,
+                false,
+                false,
+                full_path
+            ),
+            PlayDownloadsPlan::QueueFull { needed: 4, cap: 3 }
+        );
+        // Replaced copies free their places first: the same plan
+        // fits when both queued items are copies of these files.
+        let copies: Vec<QueuedRoute> = download_queue_videos(&records[1], false)
+            .iter()
+            .enumerate()
+            .map(|(index, video)| queued_route(&format!("copy-{index}"), video))
+            .collect();
+        assert!(matches!(
+            plan_play_downloads_in_order(
+                &[1, 2],
+                &records,
+                &copies,
+                Some(3),
+                None,
+                false,
+                false,
+                full_path
+            ),
+            PlayDownloadsPlan::Play { .. }
+        ));
+    }
+
+    #[test]
+    fn can_play_download_needs_a_supported_download_with_a_playable_file() {
+        assert!(can_play_download(&saved(1, &["one"]), false, false));
+        let mut gone = saved(2, &["gone"]);
+        gone.files.as_mut().expect("files")[0].available = Some(false);
+        assert!(!can_play_download(&gone, false, false));
+        let mut downloading = saved(3, &["one"]);
+        downloading.status = "downloading".to_string();
+        assert!(!can_play_download(&downloading, false, false));
+        // Android plays what a failed download saved.
+        downloading.status = "failed".to_string();
+        assert!(can_play_download(&downloading, true, false));
+        assert!(!can_play_download(&downloading, false, false));
+        // iOS only plays its own extensions, m4v included, read
+        // from the file's extension like the original.
+        let mut mp4 = saved(4, &["one"]);
+        mp4.files.as_mut().expect("files")[0].extension = Some("mp4".to_string());
+        assert!(can_play_download(&mp4, false, true));
+        let mut webm = saved(5, &["one"]);
+        webm.files.as_mut().expect("files")[0].path = Some("/one.webm".to_string());
+        webm.files.as_mut().expect("files")[0].extension = Some("webm".to_string());
+        assert!(!can_play_download(&webm, false, true));
+        let mut m4v = saved(6, &["one"]);
+        m4v.files.as_mut().expect("files")[0].extension = Some("m4v".to_string());
+        assert!(can_play_download(&m4v, false, true));
+    }
+
+    #[test]
+    fn a_short_from_the_queue_continues_instead_of_looping() {
+        // Mirrors the upstream watch-queue Short test.
+        for (opened_from_queue, continues) in [(true, true), (false, false)] {
+            let continues_after = queue_continues_after_short(opened_from_queue, true);
+            assert_eq!(continues_after, continues);
+            // The player loops a Short unless autoplay is on.
+            assert_eq!(
+                watch_autoplay_enabled(true, continues_after, false, true, false),
+                continues
+            );
+            assert_eq!(
+                plays_next_queued_at_end(true, true, continues_after, false, true),
+                continues
+            );
+        }
+        // Without a next queued video the Short keeps its own rules.
+        assert!(!queue_continues_after_short(true, false));
+        assert!(watch_autoplay_enabled(true, false, true, false, false));
+        assert!(!plays_next_queued_at_end(true, true, false, false, false));
+        // A wellbeing block keeps the queue for later, and ordinary
+        // videos hand over to the queue.
+        assert!(!plays_next_queued_at_end(false, false, false, true, true));
+        assert!(plays_next_queued_at_end(false, false, false, false, true));
+        assert!(watch_autoplay_enabled(false, false, false, true, false));
     }
 }

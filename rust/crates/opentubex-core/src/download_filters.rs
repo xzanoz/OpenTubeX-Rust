@@ -19,6 +19,7 @@ pub struct DownloadFile {
 pub struct Download {
     pub id: i64,
     pub title: String,
+    pub author: Option<String>,
     pub files: Vec<DownloadFile>,
     pub destinations: Vec<String>,
     pub destination: Option<String>,
@@ -152,6 +153,65 @@ fn period_start(now_ms: i64, period: &str) -> i64 {
     start_days * 86_400_000
 }
 
+fn download_channel(download: &Download) -> &str {
+    download
+        .files
+        .iter()
+        .find_map(|file| file.author.as_deref().filter(|author| !author.is_empty()))
+        .or(download.author.as_deref())
+        .unwrap_or("")
+}
+
+/// Case-folded natural order: digit runs compare by value, so
+/// "Episode 2" precedes "Episode 10". Unlike `Intl.Collator` this has
+/// no locale or accent folding; accented letters order by code point.
+fn natural_compare(a: &str, b: &str) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    let a: Vec<char> = a.to_lowercase().chars().collect();
+    let b: Vec<char> = b.to_lowercase().chars().collect();
+    let (mut i, mut j) = (0, 0);
+    while i < a.len() && j < b.len() {
+        if a[i].is_ascii_digit() && b[j].is_ascii_digit() {
+            let start_a = i;
+            while i < a.len() && a[i].is_ascii_digit() {
+                i += 1;
+            }
+            let start_b = j;
+            while j < b.len() && b[j].is_ascii_digit() {
+                j += 1;
+            }
+            let digits_a: String = a[start_a..i].iter().collect();
+            let digits_b: String = b[start_b..j].iter().collect();
+            let value_a = digits_a.trim_start_matches('0');
+            let value_b = digits_b.trim_start_matches('0');
+            match value_a.len().cmp(&value_b.len()).then(value_a.cmp(value_b)) {
+                Ordering::Equal => continue,
+                order => return order,
+            }
+        }
+        match a[i].cmp(&b[j]) {
+            Ordering::Equal => {
+                i += 1;
+                j += 1;
+            }
+            order => return order,
+        }
+    }
+    (a.len() - i).cmp(&(b.len() - j))
+}
+
+/// Compares by name, the ones without a name last in both directions.
+fn compare_names(a: &str, b: &str, descending: bool) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    match (a.is_empty(), b.is_empty()) {
+        (true, true) => Ordering::Equal,
+        (true, false) => Ordering::Greater,
+        (false, true) => Ordering::Less,
+        (false, false) if descending => natural_compare(b, a),
+        (false, false) => natural_compare(a, b),
+    }
+}
+
 pub fn filter_completed_downloads<'a>(
     downloads: &'a [Download],
     options: &FilterOptions,
@@ -187,6 +247,14 @@ pub fn filter_completed_downloads<'a>(
             .size_bytes
             .unwrap_or(i64::MAX)
             .cmp(&b.size_bytes.unwrap_or(i64::MAX))
+            .then(b.id.cmp(&a.id)),
+        "title-asc" => compare_names(&a.title, &b.title, false).then(b.id.cmp(&a.id)),
+        "title-desc" => compare_names(&a.title, &b.title, true).then(b.id.cmp(&a.id)),
+        "channel-asc" => compare_names(download_channel(a), download_channel(b), false)
+            .then(compare_names(&a.title, &b.title, false))
+            .then(b.id.cmp(&a.id)),
+        "channel-desc" => compare_names(download_channel(a), download_channel(b), true)
+            .then(compare_names(&a.title, &b.title, false))
             .then(b.id.cmp(&a.id)),
         "date-asc" => a
             .completed_at
@@ -391,5 +459,43 @@ mod tests {
             ),
             [1, 3, 2]
         );
+    }
+
+    #[test]
+    fn sorts_by_title_and_channel_with_numbers_in_order_and_missing_names_last() {
+        let named = |id: i64, title: &str, author: Option<&str>| Download {
+            id,
+            title: title.into(),
+            files: vec![DownloadFile {
+                author: author.map(str::to_owned),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let downloads = vec![
+            named(1, "Episode 10", Some("Beta")),
+            named(2, "episode 2", Some("alpha")),
+            named(3, "", None),
+            named(4, "Episode 1", Some("Beta")),
+            // No file author: falls back to the download author.
+            Download {
+                author: Some("alpha".into()),
+                ..named(5, "Episode 3", None)
+            },
+        ];
+        let order = |sort: &'static str| {
+            ids(
+                &downloads,
+                FilterOptions {
+                    sort,
+                    ..Default::default()
+                },
+                0,
+            )
+        };
+        assert_eq!(order("title-asc"), [4, 2, 5, 1, 3]);
+        assert_eq!(order("title-desc"), [1, 5, 2, 4, 3]);
+        assert_eq!(order("channel-asc"), [2, 5, 4, 1, 3]);
+        assert_eq!(order("channel-desc"), [4, 1, 2, 5, 3]);
     }
 }

@@ -22,15 +22,18 @@ pub fn can_search(offers_search: bool, expanded: bool) -> bool {
     offers_search || expanded
 }
 
-/// The controls row shows for search or for caller-provided filters.
-pub fn shows_controls(can_search: bool, has_filters_slot: bool) -> bool {
-    can_search || has_filters_slot
+/// The controls row shows for search, sort, or caller-provided
+/// filters such as a season button.
+pub fn shows_controls(can_search: bool, offers_sort: bool, has_filters_slot: bool) -> bool {
+    can_search || offers_sort || has_filters_slot
 }
 
-/// The sort control needs more than one item, regardless of whether
-/// search is forced on.
-pub fn shows_sort(count: i64) -> bool {
-    count > 1
+/// Sort is offered when there is more than one item to order, or
+/// when the page asks for it however few items there are, such as a
+/// playlist whose remaining pages are still loading. Search being
+/// forced on does not by itself offer sort.
+pub fn offers_sort(count: i64, sortable: bool) -> bool {
+    count > 1 || sortable
 }
 
 /// The search toggle button's wiring while collapsed or expanded:
@@ -82,7 +85,7 @@ pub fn expanded_for_query(expanded: bool, query: &str) -> bool {
 pub enum CloseFocus {
     /// The search button, while search is still offered.
     SearchButton,
-    /// The page title, when the button is gone with the search.
+    /// The title heading, when the button is gone with the search.
     PageTitle,
 }
 
@@ -148,11 +151,17 @@ mod tests {
 
     #[test]
     fn controls_and_sort_visibility() {
-        assert!(shows_controls(true, false));
-        assert!(shows_controls(false, true));
-        assert!(!shows_controls(false, false));
-        assert!(shows_sort(2));
-        assert!(!shows_sort(1));
+        assert!(shows_controls(true, false, false));
+        assert!(shows_controls(false, true, false));
+        assert!(shows_controls(false, false, true));
+        assert!(!shows_controls(false, false, false));
+        assert!(offers_sort(2, false));
+        assert!(!offers_sort(1, false));
+        assert!(!offers_sort(0, false));
+        // A playlist still loading pages offers sort however few
+        // rows are in, like search forced on for adding items.
+        assert!(offers_sort(0, true));
+        assert!(offers_sort(1, true));
     }
 
     #[test]

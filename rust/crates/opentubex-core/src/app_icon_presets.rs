@@ -35,7 +35,7 @@ const fn preset(
 }
 
 /// Every preset, the default first.
-pub const APP_ICON_PRESETS: [AppIconPreset; 31] = [
+pub const APP_ICON_PRESETS: [AppIconPreset; 30] = [
     AppIconPreset {
         id: "default",
         foreground: None,
@@ -48,7 +48,6 @@ pub const APP_ICON_PRESETS: [AppIconPreset; 31] = [
     preset("openTubeXLight", "#c4281c", "#f6f5f4", "Tally Light"),
     preset("openTubeXDark", "#ff5846", "#111111", "Tally Dark"),
     preset("nordic", "#88c0d0", "#2b2f3a", "Nordic"),
-    preset("hotPink", "#000000", "#ff008a", "Hot Pink"),
     preset("pastelPink", "#9c4066", "#ffeadd", "Pastel Pink"),
     preset(
         "catppuccinFrappe",

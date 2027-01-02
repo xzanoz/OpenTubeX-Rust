@@ -1,8 +1,10 @@
 //! Port of `src/renderer/helpers/subscription-settings-sync.js`.
 //!
-//! Caller boundary: normalizing channel settings, JSON equality,
-//! timestamp validation, the scope key of a profile and dispatching the
-//! store update stay with the caller, which reports their outcomes here.
+//! Caller boundary: normalizing channel settings, JSON equality, the
+//! scope key of a profile and dispatching the store update stay with the
+//! caller, which reports their outcomes here. Collecting the changed
+//! channels into one batch dispatch is decided here, so a bad entry
+//! anywhere fails the whole apply before anything is written.
 //! Channel settings live in the existing encrypted settings collection;
 //! channel records remain the local source of truth.
 
@@ -145,6 +147,119 @@ pub fn dispatch_result(saved: bool) -> Result<(), &'static str> {
     }
 }
 
+/// `Number.MAX_SAFE_INTEGER`: synced edit times must stay below it so
+/// the next integer is still exact.
+pub const MAX_SUBSCRIPTION_SETTINGS_TIMESTAMP: i64 = (1 << 53) - 1;
+
+/// A synced edit time is a nonnegative millisecond timestamp whose next
+/// integer is still safe. Anything else (missing, negative, at or past
+/// the safe bound) rejects the whole apply.
+pub fn is_valid_subscription_settings_timestamp(timestamp: Option<i64>) -> bool {
+    timestamp.is_some_and(|timestamp| (0..MAX_SUBSCRIPTION_SETTINGS_TIMESTAMP).contains(&timestamp))
+}
+
+/// One channel of a batch write, as `batchUpdateChannelSettings`
+/// receives it. `settings` is already normalized by the caller;
+/// `updated_at` is the edit time the write records.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChannelSettingsUpdate<S> {
+    pub channel_id: String,
+    pub settings: S,
+    pub updated_at: i64,
+    /// Synced updates replace the saved settings as they are, edit time
+    /// included; local ones preserve fields edited at or after them.
+    pub from_sync: bool,
+}
+
+/// One subscription considered for a synced batch, in profile order.
+/// `normalized_settings` is the remote entry after the caller applied
+/// [`remote_fallbacks`] and normalized it; it is only read when the
+/// channel actually changes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SyncedChannelInput<S> {
+    pub channel_id: String,
+    pub has_entry: bool,
+    pub updated_at: Option<i64>,
+    pub same_timestamp_and_settings: bool,
+    pub entry_matches_merged: bool,
+    pub normalized_settings: S,
+}
+
+/// Why a synced batch was not dispatched at all.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BatchApplyError {
+    InvalidTimestamp,
+    ChangedDuringMerge,
+}
+
+/// Collect every changed channel into the single
+/// `batchUpdateChannelSettings` dispatch, in subscription order, each
+/// keeping its synced `updated_at` exactly. Validation runs over all
+/// channels before the batch exists: one invalid timestamp or one
+/// edit made after the merge read the settings fails the whole apply
+/// with no dispatch, however many channels before it were fine.
+/// `Ok(None)` means nothing changed and nothing is written.
+pub fn synced_batch_updates<S>(
+    channels: Vec<SyncedChannelInput<S>>,
+) -> Result<Option<Vec<ChannelSettingsUpdate<S>>>, BatchApplyError> {
+    let mut updates = Vec::new();
+    for channel in channels {
+        match apply_decision(
+            channel.has_entry,
+            is_valid_subscription_settings_timestamp(channel.updated_at),
+            channel.same_timestamp_and_settings,
+            channel.entry_matches_merged,
+        ) {
+            ApplyDecision::SkipNoEntry | ApplyDecision::SkipUnchanged => {}
+            ApplyDecision::InvalidTimestamp => {
+                return Err(BatchApplyError::InvalidTimestamp);
+            }
+            ApplyDecision::ChangedDuringMerge => {
+                return Err(BatchApplyError::ChangedDuringMerge);
+            }
+            ApplyDecision::Dispatch => updates.push(ChannelSettingsUpdate {
+                channel_id: channel.channel_id,
+                settings: channel.normalized_settings,
+                // Dispatch is only reached with a valid timestamp.
+                updated_at: channel.updated_at.unwrap_or_default(),
+                from_sync: true,
+            }),
+        }
+    }
+    Ok((!updates.is_empty()).then_some(updates))
+}
+
+/// Whether applying an update keeps saved fields edited at or after
+/// the update's edit time. Synced updates replace whole settings, so
+/// they do not; local edits do.
+pub fn preserve_newer_settings(from_sync: bool) -> bool {
+    !from_sync
+}
+
+/// Whether one field of an update overwrites the saved field.
+pub fn should_apply_settings_field(
+    from_sync: bool,
+    field_updated_at: i64,
+    update_updated_at: i64,
+) -> bool {
+    !preserve_newer_settings(from_sync) || field_updated_at < update_updated_at
+}
+
+/// The edit time recorded after applying an update. A synced update
+/// keeps its own time even when the saved one is later, so applying
+/// sync never raises the timestamp; a local update never lowers it.
+pub fn applied_settings_updated_at(
+    from_sync: bool,
+    update_updated_at: i64,
+    saved_updated_at: Option<i64>,
+) -> i64 {
+    if preserve_newer_settings(from_sync) {
+        update_updated_at.max(saved_updated_at.unwrap_or_default())
+    } else {
+        update_updated_at
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -261,5 +376,91 @@ mod tests {
         );
         assert_eq!(dispatch_result(true), Ok(()));
         assert!(dispatch_result(false).is_err());
+    }
+
+    fn synced(channel_id: &str, updated_at: Option<i64>) -> SyncedChannelInput<&'static str> {
+        SyncedChannelInput {
+            channel_id: channel_id.to_string(),
+            has_entry: true,
+            updated_at,
+            same_timestamp_and_settings: false,
+            entry_matches_merged: true,
+            normalized_settings: "normalized",
+        }
+    }
+
+    #[test]
+    fn changed_channels_collect_into_one_batch_keeping_sync_times() {
+        let mut unchanged = synced("same", Some(300));
+        unchanged.same_timestamp_and_settings = true;
+        let mut absent = synced("absent", None);
+        absent.has_entry = false;
+        let updates = synced_batch_updates(vec![
+            synced("first", Some(400)),
+            unchanged,
+            absent,
+            synced("second", Some(200)),
+        ])
+        .expect("valid batch")
+        .expect("two channels changed");
+        // One dispatch carrying both, in subscription order, each with
+        // its synced edit time untouched and marked from sync.
+        assert_eq!(updates.len(), 2);
+        assert_eq!(updates[0].channel_id, "first");
+        assert_eq!(updates[0].updated_at, 400);
+        assert_eq!(updates[1].channel_id, "second");
+        assert_eq!(updates[1].updated_at, 200);
+        assert!(updates.iter().all(|update| update.from_sync));
+        assert!(updates.iter().all(|update| update.settings == "normalized"));
+    }
+
+    #[test]
+    fn nothing_changed_dispatches_nothing() {
+        let mut unchanged = synced("same", Some(300));
+        unchanged.same_timestamp_and_settings = true;
+        assert_eq!(synced_batch_updates(vec![unchanged]), Ok(None));
+        assert_eq!(
+            synced_batch_updates(Vec::<SyncedChannelInput<()>>::new()),
+            Ok(None)
+        );
+    }
+
+    #[test]
+    fn one_bad_channel_fails_the_whole_batch() {
+        // A fine channel before the bad one does not get dispatched:
+        // the error replaces the batch entirely.
+        for bad in [None, Some(-1), Some(MAX_SUBSCRIPTION_SETTINGS_TIMESTAMP)] {
+            assert_eq!(
+                synced_batch_updates(vec![synced("first", Some(400)), synced("bad", bad)]),
+                Err(BatchApplyError::InvalidTimestamp)
+            );
+        }
+        let mut edited = synced("edited", Some(400));
+        edited.entry_matches_merged = false;
+        assert_eq!(
+            synced_batch_updates(vec![synced("first", Some(400)), edited]),
+            Err(BatchApplyError::ChangedDuringMerge)
+        );
+        assert!(is_valid_subscription_settings_timestamp(Some(0)));
+        assert!(is_valid_subscription_settings_timestamp(Some(
+            MAX_SUBSCRIPTION_SETTINGS_TIMESTAMP - 1
+        )));
+        assert!(!is_valid_subscription_settings_timestamp(None));
+    }
+
+    #[test]
+    fn synced_updates_replace_newer_saved_settings_without_raising_time() {
+        // Saved at 500 with a field edited at 900, synced entry at 400
+        // still wins whole and records 400.
+        assert!(!preserve_newer_settings(true));
+        assert!(should_apply_settings_field(true, 900, 400));
+        assert_eq!(applied_settings_updated_at(true, 400, Some(500)), 400);
+        // Local edits preserve newer fields and never lower the time.
+        assert!(preserve_newer_settings(false));
+        assert!(!should_apply_settings_field(false, 900, 400));
+        assert!(should_apply_settings_field(false, 399, 400));
+        assert_eq!(applied_settings_updated_at(false, 400, Some(500)), 500);
+        assert_eq!(applied_settings_updated_at(false, 600, Some(500)), 600);
+        assert_eq!(applied_settings_updated_at(false, 600, None), 600);
     }
 }

@@ -10,6 +10,46 @@ pub fn menu_padding(touch_layout: bool) -> u32 {
         MENU_PADDING_PX
     }
 }
+/// Which menu a queue row opens (upstream 252c67eadd). A YouTube
+/// video's single edge button opens the card's own menu
+/// (`openOptionsMenu`) with the queue actions first; media from
+/// other sites has no video menu, so its menu is the queue actions
+/// alone. Right-click and long-press open the same menu either way.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QueueMenuKind {
+    /// The video's full menu, led by the queue actions.
+    FullVideoMenu,
+    /// Only the queue actions.
+    QueueActionsOnly,
+}
+/// The one menu button decision for a queue row. The card's own
+/// menu button never shows on a queue row, so the edge button is
+/// the only one; with its setting off, right-click and long-press
+/// still open the same menu.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct QueueMenuDecision {
+    pub show_edge_menu_button: bool,
+    pub menu: QueueMenuKind,
+    /// Lead the menu with the queue actions, then a separator.
+    pub row_actions_first: bool,
+}
+/// Decide the menu button and menu for a queue row.
+/// `show_queue_menu_buttons` is the store's
+/// `getShowQueueMenuButtons` verdict.
+pub fn queue_menu_decision(
+    is_youtube_video: bool,
+    show_queue_menu_buttons: bool,
+) -> QueueMenuDecision {
+    QueueMenuDecision {
+        show_edge_menu_button: show_queue_menu_buttons,
+        menu: if is_youtube_video {
+            QueueMenuKind::FullVideoMenu
+        } else {
+            QueueMenuKind::QueueActionsOnly
+        },
+        row_actions_first: is_youtube_video,
+    }
+}
 /// Queue ids keep identity when order is unchanged (drag must not cancel).
 pub fn ids_unchanged(previous: &[String], next: &[String]) -> bool {
     previous == next
@@ -93,6 +133,31 @@ mod tests {
             Some(("a", 2, true))
         );
         assert_eq!(drag_move(&["a", "b"], &["a", "b"]), None);
+    }
+    #[test]
+    fn queue_menu_full_for_youtube_actions_only_for_other_media() {
+        let youtube = queue_menu_decision(true, true);
+        assert!(youtube.show_edge_menu_button);
+        assert_eq!(youtube.menu, QueueMenuKind::FullVideoMenu);
+        assert!(youtube.row_actions_first);
+
+        let other = queue_menu_decision(false, true);
+        assert!(other.show_edge_menu_button);
+        assert_eq!(other.menu, QueueMenuKind::QueueActionsOnly);
+        assert!(!other.row_actions_first);
+    }
+    #[test]
+    fn queue_button_setting_off_keeps_the_same_context_menu() {
+        // No edge button, but right-click and long-press still open
+        // the full menu for YouTube and the queue actions otherwise.
+        let youtube = queue_menu_decision(true, false);
+        assert!(!youtube.show_edge_menu_button);
+        assert_eq!(youtube.menu, QueueMenuKind::FullVideoMenu);
+        assert!(youtube.row_actions_first);
+
+        let other = queue_menu_decision(false, false);
+        assert!(!other.show_edge_menu_button);
+        assert_eq!(other.menu, QueueMenuKind::QueueActionsOnly);
     }
     #[test]
     fn misc() {

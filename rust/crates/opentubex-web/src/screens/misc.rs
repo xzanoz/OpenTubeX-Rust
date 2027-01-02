@@ -323,6 +323,7 @@ fn is_numeric_select_key(key: &str) -> bool {
             | "playlistGridColumns"
             | "titleLineLimit"
             | "searchMinimumViews"
+            | "recommendationMinimumViews"
             | "dailyWatchTimeLimit"
             | "dailyShortsLimit"
             | "breakReminderInterval"
@@ -372,7 +373,7 @@ pub fn setting_slider_spec(key: &str) -> Option<(&'static str, SliderSpec)> {
         "ambientModeStrength" => ("playback", 0.0, 100.0, 5.0, "%", None),
         "defaultVolume" => ("playback", 0.0, 100.0, 1.0, "%", None),
         "videoVolumeInterval" => ("playback", 1.0, 25.0, 1.0, "%", None),
-        "defaultSkipInterval" => ("playback", 1.0, 70.0, 1.0, "s", None),
+        "defaultSkipInterval" | "defaultRewindInterval" => ("playback", 1.0, 70.0, 1.0, "s", None),
         "rewindOnResume" => ("playback", 0.0, 30.0, 1.0, "s", None),
         "rewindOnResumeMinimumPause" => ("playback", 0.0, 60.0, 1.0, "s", None),
         "defaultInterval" => ("playback", 0.0, 60.0, 1.0, "s", None),
@@ -489,7 +490,6 @@ pub const BASE_THEME_OPTIONS: &[(&str, &str)] = &[
     ("materialDark", "Material Dark"),
     ("materialBlack", "Material Black"),
     ("nordic", "Nordic"),
-    ("hotPink", "Hot Pink"),
     ("pastelPink", "Pastel Pink"),
     ("catppuccinFrappe", "Catppuccin Frappe"),
     ("catppuccinLatte", "Catppuccin Latte"),
@@ -932,7 +932,7 @@ fn select_catalog(key: &str) -> Option<(&'static str, Vec<String>)> {
                     .collect(),
             ))
         }
-        "searchMinimumViews" => &["0", "100", "1000", "10000", "100000", "1000000"],
+        "searchMinimumViews" | "recommendationMinimumViews" => &["0", "100", "1000", "10000", "100000", "1000000"],
         "aiVideoSummaryMode" | "videoDescriptionMode" => &["hide", "collapsed", "expanded"],
         "blockedItemsMode" => &["hide", "blur", "show"],
         // Privacy
@@ -1029,6 +1029,7 @@ fn select_catalog(key: &str) -> Option<(&'static str, Vec<String>)> {
         | "breakReminderInterval"
         | "breakReminderAction"
         | "searchMinimumViews"
+        | "recommendationMinimumViews"
         | "aiVideoSummaryMode"
         | "videoDescriptionMode"
         | "blockedItemsMode" => "focus",
@@ -1288,6 +1289,11 @@ pub fn upsert_custom_theme(
     if id.is_empty() {
         return None;
     }
+    // A custom theme based on the removed Hot Pink theme edits
+    // from dark; its own colors stay as stored.
+    if theme.get("basedOn").and_then(Value::as_str) == Some("hotPink") {
+        theme.insert("basedOn".to_owned(), Value::String("dark".to_owned()));
+    }
     theme.insert("name".to_owned(), Value::String(name));
     theme.insert("isDark".to_owned(), Value::Bool(hex_is_dark(background)));
     if !theme.get("colors").is_some_and(Value::is_object) {
@@ -1385,7 +1391,17 @@ pub fn enrich_setting_def(def: &mut SettingDef) {
     if matches!(def.kind, SettingKind::Text) {
         if let Some(mut options) = setting_select_options(&def.key) {
             if let Some(current) = option_value_string(&def.value) {
-                if !current.is_empty() && !options.iter().any(|(value, _)| *value == current) {
+                // The removed Hot Pink theme is not re-offered
+                // just because an old setting still names it.
+                let removed_theme = current == "hotPink"
+                    && matches!(
+                        def.key.as_str(),
+                        "baseTheme" | "systemLightTheme" | "systemDarkTheme"
+                    );
+                if !removed_theme
+                    && !current.is_empty()
+                    && !options.iter().any(|(value, _)| *value == current)
+                {
                     options.push((current.clone(), current));
                 }
             }

@@ -7,6 +7,13 @@
 
 pub const USER_PLAYLIST_VISIBLE_LIMIT: usize = 100;
 pub const MOBILE_WIDTH_THRESHOLD: f64 = 680.0;
+/// Matches the media query that stacks playlist info above the
+/// videos; there search and sort collapse to buttons beside the
+/// title instead of the wide field and select row.
+pub const STACKED_LAYOUT_MAX_WIDTH: f64 = 850.0;
+/// Typing in the playlist search emits after this pause; closing
+/// before it fires must cancel the pending query.
+pub const SEARCH_QUERY_DEBOUNCE_MS: u64 = 250;
 pub const PLAYLIST_HEIGHT_COMPACT_THRESHOLD: f64 = 500.0;
 pub const PLAYLIST_PRELOAD_CONFIRM_THRESHOLD: usize = 50;
 pub const GET_PLAYLIST_INFO_DEBOUNCE_MS: u64 = 100;
@@ -28,6 +35,80 @@ pub const USER_SORT_BY_SELECT_VALUES: [&str; 11] = [
 ];
 pub const LIKED_VIDEOS_PLAYLIST_ID: &str = "LL";
 pub const INFO_SOURCES: [&str; 2] = ["local", "invidious"];
+
+/// YouTube generates a mix (`RD…`) page by page and never ends it, so
+/// waiting for its last page loads forever. Its curated playlists
+/// (`RDCL…`) do end. Port of `isEndlessMix` in
+/// `src/renderer/helpers/playlists.js`.
+pub fn is_endless_mix(playlist_id: &str) -> bool {
+    playlist_id.starts_with("RD") && !playlist_id.starts_with("RDCL")
+}
+
+/// A mix as the playlist page sees it: a user playlist is never a mix,
+/// whatever its id looks like.
+pub fn is_mix_playlist(is_user_playlist: bool, playlist_id: &str) -> bool {
+    !is_user_playlist && is_endless_mix(playlist_id)
+}
+
+/// The pages that searching, sorting, preloading, and selecting
+/// downloads load first. A mix has no last page, so those cover only
+/// the videos loaded so far.
+pub fn remaining_pages_available(
+    is_user_playlist: bool,
+    playlist_id: &str,
+    more_video_data_available: bool,
+) -> bool {
+    !is_user_playlist && !is_endless_mix(playlist_id) && more_video_data_available
+}
+
+/// Whether scrolling may load another page. Another page would keep
+/// reordering a sorted mix, and a search without results would keep
+/// the end of the list in view and load page after page.
+pub fn next_page_available(
+    more_video_data_available: bool,
+    is_mix: bool,
+    in_video_search_mode: bool,
+    sort_is_custom: bool,
+) -> bool {
+    more_video_data_available && !(is_mix && (in_video_search_mode || !sort_is_custom))
+}
+
+/// Actions on a user playlist or an endless mix take the videos the
+/// page lists, while those on other playlists load the whole playlist
+/// (copy, queue, download selection).
+pub fn uses_listed_videos(is_user_playlist: bool, playlist_id: &str) -> bool {
+    is_user_playlist || is_endless_mix(playlist_id)
+}
+
+/// `+` while a remote playlist still has unloaded videos.
+pub fn unloaded_videos_suffix(
+    more_video_data_available: bool,
+    is_user_playlist: bool,
+) -> &'static str {
+    if more_video_data_available && !is_user_playlist {
+        "+"
+    } else {
+        ""
+    }
+}
+
+/// The video count as shown: a mix count gains the unloaded suffix
+/// (`100+`), other playlists show the plain formatted count.
+pub fn video_count_label(
+    formatted_count: &str,
+    playlist_id: &str,
+    more_video_data_available: bool,
+    is_user_playlist: bool,
+) -> String {
+    if is_endless_mix(playlist_id) {
+        format!(
+            "{formatted_count}{}",
+            unloaded_videos_suffix(more_video_data_available, is_user_playlist)
+        )
+    } else {
+        formatted_count.to_string()
+    }
+}
 
 /// YouTube playlists start at the first video the members-only settings
 /// show; user playlists at their first video. Index into the shown items.
@@ -170,6 +251,140 @@ pub fn search_query_text_present(query_value: Option<&str>) -> bool {
     query_value.is_some_and(|text| !text.is_empty())
 }
 
+/// Playlist info stacks above the videos at phone widths.
+pub fn stacked_layout(window_width: f64) -> bool {
+    window_width <= STACKED_LAYOUT_MAX_WIDTH
+}
+
+/// Collapsed controls give way to the edit form, which replaces
+/// the title row entirely.
+pub fn controls_collapsed(stacked_layout: bool, edit_mode: bool) -> bool {
+    stacked_layout && !edit_mode
+}
+
+/// Searching one playlist is offered for more than one shown video,
+/// and stays offered while a search is running even if it narrows
+/// the list to one.
+pub fn search_video_mode_allowed(shown_video_count: usize, in_video_search_mode: bool) -> bool {
+    shown_video_count > 1 || in_video_search_mode
+}
+
+/// Whether the sort control is offered at all: nothing loaded and
+/// nothing more to load hides it; a user playlist needs two shown
+/// videos, a remote one two available or a non-custom order kept
+/// visible so it can be changed back.
+pub fn sort_shown(
+    is_user_playlist: bool,
+    shown_count: usize,
+    available_count: usize,
+    more_video_data_available: bool,
+    sort_order_custom: bool,
+) -> bool {
+    if available_count == 0 && !more_video_data_available {
+        return false;
+    }
+    if is_user_playlist {
+        shown_count > 1
+    } else {
+        available_count > 1 || !sort_order_custom
+    }
+}
+
+/// The collapsed header offers its sort button when sorting or a
+/// season choice applies, however few rows are loaded yet.
+pub fn sort_allowed(sort_shown: bool, season_select_shown: bool) -> bool {
+    sort_shown || season_select_shown
+}
+
+/// Where the playlist search and sort controls render.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PlaylistControls {
+    /// Search and sort buttons beside the title, phone layout.
+    pub collapsed: bool,
+    /// The wide title in the stats row; the collapsed header
+    /// carries its own title instead.
+    pub wide_title: bool,
+    /// The wide search field row under the stats.
+    pub wide_search_row: bool,
+    /// The row under the info card; collapsed it only carries the
+    /// loading-pages-for-sort notice.
+    pub sort_row: bool,
+    pub sort_select: bool,
+    pub season_select: bool,
+}
+
+pub fn playlist_controls(
+    stacked_layout: bool,
+    edit_mode: bool,
+    search_video_mode_allowed: bool,
+    sort_shown: bool,
+    season_select_shown: bool,
+    loading_pages_for_sort: bool,
+) -> PlaylistControls {
+    let collapsed = controls_collapsed(stacked_layout, edit_mode);
+    PlaylistControls {
+        collapsed,
+        wide_title: !collapsed,
+        wide_search_row: search_video_mode_allowed && !collapsed,
+        sort_row: if collapsed {
+            loading_pages_for_sort
+        } else {
+            sort_shown || season_select_shown
+        },
+        sort_select: !collapsed,
+        season_select: season_select_shown && !collapsed,
+    }
+}
+
+/// The search query as typed, plus the debounced emit still
+/// pending. The same state backs the collapsed and wide fields,
+/// so the query and the chosen sort survive switching layouts;
+/// closing the search cancels a pending emit so a query typed
+/// just before Escape cannot come back and re-filter the list.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PlaylistSearchQuery {
+    pub query: String,
+    pending_emit: Option<String>,
+}
+
+impl PlaylistSearchQuery {
+    pub fn update(&mut self, query: &str) {
+        self.query = query.to_owned();
+        self.pending_emit = Some(query.to_owned());
+    }
+
+    /// The debounce fired: hand the caller the query to emit.
+    pub fn take_pending_emit(&mut self) -> Option<String> {
+        self.pending_emit.take()
+    }
+
+    /// Closing clears the field and drops any pending emit.
+    pub fn close(&mut self) {
+        self.query.clear();
+        self.pending_emit = None;
+    }
+}
+
+/// Rows to show from an already sorted list: a finished search
+/// keeps only its matches, in sorted order, so the chosen sort
+/// persists while searching; before a search finishes, and
+/// without a query, every sorted row shows.
+pub fn filtered_sorted_indices(
+    sorted_indices: &[usize],
+    matches: &[bool],
+    in_search_mode: bool,
+    search_finished: bool,
+) -> Vec<usize> {
+    if !in_search_mode || !search_finished {
+        return sorted_indices.to_vec();
+    }
+    sorted_indices
+        .iter()
+        .copied()
+        .filter(|index| matches.get(*index).copied().unwrap_or(false))
+        .collect()
+}
+
 pub fn is_user_playlist_requested(playlist_type: Option<&str>) -> bool {
     playlist_type == Some("user")
 }
@@ -282,6 +497,17 @@ pub fn loading_pages_for(
     active && !is_user_playlist && more_available && next_page_error.is_empty()
 }
 
+/// Search, sorting and the download selection load the remaining
+/// pages only while [`remaining_pages_available`] holds, so a mix
+/// never loads them in the background.
+pub fn loading_pages_for_remaining(
+    active: bool,
+    remaining_pages_available: bool,
+    next_page_error: &str,
+) -> bool {
+    active && remaining_pages_available && next_page_error.is_empty()
+}
+
 pub fn next_page_load_starts(
     loading_for_search: bool,
     loading_for_sort: bool,
@@ -371,6 +597,20 @@ pub fn shown_video_count(is_user_playlist: bool, shown_count: usize, video_count
         shown_count
     } else {
         video_count
+    }
+}
+
+/// YouTube does not say how many videos a mix has, so the loaded ones
+/// count: a missing or non-finite reported total falls back to the
+/// shown count, as a user playlist always does.
+pub fn shown_video_count_reported(
+    is_user_playlist: bool,
+    shown_count: usize,
+    reported_video_count: Option<f64>,
+) -> usize {
+    match reported_video_count {
+        Some(count) if !is_user_playlist && count.is_finite() => count.max(0.0) as usize,
+        _ => shown_count,
     }
 }
 
@@ -543,6 +783,80 @@ mod tests {
     }
 
     #[test]
+    fn endless_mix_detection() {
+        assert!(is_endless_mix("RDTMAKexample"));
+        assert!(is_endless_mix("RD"));
+        assert!(!is_endless_mix("RDCLAK5uy_example"));
+        assert!(!is_endless_mix("PLexample"));
+        assert!(!is_endless_mix("rdmix"));
+        assert!(!is_endless_mix(""));
+        assert!(!is_mix_playlist(true, "RDTMAKexample"));
+        assert!(is_mix_playlist(false, "RDTMAKexample"));
+    }
+
+    #[test]
+    fn endless_mix_never_loads_remaining_pages() {
+        // Search, sort, preload, and download selection all gate on
+        // remaining pages: a mix covers only its loaded videos.
+        assert!(!remaining_pages_available(false, "RDTMAKmix", true));
+        assert!(remaining_pages_available(false, "RDCLAKcurated", true));
+        assert!(remaining_pages_available(false, "PLexample", true));
+        assert!(!remaining_pages_available(true, "PLexample", true));
+        assert!(!remaining_pages_available(false, "PLexample", false));
+        for active in [true] {
+            assert!(!loading_pages_for_remaining(
+                active,
+                remaining_pages_available(false, "RDTMAKmix", true),
+                ""
+            ));
+            assert!(loading_pages_for_remaining(
+                active,
+                remaining_pages_available(false, "PLexample", true),
+                ""
+            ));
+        }
+        assert!(!loading_pages_for_remaining(true, true, "boom"));
+        assert!(!loading_pages_for_remaining(false, true, ""));
+    }
+
+    #[test]
+    fn endless_mix_scroll_load_more_guards() {
+        // Plain scrolling still pages a mix; searching or sorting it
+        // must not, or the list end stays in view / keeps reordering.
+        assert!(next_page_available(true, true, false, true));
+        assert!(!next_page_available(true, true, true, true));
+        assert!(!next_page_available(true, true, false, false));
+        assert!(next_page_available(true, false, true, false));
+        assert!(!next_page_available(false, true, false, true));
+    }
+
+    #[test]
+    fn endless_mix_uses_listed_videos_and_counts_loaded() {
+        assert!(uses_listed_videos(false, "RDTMAKmix"));
+        assert!(uses_listed_videos(true, "PLexample"));
+        assert!(!uses_listed_videos(false, "RDCLAKcurated"));
+        assert_eq!(shown_video_count_reported(false, 100, None), 100);
+        assert_eq!(shown_video_count_reported(false, 100, Some(f64::NAN)), 100);
+        assert_eq!(shown_video_count_reported(false, 100, Some(400.0)), 400);
+        assert_eq!(shown_video_count_reported(true, 7, Some(400.0)), 7);
+        assert_eq!(video_count_label("100", "RDTMAKmix", true, false), "100+");
+        assert_eq!(video_count_label("100", "RDTMAKmix", false, false), "100");
+        assert_eq!(video_count_label("400", "PLexample", true, false), "400");
+        // Preload confirmation counts the loaded mix videos, so a
+        // large loaded mix still confirms.
+        assert!(preload_requires_confirmation(
+            true,
+            shown_video_count_reported(false, 100, None),
+            100
+        ));
+        assert!(!preload_requires_confirmation(
+            true,
+            shown_video_count_reported(false, 30, None),
+            30
+        ));
+    }
+
+    #[test]
     fn move_title_and_transition() {
         assert!(can_move_videos(true, false, true, false, false));
         assert!(!can_move_videos(true, false, true, false, true));
@@ -568,6 +882,82 @@ mod tests {
         assert_eq!(
             playlist_load_source(false, true, true, false, false),
             "invidious"
+        );
+    }
+    #[test]
+    fn collapsed_controls_follow_stacked_layout_and_edit_mode() {
+        assert!(stacked_layout(412.0));
+        assert!(stacked_layout(850.0));
+        assert!(!stacked_layout(1200.0));
+        assert!(controls_collapsed(true, false));
+        assert!(!controls_collapsed(true, true));
+        assert!(!controls_collapsed(false, false));
+
+        // Phone: buttons beside the title, no wide field or select
+        // row; the row under the card only reports sort loading.
+        let phone = playlist_controls(true, false, true, true, true, false);
+        assert!(phone.collapsed && !phone.wide_title && !phone.wide_search_row);
+        assert!(!phone.sort_row && !phone.sort_select && !phone.season_select);
+        assert!(playlist_controls(true, false, true, true, false, true).sort_row);
+        // Wide: title, search field, sort and season selects.
+        let wide = playlist_controls(false, false, true, true, true, false);
+        assert!(!wide.collapsed && wide.wide_title && wide.wide_search_row);
+        assert!(wide.sort_row && wide.sort_select && wide.season_select);
+        // Editing on a phone restores the wide title, no collapse.
+        let editing = playlist_controls(true, true, true, false, false, false);
+        assert!(!editing.collapsed && editing.wide_title && !editing.sort_row);
+    }
+
+    #[test]
+    fn search_and_sort_offering_by_count() {
+        assert!(search_video_mode_allowed(2, false));
+        assert!(!search_video_mode_allowed(1, false));
+        assert!(search_video_mode_allowed(1, true));
+
+        assert!(!sort_shown(true, 5, 0, false, true));
+        assert!(sort_shown(true, 2, 2, false, true));
+        assert!(!sort_shown(true, 1, 1, false, false));
+        assert!(sort_shown(false, 0, 2, true, true));
+        // A remote playlist sorted away from custom keeps the
+        // control even with one row in, so it can be undone.
+        assert!(sort_shown(false, 1, 1, true, false));
+        assert!(!sort_shown(false, 1, 1, false, true));
+        assert!(sort_allowed(false, true));
+        assert!(!sort_allowed(false, false));
+    }
+
+    #[test]
+    fn closing_search_cancels_the_pending_query() {
+        let mut search = PlaylistSearchQuery::default();
+        search.update("bravo");
+        assert_eq!(search.take_pending_emit().as_deref(), Some("bravo"));
+        // Typed then closed inside the debounce window: nothing
+        // is left to emit, so the full sorted list returns.
+        search.update("charlie");
+        search.close();
+        assert_eq!(search.query, "");
+        assert_eq!(search.take_pending_emit(), None);
+    }
+
+    #[test]
+    fn sort_persists_while_searching() {
+        // Sorted title-ascending order of three rows; only the
+        // middle title matches the query.
+        let sorted = [2, 0, 1];
+        let matches = [false, false, true];
+        assert_eq!(filtered_sorted_indices(&sorted, &matches, true, true), [2]);
+        assert_eq!(
+            filtered_sorted_indices(&sorted, &[true, false, true], true, true),
+            [2, 0]
+        );
+        // Unfinished search and no query show the sorted list whole.
+        assert_eq!(
+            filtered_sorted_indices(&sorted, &matches, true, false),
+            sorted
+        );
+        assert_eq!(
+            filtered_sorted_indices(&sorted, &matches, false, true),
+            sorted
         );
     }
 }

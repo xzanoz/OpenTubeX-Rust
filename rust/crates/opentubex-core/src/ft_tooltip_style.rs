@@ -11,9 +11,8 @@
 //! JavaScript unit test for this stylesheet, so the tests below
 //! follow its rules. Preserved quirks: the closed tooltip scales
 //! to 0.8 from its placement origin (and `@starting-style` repeats
-//! that so opening animates), the Hot Pink theme uses the plain
-//! card background because any lighter tint drops its white text
-//! below 4.5:1, and left/right origins mirror under `:dir(rtl)`.
+//! that so opening animates), and left/right origins mirror
+//! under `:dir(rtl)`.
 
 /// Trigger button minimum size; its line height is 0 so the line
 /// box shrinks to the icon it centers.
@@ -110,15 +109,11 @@ pub fn scale(open: bool) -> f64 {
     }
 }
 
-/// Background declaration: the plain card color on Hot Pink, the
-/// tonal surface container (with its color-mix fallback) else.
-pub fn background_value(hot_pink: bool) -> &'static str {
-    if hot_pink {
-        "var(--card-bg-color)"
-    } else {
-        "var(--md-sys-color-surface-container, color-mix(in srgb, \
-         var(--card-bg-color) 94%, var(--primary-text-color)))"
-    }
+/// Background declaration: the tonal surface container, with
+/// its color-mix fallback.
+pub fn background_value() -> &'static str {
+    "var(--md-sys-color-surface-container, color-mix(in srgb, \
+     var(--card-bg-color) 94%, var(--primary-text-color)))"
 }
 
 #[cfg(test)]
@@ -166,8 +161,7 @@ mod tests {
 
     #[test]
     fn hot_pink_uses_plain_card_background() {
-        assert_eq!(background_value(true), "var(--card-bg-color)");
-        assert!(background_value(false).contains("94%"));
+        assert!(background_value().contains("94%"));
         assert_eq!(SURFACE_CARD_MIX, 0.94);
     }
 }

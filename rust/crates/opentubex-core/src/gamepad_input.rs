@@ -40,6 +40,13 @@ impl GamepadInputLast {
     }
 }
 
+/// `movesWithoutTab`: whether the arrow keys come from a TV remote or
+/// gamepad, which have no Tab key to leave a group with that the arrow
+/// keys move in.
+pub fn moves_without_tab(television: bool, gamepad_input_last: bool) -> bool {
+    television || gamepad_input_last
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -48,6 +55,14 @@ mod tests {
     fn starts_as_not_a_gamepad() {
         assert!(!GamepadInputLast::new().get());
         assert!(!std::hint::black_box(DEFAULT_GAMEPAD_INPUT_LAST));
+    }
+
+    #[test]
+    fn moves_without_tab_for_television_or_gamepad() {
+        assert!(moves_without_tab(true, false));
+        assert!(moves_without_tab(false, true));
+        assert!(moves_without_tab(true, true));
+        assert!(!moves_without_tab(false, false));
     }
 
     #[test]

@@ -34,6 +34,164 @@ pub struct DownloadInfo {
     pub duration: Option<f64>,
     pub is_live: bool,
     pub live_status: Option<String>,
+    /// Why the format lookup failed, when yt-dlp reported one.
+    pub error: Option<String>,
+    /// Why yt-dlp found no formats, from its warnings.
+    pub no_formats_reason: Option<String>,
+}
+
+/// What custom yt-dlp arguments change that the download dialog would
+/// otherwise predict. This classification only decides which estimates
+/// stay visible; it is not an allowlist and never decides whether an
+/// argument may run.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CustomArgumentEffects {
+    /// Other streams than the estimates expect, or cut/converted ones:
+    /// size estimates hide.
+    pub streams: bool,
+    /// Only the container changes: the container label hides, sizes stay.
+    pub container: bool,
+}
+
+const CONTAINER_ARGS: &[&str] = &["--merge-output-format", "--remux-video"];
+// Options that pick other streams than the ones the estimates expect,
+// or that cut or convert them. `--S-force` is yt-dlp's own spelling.
+const STREAM_ARGS: &[&str] = &[
+    "--all-formats",
+    "--audio-format",
+    "--audio-multistreams",
+    "--audio-quality",
+    "--download-sections",
+    "--extract-audio",
+    "--extractor-args",
+    "--format",
+    "--format-sort",
+    "--format-sort-force",
+    "--format-sort-reset",
+    "--no-audio-multistreams",
+    "--no-download",
+    "--prefer-free-formats",
+    "--preset-alias",
+    "--recode-video",
+    "--remove-chapters",
+    "--S-force",
+    "--skip-download",
+    "--sponsorblock-remove",
+    "--video-multistreams",
+];
+// -f/--format, -S/--format-sort, -t/--preset-alias and -x/--extract-audio
+const SHORT_STREAM_ARGS: &str = "fStx";
+// Short options that take a value consume the rest of a combined
+// argument such as `-fbest` (from `src/ytDlpArguments.js`).
+const SHORT_ARGS_WITH_VALUES: &str = "2INOPRSafoprtu";
+
+/// Port of `matchesOption` in `src/ytDlpArguments.js`: yt-dlp accepts
+/// unambiguous prefixes of long options, so `--form` runs `--format`,
+/// and combined short options, so `-kx` is `-k -x`.
+fn matches_option(argument: &str, long_options: &[&str], short_options: &str) -> bool {
+    if argument.starts_with('-') && !argument[1..].starts_with('-') && argument.len() > 1 {
+        for option in argument[1..].chars() {
+            if short_options.contains(option) {
+                return true;
+            }
+            if SHORT_ARGS_WITH_VALUES.contains(option) {
+                return false;
+            }
+        }
+        return false;
+    }
+    let option = argument.split('=').next().unwrap_or("");
+    option.starts_with("--")
+        && option.len() > 2
+        && long_options.iter().any(|long| long.starts_with(option))
+}
+
+/// Splits an argument string the way `string-argv` does for the option
+/// check: whitespace separates, quotes group and are removed, a
+/// backslash escapes the next character outside single quotes.
+fn split_arguments(args: &str) -> Vec<String> {
+    let mut arguments = Vec::new();
+    let mut current = String::new();
+    let mut quote: Option<char> = None;
+    let mut chars = args.chars();
+    let mut started = false;
+    while let Some(character) = chars.next() {
+        match quote {
+            Some('\'') => {
+                if character == '\'' {
+                    quote = None;
+                } else {
+                    current.push(character);
+                }
+            }
+            Some(_) => match character {
+                '"' => quote = None,
+                '\\' => {
+                    if let Some(next) = chars.next() {
+                        current.push(next);
+                    }
+                }
+                _ => current.push(character),
+            },
+            None => match character {
+                '\'' | '"' => {
+                    quote = Some(character);
+                    started = true;
+                }
+                '\\' => {
+                    started = true;
+                    if let Some(next) = chars.next() {
+                        current.push(next);
+                    }
+                }
+                character if character.is_whitespace() => {
+                    if started {
+                        arguments.push(std::mem::take(&mut current));
+                        started = false;
+                    }
+                }
+                _ => {
+                    started = true;
+                    current.push(character);
+                }
+            },
+        }
+    }
+    if started {
+        arguments.push(current);
+    }
+    arguments
+}
+
+/// What the global and per-download custom arguments change. On iOS the
+/// container arguments also count as stream arguments, because iOS only
+/// narrows its choice while yt-dlp picks the container.
+pub fn custom_argument_effects(
+    custom_arguments: &[Option<&str>],
+    is_ios: bool,
+) -> CustomArgumentEffects {
+    let args: Vec<String> = custom_arguments
+        .iter()
+        .flat_map(|value| split_arguments(value.unwrap_or("")))
+        .collect();
+    CustomArgumentEffects {
+        streams: args.iter().any(|argument| {
+            matches_option(argument, STREAM_ARGS, SHORT_STREAM_ARGS)
+                || (is_ios && matches_option(argument, CONTAINER_ARGS, ""))
+        }),
+        container: args.iter().any(|argument| {
+            matches_option(
+                argument,
+                &[
+                    "--merge-output-format",
+                    "--remux-video",
+                    "--embed-thumbnail",
+                    "--no-embed-thumbnail",
+                ],
+                "",
+            )
+        }),
+    }
 }
 
 /// The download choices that affect which streams yt-dlp picks.
@@ -1045,5 +1203,62 @@ mod tests {
             estimate_download_size(Some(&info), &options("audio"), ""),
             None
         );
+    }
+
+    #[test]
+    fn custom_arguments_hide_only_what_they_change() {
+        let effects = |args: &[Option<&str>]| custom_argument_effects(args, false);
+        // Arguments that keep the streams keep their sizes
+        assert_eq!(
+            effects(&[Some("--write-description --sub-langs \"en.*,-live_chat\"")]),
+            CustomArgumentEffects::default()
+        );
+        assert_eq!(effects(&[None, Some("")]), CustomArgumentEffects::default());
+        // Container only: sizes stay, the container label hides
+        for args in [
+            "--remux-video mkv",
+            "--merge-output-format=mp4",
+            "--embed-thumbnail",
+            "--no-embed-thumbnail",
+            "--remux mkv",
+        ] {
+            assert_eq!(
+                effects(&[Some(args)]),
+                CustomArgumentEffects {
+                    streams: false,
+                    container: true
+                },
+                "{args}"
+            );
+        }
+        // Stream arguments, long, abbreviated, quoted and short
+        for args in [
+            "-f best",
+            "-Sres:480",
+            "--download-sections=*0-10",
+            "-kx",
+            "--form best",
+            "--format-sort res:480",
+            "--sponsorblock-remove all",
+            "--no-download",
+            "--extract-audio",
+            "--preset-alias mp3",
+            "-t mp3",
+            "--S-force",
+            "'--format' best",
+            "--audio-quality 0",
+            "--recode-video mp4",
+        ] {
+            assert!(effects(&[Some(args)]).streams, "{args}");
+        }
+        // Global and per-download arguments combine
+        assert!(effects(&[Some("--write-description"), Some("-x")]).streams);
+        // A value-taking short option swallows the rest: -r is not -x
+        assert!(!effects(&[Some("-rx")]).streams);
+        // A quoted value that looks like an option still counts, as
+        // upstream: splitArguments cannot tell it from the option
+        assert!(effects(&[Some("--sub-langs \"--format\"")]).streams);
+        // iOS: container arguments also hide the estimates
+        assert!(custom_argument_effects(&[Some("--remux-video mkv")], true).streams);
     }
 }

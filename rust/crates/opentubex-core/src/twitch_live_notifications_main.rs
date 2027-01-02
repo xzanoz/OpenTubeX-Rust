@@ -306,6 +306,11 @@ mod tests {
             notification_title("{channel} and {channel}", "One"),
             "One and One"
         );
+        // `$` sequences in a name stay literal, never replacement syntax.
+        assert_eq!(
+            notification_title("{channel} is live", "A$&B$$C$'D"),
+            "A$&B$$C$'D is live"
+        );
         assert_eq!(next_check_delay_ms(true), 180_000);
         assert_eq!(next_check_delay_ms(false), 1000);
         assert!(has_known_streams(true, false));

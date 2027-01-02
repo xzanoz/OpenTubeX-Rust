@@ -10,6 +10,7 @@
 //! has moved on. There is no JavaScript unit test for this module;
 //! the tests below come from the source branches.
 
+use crate::playlist::is_endless_mix;
 use std::ops::Range;
 
 /// Which backend a page request goes to.
@@ -42,10 +43,15 @@ pub fn first_page_requests(
 
 /// What a local page leaves behind: the offset of the next page, or
 /// no next page. A missing playlist is an empty page with no next.
-pub fn local_next_offset(playlist: Option<LocalPlaylistPage>, offset: usize) -> Option<usize> {
+/// An endless mix has no next page for download selection, however
+/// many continuations YouTube offers.
+pub fn local_next_offset(
+    playlist_id: &str,
+    playlist: Option<LocalPlaylistPage>,
+    offset: usize,
+) -> Option<usize> {
     let playlist = playlist?;
-    playlist
-        .has_continuation
+    (playlist.has_continuation && !is_endless_mix(playlist_id))
         .then_some(offset + playlist.items_len)
 }
 
@@ -255,24 +261,34 @@ mod tests {
             items_len: 100,
             has_continuation: true,
         };
-        assert_eq!(local_next_offset(Some(page), 0), Some(100));
-        assert_eq!(local_next_offset(Some(page), 100), Some(200));
+        assert_eq!(local_next_offset("PLexample", Some(page), 0), Some(100));
+        assert_eq!(local_next_offset("PLexample", Some(page), 100), Some(200));
         let last = LocalPlaylistPage {
             items_len: 3,
             has_continuation: false,
         };
-        assert_eq!(local_next_offset(Some(last), 200), None);
+        assert_eq!(local_next_offset("PLexample", Some(last), 200), None);
         // An empty page with a continuation keeps the offset.
         let empty = LocalPlaylistPage {
             items_len: 0,
             has_continuation: true,
         };
-        assert_eq!(local_next_offset(Some(empty), 40), Some(40));
+        assert_eq!(local_next_offset("PLexample", Some(empty), 40), Some(40));
+    }
+
+    #[test]
+    fn an_endless_mix_has_no_next_download_page() {
+        let page = LocalPlaylistPage {
+            items_len: 100,
+            has_continuation: true,
+        };
+        assert_eq!(local_next_offset("RDTMAKmix", Some(page), 0), None);
+        assert_eq!(local_next_offset("RDCLAKcurated", Some(page), 0), Some(100));
     }
 
     #[test]
     fn a_missing_local_playlist_has_no_next_page() {
-        assert_eq!(local_next_offset(None, 0), None);
+        assert_eq!(local_next_offset("PLexample", None, 0), None);
     }
 
     #[test]

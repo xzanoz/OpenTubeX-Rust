@@ -276,6 +276,11 @@ mod tests {
             "Streamer is live"
         );
         assert_eq!(announcement_title("{channel} & {channel}", "A"), "A & A");
+        // `$` sequences in a name stay literal, never replacement syntax.
+        assert_eq!(
+            announcement_title("{channel} is live", "A$&B$$C$'D"),
+            "A$&B$$C$'D is live"
+        );
         assert_eq!(announcement_thumbnail(Some("x.jpg"), true), Some("x.jpg"));
         assert_eq!(announcement_thumbnail(Some("x.jpg"), false), None);
         assert_eq!(announcement_thumbnail(None, true), None);

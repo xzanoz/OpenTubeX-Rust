@@ -462,6 +462,60 @@ pub fn with_replaced_settings(settings: &SettingsMap) -> SettingsMap {
     result
 }
 
+/// The rewind interval split out of the former combined
+/// Fast-Forward / Rewind Interval: `defaultSkipInterval` only sets
+/// how far to fast-forward now, and `defaultRewindInterval` starts
+/// from the value it had. The `keep` rule of `LEGACY_SETTING_RULES`
+/// in `src/datastores/settingsMigrations.js`; unlike the replaced
+/// settings above, the former setting stays.
+const SPLIT_OUT_SETTING: (&str, &str) = ("defaultSkipInterval", "defaultRewindInterval");
+
+fn split_out_value(value: &SettingValue) -> SettingValue {
+    // `defaultSkipInterval ?? SETTING_DEFAULTS.defaultSkipInterval`
+    match value {
+        SettingValue::Null | SettingValue::Undefined => SettingValue::Number(5.0),
+        value => value.clone(),
+    }
+}
+
+/// The shared `defaultRewindInterval` to save for settings saved
+/// before it existed, or `None` when it is already saved or the
+/// former combined interval was never saved either, so the default
+/// applies. The caller saves it with the former setting's edit time
+/// and sync exclusion, so a newer choice from another device wins.
+pub fn split_out_rewind_interval(saved: &SettingsMap) -> Option<SettingValue> {
+    let (from, to) = SPLIT_OUT_SETTING;
+    if get(saved, to).is_some() {
+        return None;
+    }
+    get(saved, from).map(split_out_value)
+}
+
+/// A profile's own settings with the rewind interval split out of
+/// its own combined interval, as long as neither the profile nor
+/// the shared settings have one yet. Port of
+/// `withSplitOutProfileSettings` in
+/// `src/datastores/settingsMigrations.js`, for the one split rule.
+/// Import and sync run this only after validating the values, so an
+/// invalid rewind interval in a file is rejected, not stored.
+pub fn with_split_out_profile_settings(own: &SettingsMap, shared: &SettingsMap) -> SettingsMap {
+    let (from, to) = SPLIT_OUT_SETTING;
+    let mut result = own.clone();
+    if get(own, to).is_none() && get(shared, to).is_none() {
+        if let Some(value) = get(own, from) {
+            result.push((to.to_string(), split_out_value(value)));
+        }
+    }
+    result
+}
+
+/// Whether a `defaultRewindInterval` from an import or sync is one
+/// the slider could have saved; anything else is rejected.
+pub fn is_valid_rewind_interval(value: &SettingValue) -> bool {
+    matches!(value, SettingValue::Number(value)
+        if crate::settings_migrations::is_valid_skip_interval(*value))
+}
+
 /// The edit times of a profile's own settings, where a setting that
 /// [`with_replaced_settings`] converts, or that a device reset, also
 /// edited the setting that replaced it, unless the profile has its
@@ -1143,5 +1197,80 @@ mod tests {
             &object(vec![])
         ));
         assert!(!same_setting_value(&Array(vec![]), &object(vec![])));
+    }
+
+    #[test]
+    fn rewind_interval_splits_out_of_the_combined_interval() {
+        // Shared settings saved by an older version keep their value
+        // as the rewind interval too.
+        assert_eq!(
+            split_out_rewind_interval(&map(vec![("defaultSkipInterval", Number(20.0))])),
+            Some(Number(20.0))
+        );
+        // Already split, or never saved: nothing to save.
+        assert_eq!(
+            split_out_rewind_interval(&map(vec![
+                ("defaultSkipInterval", Number(20.0)),
+                ("defaultRewindInterval", Number(10.0)),
+            ])),
+            None
+        );
+        assert_eq!(split_out_rewind_interval(&map(vec![])), None);
+        assert_eq!(
+            split_out_rewind_interval(&map(vec![("defaultSkipInterval", Null)])),
+            Some(Number(5.0))
+        );
+
+        // A profile's own combined interval splits the same way,
+        // keeping the fast-forward value.
+        let own = map(vec![("defaultSkipInterval", Number(30.0))]);
+        assert_eq!(
+            with_split_out_profile_settings(
+                &own,
+                &map(vec![("defaultSkipInterval", Number(20.0))])
+            ),
+            map(vec![
+                ("defaultSkipInterval", Number(30.0)),
+                ("defaultRewindInterval", Number(30.0)),
+            ])
+        );
+        // A shared rewind interval is inherited, not frozen into the
+        // profile; an own one already saved wins as it is.
+        assert_eq!(
+            with_split_out_profile_settings(
+                &own,
+                &map(vec![("defaultRewindInterval", Number(10.0))])
+            ),
+            own
+        );
+        let own_split = map(vec![
+            ("defaultSkipInterval", Number(30.0)),
+            ("defaultRewindInterval", Number(60.0)),
+        ]);
+        assert_eq!(
+            with_split_out_profile_settings(&own_split, &map(vec![])),
+            own_split
+        );
+        assert_eq!(
+            with_split_out_profile_settings(&map(vec![]), &map(vec![])),
+            map(vec![])
+        );
+    }
+
+    #[test]
+    fn imported_rewind_intervals_outside_the_slider_are_invalid() {
+        for value in [Number(1.0), Number(5.0), Number(70.0)] {
+            assert!(is_valid_rewind_interval(&value), "{value:?}");
+        }
+        for value in [
+            Number(0.0),
+            Number(71.0),
+            Number(f64::NAN),
+            text("10"),
+            Boolean(true),
+            Null,
+        ] {
+            assert!(!is_valid_rewind_interval(&value), "{value:?}");
+        }
     }
 }

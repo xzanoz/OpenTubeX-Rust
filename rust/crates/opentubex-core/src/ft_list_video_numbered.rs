@@ -90,16 +90,53 @@ pub fn in_user_playlist(playlist_type: Option<&str>) -> bool {
     playlist_type == Some("user")
 }
 
-/// Watch page rows keep their actions in a row menu instead of more
-/// thumbnail shortcuts.
+/// Watch page rows of a user playlist keep their row actions in the
+/// video's menu instead of more thumbnail shortcuts.
 pub fn playlist_row_menu(playlist_type: Option<&str>, appearance: &str) -> bool {
     in_user_playlist(playlist_type) && appearance == "watchPlaylistItem"
 }
 
-/// Whether the row menu button shows, given the store's
-/// `getShowWatchPlaylistMenuButtons` verdict.
-pub fn show_playlist_item_menu(row_menu: bool, show_watch_playlist_menu_buttons: bool) -> bool {
-    row_menu && show_watch_playlist_menu_buttons
+/// The one menu button decision for a playlist row (upstream
+/// 252c67eadd). The edge button is the only menu button on a watch
+/// playlist row, for YouTube playlists as well as user playlists,
+/// and it opens the video's own menu (`openOptionsMenu` on the card)
+/// with the row actions first. The card's own menu button never
+/// shows on such a row, so the two buttons cannot sit side by side.
+/// Row actions belong to the video menu whether or not the edge
+/// button shows, so right-click and long-press keep the full menu
+/// when the button setting is off. The mobile bottom sheet already
+/// leads with thumbnail actions that include the available user
+/// playlist row actions, so it leaves the row actions out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PlaylistMenuDecision {
+    /// Show the single edge menu button.
+    pub show_edge_menu_button: bool,
+    /// Show the card's own menu button.
+    pub show_card_menu_button: bool,
+    /// Lead the video menu with the row actions, then a separator.
+    pub row_actions_first: bool,
+    /// Leave the row actions out of the mobile bottom sheet.
+    pub exclude_row_actions_from_mobile_sheet: bool,
+}
+
+/// Decide the menu buttons and row actions for a playlist row.
+/// `show_watch_playlist_menu_buttons` and `show_video_menu_button`
+/// are the store's `getShowWatchPlaylistMenuButtons` and
+/// `getShowVideoMenuButton` verdicts.
+pub fn playlist_menu_decision(
+    playlist_type: Option<&str>,
+    appearance: &str,
+    show_watch_playlist_menu_buttons: bool,
+    show_video_menu_button: bool,
+) -> PlaylistMenuDecision {
+    let watch_row = appearance == "watchPlaylistItem";
+    let row_menu = playlist_row_menu(playlist_type, appearance);
+    PlaylistMenuDecision {
+        show_edge_menu_button: watch_row && show_watch_playlist_menu_buttons,
+        show_card_menu_button: !watch_row && show_video_menu_button,
+        row_actions_first: row_menu,
+        exclude_row_actions_from_mobile_sheet: row_menu,
+    }
 }
 
 /// Whether the row can become draggable: a user playlist in custom
@@ -270,15 +307,13 @@ pub fn playlist_item_menu_items(
     items
 }
 
-/// The items handed to the video's own context menu: without the row
-/// menu button, the video's own menu takes these actions; with the
-/// button, or off the watch playlist, it takes none.
-pub fn playlist_item_context_menu_items(
-    row_menu: bool,
-    show_menu_button: bool,
-    items: &[MenuItem],
-) -> Vec<MenuItem> {
-    if row_menu && !show_menu_button {
+/// The row actions handed to the video's own menu, which leads with
+/// them. They are handed over whether or not the edge menu button
+/// shows, so the button, right-click, and long-press all open the
+/// same full menu; off a user playlist's watch rows there are none,
+/// and the menu is the video's alone.
+pub fn row_menu_items(row_menu: bool, items: &[MenuItem]) -> Vec<MenuItem> {
+    if row_menu {
         items.to_vec()
     } else {
         Vec::new()
@@ -483,9 +518,49 @@ mod tests {
         assert!(playlist_row_menu(Some("user"), "watchPlaylistItem"));
         assert!(!playlist_row_menu(Some("user"), "playlist"));
         assert!(!playlist_row_menu(None, "watchPlaylistItem"));
-        assert!(show_playlist_item_menu(true, true));
-        assert!(!show_playlist_item_menu(true, false));
-        assert!(!show_playlist_item_menu(false, true));
+    }
+
+    #[test]
+    fn one_edge_button_on_user_and_youtube_watch_playlist_rows() {
+        // User playlist: edge button only, row actions lead the menu.
+        let user = playlist_menu_decision(Some("user"), "watchPlaylistItem", true, true);
+        assert!(user.show_edge_menu_button);
+        assert!(!user.show_card_menu_button);
+        assert!(user.row_actions_first);
+        assert!(user.exclude_row_actions_from_mobile_sheet);
+
+        // YouTube playlist (empty type): the edge button shows too,
+        // opening the video menu alone, with no row actions.
+        let youtube = playlist_menu_decision(Some(""), "watchPlaylistItem", true, true);
+        assert!(youtube.show_edge_menu_button);
+        assert!(!youtube.show_card_menu_button);
+        assert!(!youtube.row_actions_first);
+        assert!(!youtube.exclude_row_actions_from_mobile_sheet);
+        assert_eq!(
+            playlist_menu_decision(None, "watchPlaylistItem", true, true),
+            youtube
+        );
+    }
+
+    #[test]
+    fn button_setting_off_keeps_the_full_context_menu() {
+        // No edge button, and the card button stays suppressed on the
+        // watch row, but the row actions still lead the video menu
+        // that right-click and long-press open.
+        let off = playlist_menu_decision(Some("user"), "watchPlaylistItem", false, true);
+        assert!(!off.show_edge_menu_button);
+        assert!(!off.show_card_menu_button);
+        assert!(off.row_actions_first);
+
+        // Off the watch playlist there is no edge button and the
+        // card's own button follows its setting.
+        let elsewhere = playlist_menu_decision(Some("user"), "playlist", true, true);
+        assert!(!elsewhere.show_edge_menu_button);
+        assert!(elsewhere.show_card_menu_button);
+        assert!(!elsewhere.row_actions_first);
+        assert!(
+            !playlist_menu_decision(Some("user"), "playlist", true, false).show_card_menu_button
+        );
     }
 
     #[test]
@@ -578,11 +653,14 @@ mod tests {
     }
 
     #[test]
-    fn context_menu_items_only_without_the_row_menu_button() {
+    fn row_actions_lead_the_video_menu_with_or_without_the_button() {
         let items = playlist_item_menu_items(false, true, true, true);
-        assert_eq!(playlist_item_context_menu_items(true, false, &items), items);
-        assert!(playlist_item_context_menu_items(true, true, &items).is_empty());
-        assert!(playlist_item_context_menu_items(false, false, &items).is_empty());
+        // Handed over unconditionally on a user playlist watch row:
+        // the edge button and the context menu open the same menu.
+        assert_eq!(row_menu_items(true, &items), items);
+        assert_eq!(items[0].action, MenuAction::AddToPlaylist);
+        // YouTube playlist rows and other appearances have none.
+        assert!(row_menu_items(false, &items).is_empty());
     }
 
     #[test]

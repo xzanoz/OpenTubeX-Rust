@@ -1448,7 +1448,6 @@ fn theme_is_light(theme: &str) -> Option<bool> {
         | "materialDark"
         | "materialBlack"
         | "nordic"
-        | "hotPink"
         | "catppuccinFrappe"
         | "catppuccinMacchiato"
         | "catppuccinMocha"
@@ -1496,6 +1495,14 @@ fn resolved_theme(data: &AppData, system_dark: bool) -> (String, bool) {
         }
     } else {
         base
+    };
+    // Hot Pink was removed upstream; a saved selection (base
+    // or system-dark pick) falls back to dark, never a class
+    // with no stylesheet behind it.
+    let theme = if theme == "hotPink" {
+        "dark".to_owned()
+    } else {
+        theme
     };
     let light = theme_is_light(&theme).unwrap_or(!system_dark);
     (theme, light)
@@ -20309,6 +20316,9 @@ mod tests {
             resolved_theme(&data, true),
             ("catppuccinLatte".to_owned(), true)
         );
+        // A saved Hot Pink selection falls back to dark.
+        data.settings.insert("baseTheme".into(), json!("hotPink"));
+        assert_eq!(resolved_theme(&data, false), ("dark".to_owned(), false));
         data.settings.insert("baseTheme".into(), json!("myTheme"));
         assert_eq!(resolved_theme(&data, true), ("myTheme".to_owned(), false));
         assert_eq!(resolved_theme(&data, false), ("myTheme".to_owned(), true));
